@@ -549,6 +549,9 @@ typedef enum {
     Icsel_CSINV        = 0x5a800000,
     Icsel_CSNEG        = 0x5a800400,
 
+    /* Conditional compare (immediate).  */
+    Iccmp_imm_CCMP     = 0x7a400800,
+
     /* Data-processing (1 source) instructions.  */
     Irr_sf_CLZ         = 0x5ac01000,
     Irr_sf_CTZ         = 0x5ac01800,
@@ -853,6 +856,15 @@ static void tcg_out_insn_csel(TCGContext *s, AArch64Insn insn, TCGType ext,
                               TCGReg rd, TCGReg rn, TCGReg rm, TCGCond c)
 {
     tcg_out32(s, insn | ext << 31 | rm << 16 | rn << 5 | rd
+              | tcg_cond_to_aarch64[c] << 12);
+}
+
+static void tcg_out_insn_ccmp_imm(TCGContext *s, AArch64Insn insn,
+                                  TCGType ext, TCGReg rn, unsigned imm5,
+                                  unsigned nzcv, TCGCond c)
+{
+    tcg_debug_assert(imm5 < 32 && nzcv < 16);
+    tcg_out32(s, insn | ext << 31 | imm5 << 16 | rn << 5 | nzcv
               | tcg_cond_to_aarch64[c] << 12);
 }
 
@@ -1653,69 +1665,102 @@ static void tcg_out_qemu_ld_direct(TCGContext *s, MemOp memop, TCGType ext,
 static void tcg_out_qemu_st_direct(TCGContext *s, MemOp memop,
                                    TCGReg data_r, HostAddress h);
 
+static const TCGLdstHelperParam ldst_helper_param = {
+    .ntmp = 1, .tmp = { TCG_REG_TMP0 }
+};
+
 /*
- * The out-of-line fallback of an MO_ACQ_REL access that crosses a 16-byte
- * boundary (see tcg_out_acqrel_check); lb->addr_reg holds the host
- * address.
+ * An MO_ACQ_REL load of 2 to 8 bytes at any alignment, with no
+ * data-dependent branch: LDAPR the first and last 8-byte words the access
+ * touches, lo at A & ~7 and hi at (A + size - 1) & ~7, and combine them,
+ * d = lo >> s | hi << (64 - s) with s = (A & 7) * 8.
  *
- * A load that crosses starts in the upper 8 bytes of its 16-byte block,
- * so the aligned 8-byte words at A & ~7 and (A & ~7) + 8 cover it, within
- * the page(s) the access touches anyway.  Load both with LDAPR and
- * combine them: two load-acquires order later accesses as one does.  The
- * value is not single-copy atomic, which is not required of an access
- * that is not aligned (MO_ATOM_IFALIGN), and which a plain LDR crossing
- * 16 bytes does not give either.
+ *   - Both words are touched by the access, so nothing outside the
+ *     page(s) it touches is read.  lo is read first, so an access
+ *     crossing into a second page faults on the first page first, as
+ *     x86 does.
+ *   - In user mode a fault is reported at the host address that faulted,
+ *     which for lo would be A & ~7 rather than A.  So first load the
+ *     byte at A (into xzr): if A's page is inaccessible that faults, at
+ *     A.  hi then faults, if at all, at the start of the second page,
+ *     which is where x86 reports it.  (In system mode the softmmu lookup
+ *     already checked the access at A.)
+ *   - If the access is within one word, hi is lo: the bits of hi << (64 - s)
+ *     are above the access and the extension drops them.  If s is 0 the
+ *     access is 8-aligned, and d = lo | lo.
+ *   - Two load-acquires order later accesses as one does.  The value of an
+ *     access that spans two words is not single-copy atomic, which is not
+ *     required of an access that is not aligned (MO_ATOM_IFALIGN); an
+ *     aligned access reads one word.
  *
- * A store that crosses is done as a plain store after a barrier.
+ * @host is not used after d is written, so d may be @host.
+ */
+static void tcg_out_qemu_ld_acquire_any(TCGContext *s, MemOp memop,
+                                        TCGType ext, TCGReg d, TCGReg host)
+{
+    MemOp s_bits = memop & MO_SIZE;
+
+    if (!tcg_use_softmmu) {
+        /* ldrb wzr, [host]: fault at the access's address */
+        tcg_out_insn_ldst_uimm(s, Ildst_imm_LDRB, TCG_REG_XZR, host, 0);
+    }
+    tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I64, TCG_REG_TMP1, host,
+                 (1 << s_bits) - 1);
+    tcg_out_logicali(s, Ilogic_imm_ANDI, TCG_TYPE_I64, TCG_REG_TMP1,
+                     TCG_REG_TMP1, ~(uint64_t)7);
+    /* tmp0 = (host & 7) * 8 */
+    tcg_out_ubfm(s, TCG_TYPE_I64, TCG_REG_TMP0, host, 64 - 3, 3 - 1);
+    tcg_out_logicali(s, Ilogic_imm_ANDI, TCG_TYPE_I64, d, host,
+                     ~(uint64_t)7);
+    /* Low word first: an access that faults faults on its lower page. */
+    tcg_out32(s, Ildapr_X | d << 5 | d);
+    tcg_out32(s, Ildapr_X | TCG_REG_TMP1 << 5 | TCG_REG_TMP1);
+    tcg_out_insn(s, rrr, LSRV, TCG_TYPE_I64, d, d, TCG_REG_TMP0);
+    tcg_out_insn(s, addsub_shift, SUB, TCG_TYPE_I64,
+                 TCG_REG_TMP0, TCG_REG_XZR, TCG_REG_TMP0);
+    tcg_out_insn(s, rrr, LSLV, TCG_TYPE_I64,
+                 TCG_REG_TMP1, TCG_REG_TMP1, TCG_REG_TMP0);
+    tcg_out_insn(s, logic_shift, ORR, TCG_TYPE_I64, d, d, TCG_REG_TMP1);
+    if (s_bits < MO_64) {
+        if (memop & MO_SIGN) {
+            tcg_out_sxt(s, ext, s_bits, d, d);
+        } else {
+            tcg_out_uxt(s, s_bits, d, d);
+        }
+    }
+}
+
+/*
+ * The out-of-line path of an MO_ACQ_REL access that crosses a 16-byte
+ * boundary (see tcg_out_acqrel_check), and in system mode also of its
+ * TLB miss (see prepare_host_addr): call helper_tso_cross_ld/st, which
+ * perform the access and, if it crosses, count the crossing and have the
+ * insn promoted (retranslated with MO_ACQ_REL_CROSS, whose code has no
+ * check).
+ *
+ * The access goes through a helper rather than out-of-line code because
+ * a fault must be unwound to its guest insn, which works from the
+ * helper's return address (in the insn's code) but not from a host pc
+ * out here.
  */
 static bool tcg_out_acqrel_fallback(TCGContext *s, TCGLabelQemuLdst *lb)
 {
-    HostAddress h = {
-        .base = lb->addr_reg, .index = TCG_REG_XZR, .index_ext = TCG_TYPE_I64
-    };
-    MemOp memop = get_memop(lb->oi);
-
     if (!reloc_pc19(lb->label_ptr[0], tcg_splitwx_to_rx(s->code_ptr))) {
         return false;
     }
     if (lb->is_ld) {
-        TCGReg d = lb->datalo_reg, a = lb->addr_reg;
-        MemOp s_bits = memop & MO_SIZE;
-
-        /* tmp0 = (a & 7) * 8: the low word's bits below the access */
-        tcg_out_ubfm(s, TCG_TYPE_I64, TCG_REG_TMP0, a, 64 - 3, 3 - 1);
-        tcg_out_logicali(s, Ilogic_imm_ANDI, TCG_TYPE_I64, TCG_REG_TMP1, a,
-                         ~(uint64_t)7);
-        /* d may be a: a is not used after this point */
-        tcg_out32(s, Ildapr_X | TCG_REG_TMP1 << 5 | d);
-        tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I64,
-                     TCG_REG_TMP1, TCG_REG_TMP1, 8);
-        tcg_out32(s, Ildapr_X | TCG_REG_TMP1 << 5 | TCG_REG_TMP1);
-        /* d = lo >> tmp0 | hi << (64 - tmp0); tmp0 is 8..56 */
-        tcg_out_insn(s, rrr, LSRV, TCG_TYPE_I64, d, d, TCG_REG_TMP0);
-        tcg_out_insn(s, addsub_shift, SUB, TCG_TYPE_I64,
-                     TCG_REG_TMP0, TCG_REG_XZR, TCG_REG_TMP0);
-        tcg_out_insn(s, rrr, LSLV, TCG_TYPE_I64,
-                     TCG_REG_TMP1, TCG_REG_TMP1, TCG_REG_TMP0);
-        tcg_out_insn(s, logic_shift, ORR, TCG_TYPE_I64, d, d, TCG_REG_TMP1);
-        if (s_bits < MO_64) {
-            if (memop & MO_SIGN) {
-                tcg_out_sxt(s, lb->type, s_bits, d, d);
-            } else {
-                tcg_out_uxt(s, s_bits, d, d);
-            }
-        }
+        tcg_out_ld_helper_args(s, lb, &ldst_helper_param);
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X4, lb->site);
+        tcg_out_call_int(s, (const void *)helper_tso_cross_ld);
+        tcg_out_ld_helper_ret(s, lb, false, &ldst_helper_param);
     } else {
-        tcg_out_mb(s, TCG_MO_LD_ST | TCG_MO_ST_ST);
-        tcg_out_qemu_st_direct(s, memop, lb->datalo_reg, h);
+        tcg_out_st_helper_args(s, lb, &ldst_helper_param);
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X5, lb->site);
+        tcg_out_call_int(s, (const void *)helper_tso_cross_st);
     }
     tcg_out_goto(s, lb->raddr);
     return true;
 }
-
-static const TCGLdstHelperParam ldst_helper_param = {
-    .ntmp = 1, .tmp = { TCG_REG_TMP0 }
-};
 
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
 {
@@ -1752,6 +1797,24 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
     return true;
 }
 
+/* An access that LDAPR or STLR may not do: bigger than a byte, unaligned. */
+static bool acqrel_may_cross(MemOp memop)
+{
+    unsigned s_bits = memop & MO_SIZE;
+
+    return s_bits != MO_8 && memop_alignment_bits(memop) < s_bits;
+}
+
+/*
+ * In system mode, an MO_ACQ_REL access that may cross 16 bytes tests the
+ * TLB and the crossing with one branch, to one out-of-line path.
+ */
+static bool acqrel_onepath(MemOp memop)
+{
+    return tcg_use_softmmu && (memop & MO_ACQ_REL)
+           && !(memop & MO_ACQ_REL_CROSS) && acqrel_may_cross(memop);
+}
+
 /* We expect to use a 7-bit scaled negative offset from ENV.  */
 #define MIN_TLB_MASK_TABLE_OFS  -512
 
@@ -1763,7 +1826,7 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
  */
 static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
                                            TCGReg addr_reg, MemOpIdx oi,
-                                           bool is_ld)
+                                           bool is_ld, bool onepath)
 {
     TCGType addr_type = s->addr_type;
     TCGLabelQemuLdst *ldst = NULL;
@@ -1817,7 +1880,11 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
          * we check that we don't cross pages using the address of the
          * last byte of the access.
          */
-        if (a_mask >= s_mask) {
+        if (a_mask >= s_mask || onepath) {
+            /*
+             * With onepath, an access that stays within 16 bytes stays
+             * within the page, so the first byte decides.
+             */
             addr_adj = addr_reg;
         } else {
             addr_adj = TCG_REG_TMP2;
@@ -1833,9 +1900,25 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
         /* Perform the address comparison. */
         tcg_out_cmp(s, addr_type, TCG_COND_NE, TCG_REG_TMP0, TCG_REG_TMP2, 0);
 
-        /* If not equal, we jump to the slow path. */
-        ldst->label_ptr[0] = s->code_ptr;
-        tcg_out_insn(s, bcond_imm, B_C, TCG_COND_NE, 0);
+        if (onepath) {
+            /*
+             * On a hit, test for a 16-byte crossing; a miss sets C and
+             * clears Z, which reads as a crossing.  Both go to the
+             * out-of-line helper call (tcg_out_acqrel_fallback).
+             */
+            tcg_out_logicali(s, Ilogic_imm_ANDI, TCG_TYPE_I32, TCG_REG_TMP2,
+                             addr_reg, 15);
+            tcg_out_insn(s, ccmp_imm, CCMP, TCG_TYPE_I32, TCG_REG_TMP2,
+                         16 - (1 << s_bits), 2, TCG_COND_EQ);
+            ldst->fallback = true;
+            ldst->site = s->gen_insn_pc[s->gen_cur_insn];
+            ldst->label_ptr[0] = s->code_ptr;
+            tcg_out_insn(s, bcond_imm, B_C, TCG_COND_GTU, 0);
+        } else {
+            /* If not equal, we jump to the slow path. */
+            ldst->label_ptr[0] = s->code_ptr;
+            tcg_out_insn(s, bcond_imm, B_C, TCG_COND_NE, 0);
+        }
 
         h->base = TCG_REG_TMP1;
         h->index = addr_reg;
@@ -1874,19 +1957,18 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
 /*
  * LDAPR and STLR fault on an access that crosses a 16-byte boundary, even
  * with FEAT_LSE2.  Test accesses that may cross (not known aligned, and
- * bigger than a byte) and branch to an out-of-line plain access with a
- * barrier (tcg_out_acqrel_fallback).  The host address has the same low
- * bits as the guest address.
+ * bigger than a byte) on the guest address, whose low bits the host
+ * address shares, and branch to the out-of-line helper call
+ * (tcg_out_acqrel_fallback).
  */
-static TCGLabelQemuLdst *tcg_out_acqrel_check(TCGContext *s, MemOp memop,
-                                              TCGReg addr_reg, TCGReg host,
-                                              bool is_ld)
+static TCGLabelQemuLdst *tcg_out_acqrel_check(TCGContext *s, MemOpIdx oi,
+                                              TCGReg addr_reg, bool is_ld)
 {
+    MemOp memop = get_memop(oi);
     unsigned s_bits = memop & MO_SIZE;
-    unsigned a_bits = memop_alignment_bits(memop);
     TCGLabelQemuLdst *lb;
 
-    if (s_bits == MO_8 || a_bits >= s_bits) {
+    if (!acqrel_may_cross(memop) || acqrel_onepath(memop)) {
         return NULL;
     }
     tcg_out_logicali(s, Ilogic_imm_ANDI, TCG_TYPE_I32, TCG_REG_TMP0,
@@ -1896,8 +1978,9 @@ static TCGLabelQemuLdst *tcg_out_acqrel_check(TCGContext *s, MemOp memop,
 
     lb = new_ldst_label(s);
     lb->is_ld = is_ld;
-    lb->oi = make_memop_idx(memop, 0);
-    lb->addr_reg = host;
+    lb->oi = oi;
+    lb->addr_reg = addr_reg;
+    lb->site = s->gen_insn_pc[s->gen_cur_insn];
     lb->fallback = true;
     lb->label_ptr[0] = s->code_ptr;
     tcg_out_insn(s, bcond_imm, B_C, TCG_COND_GTU, 0);
@@ -2038,17 +2121,29 @@ static void tcg_out_qemu_st_direct(TCGContext *s, MemOp memop,
     }
 }
 
+/*
+ * An MO_ACQ_REL_CROSS access (of a promoted guest insn) that may cross
+ * 16 bytes: use the branch-free forms instead of the check.
+ */
+static bool acqrel_cross(MemOp memop)
+{
+    return (memop & MO_ACQ_REL_CROSS) && acqrel_may_cross(memop);
+}
+
 static void tgen_qemu_ld(TCGContext *s, TCGType data_type, TCGReg data_reg,
                          TCGReg addr_reg, MemOpIdx oi)
 {
     TCGLabelQemuLdst *ldst;
     HostAddress h;
 
-    ldst = prepare_host_addr(s, &h, addr_reg, oi, true);
-    if (get_memop(oi) & MO_ACQ_REL) {
+    ldst = prepare_host_addr(s, &h, addr_reg, oi, true,
+                             acqrel_onepath(get_memop(oi)));
+    if (acqrel_cross(get_memop(oi))) {
+        tcg_out_qemu_ld_acquire_any(s, get_memop(oi), data_type, data_reg,
+                                    tcg_out_host_addr_reg(s, h));
+    } else if (get_memop(oi) & MO_ACQ_REL) {
         TCGReg host = tcg_out_host_addr_reg(s, h);
-        TCGLabelQemuLdst *fb = tcg_out_acqrel_check(s, get_memop(oi),
-                                                    addr_reg, host, true);
+        TCGLabelQemuLdst *fb = tcg_out_acqrel_check(s, oi, addr_reg, true);
 
         tcg_out_qemu_ld_acquire(s, get_memop(oi), data_type, data_reg, host);
         if (fb) {
@@ -2078,11 +2173,15 @@ static void tgen_qemu_st(TCGContext *s, TCGType data_type, TCGReg data_reg,
     TCGLabelQemuLdst *ldst;
     HostAddress h;
 
-    ldst = prepare_host_addr(s, &h, addr_reg, oi, false);
-    if (get_memop(oi) & MO_ACQ_REL) {
+    ldst = prepare_host_addr(s, &h, addr_reg, oi, false,
+                             acqrel_onepath(get_memop(oi)));
+    if (acqrel_cross(get_memop(oi))) {
+        /* Any alignment: a plain store after a barrier. */
+        tcg_out_mb(s, TCG_MO_LD_ST | TCG_MO_ST_ST);
+        tcg_out_qemu_st_direct(s, get_memop(oi), data_reg, h);
+    } else if (get_memop(oi) & MO_ACQ_REL) {
         TCGReg host = tcg_out_host_addr_reg(s, h);
-        TCGLabelQemuLdst *fb = tcg_out_acqrel_check(s, get_memop(oi),
-                                                    addr_reg, host, false);
+        TCGLabelQemuLdst *fb = tcg_out_acqrel_check(s, oi, addr_reg, false);
 
         tcg_out_qemu_st_release(s, get_memop(oi), data_reg, host);
         if (fb) {
@@ -2114,7 +2213,7 @@ static void tcg_out_qemu_ldst_i128(TCGContext *s, TCGReg datalo, TCGReg datahi,
     TCGReg base;
     bool use_pair;
 
-    ldst = prepare_host_addr(s, &h, addr_reg, oi, is_ld);
+    ldst = prepare_host_addr(s, &h, addr_reg, oi, is_ld, false);
 
     /* Compose the final address, as LDP/STP have no indexing. */
     if (h.index == TCG_REG_XZR) {
