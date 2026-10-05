@@ -55,4 +55,10 @@ void tcg_register_thread(void);
  */
 void tcg_prologue_init(void);
 
+/*
+ * x86 guests: INC and DEC after an unknown flags state (a TB's first
+ * flag producer) keep the earlier state for CF instead of computing it.
+ */
+extern bool tcg_lazy_incdec;
+
 #endif

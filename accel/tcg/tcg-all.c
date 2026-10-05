@@ -102,10 +102,25 @@ static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 }
 #endif
 
+/* x-flags=lazy or dead: the lazy flags work (tcg_follow_settings) */
+static bool tcg_flags_lazy;
+
+/*
+ * The parts of a setting that it turns on wherever they can act, fixed at
+ * machine init from the settings given.
+ */
+static void tcg_follow_settings(void)
+{
+    /* x-flags=lazy: INC and DEC keep a lazy carry */
+    tcg_lazy_incdec = tcg_flags_lazy;
+}
+
 static int tcg_init_machine(AccelState *as, MachineState *ms)
 {
     TCGState *s = TCG_STATE(as);
     unsigned max_threads = 1;
+
+    tcg_follow_settings();
 
 #ifndef CONFIG_USER_ONLY
     CPUClass *cc = CPU_CLASS(object_class_by_name(target_cpu_type()));
@@ -257,6 +272,23 @@ static void tcg_set_one_insn_per_tb(Object *obj, bool value, Error **errp)
     qatomic_set(&one_insn_per_tb, value);
 }
 
+static char *tcg_get_flags(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_flags_lazy ? "lazy" : "off");
+}
+
+static void tcg_set_flags(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "off")) {
+        tcg_flags_lazy = false;
+    } else if (!strcmp(value, "lazy")) {
+        tcg_flags_lazy = true;
+    } else {
+        error_setg(errp, "Invalid 'x-flags' value: %s (off, lazy)",
+                   value);
+    }
+}
+
 static void tcg_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -287,6 +319,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
                                    tcg_set_one_insn_per_tb);
     object_class_property_set_description(oc, "one-insn-per-tb",
         "Only put one guest insn in each translation block");
+
+    object_class_property_add_str(oc, "x-flags", tcg_get_flags,
+                                  tcg_set_flags);
+    object_class_property_set_description(oc, "x-flags",
+        "Guest condition codes: off (QEMU's), lazy (INC and DEC keep a "
+        "lazy carry, rotates a known flags state, and on hosts with "
+        "condition flags a Jcc, SETcc or CMOVcc reads them from the host's "
+        "after the insn that set them)");
 }
 
 static const TypeInfo tcg_accel_type = {
