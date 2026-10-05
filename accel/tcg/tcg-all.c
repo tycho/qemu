@@ -102,10 +102,22 @@ static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 }
 #endif
 
+/*
+ * The parts of a setting that it turns on wherever they can act, fixed at
+ * machine init from the settings given.
+ */
+static void tcg_follow_settings(void)
+{
+    /* x-regcache: guest registers pinned across TBs */
+    tcg_pin = tcg_dse;
+}
+
 static int tcg_init_machine(AccelState *as, MachineState *ms)
 {
     TCGState *s = TCG_STATE(as);
     unsigned max_threads = 1;
+
+    tcg_follow_settings();
 
 #ifndef CONFIG_USER_ONLY
     CPUClass *cc = CPU_CLASS(object_class_by_name(target_cpu_type()));
@@ -171,9 +183,14 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 #if defined(CONFIG_SOFTMMU)
     /*
      * There's no guest base to take into account, so go ahead and
-     * initialize the prologue now.
+     * initialize the prologue now; or, where guest registers may be
+     * pinned, once the front end has pinned them (tcg_exec_realizefn).
      */
-    tcg_prologue_init();
+    if (tcg_pin && tcg_pin_system_ok()) {
+        tcg_prologue_deferred = true;
+    } else {
+        tcg_prologue_init();
+    }
 #endif
 
 #ifdef CONFIG_USER_ONLY
@@ -182,6 +199,8 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     return 0;
 }
+
+bool tcg_prologue_deferred;
 
 static char *tcg_get_thread(Object *obj, Error **errp)
 {
