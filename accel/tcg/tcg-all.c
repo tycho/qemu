@@ -274,17 +274,20 @@ static void tcg_set_one_insn_per_tb(Object *obj, bool value, Error **errp)
 
 static char *tcg_get_flags(Object *obj, Error **errp)
 {
-    return g_strdup(tcg_flags_lazy ? "lazy" : "off");
+    return g_strdup(tcg_flags_dead ? "dead" : tcg_flags_lazy ? "lazy" : "off");
 }
 
 static void tcg_set_flags(Object *obj, const char *value, Error **errp)
 {
     if (!strcmp(value, "off")) {
-        tcg_flags_lazy = false;
+        tcg_flags_lazy = tcg_flags_dead = false;
     } else if (!strcmp(value, "lazy")) {
         tcg_flags_lazy = true;
+        tcg_flags_dead = false;
+    } else if (!strcmp(value, "dead")) {
+        tcg_flags_lazy = tcg_flags_dead = true;
     } else {
-        error_setg(errp, "Invalid 'x-flags' value: %s (off, lazy)",
+        error_setg(errp, "Invalid 'x-flags' value: %s (off, lazy, dead)",
                    value);
     }
 }
@@ -326,7 +329,8 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "Guest condition codes: off (QEMU's), lazy (INC and DEC keep a "
         "lazy carry, rotates a known flags state, and on hosts with "
         "condition flags a Jcc, SETcc or CMOVcc reads them from the host's "
-        "after the insn that set them)");
+        "after the insn that set them) or dead (lazy, and in user mode "
+        "they are not stored on jumps to blocks that write them first)");
 }
 
 static const TypeInfo tcg_accel_type = {
