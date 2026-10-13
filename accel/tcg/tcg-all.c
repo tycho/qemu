@@ -102,10 +102,22 @@ static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 }
 #endif
 
+/*
+ * The parts of a setting that it turns on wherever they can act, fixed at
+ * machine init from the settings given.
+ */
+static void tcg_follow_settings(void)
+{
+    /* x-simd: VEX.128 upper halves zeroed once a block */
+    tcg_vexzero = tcg_vecld;
+}
+
 static int tcg_init_machine(AccelState *as, MachineState *ms)
 {
     TCGState *s = TCG_STATE(as);
     unsigned max_threads = 1;
+
+    tcg_follow_settings();
 
 #ifndef CONFIG_USER_ONLY
     CPUClass *cc = CPU_CLASS(object_class_by_name(target_cpu_type()));
