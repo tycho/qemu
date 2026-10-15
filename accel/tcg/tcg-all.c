@@ -110,6 +110,9 @@ static void tcg_follow_settings(void)
 {
     /* x-regcache: guest registers pinned across TBs */
     tcg_pin = tcg_dse;
+
+    /* x-regcache: guest vector registers pinned across TBs */
+    tcg_pin_vec = tcg_dse;
 }
 
 static int tcg_init_machine(AccelState *as, MachineState *ms)
