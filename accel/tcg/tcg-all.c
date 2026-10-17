@@ -116,6 +116,9 @@ static void tcg_follow_settings(void)
 
     /* x-regcache: the condition codes' operation pinned */
     tcg_pin_cc = tcg_dse;
+
+    /* x-regcache: the condition codes' operands in host registers */
+    tcg_cc_regs = tcg_dse;
 }
 
 static int tcg_init_machine(AccelState *as, MachineState *ms)
