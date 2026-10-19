@@ -59,6 +59,7 @@ struct TCGState {
     unsigned long tb_size;
     bool hosttime;
     bool hyperv;
+    bool hvtimers;
 };
 typedef struct TCGState TCGState;
 
@@ -177,6 +178,8 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
         }
         tcg_hyperv = true;
     }
+    /* x-hyperv=timers: the SynIC and synthetic timers too */
+    tcg_hvtimers = s->hyperv && s->hvtimers;
 #endif
 
     tcg_allowed = true;
@@ -302,14 +305,28 @@ static void tcg_set_hosttime(Object *obj, bool value, Error **errp)
     TCG_STATE(obj)->hosttime = value;
 }
 
-static bool tcg_get_hyperv(Object *obj, Error **errp)
+static char *tcg_get_hyperv(Object *obj, Error **errp)
 {
-    return TCG_STATE(obj)->hyperv;
+    TCGState *s = TCG_STATE(obj);
+
+    return g_strdup(!s->hyperv ? "off" : s->hvtimers ? "timers" : "on");
 }
 
-static void tcg_set_hyperv(Object *obj, bool value, Error **errp)
+static void tcg_set_hyperv(Object *obj, const char *value, Error **errp)
 {
-    TCG_STATE(obj)->hyperv = value;
+    TCGState *s = TCG_STATE(obj);
+
+    if (!strcmp(value, "off")) {
+        s->hyperv = s->hvtimers = false;
+    } else if (!strcmp(value, "on")) {
+        s->hyperv = true;
+        s->hvtimers = false;
+    } else if (!strcmp(value, "timers")) {
+        s->hyperv = s->hvtimers = true;
+    } else {
+        error_setg(errp, "Invalid 'x-hyperv' value: %s (off, on, timers)",
+                   value);
+    }
 }
 
 static void tcg_accel_class_init(ObjectClass *oc, const void *data)
@@ -351,12 +368,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "counter, read inline, invariant, with IA32_TSC_ADJUST (not with "
         "icount)");
 
-    object_class_property_add_bool(oc, "x-hyperv",
-                                   tcg_get_hyperv, tcg_set_hyperv);
+    object_class_property_add_str(oc, "x-hyperv",
+                                  tcg_get_hyperv, tcg_set_hyperv);
     object_class_property_set_description(oc, "x-hyperv",
         "x86 system mode: implement the Hyper-V interface for hv-relaxed, "
         "hv-vpindex, hv-time and hv-frequencies (otherwise ignored under "
-        "TCG), and turn them on by default; needs x-hosttime");
+        "TCG), and turn them on by default; timers: also hv-synic, "
+        "hv-stimer and hv-stimer-direct (the SynIC's message page and "
+        "Hyper-V's synthetic timers); needs x-hosttime");
 }
 
 static const TypeInfo tcg_accel_type = {
