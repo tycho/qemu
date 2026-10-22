@@ -1941,38 +1941,6 @@ static const TCGLdstHelperParam ldst_helper_param = {
 };
 
 /*
- * The out-of-line path of an MO_ACQ_REL access that crosses a 16-byte
- * boundary (see tcg_out_acqrel_check), and in system mode also of its
- * TLB miss (see prepare_host_addr): call helper_tso_cross_ld/st, which
- * perform the access and, if it crosses, count the crossing and have the
- * insn promoted (retranslated with MO_ACQ_REL_CROSS, whose code has no
- * check).
- *
- * The access goes through a helper rather than out-of-line code because
- * a fault must be unwound to its guest insn, which works from the
- * helper's return address (in the insn's code) but not from a host pc
- * out here.
- */
-static bool tcg_out_acqrel_fallback(TCGContext *s, TCGLabelQemuLdst *lb)
-{
-    if (!reloc_pc19(lb->label_ptr[0], tcg_splitwx_to_rx(s->code_ptr))) {
-        return false;
-    }
-    if (lb->is_ld) {
-        tcg_out_ld_helper_args(s, lb, &ldst_helper_param);
-        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X4, lb->site);
-        tcg_out_call_int(s, (const void *)helper_tso_cross_ld);
-        tcg_out_ld_helper_ret(s, lb, false, &ldst_helper_param);
-    } else {
-        tcg_out_st_helper_args(s, lb, &ldst_helper_param);
-        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X5, lb->site);
-        tcg_out_call_int(s, (const void *)helper_tso_cross_st);
-    }
-    tcg_out_goto(s, lb->raddr);
-    return true;
-}
-
-/*
  * Around a guest access slow path's helper call: save @regs below SP, or
  * restore them except @keep (the access's outputs) and release the area.
  */
@@ -2180,6 +2148,43 @@ static bool tcg_out_ldst_slow_entry(TCGContext *s, TCGLabelQemuLdst *lb)
 
     return lb->veneer ? reloc_pc26(lb->label_ptr[0], target)
                       : reloc_pc19(lb->label_ptr[0], target);
+}
+
+/*
+ * The out-of-line path of an MO_ACQ_REL access that crosses a 16-byte
+ * boundary (see tcg_out_acqrel_check), and in system mode also of its
+ * TLB miss (see prepare_host_addr): call helper_tso_cross_ld/st, which
+ * perform the access and, if it crosses, count the crossing and have the
+ * insn promoted (retranslated with MO_ACQ_REL_CROSS, whose code has no
+ * check).
+ *
+ * The access goes through a helper rather than out-of-line code because
+ * a fault must be unwound to its guest insn, which works from the
+ * helper's return address (in the insn's code) but not from a host pc
+ * out here.
+ */
+static bool tcg_out_acqrel_fallback(TCGContext *s, TCGLabelQemuLdst *lb)
+{
+    if (!tcg_out_ldst_slow_entry(s, lb)) {
+        return false;
+    }
+    tcg_out_ldst_writeback(s, lb);
+    tcg_out_ldst_save(s, lb->save_regs, false, 0);
+    if (lb->is_ld) {
+        tcg_out_ld_helper_args(s, lb, &ldst_helper_param);
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X4, lb->site);
+        tcg_out_call_int(s, (const void *)helper_tso_cross_ld);
+        tcg_out_pinned_clobbered(s, false, 0);
+        tcg_out_ld_helper_ret(s, lb, false, &ldst_helper_param);
+    } else {
+        tcg_out_st_helper_args(s, lb, &ldst_helper_param);
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X5, lb->site);
+        tcg_out_call_int(s, (const void *)helper_tso_cross_st);
+        tcg_out_pinned_clobbered(s, false, 0);
+    }
+    tcg_out_ldst_save(s, lb->save_regs, true, ldst_outputs(lb));
+    tcg_out_goto(s, lb->raddr);
+    return true;
 }
 
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
@@ -2894,13 +2899,19 @@ static TCGLabelQemuLdst *prepare_atomic_addr(TCGContext *s, TCGReg *host,
 
     if (tcg_use_softmmu) {
         unsigned mem_index = get_mmuidx(oi);
+        TCGReg mask = TCG_REG_TMP0, table = TCG_REG_TMP1;
 
-        tcg_out_insn(s, ldstpair, LDP, TCG_REG_TMP0, TCG_REG_TMP1,
-                     TCG_AREG0, tlb_mask_table_ofs(s, mem_index), 1, 0);
+        if (s->tlb_pin_ofs && mem_index == s->tlb_pin_idx) {
+            mask = TCG_REG_TLB_MASK;
+            table = TCG_REG_TLB_TABLE;
+        } else {
+            tcg_out_insn(s, ldstpair, LDP, TCG_REG_TMP0, TCG_REG_TMP1,
+                         TCG_AREG0, tlb_mask_table_ofs(s, mem_index), 1, 0);
+        }
         tcg_out_insn(s, addsub_realshift, AND_LSR, addr_type,
-                     TCG_REG_TMP0, TCG_REG_TMP0, addr_reg,
+                     TCG_REG_TMP0, mask, addr_reg,
                      TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
-        tcg_out_insn(s, addsub_shift, ADD, 1, TCG_REG_TMP1, TCG_REG_TMP1,
+        tcg_out_insn(s, addsub_shift, ADD, 1, TCG_REG_TMP1, table,
                      TCG_REG_TMP0);
 
         /* The read and write comparators into TMP0 and TMP2. */
@@ -3032,20 +3043,23 @@ static bool tcg_out_qemu_atomic_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
 {
     const void *fn;
 
-    if (!reloc_pc19(lb->label_ptr[0], tcg_splitwx_to_rx(s->code_ptr))) {
+    if (!tcg_out_ldst_slow_entry(s, lb)) {
         return false;
     }
+    tcg_out_ldst_writeback(s, lb);
+    tcg_out_ldst_save(s, lb->save_regs, false, 0);
     fn = tcg_out_atomic_helper_args(s, lb, &ldst_helper_param);
     tcg_out_call_int(s, fn);
+    tcg_out_pinned_clobbered(s, false, 0);
     if ((get_memop(lb->oi) & MO_SIZE) <= MO_32) {
         tcg_out_ext32u(s, lb->datalo_reg, TCG_REG_X0);
     } else {
         tcg_out_mov(s, TCG_TYPE_I64, lb->datalo_reg, TCG_REG_X0);
     }
+    tcg_out_ldst_save(s, lb->save_regs, true, ldst_outputs(lb));
     tcg_out_goto(s, lb->raddr);
     return true;
 }
-
 
 /*
  * A 128-bit guest access into or from a vector register: the fast path is
