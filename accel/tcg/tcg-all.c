@@ -102,11 +102,23 @@ static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 }
 #endif
 
+/*
+ * The parts of a setting that it turns on wherever they can act, fixed at
+ * machine init from the settings given.
+ */
+static void tcg_follow_settings(void)
+{
+    /* x-tblookup: cross-page jumps through a shared generated probe */
+    tcg_xpage = tcg_ijmp_inline ? TCG_XPAGE_STUB : TCG_XPAGE_CALL;
+}
+
 static int tcg_init_machine(AccelState *as, MachineState *ms)
 {
     TCGState *s = TCG_STATE(as);
     CPUClass *cc = CPU_CLASS(object_class_by_name(target_cpu_type()));
     unsigned max_threads = 1;
+
+    tcg_follow_settings();
 
 #ifndef CONFIG_USER_ONLY
     bool mttcg_supported = cc->tcg_ops->mttcg_supported;
@@ -177,6 +189,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
      * There's no guest base to take into account, so go ahead and
      * initialize the prologue now.
      */
+    tcg_jc_layout_init();
     tcg_prologue_init();
 #endif
 
@@ -236,6 +249,7 @@ static void tcg_set_tb_size(Object *obj, Visitor *v,
 }
 
 bool tcg_ijmp_inline;
+TCGXPage tcg_xpage;
 bool tcg_jcgen;
 bool tcg_jc_ctx;
 
