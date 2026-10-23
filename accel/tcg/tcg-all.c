@@ -117,6 +117,9 @@ static void tcg_follow_settings(void)
     /* x-regcache: the condition codes' operation pinned */
     tcg_pin_cc = tcg_dse;
 
+    /* x-regcache: EIP pinned (system mode) */
+    tcg_pin_pc = tcg_dse;
+
     /* x-regcache: the condition codes' operands in host registers */
     tcg_cc_regs = tcg_dse;
 }
