@@ -139,6 +139,9 @@ static void tcg_follow_settings(void)
     /* x-tso=acqrel: 16-byte crossings found by the host's fault */
     tcg_tso_fault = acqrel && tcg_tso_fault_supported();
 
+    /* x-tso=acqrel: ordered accesses' slow paths through a thunk */
+    tcg_slowthunk = acqrel;
+
     /* x-superblock: region blocks translated for their entry state */
     tcg_region_entry = tcg_superblock || tcg_units;
 
