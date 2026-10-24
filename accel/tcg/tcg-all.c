@@ -142,6 +142,9 @@ static void tcg_follow_settings(void)
     /* x-tso=acqrel: ordered accesses' slow paths through a thunk */
     tcg_slowthunk = acqrel;
 
+    /* x-region: exit-request checks on cycle edges (system mode) */
+    tcg_edge_sys = tcg_region;
+
     /* x-superblock: region blocks translated for their entry state */
     tcg_region_entry = tcg_superblock || tcg_units;
 
