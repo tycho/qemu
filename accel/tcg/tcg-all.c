@@ -102,6 +102,9 @@ static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 }
 #endif
 
+/* Settings that translated code depends on are fixed from here on. */
+static bool tcg_machine_inited;
+
 /*
  * The parts of a setting that it turns on wherever they can act, fixed at
  * machine init from the settings given.
@@ -110,6 +113,9 @@ static void tcg_follow_settings(void)
 {
     /* x-tblookup: cross-page jumps through a shared generated probe */
     tcg_xpage = tcg_ijmp_inline ? TCG_XPAGE_STUB : TCG_XPAGE_CALL;
+
+    /* x-tblookup: the return stack in system mode */
+    tcg_sysret = tcg_ijmp_inline && tcg_sysret_supported();
 }
 
 static int tcg_init_machine(AccelState *as, MachineState *ms)
@@ -118,6 +124,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     CPUClass *cc = CPU_CLASS(object_class_by_name(target_cpu_type()));
     unsigned max_threads = 1;
 
+    tcg_machine_inited = true;
     tcg_follow_settings();
 
 #ifndef CONFIG_USER_ONLY
