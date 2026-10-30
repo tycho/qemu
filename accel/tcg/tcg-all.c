@@ -116,6 +116,11 @@ static void tcg_follow_settings(void)
 
     /* x-tblookup: the return stack in system mode */
     tcg_sysret = tcg_ijmp_inline && tcg_sysret_supported();
+
+    /* x-tblookup: guarded exits through constant pointers */
+#ifdef CONFIG_USER_ONLY
+    tcg_ijguard = tcg_ijmp_inline;
+#endif
 }
 
 static int tcg_init_machine(AccelState *as, MachineState *ms)
@@ -256,6 +261,7 @@ static void tcg_set_tb_size(Object *obj, Visitor *v,
 }
 
 bool tcg_ijmp_inline;
+bool tcg_ijguard;
 TCGXPage tcg_xpage;
 bool tcg_jcgen;
 bool tcg_jc_ctx;
