@@ -9,6 +9,10 @@
  */
 
 #include "qemu/osdep.h"
+#ifdef HOST_X86_64
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "qapi/qapi-builtin-type-infos.h"
@@ -93,6 +97,40 @@ void hvf_unprotect_dirty_range(hwaddr addr, size_t size)
                      HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
 }
 
+#ifdef HOST_X86_64
+/*
+ * Intel Hypervisor.framework refuses hv_vm_map() with HV_MEMORY_EXEC when the
+ * host mapping's maximum protection lacks execute.  virtio-gpu blobs shared
+ * from the render server are mapped read/write only, so check the host
+ * entries backing [mem, mem + size) and leave EXEC out for such memory.
+ */
+static bool hvf_host_mem_executable(void *mem, uint64_t size)
+{
+    mach_vm_address_t addr = (mach_vm_address_t)mem;
+    mach_vm_address_t end = addr + size;
+
+    while (addr < end) {
+        mach_vm_address_t start = addr;
+        mach_vm_size_t len = 0;
+        natural_t depth = 1;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+
+        if (mach_vm_region_recurse(mach_task_self(), &start, &len, &depth,
+                                   (vm_region_recurse_info_t)&info,
+                                   &count) != KERN_SUCCESS ||
+            start > addr) {
+            return true;
+        }
+        if (!(info.max_protection & VM_PROT_EXECUTE)) {
+            return false;
+        }
+        addr = start + len;
+    }
+    return true;
+}
+#endif
+
 static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
 {
     MemoryRegion *area = section->mr;
@@ -136,6 +174,11 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
 
     flags = HV_MEMORY_READ | HV_MEMORY_EXEC | (writable ? HV_MEMORY_WRITE : 0);
     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
+#ifdef HOST_X86_64
+    if (!hvf_host_mem_executable(mem, size)) {
+        flags &= ~HV_MEMORY_EXEC;
+    }
+#endif
 
     trace_hvf_vm_map(gpa, size, mem, flags,
                      flags & HV_MEMORY_READ ?  'R' : '-',
