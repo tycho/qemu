@@ -159,6 +159,7 @@ typedef struct XtExit {
 typedef struct XtThread {
     CPUState *cpu;
     CPUX86State *env;
+    void *heap;             /* its allocator heap, given back with it */
     DWORD tid;
     void *teb;
     bool wow64;             /* under wow64.dll: slot 2, the CPU area */
@@ -235,6 +236,7 @@ bool xt_guest_read(XtThread *t, vaddr addr, void *buf, size_t len);
 void xt_record_hold(void);
 void xt_record_release(void);
 void xt_thread_retire(XtThread *t, void *thread_handle);
+void xt_reap_later(void *thread_handle, void *alloc);
 void xt_park_if_terminating(XtThread *t);
 int xt_reap(void);
 void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx);
