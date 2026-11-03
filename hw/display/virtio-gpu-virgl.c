@@ -746,10 +746,17 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
         return;
     }
-    g->parent_obj.enable = 1;
 
     if (!ss.resource_id) {
-        virtio_gpu_disable_scanout(g, ss.scanout_id);
+        /*
+         * Disabling a scanout that never showed a resource leaves
+         * virtio-vga on the VGA framebuffer. Windows' viogpu3d disables
+         * the scanout repeatedly during boot, before DWM's first frame,
+         * which otherwise blanks the boot screen for many seconds.
+         */
+        if (g->parent_obj.enable) {
+            virtio_gpu_disable_scanout(g, ss.scanout_id);
+        }
         return;
     }
 
@@ -801,6 +808,7 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
 
     virtio_gpu_release_scanout_dmabuf(g, ss.scanout_id);
 
+    g->parent_obj.enable = 1;
     qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
                         ss.r.width, ss.r.height);
     virgl_renderer_force_ctx_0();
@@ -1255,6 +1263,7 @@ static bool virgl_scanout_native_blob(VirtIOGPU *g,
             .handle = handle,
         };
 
+        g->parent_obj.enable = 1;
         qemu_console_resize(scanout->con, ss->r.width, ss->r.height);
         qemu_console_gl_scanout_texture(scanout->con, 0, false,
                                         ss->width, ss->height,
