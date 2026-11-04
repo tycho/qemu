@@ -38,6 +38,11 @@ void HELPER(tb_smc_check)(CPUArchState *env, void *ptr)
 {
     g_assert_not_reached();
 }
+
+void HELPER(tb_smc_stale)(CPUArchState *env, void *ptr)
+{
+    g_assert_not_reached();
+}
 #endif
 
 uint64_t HELPER(muluh_i64)(uint64_t arg1, uint64_t arg2)
