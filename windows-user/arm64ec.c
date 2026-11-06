@@ -771,6 +771,9 @@ static G_NORETURN void leave_native(XtThread *t, XtEcFrame *f,
 {
     leave(t, &f->ctx, false);
     f->ctx.Pc = target;
+    if (xt_ec_ymm(t)) {
+        xt_ec_exit_native_ymm(&f->ctx);
+    }
     xt_ec_exit_native(&f->ctx);
 }
 
@@ -939,8 +942,11 @@ static void ec_window_edits(const ARM64_NT_CONTEXT *kept, CONTEXT *c)
  * the CPU area's AMD64 context is authoritative, with what the packed
  * form couldn't carry from the exit it continues (the one at the same
  * RSP; a handler may move RIP past a faulting instruction): EFLAGS but
- * NZCV and TF.  The x87 state stays the engine's: Windows
- * carries no control, status or tag word.
+ * NZCV and TF.  The YMM upper halves come from its extended part, which
+ * Windows fills from the continued context; v16-v31 hold nothing here
+ * after a system call.  ST0-ST7 (MM0-MM7) come from its FltSave, which
+ * Windows fills from the packed form's places for them; their control,
+ * status and tag words stay the engine's, as Windows carries none.
  */
 #define MXCSR_CARRIED 0xe03f
 void xt_ec_begin(void)
@@ -991,6 +997,8 @@ void xt_ec_begin(void)
          */
         uint32_t edited = MXCSR_CARRIED & (w->MxCsr ^ c.MxCsr);
 
+        memcpy(c.FltSave.FloatRegisters, w->FltSave.FloatRegisters,
+               sizeof(c.FltSave.FloatRegisters));
         memcpy(c.FltSave.XmmRegisters, w->FltSave.XmmRegisters,
                sizeof(c.FltSave.XmmRegisters));
         if (edited) {
@@ -1011,7 +1019,12 @@ void xt_ec_begin(void)
         c.Dr7 = w->Dr7;
     }
     area->InSimulation = 1;
-    xt_acquire(t, &c);
+    xt_acquire_begin(t);
+    xt_import(t, &c);
+    if (xt_ec_ymm(t)) {
+        xt_ec_import_ymm(t, w);
+    }
+    xt_acquire_end(t);
     ec_run(t, (XtEcFrame *)area->EmulatorData[1]);
 }
 
