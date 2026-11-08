@@ -911,5 +911,6 @@ int xt_engine_init(const char *settings, int *n_applied, int *n_rejected)
     }
     tcg_prologue_init();
     xt_spare_cpu = first;
+    xt_cache_files_init(first);
     return 0;
 }
