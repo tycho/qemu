@@ -227,6 +227,8 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
  *
  * Returns: an existing translation block or NULL.
  */
+bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
+
 static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
     TranslationBlock *tb;
@@ -246,6 +248,11 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
                tb->flags == s.flags &&
                tb_cflags(tb) == s.cflags)) {
         goto hit;
+    }
+
+    /* Code that isn't the guest's has no TB, nor a page to probe. */
+    if (unlikely(tcg_foreign_pc) && tcg_foreign_pc(cpu, s.pc, false)) {
+        return NULL;
     }
 
     tb = tb_htable_lookup(cpu, s);
@@ -397,6 +404,14 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 
     tb = tb_lookup(cpu, s);
     if (tb == NULL) {
+        /*
+         * Code that isn't the guest's: the exit to it is raised here,
+         * where the lookup has just classified it, and cpu_exec_loop
+         * leaves after the epilogue without looking it up again.
+         */
+        if (unlikely(tcg_foreign_pc)) {
+            tcg_foreign_pc(cpu, s.pc, true);
+        }
         return tcg_code_gen_epilogue;
     }
 
@@ -986,6 +1001,11 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             }
 
             tb = tb_lookup(cpu, s);
+            if (tb == NULL && unlikely(tcg_foreign_pc) &&
+                tcg_foreign_pc(cpu, s.pc, true)) {
+                /* Out through cpu_handle_exception, no fault. */
+                break;
+            }
             if (tb == NULL) {
                 CPUJumpCache *jc;
                 uint32_t h;
@@ -1021,6 +1041,16 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             }
 
             cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
+
+            /*
+             * An exit to code that isn't the guest's, raised by
+             * helper_lookup_tb_ptr: out through cpu_handle_exception, as
+             * from the lookup above.  Nothing else leaves a TB normally
+             * with an exception pending.
+             */
+            if (unlikely(tcg_foreign_pc) && cpu->exception_index >= 0) {
+                break;
+            }
 
             /* Try to align the host and virtual clocks
                if the guest is in advance */
