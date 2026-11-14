@@ -5,8 +5,10 @@ DEF_HELPER_FLAGS_4(cc_compute_c, TCG_CALL_NO_RWG_SE | TCG_CALL_NO_VREG,
                    tl, tl, tl, tl, int)
 DEF_HELPER_FLAGS_3(cc_compute_nz, TCG_CALL_NO_RWG_SE | TCG_CALL_NO_VREG,
                    tl, tl, tl, int)
-DEF_HELPER_FLAGS_5(cc_compute_all2, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, tl, int)
-DEF_HELPER_FLAGS_5(cc_compute_c2, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, tl, int)
+DEF_HELPER_FLAGS_5(cc_compute_all2, TCG_CALL_NO_RWG_SE | TCG_CALL_NO_VREG,
+                   tl, tl, tl, tl, tl, int)
+DEF_HELPER_FLAGS_5(cc_compute_c2, TCG_CALL_NO_RWG_SE | TCG_CALL_NO_VREG,
+                   tl, tl, tl, tl, tl, int)
 
 DEF_HELPER_3(write_eflags, void, env, tl, i32)
 DEF_HELPER_1(read_eflags, tl, env)
@@ -96,8 +98,8 @@ DEF_HELPER_2(svm_check_intercept, void, env, i32)
 DEF_HELPER_4(svm_check_io, void, env, i32, i32, i32)
 DEF_HELPER_3(vmrun, void, env, int, int)
 DEF_HELPER_1(vmmcall, void, env)
-DEF_HELPER_4(invpcid, void, env, tl, i64, i64)
 DEF_HELPER_1(hyperv_hypercall, void, env)
+DEF_HELPER_4(invpcid, void, env, tl, i64, i64)
 DEF_HELPER_2(vmload, void, env, int)
 DEF_HELPER_2(vmsave, void, env, int)
 DEF_HELPER_1(stgi, void, env)

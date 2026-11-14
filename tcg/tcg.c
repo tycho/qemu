@@ -133,15 +133,15 @@ struct TCGLabelQemuLdst {
     tcg_insn_unit *label_ptr[2]; /* label pointers to be updated */
     bool fallback;          /* backend-specific out-of-line code, no helper */
     uint64_t site;          /* fallback: guest pc of the access's insn */
-    /* qemu_atomic: its TCGAtomicOp + 1 (else 0), and its compare operand */
-    int atomic;
-    TCGReg cmp_reg;
     TCGRegSet save_regs;    /* to save around the slow path's call */
     /* tcg_lazysync: dirty globals the slow path stores before its call */
     const TCGLdstWriteback *wb;
     unsigned nb_wb;
     /* label_ptr[0] is a B to the slow path, in cold code (tcg_tblayout). */
     bool veneer;
+    /* qemu_atomic: its TCGAtomicOp + 1 (else 0), and its compare operand */
+    int atomic;
+    TCGReg cmp_reg;
     /* qemu_ld_vec_x, qemu_st_vec_x: the address is addr_reg + addr_ofs */
     int addr_ofs;
     QSIMPLEQ_ENTRY(TCGLabelQemuLdst) next;
@@ -336,14 +336,11 @@ bool tcg_can_ldst_acqrel(void)
     return TCG_TARGET_HAS_qemu_ldst_acqrel;
 }
 
-bool tcg_atomic;
 bool tcg_vecld;
 bool tcg_vecmem;
 bool tcg_vperm;
 bool tcg_vpermvar;
 bool tcg_vint;
-bool tcg_vexzero;
-bool tcg_crypto;
 bool tcg_ssefp_vec;
 bool tcg_ssefp_native;
 bool tcg_dse;
@@ -353,6 +350,9 @@ bool tcg_vecglobal;
 bool tcg_ymmglobal;
 bool tcg_vregs_all;
 bool tcg_region;
+unsigned tcg_superblock;
+unsigned tcg_units;
+bool tcg_region_entry;
 bool tcg_tbpack;
 bool tcg_tblayout;
 bool tcg_slowthunk;
@@ -366,30 +366,31 @@ bool tcg_retstack_env;
 intptr_t tcg_retep_off;
 bool tcg_retalign;
 bool tcg_tb_flags_canon;
-TCGJumpCacheLayout tcg_jc_layout;
-const void *tcg_xpage_stub;
 bool tcg_addr32;
 bool tcg_tsc_counter;
 bool tcg_pause_hint;
-unsigned tcg_superblock;
-unsigned tcg_units;
-bool tcg_region_entry;
 TCGCR3Flush tcg_cr3_flush;
 bool tcg_tlb_nglist;
 bool tcg_tlb_dirtyfilter;
 bool tcg_pcid;
+
 bool tcg_lean;
 bool tcg_alignfold;
+bool tcg_tlbpin;
+bool tcg_atomic;
+TCGJumpCacheLayout tcg_jc_layout;
+const void *tcg_xpage_stub;
+bool tcg_repstr;
+bool tcg_hyperv;
+bool tcg_hvtimers;
+bool tcg_vexzero;
+bool tcg_crypto;
 TCGZext32Mode tcg_zext32;
 bool tcg_zext32_poison;
 bool tcg_zext32_nofix;
 bool tcg_zext32_report;
 bool tcg_guest_addr32;
 bool tcg_zext32_active;
-bool tcg_repstr;
-bool tcg_hyperv;
-bool tcg_hvtimers;
-bool tcg_tlbpin;
 __thread TCGContext *tcg_ctx;
 
 TCGContext **tcg_ctxs;
@@ -1276,16 +1277,6 @@ typedef struct TCGOutOpQemuLdSt {
 } TCGOutOpQemuLdSt;
 
 /*
- * qemu_atomic: @ret = the old value at @addr, updated with @val by @aop
- * (TCGAtomicOp); for TCG_ATOMIC_CMPXCHG, only if it equals @cmp.
- */
-typedef struct TCGOutOpQemuAtomic {
-    TCGOutOp base;
-    void (*out)(TCGContext *s, TCGType type, TCGReg ret, TCGReg val,
-                TCGReg cmp, TCGReg addr, MemOpIdx oi, TCGAtomicOp aop);
-} TCGOutOpQemuAtomic;
-
-/*
  * qemu_ld_x, qemu_st_x: the guest address is @base + (@index << shift), or
  * @base + offset with @index the constant 0 (tcg_ldst_x_arg).
  */
@@ -1294,6 +1285,16 @@ typedef struct TCGOutOpQemuLdStX {
     void (*out)(TCGContext *s, TCGType type, TCGReg data, TCGReg base,
                 TCGReg index, bool index_zero, TCGArg arg);
 } TCGOutOpQemuLdStX;
+
+/*
+ * qemu_atomic: @ret = the old value at @addr, updated with @val by @aop
+ * (TCGAtomicOp); for TCG_ATOMIC_CMPXCHG, only if it equals @cmp.
+ */
+typedef struct TCGOutOpQemuAtomic {
+    TCGOutOp base;
+    void (*out)(TCGContext *s, TCGType type, TCGReg ret, TCGReg val,
+                TCGReg cmp, TCGReg addr, MemOpIdx oi, TCGAtomicOp aop);
+} TCGOutOpQemuAtomic;
 
 typedef struct TCGOutOpQemuLdSt2 {
     TCGOutOp base;
@@ -1597,6 +1598,13 @@ static void tcg_out_spin_hint(TCGContext *s)
 }
 #endif
 
+#ifndef TCG_TARGET_HAS_RETSTACK
+static void tcg_out_ret_cancel(TCGContext *s)
+{
+    g_assert_not_reached();
+}
+#endif
+
 #ifndef TCG_TARGET_HAS_QEMU_ATOMIC
 static const TCGOutOpQemuAtomic outop_qemu_atomic = {
     .base.static_constraint = C_NotImplemented,
@@ -1674,11 +1682,6 @@ bool tcg_sysret_supported(void)
 }
 
 #ifndef TCG_TARGET_HAS_RETSTACK
-static void tcg_out_ret_cancel(TCGContext *s)
-{
-    g_assert_not_reached();
-}
-
 static const TCGOutOp outop_retstack = {
     .static_constraint = C_NotImplemented,
 };
@@ -1756,9 +1759,9 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
     OUTOP(INDEX_op_qemu_ld, TCGOutOpQemuLdSt, outop_qemu_ld),
     OUTOP(INDEX_op_qemu_ld2, TCGOutOpQemuLdSt2, outop_qemu_ld2),
     OUTOP(INDEX_op_qemu_st, TCGOutOpQemuLdSt, outop_qemu_st),
-    OUTOP(INDEX_op_qemu_atomic, TCGOutOpQemuAtomic, outop_qemu_atomic),
     OUTOP(INDEX_op_qemu_ld_x, TCGOutOpQemuLdStX, outop_qemu_ld_x),
     OUTOP(INDEX_op_qemu_st_x, TCGOutOpQemuLdStX, outop_qemu_st_x),
+    OUTOP(INDEX_op_qemu_atomic, TCGOutOpQemuAtomic, outop_qemu_atomic),
     OUTOP(INDEX_op_qemu_st2, TCGOutOpQemuLdSt2, outop_qemu_st2),
     OUTOP(INDEX_op_rems, TCGOutOpBinary, outop_rems),
     OUTOP(INDEX_op_remu, TCGOutOpBinary, outop_remu),
@@ -2759,6 +2762,8 @@ void tcg_func_start(TCGContext *s)
     s->tso_run_emit = false;
     s->chain_dead_used = false;
     tcg_pool_reset(s);
+    s->boundary_in = false;
+    s->boundary_undef = 0;
 #ifdef CONFIG_DEBUG_TCG
     /*
      * A TB overflow longjmps out of the translator, perhaps from inside a
@@ -2766,8 +2771,6 @@ void tcg_func_start(TCGContext *s)
      */
     s->vecop_list = NULL;
 #endif
-    s->boundary_in = false;
-    s->boundary_undef = 0;
     s->nb_temps = s->nb_globals;
 
     /* No temps have been previously allocated for size or locality.  */
@@ -3461,8 +3464,6 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         return has_type && TCG_TARGET_HAS_extract_vec;
     case INDEX_op_insert_vec:
         return has_type && TCG_TARGET_HAS_insert_vec;
-    case INDEX_op_movz_vec:
-        return has_type && TCG_TARGET_HAS_movz_vec;
     case INDEX_op_fadd_vec:
     case INDEX_op_fsub_vec:
     case INDEX_op_fmul_vec:
@@ -3506,6 +3507,8 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_frecpes_vec:
     case INDEX_op_frsqrtes_vec:
         return has_type && TCG_TARGET_HAS_fp_vec;
+    case INDEX_op_movz_vec:
+        return has_type && TCG_TARGET_HAS_movz_vec;
 
     default:
         if (op < INDEX_op_last_generic) {
@@ -5776,19 +5779,13 @@ static TCGLabel *op_branch_label(const TCGOp *op)
     }
 }
 
-/*
- * Whether control can continue from @op to the next op (a goto_tb does
- * while unlinked: its reset address is the next insn).
- */
 static bool op_falls_through(const TCGOp *op)
 {
     switch (op->opc) {
     case INDEX_op_br:
     case INDEX_op_exit_tb:
     case INDEX_op_goto_ptr:
-#ifdef TCG_TARGET_HAS_GOTO_TB_COLD
     case INDEX_op_goto_tb_cold:
-#endif
         return false;
     default:
         return true;
@@ -6968,6 +6965,10 @@ liveness_pass_1(TCGContext *s)
         case INDEX_op_insn_start:
             assert_carry_dead(s);
             break;
+        case INDEX_op_goto_tb_dead:
+            assert_carry_dead(s);
+            la_chain_dead(s, nb_globals);
+            break;
         case INDEX_op_boundary_in:
             /* Defines the boundary globals; never removed. */
             for (int k = 0; k < 2; k++) {
@@ -6981,10 +6982,6 @@ liveness_pass_1(TCGContext *s)
                 ts->state = TS_DEAD;
                 la_reset_pref(ts);
             }
-            break;
-        case INDEX_op_goto_tb_dead:
-            assert_carry_dead(s);
-            la_chain_dead(s, nb_globals);
             break;
         case INDEX_op_discard:
             /* mark the temporary as dead */
@@ -7159,9 +7156,9 @@ liveness_pass_1(TCGContext *s)
                 assert_carry_dead(s);
                 if (!la_xblk_branch(s, op, nb_temps, true)) {
                     la_bb_sync(s, nb_globals, nb_temps);
-                }
-                if (s->boundary_in) {
-                    la_boundary_live(s);
+                    if (s->boundary_in) {
+                        la_boundary_live(s);
+                    }
                 }
             } else if (def->flags & TCG_OPF_BB_END) {
                 assert_carry_dead(s);
@@ -7169,9 +7166,9 @@ liveness_pass_1(TCGContext *s)
                     ? !la_xblk_label(s, op, nb_temps)
                     : !la_xblk_branch(s, op, nb_temps, false)) {
                     la_bb_end(s, nb_globals, nb_temps);
-                }
-                if (s->boundary_in) {
-                    la_boundary_live(s);
+                    if (s->boundary_in) {
+                        la_boundary_live(s);
+                    }
                 }
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
                 assert_carry_dead(s);
@@ -8507,7 +8504,6 @@ static void tcg_reg_alloc_cbranch(TCGContext *s, const TCGOp *op,
     TCGLabel *l = s->xblk ? op_branch_label(op) : NULL;
 
     assert_carry_dead(s);
-    s->boundary_check = s->boundary_in;
     if (l && l->xkind == XLBL_INHERIT && l->xbranch == op && l->ft_state) {
         l->snap = xblk_snap(s);
         return;
@@ -8516,6 +8512,7 @@ static void tcg_reg_alloc_cbranch(TCGContext *s, const TCGOp *op,
         /* Homes are in place (tcg_reg_alloc_op); the rest is in memory. */
         return;
     }
+    s->boundary_check = s->boundary_in;
     sync_globals(s, allocated_regs);
     s->boundary_check = false;
 
@@ -9712,14 +9709,6 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         }
     }
 
-    /* tcg_lazysync: the globals only the slow path needed. */
-    if (lazy && lazy->dead) {
-        for (i = find_first_bit(lazy->dead, s->nb_globals); i < s->nb_globals;
-             i = find_next_bit(lazy->dead, s->nb_globals, i + 1)) {
-            temp_dead(s, &s->temps[i]);
-        }
-    }
-
     /* Cross-block allocation: what a branch's fall-through needs in memory. */
     if (s->xblk && (def->flags & TCG_OPF_COND_BRANCH)) {
         TCGLabel *l = op_branch_label(op);
@@ -9729,6 +9718,14 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         }
     }
 
+
+    /* tcg_lazysync: the globals only the slow path needed. */
+    if (lazy && lazy->dead) {
+        for (i = find_first_bit(lazy->dead, s->nb_globals); i < s->nb_globals;
+             i = find_next_bit(lazy->dead, s->nb_globals, i + 1)) {
+            temp_dead(s, &s->temps[i]);
+        }
+    }
 }
 
 static void load_arg_reg(TCGContext *s, TCGReg reg, TCGTemp *ts,
@@ -11015,8 +11012,10 @@ static void ldst_fold_pass(TCGContext *s)
              * register's known value): the access loads it.
              */
             shift = lea->args[3];
-            if (lea->args[4] != 0 ||
-                (shift != 0 && shift != (mop & MO_SIZE)) ||
+            /* As for a shifted register, below. */
+            if ((mop & MO_ACQ_REL && !(mop & MO_ACQ_REL_CROSS)) || abits ||
+                lea->args[4] != 0 ||
+                (shift != 0 && (shift != (mop & MO_SIZE) || is_vec)) ||
                 index->kind == TEMP_CONST || base == t || index == t) {
                 continue;
             }
@@ -11650,6 +11649,25 @@ static void shl_add_lea_pass(TCGContext *s)
 #endif
 
 /*
+ * tcg_tblayout: whether control can continue from @op to the next op (a
+ * goto_tb does while unlinked: its reset address is the next insn).
+ */
+static bool tb_layout_falls_through(const TCGOp *op)
+{
+    switch (op->opc) {
+    case INDEX_op_br:
+    case INDEX_op_exit_tb:
+    case INDEX_op_goto_ptr:
+#ifdef TCG_TARGET_HAS_GOTO_TB_COLD
+    case INDEX_op_goto_tb_cold:
+#endif
+        return false;
+    default:
+        return true;
+    }
+}
+
+/*
  * tcg_tblayout: move code emission between the hot part (the TB's own
  * buffer) and the chunk's cold part.
  */
@@ -11667,6 +11685,28 @@ static void tb_layout_switch(TCGContext *s, bool cold, tcg_insn_unit **hot,
         s->code_gen_highwater = *hot_hw;
     }
     s->lay_cold_now = cold;
+}
+
+/*
+ * Whether branch @op goes to a label with the classic contract, where the
+ * boundary globals must be in their registers: not one that inherits the
+ * allocator's state from @op, nor a region's (whose homes include them).
+ * A branch out of the TB (ret_tb) counts as one too.
+ */
+static bool boundary_classic_target(TCGContext *s, const TCGOp *op)
+{
+    TCGLabel *l = op_branch_label(op);
+
+    if (!l || !s->xblk) {
+        return true;
+    }
+    if (l->xkind == XLBL_REGION) {
+        return false;
+    }
+    if (l->xkind == XLBL_INHERIT && l->xbranch == op) {
+        return op->opc == INDEX_op_br ? !l->live_in : !l->ft_state;
+    }
+    return true;
 }
 
 /*
@@ -11696,12 +11736,14 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
     TCGOp *op;
-    TCGTemp *ts;
     /* tcg_tblayout: the cold part's cursor, saved hot state. */
     tcg_insn_unit *cold_start = NULL, *cold_cur = NULL, *hot = NULL;
     void *hot_hw = NULL;
     TCGOp *cold_first = NULL;
-    bool cold_seen = false;
+    bool cold_seen = false, ft = true;
+    TCGTemp *ts;
+    /* The last op was a call, whose return lands at the label after it. */
+    bool after_call = false;
 
     /* A captured translation: this emission attempt's records. */
     s->cap_nrec = 0;
@@ -11742,11 +11784,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     tcg_temp_ebb_reset_freed(s);
 
     tcg_optimize(s);
-    if (tcg_dse) {
-        dead_env_store_pass(s);
-    }
     if (tcg_alignfold) {
         align_fold_pass(s);
+    }
+    if (tcg_dse) {
+        dead_env_store_pass(s);
     }
 
     s->goto_tb_cold = tcg_goto_tb_cold;
@@ -11764,9 +11806,6 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     }
 #endif
     liveness_pass_0(s);
-    if (s->nb_pinned_vec) {
-        pinned_alias_pass(s);
-    }
     s->xblk_region = false;
     s->nb_region_homes = 0;
     s->xblk = tcg_region && xblk_classify(s);
@@ -11778,6 +11817,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     }
     if (s->xblk_region) {
         xblk_region_homes(s);
+    }
+    if (s->nb_pinned_vec) {
+        pinned_alias_pass(s);
     }
     liveness_pass_1(s);
     if (s->xblk_region) {
@@ -11930,10 +11972,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             cold_seen = true;
         }
         /* Not at a label that the code before it falls into. */
-        if (cold_seen && opc == INDEX_op_set_label && !s->xblk_ft &&
+        if (cold_seen && opc == INDEX_op_set_label && !ft &&
             arg_label(op->args[0])->cold != s->lay_cold_now) {
             tb_layout_switch(s, !s->lay_cold_now, &hot, &cold_cur, &hot_hw);
         }
+        ft = tb_layout_falls_through(op);
 
         switch (opc) {
         case INDEX_op_extrl_i64_i32:
@@ -11996,11 +12039,12 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
                 /*
                  * Fallen into, a classic label takes the boundary globals
-                 * in their registers (a region's homes include them).  Their
-                 * discard marks come with the allocator's state of an
-                 * inherited label.
+                 * in their registers; not after a call, whose return
+                 * lands here with them.  Their discard marks come with the
+                 * allocator's state of an inherited label.
                  */
-                if (s->boundary_in && s->xblk_ft && !inherit && !region) {
+                if (s->boundary_in && s->xblk_ft && !after_call &&
+                    !inherit && !region) {
                     tcg_reg_alloc_boundary_place(s);
                 }
                 s->boundary_undef = 0;
@@ -12031,10 +12075,6 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
                 }
 #endif
                 tcg_out_label(s, l);
-                if (!s->lay_cold_now) {
-                    s->slot_label = l;
-                    s->slot_label_off = tcg_current_code_size(s);
-                }
 #ifdef TCG_TARGET_HAS_GOTO_TB_COLD
                 if (l->cold_slot) {
                     tcg_out_goto_tb_land(s);
@@ -12050,20 +12090,20 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             tcg_reg_alloc_boundary_in(s, op);
             break;
         case INDEX_op_exit_tb:
-            if (s->boundary_in) {
-                tcg_reg_alloc_boundary_place(s);
-            }
             if (s->chain_dead_used) {
                 tcg_reg_alloc_chain_store(s, true);
+            }
+            if (s->boundary_in) {
+                tcg_reg_alloc_boundary_place(s);
             }
             tcg_out_exit_tb(s, op->args[0]);
             break;
         case INDEX_op_goto_tb:
-            if (s->boundary_in) {
-                tcg_reg_alloc_boundary_place(s);
-            }
             if (s->chain_dead_used) {
                 tcg_reg_alloc_chain_store(s, true);
+            }
+            if (s->boundary_in) {
+                tcg_reg_alloc_boundary_place(s);
             }
             tcg_out_goto_tb(s, op->args[0]);
             break;
@@ -12088,9 +12128,6 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             if (s->boundary_in) {
                 tcg_reg_alloc_boundary_place(s);
             }
-            if (s->boundary_in) {
-                tcg_reg_alloc_boundary_place(s);
-            }
             tcg_debug_assert(op->args[0] < ARRAY_SIZE(s->call_tb_reset));
             s->call_tb_reset[op->args[0]] = arg_label(op->args[1]);
             arg_label(op->args[1])->cold_slot = op->args[0] + 1;
@@ -12100,6 +12137,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 #endif
 #ifdef TCG_TARGET_HAS_RETSTACK
         case INDEX_op_call_tb:
+            if (s->boundary_in) {
+                tcg_reg_alloc_boundary_place(s);
+            }
             tcg_debug_assert(op->args[0] < ARRAY_SIZE(s->call_tb_reset));
             s->call_tb_reset[op->args[0]] = arg_label(op->args[1]);
 #ifdef TCG_TARGET_HAS_GOTO_TB_COLD
@@ -12114,8 +12154,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
                 TCGLabel *l = arg_label(op->args[0]);
                 bool x = s->xblk && l->xbranch == op;
 
-                /* A region's label's homes include the boundary globals. */
-                if (s->boundary_in && !(s->xblk && l->xkind == XLBL_REGION)) {
+                if (s->boundary_in && boundary_classic_target(s, op)) {
                     tcg_reg_alloc_boundary_place(s);
                 }
                 if (s->xblk && l->xkind == XLBL_REGION) {
@@ -12123,7 +12162,16 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
                 } else if (x && l->xkind == XLBL_INHERIT && l->live_in) {
                     l->snap = xblk_snap(s);
                 } else if (x && l->xkind == XLBL_LOOP && l->nb_loopregs) {
+                    /* The boundary globals' registers stay out of it. */
+                    TCGRegSet keep = s->reserved_regs;
+
+                    for (int k = 0; s->boundary_in && k < s->nb_boundary;
+                         k++) {
+                        tcg_regset_set_reg(s->reserved_regs,
+                                           temp_boundary_reg(s->boundary[k]));
+                    }
                     xblk_loop_back(s, l);
+                    s->reserved_regs = keep;
                 }
                 tcg_out_br(s, l);
                 if (s->xblk) {
@@ -12134,11 +12182,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         case INDEX_op_mb:
             tcg_out_mb(s, op->args[0]);
             break;
-        case INDEX_op_ret_cancel:
-            tcg_out_ret_cancel(s);
-            break;
         case INDEX_op_spin_hint:
             tcg_out_spin_hint(s);
+            break;
+        case INDEX_op_ret_cancel:
+            tcg_out_ret_cancel(s);
             break;
         default:
         do_default:
@@ -12149,8 +12197,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
                faster to have specialized register allocator functions for
                some common argument patterns */
             if (s->boundary_in &&
-                (tcg_op_defs[opc].flags &
-                 (TCG_OPF_BB_EXIT | TCG_OPF_COND_BRANCH))) {
+                ((tcg_op_defs[opc].flags & TCG_OPF_BB_EXIT) ||
+                 ((tcg_op_defs[opc].flags & TCG_OPF_COND_BRANCH) &&
+                  boundary_classic_target(s, op)))) {
                 /* In their registers, which the op mustn't take. */
                 TCGRegSet keep = s->reserved_regs;
 
@@ -12166,10 +12215,19 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             tcg_reg_alloc_op(s, op);
             break;
         }
+        if (opc == INDEX_op_set_label && !s->lay_cold_now) {
+            TCGLabel *l = arg_label(op->args[0]);
+
+            /* Where the label is: an inherited label's stores may follow. */
+            s->slot_label = l;
+            s->slot_label_off = tcg_ptr_byte_diff(l->u.value_ptr,
+                                    tcg_splitwx_to_rx(s->code_buf));
+        }
+        s->xblk_ft = op_falls_through(op);
+        after_call = opc == INDEX_op_call_tb || opc == INDEX_op_call_ptr;
         if (s->boundary_undef) {
             tcg_boundary_undef_update(s, op);
         }
-        s->xblk_ft = op_falls_through(op);
         /* Test for (pending) buffer overflow.  The assumption is that any
            one operation beginning below the high water mark cannot overrun
            the buffer completely.  Thus we can test for overflow after

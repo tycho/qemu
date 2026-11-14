@@ -15,6 +15,7 @@
 #include "cpu.h"
 #include "tcg/tcg.h"
 #include "tcg/startup.h"
+#include "tcg/host-fpenv.h"
 #include "accel/tcg/dispatch.h"
 #include "exec/mmap-lock.h"
 #include "accel/tcg/tb-context.h"
@@ -1761,11 +1762,14 @@ static bool ec_wait_parked(void)
         for (;;) {
             uint32_t state = qatomic_load_acquire(&r[i].state);
             DWORD tid = qatomic_read(&r[i].tid);
-            int rcu_tid;
+            int rcu_tid, sampler_tid;
+            bool sampler_parked = translator_region_sampler_parked(
+                &sampler_tid);
 
             rcu_worker_resting(&rcu_tid);
             if (state == XT_INTERNAL_FREE || state == XT_INTERNAL_PARKED ||
-                (tid && tid == (DWORD)rcu_tid)) {
+                (tid && tid == (DWORD)rcu_tid) ||
+                (tid && tid == (DWORD)sampler_tid && sampler_parked)) {
                 break;
             }
             if (get_clock() > deadline) {
@@ -1926,6 +1930,7 @@ static void ec_exit_begin(void)
         ec_exit_outcome |= EC_EXIT_UNSAFE;
     }
     qatomic_set(&watcher_stop, true);
+    translator_region_sampler_park();
     xt_internal_alert();
     if (!ec_wait_parked()) {
         ec_exit_outcome |= EC_EXIT_HELPER;
@@ -2088,8 +2093,9 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
         native->Pc = (uintptr_t)xt_ec_exit_resume_point;
         ec_continue_level(NULL, native);
     }
-    /* The start-up probe (xt_ec_probe_rtcs), before any gate can close. */
-    if (xt_ec_probe_rtcs(er, guest, native)) {
+    /* The start-up probes (xt_cross_probe), before any gate can close. */
+    if (xt_cross_probe_take(er->ExceptionCode, &native->Pc) ||
+        xt_ec_probe_rtcs(er, guest, native)) {
         ec_continue_level(NULL, native);
     }
     g = xt_gate_self();
@@ -2126,7 +2132,7 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
 
         if (top) {
             native->X[tcg_retstack_reg] = top;
-            xt_continue_native(native);
+            ec_continue_level(g, native);
         }
     }
     if (t && t == xt_self && t->state != XT_WINDOWS) {
@@ -2633,6 +2639,22 @@ static inline QEMU_ALWAYS_INLINE XtThread *ec_thread(void)
 }
 
 /*
+ * tcg_retalign: an entry from native code keeps the return stack in step.
+ * A return resumes past the call that left for native code, whose entry
+ * goes if it is on top.  A call pushes an entry with no landing for its
+ * return address, so that the x64 callee's return to native code takes
+ * that one and not an older entry.
+ */
+static void ec_retstack_entry(XtThread *t, const XtEcFrame *f)
+{
+    if (f->entry == XT_EC_ENTRY_RETURN) {
+        tcg_retstack_pop_key(t->cpu, f->pc);
+    } else if (f->entry == XT_EC_ENTRY_CALL) {
+        tcg_retstack_push_key(t->cpu, f->lr);
+    }
+}
+
+/*
  * The dispatch: an entry from native code whose first TB the jump cache
  * holds, and which leaves that TB for native code, runs without
  * cpu_exec's activation.  It takes the run loop's own steps
@@ -2683,6 +2705,7 @@ static inline QEMU_ALWAYS_INLINE void ec_dispatch_end(XtThread *t,
                                                       CPUX86State *env)
 {
     ec_dispatch_flags_out(env);
+    x86_host_fp_exit(env);
     rcu_read_unlock_reader(t->rcu_reader);
     cpu_exec_end(cs);
     t->active = XT_ACT_NONE;
@@ -2759,6 +2782,9 @@ void ec_dispatch(XtThread *t, XtEcFrame *f)
     xt_inject(t, XT_INJ_ACQUIRE);
     xt_ec_import_engine(t, f->pc, f->nzcv);
     t->state = XT_ENGINE;
+    if (tcg_retalign) {
+        ec_retstack_entry(t, f);
+    }
 
     if (unlikely(qatomic_read(&t->suspend_req))) {
         ec_dispatch_flags_out(env);
@@ -2773,6 +2799,7 @@ void ec_dispatch(XtThread *t, XtEcFrame *f)
         current_cpu = cs;
     }
     rcu_read_lock_reader(t->rcu_reader);
+    x86_host_fp_enter(env);
     if (unlikely(sigsetjmp(cs->jmp_env, 0) != 0)) {
         cpu_exec_longjmp_cleanup(cs);
         if (cs->exception_index >= 0) {
@@ -2867,6 +2894,9 @@ void xt_ec_enter(XtEcFrame *f)
         xt_ec_import_call(t, &f->ctx, f->pc, f->nzcv);
     }
     xt_acquire_end(t);
+    if (tcg_retalign) {
+        ec_retstack_entry(t, f);
+    }
     ec_run(t, f);
 }
 

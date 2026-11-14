@@ -25,6 +25,8 @@
 #ifndef TCG_STARTUP_H
 #define TCG_STARTUP_H
 
+#include "exec/vaddr.h"
+
 /*
  * x86 guests: CR0.MP, EM and TS are not part of the TB flags; the first
  * instruction in a TB that depends on them checks them at run time.
@@ -275,19 +277,6 @@ extern unsigned tcg_units;
  * front-end state (translator_region_target) is translated for that state.
  */
 extern bool tcg_region_entry;
-
-#include "exec/vaddr.h"
-
-/*
- * tcg_foreign_pc: set by a user-mode front end whose guest calls into
- * code that isn't the guest's (an x64 process's native ARM64EC code on
- * Windows): whether @pc is such code, which lookups then skip without
- * probing its page.  With @exit, the call also prepares the CPU's exit to
- * it (its exception_index), for cpu_exec to return: from the main loop's
- * lookup, or from helper_lookup_tb_ptr's after a TB, which then leaves
- * through the epilogue to the main loop, which returns.
- */
-extern bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
 
 /**
  * tcg_init: Initialize the TCG runtime
@@ -616,6 +605,32 @@ bool tcg_lean_narrow32(void);
 extern bool tcg_alignfold;
 
 /*
+ * x86 guests (accel property x-repstr): REP STOS and REP MOVS a page at
+ * a time with the host's widest stores where they can, as CPUs with fast
+ * string operations do.
+ */
+extern bool tcg_repstr;
+
+/*
+ * x86 guests: TCG implements the Hyper-V interface for the enlightenments
+ * it supports (hv-* CPU properties), and turns them on by default.  Needs
+ * tcg_tsc_counter.
+ */
+extern bool tcg_hyperv;
+
+/* tcg_hyperv: also the SynIC and synthetic timers (hv-synic, hv-stimer). */
+extern bool tcg_hvtimers;
+
+/*
+ * tcg_tlbpin: in system mode, the TLB mask and table of the mmu index most
+ * of a TB's guest accesses use stay in two host registers, loaded at the
+ * TB's start and after every call, on backends that support it
+ * (tcg_tlbpin_supported).
+ */
+extern bool tcg_tlbpin;
+bool tcg_tlbpin_supported(void);
+
+/*
  * x-zext32: in user mode with no guest base, a guest whose addresses are
  * all 32-bit (tcg_guest_addr32) accesses memory at its address register
  * itself.  The backend then keeps every defined, live 32-bit value in a
@@ -652,6 +667,24 @@ extern bool tcg_guest_addr32;
 /* Whether x-zext32 applies, decided when the prologue is generated. */
 extern bool tcg_zext32_active;
 
+/*
+ * tcg_foreign_pc: set by a user-mode front end whose guest calls into
+ * code that isn't the guest's (an x64 process's native ARM64EC code on
+ * Windows): whether @pc is such code, which lookups then skip without
+ * probing its page.  With @exit, the call also prepares the CPU's exit to
+ * it (its exception_index), for cpu_exec to return: from the main loop's
+ * lookup, or from helper_lookup_tb_ptr's after a TB, which then leaves
+ * through the epilogue to the main loop, which returns.
+ */
+extern bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
+
+/*
+ * tcg_cpu_bound: set by a user-mode front end that sets current_cpu
+ * itself, whenever a thread takes a CPU, and calls cpu_exec only with the
+ * calling thread's CPU.  cpu_exec then leaves current_cpu as it is.
+ */
+extern bool tcg_cpu_bound;
+
 /* Whether x-zext32 can be on: user mode on a host that supports it. */
 bool tcg_can_zext32(void);
 
@@ -660,38 +693,5 @@ bool tcg_can_zext32(void);
  * (a synchronous trap in generated code), or -1 if @pc isn't one.
  */
 int tcg_zext32_trap(uintptr_t pc);
-
-/*
- * x86 guests (accel property x-repstr): REP STOS and REP MOVS a page at
- * a time with the host's widest stores where they can, as CPUs with fast
- * string operations do.
- */
-extern bool tcg_repstr;
-
-/*
- * x86 guests: TCG implements the Hyper-V interface for the enlightenments
- * it supports (hv-* CPU properties), and turns them on by default.  Needs
- * tcg_tsc_counter.
- */
-extern bool tcg_hyperv;
-
-/* tcg_hyperv: also the SynIC and synthetic timers (hv-synic, hv-stimer). */
-extern bool tcg_hvtimers;
-
-/*
- * tcg_tlbpin: in system mode, the TLB mask and table of the mmu index most
- * of a TB's guest accesses use stay in two host registers, loaded at the
- * TB's start and after every call, on backends that support it
- * (tcg_tlbpin_supported).
- */
-extern bool tcg_tlbpin;
-bool tcg_tlbpin_supported(void);
-
-/*
- * tcg_cpu_bound: set by a user-mode front end that sets current_cpu
- * itself, whenever a thread takes a CPU, and calls cpu_exec only with the
- * calling thread's CPU.  cpu_exec then leaves current_cpu as it is.
- */
-extern bool tcg_cpu_bound;
 
 #endif

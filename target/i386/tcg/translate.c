@@ -301,8 +301,8 @@ STUB_HELPER(stgi, TCGv_env env)
 STUB_HELPER(svm_check_intercept, TCGv_env env, TCGv_i32 type)
 STUB_HELPER(vmload, TCGv_env env, TCGv_i32 aflag)
 STUB_HELPER(vmmcall, TCGv_env env)
-STUB_HELPER(invpcid, TCGv_env env, TCGv type, TCGv_i64 desc, TCGv_i64 addr)
 STUB_HELPER(hyperv_hypercall, TCGv_env env)
+STUB_HELPER(invpcid, TCGv_env env, TCGv type, TCGv_i64 desc, TCGv_i64 addr)
 STUB_HELPER(vmrun, TCGv_env env, TCGv_i32 aflag, TCGv_i32 pc_ofs)
 STUB_HELPER(vmsave, TCGv_env env, TCGv_i32 aflag)
 STUB_HELPER(write_crN, TCGv_env env, TCGv_i32 reg, TCGv val)
@@ -2556,6 +2556,9 @@ static int ret_landing_slot(DisasContext *s, int used)
 {
     int slot = used < 0 ? 0 : used ^ 1;
 
+    if (s->rs_land_unlinked) {
+        return -1;
+    }
     if (!translator_use_goto_tb(&s->base, rs_next_pc(s)) ||
         !translator_goto_tb_slot(&s->base, &slot)) {
         return -1;
@@ -2605,9 +2608,8 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, int mode)
 static void
 gen_eob(DisasContext *s, int mode)
 {
-    bool inhibit_reset;
-    TCGLabel *req = NULL;
-    TCGLabel *land = NULL;
+    bool inhibit_reset, req_done = false;
+    TCGLabel *req = NULL, *land = NULL;
 
     gen_update_cc_op(s);
 
@@ -2631,12 +2633,14 @@ gen_eob(DisasContext *s, int mode)
     } else if ((mode == DISAS_JUMP || mode == DISAS_JUMP_FAR) &&
                /* give irqs a chance to happen */
                !inhibit_reset) {
-        req = translator_edge_check(&s->base, s->base.pc_first);
         if (mode == DISAS_JUMP && s->rs_ret && use_retstack(s)) {
             TCGv_i64 key = tcg_temp_new_i64();
 
             tcg_gen_extu_tl_i64(key, cpu_eip);
             if (tb_cflags(s->base.tb) & CF_PCREL) {
+                /* The exit check first: a hit leaves the TB. */
+                req = translator_edge_check(&s->base, s->base.pc_first);
+                req_done = true;
                 tcg_gen_ret_tb(key, rs_tag(s));
             } else {
                 /*
@@ -2653,6 +2657,9 @@ gen_eob(DisasContext *s, int mode)
             land = gen_new_label();
             tcg_gen_push_ret(rs_push_key(s), gen_new_label(), land,
                              rs_tag(s));
+        }
+        if (!req_done) {
+            req = translator_edge_check(&s->base, s->base.pc_first);
         }
         gen_lookup_and_goto_ptr(s, mode);
         tcg_gen_push_ret_done();
@@ -2675,6 +2682,10 @@ gen_eob(DisasContext *s, int mode)
     }
     if (req) {
         gen_set_label(req);
+        if (land) {
+            /* Pushed, but leaving before the call. */
+            tcg_gen_ret_cancel();
+        }
         tcg_gen_exit_tb(NULL, 0);
     }
     if (land) {
@@ -2754,12 +2765,17 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
         translator_goto_tb_slot(&s->base, &tb_num)) {
         TCGLabel *land = gen_new_label();
         TCGLabel *reset = gen_new_label();
+        TCGLabel *req;
 
         s->rs_call = false;
         tcg_gen_push_ret(rs_push_key(s), land, NULL, rs_tag(s));
+        req = translator_edge_check(&s->base, new_pc);
         tcg_gen_call_tb(tb_num, reset);
         gen_ret_landing(s, land, ret_landing_slot(s, tb_num));
         gen_set_label(reset);
+        if (req) {
+            gen_set_label(req);
+        }
         /* Pushed, but leaving before the call. */
         tcg_gen_ret_cancel();
         if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
@@ -2767,6 +2783,15 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
         }
         tcg_gen_exit_tb(s->base.tb, tb_num);
         s->base.is_jmp = DISAS_NORETURN;
+        return;
+    }
+    if (s->rs_call && use_retstack(s)) {
+        /* gen_eob pushes the return and calls through the lookup. */
+        if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
+            tcg_gen_movi_tl(cpu_eip, new_eip);
+        }
+        s->jmp_direct = true;
+        gen_eob(s, DISAS_JUMP);
         return;
     }
 
@@ -2806,25 +2831,41 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
                && translator_goto_tb_slot(&s->base, &tb_num)) {
         /* jump to same page: we can use a direct jump */
         TCGLabel *req = translator_edge_check(&s->base, new_pc);
-
-        int dslot = tb_num + 4;
+        int dslot = s->base.region ? 4 : tb_num + 4;
+        bool dead = false;
 
         /*
          * x-flags=dead: first a jump that the main loop links only to a
          * TB that overwrites the condition codes, before they are stored;
          * in TBs with slots to spare.
          */
-        if (use_flags_dead(s) && dslot <= TB_EXIT_IDXMAX) {
+        if (use_flags_dead(s) &&
+            (s->base.region ? translator_goto_tb_slot(&s->base, &dslot)
+                            : dslot <= TB_EXIT_IDXMAX)) {
             tcg_gen_goto_tb_dead(dslot, tb_num);
+            dead = true;
         }
         tcg_gen_goto_tb(tb_num);
-        if (req) {
+        if (req && !dead) {
             gen_set_label(req);
+            req = NULL;
         }
         if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
             tcg_gen_movi_tl(cpu_eip, new_eip);
         }
         tcg_gen_exit_tb(s->base.tb, tb_num);
+        if (req) {
+            /*
+             * With goto_tb_dead, the exit request's own exit, reached only
+             * from its check, so that the condition codes are stored on
+             * its path alone.
+             */
+            gen_set_label(req);
+            if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
+                tcg_gen_movi_tl(cpu_eip, new_eip);
+            }
+            tcg_gen_exit_tb(s->base.tb, tb_num);
+        }
         s->base.is_jmp = DISAS_NORETURN;
     } else {
         if (!(tb_cflags(s->base.tb) & CF_PCREL)) {

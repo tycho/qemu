@@ -24,9 +24,9 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu/timer.h"
 #include "host/counter.h"
-#include "qemu/cutils.h"
 #include "system/tcg.h"
 #include "exec/replay-core.h"
 #include "exec/icount.h"
@@ -280,6 +280,22 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
         tcg_tsc_counter = HOST_COUNTER_SUPPORTED && !icount_enabled();
     }
 
+#ifndef CONFIG_USER_ONLY
+    /*
+     * x-hyperv: the reference TSC page and reference time are the TSC
+     * scaled to 100 ns, which needs the TSC at a fixed 1 GHz.
+     */
+    if (s->hyperv) {
+        if (!tcg_tsc_counter) {
+            error_report("x-hyperv needs x-hosttime (and no icount)");
+            return -EINVAL;
+        }
+        tcg_hyperv = true;
+    }
+    /* x-hyperv=timers: the SynIC and synthetic timers too */
+    tcg_hvtimers = s->hyperv && s->hvtimers;
+#endif
+
     /*
      * x-pause=hint: only where no other vCPU shares the thread (with
      * round-robin TCG the exit is how the others get to run).
@@ -290,15 +306,6 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     tcg_pause_hint = s->pause_hint &&
                      (s->mttcg_enabled == ON_OFF_AUTO_ON ||
                       ms->smp.max_cpus == 1);
-
-    /*
-     * With x-cr3-flush=nonglobal, each tlb also lists the slots it fills
-     * with non-global entries, and keeps a bitmap of the host pages it
-     * maps writable.  Both start empty: they are kept from the start or
-     * not at all, whatever the setting later.
-     */
-    tcg_tlb_nglist = tcg_cr3_flush == TCG_CR3_FLUSH_NONGLOBAL;
-    tcg_tlb_dirtyfilter = tcg_tlb_nglist;
 
     /*
      * x-apic: the x86 local APIC timer fires on its vCPU (from a deadline
@@ -341,22 +348,15 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     /* x-hostpoll: how the main loop waits for a timeout (no ppoll) */
     qemu_host_poll = s->hostpoll;
-#endif
 
-#ifndef CONFIG_USER_ONLY
     /*
-     * x-hyperv: the reference TSC page and reference time are the TSC
-     * scaled to 100 ns, which needs the TSC at a fixed 1 GHz.
+     * With x-cr3-flush=nonglobal, each tlb also lists the slots it fills
+     * with non-global entries, and keeps a bitmap of the host pages it
+     * maps writable.  Both start empty: they are kept from the start or
+     * not at all, whatever the setting later.
      */
-    if (s->hyperv) {
-        if (!tcg_tsc_counter) {
-            error_report("x-hyperv needs x-hosttime (and no icount)");
-            return -EINVAL;
-        }
-        tcg_hyperv = true;
-    }
-    /* x-hyperv=timers: the SynIC and synthetic timers too */
-    tcg_hvtimers = s->hyperv && s->hvtimers;
+    tcg_tlb_nglist = tcg_cr3_flush == TCG_CR3_FLUSH_NONGLOBAL;
+    tcg_tlb_dirtyfilter = tcg_tlb_nglist;
 #endif
 
     tcg_allowed = true;
@@ -409,8 +409,6 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     return 0;
 }
-
-bool tcg_prologue_deferred;
 
 static const char * const tcg_hostpoll_names[] = {
     [QEMU_HOST_POLL_POLL] = "poll",
@@ -476,6 +474,8 @@ static void tcg_set_apic(Object *obj, Visitor *v, const char *name,
 {
     visit_type_OnOffAuto(v, name, &TCG_STATE(obj)->apic, errp);
 }
+
+bool tcg_prologue_deferred;
 
 static char *tcg_get_thread(Object *obj, Error **errp)
 {
@@ -987,60 +987,6 @@ static void tcg_set_lean(Object *obj, bool value, Error **errp)
     tcg_lean = value;
 }
 
-static char *tcg_get_zext32(Object *obj, Error **errp)
-{
-    switch (tcg_zext32) {
-    case TCG_ZEXT32_ON:
-        return g_strdup("on");
-    case TCG_ZEXT32_CHECK:
-        /*
-         * The development switches change the code: say so (a
-         * description, not a value the setter takes).
-         */
-        return g_strdup_printf("check%s%s", tcg_zext32_poison ? ",poison" : "",
-                               tcg_zext32_nofix ? ",nofix" : "");
-    default:
-        return g_strdup("off");
-    }
-}
-
-static void tcg_set_zext32(Object *obj, const char *value, Error **errp)
-{
-    TCGZext32Mode mode;
-
-    if (!strcmp(value, "off")) {
-        tcg_zext32 = TCG_ZEXT32_OFF;
-        return;
-    } else if (!strcmp(value, "on")) {
-        mode = TCG_ZEXT32_ON;
-    } else if (!strcmp(value, "check")) {
-        mode = TCG_ZEXT32_CHECK;
-    } else {
-        error_setg(errp, "x-zext32 must be off, on or check");
-        return;
-    }
-    if (!tcg_can_zext32()) {
-        error_setg(errp, "x-zext32=%s: only in user mode on an aarch64 host",
-                   value);
-        return;
-    }
-    tcg_zext32 = mode;
-#ifndef _WIN32
-    if (mode == TCG_ZEXT32_CHECK) {
-        /* XTCG_ZEXT32=poison, nofix, report: check's own tests. */
-        const char *dev = getenv("XTCG_ZEXT32");
-        g_auto(GStrv) words = g_strsplit(dev ? dev : "", ",", 0);
-
-        tcg_zext32_poison = g_strv_contains((const char *const *)words,
-                                            "poison");
-        tcg_zext32_nofix = g_strv_contains((const char *const *)words,
-                                           "nofix");
-        tcg_zext32_report = g_strv_contains((const char *const *)words,
-                                            "report");
-    }
-#endif
-}
-
 static bool tcg_get_repstr(Object *obj, Error **errp)
 {
     return tcg_repstr;
@@ -1144,6 +1090,60 @@ static void tcg_set_cache(Object *obj, const char *value, Error **errp)
     } else {
         error_setg(errp, "x-cache must be off, on or files");
     }
+}
+
+static char *tcg_get_zext32(Object *obj, Error **errp)
+{
+    switch (tcg_zext32) {
+    case TCG_ZEXT32_ON:
+        return g_strdup("on");
+    case TCG_ZEXT32_CHECK:
+        /*
+         * The development switches change the code: say so (a
+         * description, not a value the setter takes).
+         */
+        return g_strdup_printf("check%s%s", tcg_zext32_poison ? ",poison" : "",
+                               tcg_zext32_nofix ? ",nofix" : "");
+    default:
+        return g_strdup("off");
+    }
+}
+
+static void tcg_set_zext32(Object *obj, const char *value, Error **errp)
+{
+    TCGZext32Mode mode;
+
+    if (!strcmp(value, "off")) {
+        tcg_zext32 = TCG_ZEXT32_OFF;
+        return;
+    } else if (!strcmp(value, "on")) {
+        mode = TCG_ZEXT32_ON;
+    } else if (!strcmp(value, "check")) {
+        mode = TCG_ZEXT32_CHECK;
+    } else {
+        error_setg(errp, "x-zext32 must be off, on or check");
+        return;
+    }
+    if (!tcg_can_zext32()) {
+        error_setg(errp, "x-zext32=%s: only in user mode on an aarch64 host",
+                   value);
+        return;
+    }
+    tcg_zext32 = mode;
+#ifndef _WIN32
+    if (mode == TCG_ZEXT32_CHECK) {
+        /* XTCG_ZEXT32=poison, nofix, report: check's own tests. */
+        const char *dev = getenv("XTCG_ZEXT32");
+        g_auto(GStrv) words = g_strsplit(dev ? dev : "", ",", 0);
+
+        tcg_zext32_poison = g_strv_contains((const char *const *)words,
+                                            "poison");
+        tcg_zext32_nofix = g_strv_contains((const char *const *)words,
+                                           "nofix");
+        tcg_zext32_report = g_strv_contains((const char *const *)words,
+                                            "report");
+    }
+#endif
 }
 
 static void tcg_accel_class_init(ObjectClass *oc, const void *data)
@@ -1350,22 +1350,6 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "guest accesses use the host's addressing modes (qemu-user), "
         "32-bit operations and shifted-operand adds");
 
-    object_class_property_add_str(oc, "x-cache", tcg_get_cache,
-                                  tcg_set_cache);
-    object_class_property_set_description(oc, "x-cache",
-        "The translation cache (user mode, aarch64 hosts): off, on (each "
-        "translation of image code kept in the process and installed again "
-        "before translating the same code) or files (kept in and read from "
-        "files too, which other processes share)");
-
-    object_class_property_add_str(oc, "x-zext32", tcg_get_zext32,
-                                  tcg_set_zext32);
-    object_class_property_set_description(oc, "x-zext32",
-        "User mode, aarch64 hosts, no guest base: a 32-bit guest address "
-        "register is the host address, since 32-bit values are kept "
-        "zero-extended: off, on or check (on, and trap before an access "
-        "whose register isn't zero-extended)");
-
     object_class_property_add_bool(oc, "x-repstr", tcg_get_repstr,
                                    tcg_set_repstr);
     object_class_property_set_description(oc, "x-repstr",
@@ -1419,6 +1403,22 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "and TBs of code that may change end after each insn that may "
         "store; user mode only) or check-call (the same, the CRC always "
         "by a helper call)");
+
+    object_class_property_add_str(oc, "x-cache", tcg_get_cache,
+                                  tcg_set_cache);
+    object_class_property_set_description(oc, "x-cache",
+        "The translation cache (user mode, aarch64 hosts): off, on (each "
+        "translation of image code kept in the process and installed again "
+        "before translating the same code) or files (kept in and read from "
+        "files too, which other processes share)");
+
+    object_class_property_add_str(oc, "x-zext32", tcg_get_zext32,
+                                  tcg_set_zext32);
+    object_class_property_set_description(oc, "x-zext32",
+        "User mode, aarch64 hosts, no guest base: a 32-bit guest address "
+        "register is the host address, since 32-bit values are kept "
+        "zero-extended: off, on or check (on, and trap before an access "
+        "whose register isn't zero-extended)");
 }
 
 static const TypeInfo tcg_accel_type = {

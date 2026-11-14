@@ -434,15 +434,15 @@ typedef struct TCGLazyMap {
 } TCGLazyMap;
 
 struct TCGContext {
-    /* The open run of grouped guest accesses (tcg_tso_vec_group). */
-    bool tso_run_ld;            /* loads not yet ordered before later ops */
-    bool tso_run_st;            /* the run's stores have had their barrier */
-    bool tso_run_emit;          /* a grouped access is being emitted */
     /*
      * System mode: the shared store of the pinned globals that this TB's
      * slow paths call (tcg_out_ldst_finalize), or NULL.
      */
     const tcg_insn_unit *pin_st_tail;
+    /* The open run of grouped guest accesses (tcg_tso_vec_group). */
+    bool tso_run_ld;            /* loads not yet ordered before later ops */
+    bool tso_run_st;            /* the run's stores have had their barrier */
+    bool tso_run_emit;          /* a grouped access is being emitted */
     uintptr_t pool_cur, pool_end;
     TCGPool *pool_first, *pool_current, *pool_first_large;
     int nb_labels;
@@ -923,9 +923,9 @@ static inline bool tcg_op_buf_full(void)
 QEMU_RET_ARG_NONNULL void *tcg_malloc_internal(TCGContext *s, int size);
 QEMU_ARG_NONNULL void tcg_pool_reset(TCGContext *s);
 QEMU_ARG_NONNULL TranslationBlock *tcg_tb_alloc(TCGContext *s);
+void *tcg_tb_data_highwater(TCGContext *s);
 void tcg_tb_trim_slots(TCGContext *s, TranslationBlock *tb);
 void tcg_tb_reserve_slots(TCGContext *s, TranslationBlock *tb);
-void *tcg_tb_data_highwater(TCGContext *s);
 
 void tcg_region_reset_all(void);
 

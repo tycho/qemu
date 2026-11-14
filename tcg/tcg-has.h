@@ -43,6 +43,9 @@
 #else
 #define TCG_TARGET_MAYBE_vec            1
 #endif
+#ifndef TCG_TARGET_HAS_fp_vec
+#define TCG_TARGET_HAS_fp_vec           0
+#endif
 #ifndef TCG_TARGET_HAS_concat_vec
 #define TCG_TARGET_HAS_concat_vec       0
 #endif
@@ -99,9 +102,6 @@
 #endif
 #ifndef TCG_TARGET_HAS_avgr_vec
 #define TCG_TARGET_HAS_avgr_vec         0
-#endif
-#ifndef TCG_TARGET_HAS_fp_vec
-#define TCG_TARGET_HAS_fp_vec           0
 #endif
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0

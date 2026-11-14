@@ -751,14 +751,6 @@ typedef enum {
     Iqrrr_e_UQSUB     = 0x2e202c00,
     Iqrrr_e_USHL      = 0x2e204400,
 
-    /* Cryptographic AES (Q bit and size are fixed). */
-    Iqrr_e_AESE       = 0x4e284800,  /* FEAT_AES */
-    Iqrr_e_AESD       = 0x4e285800,  /* FEAT_AES */
-    Iqrr_e_AESMC      = 0x4e286800,  /* FEAT_AES */
-    Iqrr_e_AESIMC     = 0x4e287800,  /* FEAT_AES */
-    /* Cryptographic two-register SHA (Q bit and size are fixed). */
-    Iqrr_e_SHA256SU0  = 0x5e282800,  /* FEAT_SHA256 */
-
     /*
      * AdvSIMD three same, floating point.  The size field's low bit
      * selects double precision; its high bit is part of the opcode.
@@ -774,6 +766,14 @@ typedef enum {
     Iqrrr_e_FCMEQ     = 0x0e20e400,
     Iqrrr_e_FCMGE     = 0x2e20e400,
     Iqrrr_e_FCMGT     = 0x2ea0e400,
+
+    /* Cryptographic AES (Q bit and size are fixed). */
+    Iqrr_e_AESE       = 0x4e284800,  /* FEAT_AES */
+    Iqrr_e_AESD       = 0x4e285800,  /* FEAT_AES */
+    Iqrr_e_AESMC      = 0x4e286800,  /* FEAT_AES */
+    Iqrr_e_AESIMC     = 0x4e287800,  /* FEAT_AES */
+    /* Cryptographic two-register SHA (Q bit and size are fixed). */
+    Iqrr_e_SHA256SU0  = 0x5e282800,  /* FEAT_SHA256 */
 
     /* AdvSIMD two-reg misc.  */
     Iqrr_e_REV64      = 0x0e200800,
@@ -2186,7 +2186,7 @@ static TCGRegSet ldst_outputs(TCGLabelQemuLdst *lb)
 {
     TCGRegSet set = 0;
 
-    if (lb->is_ld) {
+    if (lb->is_ld || lb->atomic) {
         tcg_regset_set_reg(set, lb->datalo_reg);
         if (lb->type == TCG_TYPE_I128) {
             tcg_regset_set_reg(set, lb->datahi_reg);
@@ -3924,18 +3924,6 @@ static void tcg_out_call_ptr(TCGContext *s, TCGReg a0)
 }
 
 /*
- * CCMP Rn, #0, #4, EQ: NE only if EQ before and Rn isn't zero.  After a
- * return stack entry's checks, NE predicts: an entry whose landing is
- * zero (never pushed since the ring was cleared) doesn't, whatever guest
- * address it matched.
- */
-static void tcg_out_ccmp_nz(TCGContext *s, TCGReg rn)
-{
-    tcg_out32(s, 0x7a400800 | TCG_TYPE_I64 << 31
-              | tcg_cond_to_aarch64[TCG_COND_EQ] << 12 | rn << 5 | 4);
-}
-
-/*
  * Whether generated code may reach a return stack landing by BR: the
  * landings carry no BTI pad, so not where the code buffer is guarded
  * (host_prot_read_exec).
@@ -4056,6 +4044,18 @@ static void tcg_out_retstack_walk(TCGContext *s)
     tcg_out_insn(s, bcond_imm, B_C, TCG_COND_NE, rep - s->code_ptr);
     patch_bcond(hi, TCG_COND_GTU, s->code_ptr);
     *cbz = Icbz_CBZ | 1u << 31 | ((s->code_ptr - cbz) & 0x7ffff) << 5 | n;
+}
+
+/*
+ * CCMP Rn, #0, #4, EQ: NE only if EQ before and Rn isn't zero.  After a
+ * return stack entry's checks, NE predicts: an entry whose landing is
+ * zero (never pushed since the ring was cleared) doesn't, whatever guest
+ * address it matched.
+ */
+static void tcg_out_ccmp_nz(TCGContext *s, TCGReg rn)
+{
+    tcg_out32(s, 0x7a400800 | TCG_TYPE_I64 << 31
+              | tcg_cond_to_aarch64[TCG_COND_EQ] << 12 | rn << 5 | 4);
 }
 
 static void tcg_out_ret_tb(TCGContext *s, TCGReg key, unsigned tag)
@@ -6894,14 +6894,14 @@ static void tcg_target_init(TCGContext *s)
     tcg_regset_set_reg(s->reserved_regs, TCG_REG_TMP1);
     tcg_regset_set_reg(s->reserved_regs, TCG_REG_TMP2);
     tcg_regset_set_reg(s->reserved_regs, TCG_VEC_TMP0);
+    if (tcg_use_softmmu && tcg_tlbpin) {
+        tcg_regset_set_reg(s->reserved_regs, TCG_REG_TLB_MASK);
+        tcg_regset_set_reg(s->reserved_regs, TCG_REG_TLB_TABLE);
+    }
     if (!tcg_vregs_all) {
         for (TCGReg r = TCG_REG_V8; r <= TCG_REG_V15; r++) {
             tcg_regset_set_reg(s->reserved_regs, r);
         }
-    }
-    if (tcg_use_softmmu && tcg_tlbpin) {
-        tcg_regset_set_reg(s->reserved_regs, TCG_REG_TLB_MASK);
-        tcg_regset_set_reg(s->reserved_regs, TCG_REG_TLB_TABLE);
     }
 }
 
@@ -7090,11 +7090,11 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 
     tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);
     tcg_out_pinned_ld(s);
-    tcg_out_boundary_ldst(s, true);
     if (tcg_retstack_reg >= 0) {
         tcg_out_ld(s, TCG_TYPE_I64, tcg_retstack_reg, TCG_AREG0,
                    tcg_retsp_off);
     }
+    tcg_out_boundary_ldst(s, true);
     tcg_out_insn(s, bcond_reg, BR, tcg_target_call_iarg_regs[1]);
 
     /*
@@ -7109,11 +7109,11 @@ static void tcg_target_qemu_prologue(TCGContext *s)
     tb_ret_addr = tcg_splitwx_to_rx(s->code_ptr);
     tcg_out_bti(s, BTI_J);
     tcg_out_pinned_st(s);
-    tcg_out_boundary_ldst(s, false);
     if (tcg_retstack_reg >= 0) {
         tcg_out_st(s, TCG_TYPE_I64, tcg_retstack_reg, TCG_AREG0,
                    tcg_retsp_off);
     }
+    tcg_out_boundary_ldst(s, false);
     if (tcg_retstack_reg >= 0 && tcg_retalign) {
         tcg_out_retstack_walk(s);
     }

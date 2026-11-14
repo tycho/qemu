@@ -18,13 +18,13 @@
  */
 
 #include "qemu/osdep.h"
-#include "tcg/startup.h"
 #include "qemu/timer.h"
 #include "tcg/startup.h"
 #include "qemu/units.h"
 #include "qemu/cutils.h"
 #include "qemu/qemu-print.h"
 #include "qemu/hw-version.h"
+#include "tcg/startup.h"
 #include "cpu.h"
 #include "tcg/helper-tcg.h"
 #include "exec/translation-block.h"

@@ -126,8 +126,6 @@ DEF(exit_tb, 0, 0, 1, TCG_OPF_BB_EXIT | TCG_OPF_BB_END | TCG_OPF_NOT_PRESENT)
 DEF(goto_tb, 0, 0, 1, TCG_OPF_BB_EXIT | TCG_OPF_BB_END | TCG_OPF_NOT_PRESENT)
 DEF(goto_tb_dead, 0, 0, 2, TCG_OPF_BB_END | TCG_OPF_NOT_PRESENT)
 DEF(goto_ptr, 0, 1, 0, TCG_OPF_BB_EXIT | TCG_OPF_BB_END)
-/* A TB's start, or a return into it: the boundary globals arrive. */
-DEF(boundary_in, 2, 0, 0, TCG_OPF_NOT_PRESENT)
 DEF(push_ret, 0, 1, 2, TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
 DEF(call_ptr, 0, 1, 0, TCG_OPF_BB_EXIT | TCG_OPF_BB_END)
 DEF(call_tb, 0, 0, 2, TCG_OPF_BB_EXIT | TCG_OPF_BB_END | TCG_OPF_NOT_PRESENT)
@@ -136,6 +134,8 @@ DEF(goto_tb_cold, 0, 0, 2,
 DEF(ret_tb, 0, 1, 1, TCG_OPF_BB_END | TCG_OPF_COND_BRANCH | TCG_OPF_INT)
 /* tcg_retalign: the push on top leaves without its host call. */
 DEF(ret_cancel, 0, 0, 0, TCG_OPF_NOT_PRESENT)
+/* A TB's start, or a return into it: the boundary globals arrive. */
+DEF(boundary_in, 2, 0, 0, TCG_OPF_NOT_PRESENT)
 
 DEF(plugin_cb, 0, 0, 1, TCG_OPF_NOT_PRESENT)
 DEF(plugin_mem_cb, 0, 1, 1, TCG_OPF_NOT_PRESENT)
@@ -144,13 +144,13 @@ DEF(qemu_ld, 1, 1, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
 DEF(qemu_st, 0, 2, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
 DEF(qemu_ld2, 2, 1, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
 DEF(qemu_st2, 0, 3, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
-/* Atomic read-modify-write: old value; value, compare, addr; oi, TCGAtomicOp */
-DEF(qemu_atomic, 1, 3, 2,
-    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
 DEF(qemu_ld_vec, 1, 1, 1,
     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_VECTOR)
 DEF(qemu_st_vec, 0, 2, 1,
     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_VECTOR)
+/* Atomic read-modify-write: old value; value, compare, addr; oi, TCGAtomicOp */
+DEF(qemu_atomic, 1, 3, 2,
+    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
 /* Guest access at base + (index << shift) or base + offset: tcg_ldst_x_arg. */
 DEF(qemu_ld_x, 1, 2, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
 DEF(qemu_st_x, 0, 3, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)

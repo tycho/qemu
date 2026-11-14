@@ -65,13 +65,6 @@ void HELPER(boundl)(CPUX86State *env, target_ulong a0, int v)
     }
 }
 
-/* After a failed locked CMPXCHG: that its write could have happened. */
-void HELPER(cmpxchg_probe)(CPUX86State *env, target_ulong a0, uint32_t size,
-                           uint32_t mmu_idx)
-{
-    probe_write(env, a0, size, mmu_idx, GETPC());
-}
-
 /*
  * Fast REP STOS and REP MOVS (x-repstr): as many whole elements as the
  * guest pages allow, with the widest host stores (memset, memmove), the
@@ -322,3 +315,9 @@ uint32_t HELPER(rep_fast)(CPUX86State *env, uint32_t desc)
     return done != 0;
 }
 
+/* After a failed locked CMPXCHG: that its write could have happened. */
+void HELPER(cmpxchg_probe)(CPUX86State *env, target_ulong a0, uint32_t size,
+                           uint32_t mmu_idx)
+{
+    probe_write(env, a0, size, mmu_idx, GETPC());
+}

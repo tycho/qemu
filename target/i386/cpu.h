@@ -2389,14 +2389,6 @@ typedef struct CPUArchState {
     /* Bitmap of available CPU topology levels for this CPU. */
     DECLARE_BITMAP(avail_cpu_topo, CPU_TOPOLOGY_LEVEL__MAX);
 
-    /* The top of the return stack (tcg_gen_push_ret). */
-    uintptr_t retsp;
-    /* tcg_retstack_env: the return stack's epoch (tcg_retstack_bump). */
-    uint64_t retep;
-
-    /* The earlier operation's CC_DST, for CC_OP_INCL* and CC_OP_DECL*. */
-    target_ulong cc_dst2;
-
     /*
      * TCG's synthetic timers: next expiry, queued expiration messages
      * (reset by x86_tcg_hyperv_reset)
@@ -2404,6 +2396,14 @@ typedef struct CPUArchState {
     uint64_t hv_stimer_expiry[HV_STIMER_COUNT];
     uint64_t hv_stimer_msg_exp[HV_STIMER_COUNT];
     uint8_t hv_stimer_msg_sint[HV_STIMER_COUNT]; /* the SINT + 1, or 0 */
+
+    /* The earlier operation's CC_DST, for CC_OP_INCL* and CC_OP_DECL*. */
+    target_ulong cc_dst2;
+
+    /* The top of the return stack (tcg_gen_push_ret). */
+    uintptr_t retsp;
+    /* tcg_retstack_env: the return stack's epoch (tcg_retstack_bump). */
+    uint64_t retep;
 } CPUX86State;
 
 /**
