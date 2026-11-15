@@ -166,6 +166,14 @@ static void tcg_follow_settings(void)
     tcg_ijguard = tcg_ijmp_inline;
 #endif
 
+    /*
+     * x-tblookup: return stack entries kept in step with native calls (the x64
+     * module)
+     */
+#ifdef CONFIG_USER_ONLY
+    tcg_retalign = tcg_retstack && tcg_ec_callout_fn;
+#endif
+
     /* x-regcache: guest registers pinned across TBs */
     tcg_pin = tcg_dse;
 
@@ -811,6 +819,20 @@ static void tcg_set_tblookup(Object *obj, bool value, Error **errp)
     tcg_goto_tb_cold = value;
 }
 
+static bool tcg_get_ecinline(Object *obj, Error **errp)
+{
+    return tcg_ecinline;
+}
+
+static void tcg_set_ecinline(Object *obj, bool value, Error **errp)
+{
+    if (value && !tcg_ec_callout_fn) {
+        error_setg(errp, "x-ecinline: the x64 Windows module only");
+        return;
+    }
+    tcg_ecinline = value;
+}
+
 static char *tcg_get_tblayout(Object *obj, Error **errp)
 {
     return g_strdup(tcg_tblayout ? "split" : "packed");
@@ -1259,6 +1281,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "indirect jumps (in a short helper call at direct jumps to "
         "another page), and pack TB structs next to their code (x86 "
         "guests)");
+
+    object_class_property_add_bool(oc, "x-ecinline", tcg_get_ecinline,
+                                   tcg_set_ecinline);
+    object_class_property_set_description(oc, "x-ecinline",
+        "In the x64 Windows module: leave for native code from generated "
+        "code with its frame kept, and resume that frame when the call "
+        "returns before anything else enters the engine");
 
     object_class_property_add_str(oc, "x-tblayout",
                                   tcg_get_tblayout, tcg_set_tblayout);
