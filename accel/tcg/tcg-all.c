@@ -191,6 +191,9 @@ static void tcg_follow_settings(void)
 
     /* x-flags=lazy: INC and DEC keep a lazy carry */
     tcg_lazy_incdec = tcg_flags_lazy;
+
+    /* x-ecinline: native calls without the flags or the FP switch */
+    tcg_ecfast = tcg_ecinline;
 }
 
 static int tcg_init_machine(AccelState *as, MachineState *ms)
