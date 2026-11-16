@@ -3481,6 +3481,7 @@ TCGTemp *tcgv_i32_temp(TCGv_i32 v)
 bool tcg_flags_dead;
 bool tcg_lazy_incdec;
 bool tcg_ccentry;
+bool tcg_lazy_rot;
 
 bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
 {
