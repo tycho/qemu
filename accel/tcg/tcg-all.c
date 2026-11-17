@@ -997,6 +997,16 @@ static void tcg_set_flags(Object *obj, const char *value, Error **errp)
     }
 }
 
+static bool tcg_get_ccentry(Object *obj, Error **errp)
+{
+    return tcg_ccentry;
+}
+
+static void tcg_set_ccentry(Object *obj, bool value, Error **errp)
+{
+    tcg_ccentry = value;
+}
+
 /* Units of up to this many blocks with x-superblock=units. */
 #define TCG_UNIT_BLOCKS 3
 
@@ -1418,6 +1428,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "condition flags a Jcc, SETcc or CMOVcc reads them from the host's "
         "after the insn that set them) or dead (lazy, and in user mode "
         "they are not stored on jumps to blocks that write them first)");
+
+    object_class_property_add_bool(oc, "x-ccentry",
+                                   tcg_get_ccentry, tcg_set_ccentry);
+    object_class_property_set_description(oc, "x-ccentry",
+        "x86 user mode: a direct jump with its flags state known at "
+        "translation links to a TB translated for that state, and stores "
+        "the state only when unlinked");
 
     object_class_property_add_str(oc, "x-superblock",
                                   tcg_get_superblock, tcg_set_superblock);
