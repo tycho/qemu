@@ -189,6 +189,14 @@ static void tcg_follow_settings(void)
     /* x-regcache: the condition codes' operands in host registers */
     tcg_cc_regs = tcg_dse;
 
+    /*
+     * x-regcache: the condition codes' operation in a host register where it
+     * isn't pinned (the x64 module)
+     */
+#ifdef CONFIG_USER_ONLY
+    tcg_cc_op_reg = tcg_dse && tcg_ec_callout_fn;
+#endif
+
     /* x-flags=lazy: INC and DEC keep a lazy carry */
     tcg_lazy_incdec = tcg_flags_lazy;
 
