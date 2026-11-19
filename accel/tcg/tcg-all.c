@@ -197,6 +197,11 @@ static void tcg_follow_settings(void)
     tcg_cc_op_reg = tcg_dse && tcg_ec_callout_fn;
 #endif
 
+    /* x-regcache: recovery-only copies described in the writeback lists */
+#ifdef CONFIG_USER_ONLY
+    tcg_flagdesc = tcg_dse;
+#endif
+
     /* x-flags=lazy: INC and DEC keep a lazy carry */
     tcg_lazy_incdec = tcg_flags_lazy;
 
