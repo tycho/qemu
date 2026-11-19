@@ -53,6 +53,7 @@
 #include "accel/accel-cpu-ops.h"
 #include "accel/tcg/cpu-ops.h"
 #include "internal-common.h"
+#include "tb-jmp-cache.h"
 #include "qapi/visitor.h"
 #include "tcg-accel-ops-mttcg.h"
 
@@ -164,6 +165,11 @@ static void tcg_follow_settings(void)
     /* x-tblookup: guarded exits through constant pointers */
 #ifdef CONFIG_USER_ONLY
     tcg_ijguard = tcg_ijmp_inline;
+#endif
+
+    /* x-tblookup: jump-cache entries that hold their TB's host code */
+#ifdef CONFIG_USER_ONLY
+    tcg_ijlean = tcg_ijmp_inline;
 #endif
 
     /*
@@ -411,6 +417,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
                     tcg_cr3_flush == TCG_CR3_FLUSH_NONGLOBAL;
 #else
     tcg_jc_ctx = tcg_jcgen && tcg_ijmp_inline;
+    tcg_jc_code = tcg_ijlean && tcg_jc_ctx;
 #endif
 #ifdef CONFIG_USER_ONLY
     if (tcg_partrans) {
@@ -563,6 +570,8 @@ TCGXPage tcg_xpage;
 bool tcg_jcgen;
 bool tcg_jc_ctx;
 bool tcg_jc_global;
+bool tcg_ijlean;
+bool tcg_jc_code;
 
 bool tcg_iolast;
 bool tcg_iolazy;
