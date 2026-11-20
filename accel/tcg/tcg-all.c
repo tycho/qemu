@@ -208,6 +208,11 @@ static void tcg_follow_settings(void)
     tcg_flagdesc = tcg_dse;
 #endif
 
+    /* x-regcache: boundary globals placed before a branch to a goto_tb slot */
+#ifdef CONFIG_USER_ONLY
+    tcg_slotplace = tcg_dse;
+#endif
+
     /* x-flags=lazy: INC and DEC keep a lazy carry */
     tcg_lazy_incdec = tcg_flags_lazy;
 
