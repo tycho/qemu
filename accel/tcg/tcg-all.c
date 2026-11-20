@@ -147,6 +147,11 @@ static void tcg_follow_settings(void)
     /* x-region: exit-request checks on cycle edges (system mode) */
     tcg_edge_sys = tcg_region;
 
+    /* x-region: a jump back checks before it takes its condition */
+#ifdef CONFIG_USER_ONLY
+    tcg_backedge = tcg_region;
+#endif
+
     /* x-superblock: region blocks translated for their entry state */
     tcg_region_entry = tcg_superblock || tcg_units;
 
