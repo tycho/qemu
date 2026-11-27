@@ -1751,13 +1751,14 @@ void tcg_cache_print_stats(void)
                 " kept, %" PRIu64 " aged out, %" PRIu64 " damaged, %" PRIu64
                 " copies; %" PRIu64 " bytes; skipped %" PRIu64
                 ", tables regrown %" PRIu64 ", collisions %" PRIu64
-                "; removed %" PRIu64 " (failed %" PRIu64 ")\n",
+                "; removed %" PRIu64 " (failed %" PRIu64 "); evicted %"
+                PRIu64 " (%" PRIu64 " bytes)\n",
                 t->compactions, t->compact_fail, t->compact_exit,
                 t->compact_busy, t->compact_ns / 1e6, t->compact_in,
                 t->compact_arts, t->compact_kept, t->compact_aged,
                 t->compact_damaged, t->compact_dups, t->compact_bytes,
                 t->compact_skip, t->compact_regrow, t->compact_collide,
-                t->removed, t->remove_fail);
+                t->removed, t->remove_fail, t->evicted, t->evict_bytes);
         fprintf(stderr, "xtcg-cache: dir: merges");
         for (int k = 0; k < 4; k++) {
             static const char *const kn[4] = {
