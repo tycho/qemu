@@ -95,32 +95,21 @@ typedef struct DisasContext {
     target_ulong cs_base;  /* base of CS segment */
     target_ulong pc_save;
 
-    MemOp aflag;
-    MemOp dflag;
-
-    uint16_t prefix;
-    int8_t override; /* -1 if no override, else R_CS, R_DS, etc */
-
-    bool has_modrm;
-    uint8_t modrm;
+    /*
+     * The current instruction's decode state: the decoder works on ds,
+     * code generation reads the same fields by their own names.
+     */
+    union {
+        X86DecodeState ds;
+        struct {
+            X86_DECODE_STATE_FIELDS
+        };
+    };
 
 #ifndef CONFIG_USER_ONLY
     uint8_t cpl;   /* code priv level */
     uint8_t iopl;  /* i/o priv level */
 #endif
-    uint8_t vex_l;  /* vex vector length */
-    uint8_t vex_v;  /* vex vvvv register, without 1's complement.  */
-    bool vex_ndd; /* is this a 3-operand instruction? */
-    bool vex_w; /* used by AVX even on 32-bit processors */
-    uint8_t rip_offset; /* only used in x86_64, but left for simplicity */
-
-    uint8_t rex_r; /* 0 for i386, but left for simplicity */
-    uint8_t rex_x;
-    uint8_t rex_b;
-
-    uint8_t evex2;
-    uint8_t evex3;
-    uint8_t evex4;
     bool fp_runtime; /* tcg_fpcheck_runtime: CR0.MP/EM/TS not in flags */
     bool iopl_runtime; /* tcg_iopl_runtime, not vm86: IOPL not in flags */
     uint32_t fp_clear; /* HF_MP/EM/TS bits checked clear earlier in the TB */
