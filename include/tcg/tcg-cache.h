@@ -922,6 +922,8 @@ typedef struct TCGCacheStats {
     uint64_t compact_dups, compact_skip, compact_regrow;
     uint64_t merge_refused_index[TCG_CACHE_PLAN_MAX];
     uint64_t compact_exit, compact_collide;
+    /* Files deleted over the disk budget, and their bytes. */
+    uint64_t evicted, evict_bytes;
     /* Merges by kind: minor, parts, major, first (tcg-cache-dir.c.inc). */
     uint64_t merge_done[4], merge_fail[4], merge_exit[4];
     uint64_t merge_est_ns[4], merge_act_ns[4], merge_age_ns[4];
