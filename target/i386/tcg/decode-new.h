@@ -19,6 +19,35 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/*
+ * The decode state of the current instruction: the prefixes, the operand
+ * and address sizes, and the ModRM, REX, VEX and EVEX fields, as decoding
+ * finds them.  Code generation reads them too: DisasContext lays the same
+ * fields over its X86DecodeState (translate.c).
+ */
+#define X86_DECODE_STATE_FIELDS                                             \
+    MemOp aflag;                                                            \
+    MemOp dflag;                                                            \
+    uint16_t prefix;                                                        \
+    int8_t override;    /* -1 if no override, else R_CS, R_DS, etc */       \
+    bool has_modrm;                                                         \
+    uint8_t modrm;                                                          \
+    uint8_t vex_l;      /* vex vector length */                             \
+    uint8_t vex_v;      /* vex vvvv register, without 1's complement */     \
+    bool vex_ndd;       /* is this a 3-operand instruction? */              \
+    bool vex_w;         /* used by AVX even on 32-bit processors */         \
+    uint8_t rip_offset; /* only used in x86_64 */                           \
+    uint8_t rex_r;      /* 0 for i386 */                                    \
+    uint8_t rex_x;                                                          \
+    uint8_t rex_b;                                                          \
+    uint8_t evex2;                                                          \
+    uint8_t evex3;                                                          \
+    uint8_t evex4;
+
+typedef struct X86DecodeState {
+    X86_DECODE_STATE_FIELDS
+} X86DecodeState;
+
 typedef enum X86OpType {
     X86_TYPE_None,
 
