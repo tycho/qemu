@@ -48,6 +48,21 @@ typedef struct X86DecodeState {
     X86_DECODE_STATE_FIELDS
 } X86DecodeState;
 
+/*
+ * Instruction fetch for a decoder that runs without a translation block
+ * (DisasContext's fetch; NULL, the default, reads through the translator).
+ * load returns the LEN (1, 2, 4 or 8) bytes at PC, little-endian; if they
+ * can't be read, it leaves through siglongjmp(s->jmpbuf, X86_FETCH_FAULT).
+ */
+#define X86_FETCH_FAULT 3
+
+struct DisasContext;
+
+typedef struct X86FetchOps {
+    uint64_t (*load)(struct DisasContext *s, CPUX86State *env, vaddr pc,
+                     int len);
+} X86FetchOps;
+
 typedef enum X86OpType {
     X86_TYPE_None,
 

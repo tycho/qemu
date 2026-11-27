@@ -313,8 +313,12 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
          * This can happen even if the operand is only one byte long!
          */
         if (((s->pc - 1) ^ (pc - 1)) & TARGET_PAGE_MASK) {
-            (void)translator_ldub(env, &s->base,
-                                  (s->pc - 1) & TARGET_PAGE_MASK);
+            if (unlikely(s->fetch)) {
+                (void)s->fetch->load(s, env, (s->pc - 1) & TARGET_PAGE_MASK, 1);
+            } else {
+                (void)translator_ldub(env, &s->base,
+                                      (s->pc - 1) & TARGET_PAGE_MASK);
+            }
         }
         siglongjmp(s->jmpbuf, 1);
     }
@@ -324,23 +328,43 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
 
 static inline uint8_t x86_ldub_code(CPUX86State *env, DisasContext *s)
 {
-    return translator_ldub(env, &s->base, advance_pc(env, s, 1));
+    uint64_t pc = advance_pc(env, s, 1);
+
+    if (unlikely(s->fetch)) {
+        return s->fetch->load(s, env, pc, 1);
+    }
+    return translator_ldub(env, &s->base, pc);
 }
 
 static inline uint16_t x86_lduw_code(CPUX86State *env, DisasContext *s)
 {
-    return translator_lduw_end(env, &s->base, advance_pc(env, s, 2), MO_LE);
+    uint64_t pc = advance_pc(env, s, 2);
+
+    if (unlikely(s->fetch)) {
+        return s->fetch->load(s, env, pc, 2);
+    }
+    return translator_lduw_end(env, &s->base, pc, MO_LE);
 }
 
 static inline uint32_t x86_ldl_code(CPUX86State *env, DisasContext *s)
 {
-    return translator_ldl_end(env, &s->base, advance_pc(env, s, 4), MO_LE);
+    uint64_t pc = advance_pc(env, s, 4);
+
+    if (unlikely(s->fetch)) {
+        return s->fetch->load(s, env, pc, 4);
+    }
+    return translator_ldl_end(env, &s->base, pc, MO_LE);
 }
 
 #ifdef TARGET_X86_64
 static inline uint64_t x86_ldq_code(CPUX86State *env, DisasContext *s)
 {
-    return translator_ldq_end(env, &s->base, advance_pc(env, s, 8), MO_LE);
+    uint64_t pc = advance_pc(env, s, 8);
+
+    if (unlikely(s->fetch)) {
+        return s->fetch->load(s, env, pc, 8);
+    }
+    return translator_ldq_end(env, &s->base, pc, MO_LE);
 }
 #endif
 

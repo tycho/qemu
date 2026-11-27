@@ -185,6 +185,7 @@ typedef struct DisasContext {
     TCGv T1;
 
     sigjmp_buf jmpbuf;
+    const X86FetchOps *fetch; /* NULL: through the translator */
     TCGOp *prev_insn_start;
     /*
      * tcg_vexzero: the ymm registers whose upper half a VEX.128 write left
@@ -5137,6 +5138,8 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     uint32_t cflags = tb_cflags(dc->base.tb);
     int cpl = (flags >> HF_CPL_SHIFT) & 3;
     int iopl = (flags >> IOPL_SHIFT) & 3;
+
+    dc->fetch = NULL;
 #ifndef CONFIG_USER_ONLY
     dc->fp_runtime = tcg_fpcheck_runtime;
     dc->iopl_runtime = tcg_iopl_runtime && !(flags & HF_VM_MASK);
