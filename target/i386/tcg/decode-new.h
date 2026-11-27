@@ -50,17 +50,17 @@ typedef struct X86DecodeState {
 
 /*
  * Instruction fetch for a decoder that runs without a translation block
- * (DisasContext's fetch; NULL, the default, reads through the translator).
- * load returns the LEN (1, 2, 4 or 8) bytes at PC, little-endian; if they
- * can't be read, it leaves through siglongjmp(s->jmpbuf, X86_FETCH_FAULT).
+ * (x86_decode_insn; NULL in DisasContext reads through the translator).
+ * load stores the LEN (1, 2, 4 or 8) bytes at PC, little-endian, in *VAL
+ * and returns true, or returns false if they can't be read; OPAQUE is
+ * x86_decode_insn's.
  */
+/* The decoder's siglongjmp code for a fetch the hook couldn't complete. */
 #define X86_FETCH_FAULT 3
 
-struct DisasContext;
-
 typedef struct X86FetchOps {
-    uint64_t (*load)(struct DisasContext *s, CPUX86State *env, vaddr pc,
-                     int len);
+    bool (*load)(void *opaque, CPUX86State *env, vaddr pc, int len,
+                 uint64_t *val);
 } X86FetchOps;
 
 /* What decoding an instruction found (x86_decode). */
@@ -69,6 +69,9 @@ typedef enum X86DecodeResult {
     X86_DECODE_ILLEGAL,     /* an invalid encoding: #UD */
     X86_DECODE_UNKNOWN,     /* an opcode the decoder doesn't know: #UD */
     X86_DECODE_NM,          /* x87, MMX or SSE with CR0.TS set: #NM */
+    /* x86_decode_insn only: */
+    X86_DECODE_FETCH_FAULT, /* a byte couldn't be fetched */
+    X86_DECODE_TOO_LONG,    /* longer than 15 bytes: #GP */
 } X86DecodeResult;
 
 typedef enum X86OpType {
@@ -444,3 +447,14 @@ struct X86DecodedInsn {
 };
 
 static void gen_lea_modrm(struct DisasContext *s, X86DecodedInsn *decode);
+
+/*
+ * Decode the instruction at PC outside any translation block, as the
+ * translator would with hidden flags HFLAGS: its bytes through FETCH (with
+ * OPAQUE), the decode state into DS, the instruction into DECODE and its
+ * length into LEN.  Emits nothing.
+ */
+X86DecodeResult x86_decode_insn(CPUX86State *env, vaddr pc, uint32_t hflags,
+                                const X86FetchOps *fetch, void *opaque,
+                                X86DecodeState *ds, X86DecodedInsn *decode,
+                                int *len);

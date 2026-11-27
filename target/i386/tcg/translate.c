@@ -186,6 +186,7 @@ typedef struct DisasContext {
 
     sigjmp_buf jmpbuf;
     const X86FetchOps *fetch; /* NULL: through the translator */
+    void *fetch_opaque;
     TCGOp *prev_insn_start;
     /*
      * tcg_vexzero: the ymm registers whose upper half a VEX.128 write left
@@ -5130,6 +5131,19 @@ void tcg_x86_init(void)
     tcg_cache_insn_nbad = ARRAY_SIZE(x86_cache_bad_cc_ops);
 }
 
+/* The CPUID feature words the decoder and code generation check. */
+static void x86_init_cpuid_features(DisasContext *dc, CPUX86State *env)
+{
+    dc->cpuid_features = env->features[FEAT_1_EDX];
+    dc->cpuid_ext_features = env->features[FEAT_1_ECX];
+    dc->cpuid_ext2_features = env->features[FEAT_8000_0001_EDX];
+    dc->cpuid_ext3_features = env->features[FEAT_8000_0001_ECX];
+    dc->cpuid_7_0_ebx_features = env->features[FEAT_7_0_EBX];
+    dc->cpuid_7_0_ecx_features = env->features[FEAT_7_0_ECX];
+    dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
+    dc->cpuid_xsave_features = env->features[FEAT_XSAVE];
+}
+
 static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -5185,14 +5199,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->ymmh_pending = 0;
     /* select memory access functions */
     dc->mem_index = cpu_mmu_index(cpu, false);
-    dc->cpuid_features = env->features[FEAT_1_EDX];
-    dc->cpuid_ext_features = env->features[FEAT_1_ECX];
-    dc->cpuid_ext2_features = env->features[FEAT_8000_0001_EDX];
-    dc->cpuid_ext3_features = env->features[FEAT_8000_0001_ECX];
-    dc->cpuid_7_0_ebx_features = env->features[FEAT_7_0_EBX];
-    dc->cpuid_7_0_ecx_features = env->features[FEAT_7_0_ECX];
-    dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
-    dc->cpuid_xsave_features = env->features[FEAT_XSAVE];
+    x86_init_cpuid_features(dc, env);
     dc->jmp_direct = false;
     dc->rs_call = dc->rs_ret = false;
     dc->rs_land_unlinked = false;
@@ -5463,4 +5470,35 @@ void x86_translate_code(CPUState *cpu, TranslationBlock *tb,
 #endif
     translator_loop(cpu, tb, max_insns, pc, host_pc, &i386_tr_ops, &dc.base,
                     addr_type);
+}
+
+X86DecodeResult x86_decode_insn(CPUX86State *env, vaddr pc, uint32_t hflags,
+                                const X86FetchOps *fetch, void *opaque,
+                                X86DecodeState *ds, X86DecodedInsn *decode,
+                                int *len)
+{
+    /* No translation block: only what decoding reads is set. */
+    DisasContext dc = { };
+    X86DecodeResult r;
+    bool accept_lock;
+    int jmp;
+
+    dc.base.pc_next = pc;
+    dc.base.num_insns = 1;      /* no later instruction to keep in the TB */
+    dc.flags = hflags;
+    dc.fetch = fetch;
+    dc.fetch_opaque = opaque;
+    x86_init_cpuid_features(&dc, env);
+
+    jmp = sigsetjmp(dc.jmpbuf, 0);
+    if (jmp) {
+        /* 2, a later instruction crossing out of the TB, can't happen. */
+        assert(jmp == 1 || jmp == X86_FETCH_FAULT);
+        return jmp == X86_FETCH_FAULT ? X86_DECODE_FETCH_FAULT
+                                      : X86_DECODE_TOO_LONG;
+    }
+    r = x86_decode(&dc, env, decode, &accept_lock);
+    *ds = dc.ds;
+    *len = dc.pc - pc;
+    return r;
 }

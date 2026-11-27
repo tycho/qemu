@@ -295,6 +295,18 @@
 
 #define X86_MAX_INSN_LENGTH 15
 
+/* A fetch through s->fetch; leaves through s->jmpbuf if it fails. */
+static uint64_t fetch_hook(CPUX86State *env, DisasContext *s, vaddr pc,
+                           int len)
+{
+    uint64_t val;
+
+    if (!s->fetch->load(s->fetch_opaque, env, pc, len, &val)) {
+        siglongjmp(s->jmpbuf, X86_FETCH_FAULT);
+    }
+    return val;
+}
+
 static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
 {
     uint64_t pc = s->pc;
@@ -314,7 +326,7 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
          */
         if (((s->pc - 1) ^ (pc - 1)) & TARGET_PAGE_MASK) {
             if (unlikely(s->fetch)) {
-                (void)s->fetch->load(s, env, (s->pc - 1) & TARGET_PAGE_MASK, 1);
+                (void)fetch_hook(env, s, (s->pc - 1) & TARGET_PAGE_MASK, 1);
             } else {
                 (void)translator_ldub(env, &s->base,
                                       (s->pc - 1) & TARGET_PAGE_MASK);
@@ -331,7 +343,7 @@ static inline uint8_t x86_ldub_code(CPUX86State *env, DisasContext *s)
     uint64_t pc = advance_pc(env, s, 1);
 
     if (unlikely(s->fetch)) {
-        return s->fetch->load(s, env, pc, 1);
+        return fetch_hook(env, s, pc, 1);
     }
     return translator_ldub(env, &s->base, pc);
 }
@@ -341,7 +353,7 @@ static inline uint16_t x86_lduw_code(CPUX86State *env, DisasContext *s)
     uint64_t pc = advance_pc(env, s, 2);
 
     if (unlikely(s->fetch)) {
-        return s->fetch->load(s, env, pc, 2);
+        return fetch_hook(env, s, pc, 2);
     }
     return translator_lduw_end(env, &s->base, pc, MO_LE);
 }
@@ -351,7 +363,7 @@ static inline uint32_t x86_ldl_code(CPUX86State *env, DisasContext *s)
     uint64_t pc = advance_pc(env, s, 4);
 
     if (unlikely(s->fetch)) {
-        return s->fetch->load(s, env, pc, 4);
+        return fetch_hook(env, s, pc, 4);
     }
     return translator_ldl_end(env, &s->base, pc, MO_LE);
 }
@@ -362,7 +374,7 @@ static inline uint64_t x86_ldq_code(CPUX86State *env, DisasContext *s)
     uint64_t pc = advance_pc(env, s, 8);
 
     if (unlikely(s->fetch)) {
-        return s->fetch->load(s, env, pc, 8);
+        return fetch_hook(env, s, pc, 8);
     }
     return translator_ldq_end(env, &s->base, pc, MO_LE);
 }
@@ -3745,6 +3757,10 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
     case X86_DECODE_NM:
         gen_NM_exception(s);
         return;
+    case X86_DECODE_FETCH_FAULT:
+    case X86_DECODE_TOO_LONG:
+        /* Through s->jmpbuf here, not as results. */
+        g_assert_not_reached();
     }
 
     /*
