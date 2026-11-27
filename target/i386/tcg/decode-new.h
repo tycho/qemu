@@ -63,6 +63,14 @@ typedef struct X86FetchOps {
                      int len);
 } X86FetchOps;
 
+/* What decoding an instruction found (x86_decode). */
+typedef enum X86DecodeResult {
+    X86_DECODE_OK,
+    X86_DECODE_ILLEGAL,     /* an invalid encoding: #UD */
+    X86_DECODE_UNKNOWN,     /* an opcode the decoder doesn't know: #UD */
+    X86_DECODE_NM,          /* x87, MMX or SSE with CR0.TS set: #NM */
+} X86DecodeResult;
+
 typedef enum X86OpType {
     X86_TYPE_None,
 
