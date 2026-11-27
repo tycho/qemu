@@ -1113,7 +1113,8 @@ static void dir_refresh(void)
  * Cleanup, after a merge or without one: invalid packs (their headers
  * fail), valid packs older than the newest, segments the newest covers
  * exactly (name and header), old temporaries.  A file that couldn't be
- * opened is never deleted on that account.
+ * opened is never deleted on that account.  Over the disk budget,
+ * eviction then deletes whole files, oldest first (dir_evict).
  */
 typedef struct DirArt {
     TCGCacheEnv key;        /* the envelope's header: key, born, content */
@@ -2129,9 +2130,57 @@ static int dir_parts_oldest(const DirScan *sc, int *out)
 }
 
 /*
+ * Eviction, over the disk budget: whole files deleted, oldest first, until
+ * the directory is down to DIR_EVICT_LOW of the budget.  A merge frees only
+ * what its output drops, and the one that would free enough, a major that
+ * takes the parts, needs room for P's rewrite (P alone may be half the
+ * budget, and the slack is only as large as a file) and time to rewrite
+ * it, which a short process never has.  Without eviction a directory of
+ * short processes stays over budget: nothing is published, so code that
+ * moved (an image placed elsewhere) is never captured again.  The live
+ * parts go first, oldest generation first, then the oldest loose
+ * segments; never P, at most TCG_CACHE_FILE_MAX by itself.  Whether any
+ * file was deleted; the scan's view is stale after that.
+ */
+/* Seven eighths: room to publish again before the next eviction. */
+#define DIR_EVICT_LOW(max)  ((max) - (max) / 8)
+
+static bool dir_evict(DirScan *sc)
+{
+    uint64_t low = DIR_EVICT_LOW(dir_disk_max), bytes = sc->bytes;
+    uint64_t n0 = tcg_cache_stats.evicted;
+
+    for (int i = sc->nparts - 1; i >= 0 && bytes > low; i--) {
+        DirPart *pt = &sc->parts[i];
+
+        if (pt->state == DIR_PACK_VALID && !pt->covered && !pt->deleted
+            && dir_remove(pt->c.name)) {
+            pt->deleted = true;
+            bytes -= MIN(bytes, pt->c.size);
+            tcg_cache_stats.evicted++;
+            tcg_cache_stats.evict_bytes += pt->c.size;
+        }
+    }
+    for (int i = 0; i < sc->noldest && bytes > low; i++) {
+        if (dir_remove(sc->oldest[i].name)) {
+            bytes -= MIN(bytes, sc->oldest[i].size);
+            tcg_cache_stats.evicted++;
+            tcg_cache_stats.evict_bytes += sc->oldest[i].size;
+        }
+    }
+    if (tcg_cache_debug && tcg_cache_stats.evicted != n0) {
+        fprintf(stderr, "xtcg-cache dir: evicted %" PRIu64 " files, %" PRIu64
+                " of %" PRIu64 " bytes left\n", tcg_cache_stats.evicted - n0,
+                bytes, sc->bytes);
+    }
+    return tcg_cache_stats.evicted != n0;
+}
+
+/*
  * One round of maintenance: cleanup, then at most one merge, the first
  * admissible of the kinds the directory's state calls for:
- *  - over the disk budget: a major, a parts merge, the first pack;
+ *  - over the disk budget: eviction first (dir_evict), then, if still
+ *    over, a major, a parts merge, the first pack;
  *  - at the bound (live and unresolved parts): a parts merge, then a
  *    major that takes a part; never a minor;
  *  - otherwise: a major when due (the live parts' bytes at least half of
@@ -2160,25 +2209,39 @@ static bool dir_compact(bool loose)
     }
     dir_cost_need = 0;
     dir_cost_retry_at = 0;
-    dir_scan(sc);
-    /* Only a complete scan establishes what is there, and what isn't. */
-    if (dir_ending() || !sc->complete) {
-        progress = dir_ending();
-        goto out;
-    }
-    for (int i = 0; i < (sc->p >= 0 ? sc->p : sc->npacks); i++) {
-        if (sc->pack_state[i] != DIR_PACK_INVALID) {
+    for (int pass = 0;; pass++) {
+        uint64_t removed = tcg_cache_stats.removed;
+
+        dir_scan(sc);
+        /* Only a complete scan establishes what is there, and what isn't. */
+        if (dir_ending() || !sc->complete) {
+            progress = dir_ending();
+            goto out;
+        }
+        pack_ok = true;
+        for (int i = 0; i < (sc->p >= 0 ? sc->p : sc->npacks); i++) {
+            if (sc->pack_state[i] != DIR_PACK_INVALID) {
+                pack_ok = false;
+            }
+        }
+        if (sc->packs_seen > sc->npacks && sc->p < 0) {
             pack_ok = false;
         }
+        /*
+         * Cleanup first, which needs no merge and is cheap, so that a
+         * process too short to finish a merge still does it; eviction
+         * too.  Still over the budget, the round scans again to see what
+         * cleanup left, or evicts from a scan that saw it and then scans
+         * again; three scans at most.
+         */
+        dir_compact_clean(sc, sc->p >= 0 ? sc->p : sc->npacks);
+        if (pass == 2 || sc->bytes <= dir_disk_max
+            || (tcg_cache_stats.removed == removed && !dir_evict(sc))) {
+            break;
+        }
+        dir_scan_done(sc);
+        memset(sc, 0, sizeof(*sc));
     }
-    if (sc->packs_seen > sc->npacks && sc->p < 0) {
-        pack_ok = false;
-    }
-    /*
-     * Cleanup first, which needs no merge and is cheap, so that a process
-     * too short to finish a merge still does it.
-     */
-    dir_compact_clean(sc, sc->p >= 0 ? sc->p : sc->npacks);
     if (sc->max_gen == UINT64_MAX) {
         tcg_cache_stats.compact_skip++;
         goto out;
