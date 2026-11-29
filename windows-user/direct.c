@@ -636,9 +636,10 @@ NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
 static HANDLE xtd_corpus;
 static vaddr xtd_corpus_pages[XTD_CORPUS_PAGES];    /* page + 1; 0 free */
 
-static void corpus_open(void)
+/* DIR\\NAME-<pid>.EXT, created for appending, or NULL. */
+static HANDLE out_open(const char *dir, const char *name0, const char *ext)
 {
-    const char *dir = getenv("XTCG_DIRECT_CORPUS");
+    HANDLE h;
     char name[600];
     WCHAR path[600];
     UNICODE_STRING us;
@@ -647,10 +648,10 @@ static void corpus_open(void)
     int k;
 
     if (!dir || !*dir) {
-        return;
+        return NULL;
     }
-    snprintf(name, sizeof(name), "\\??\\%s\\xtd-corpus-%lu.bin", dir,
-             GetCurrentProcessId());
+    snprintf(name, sizeof(name), "\\??\\%s\\%s-%lu.%s", dir, name0,
+             GetCurrentProcessId(), ext);
     for (k = 0; name[k] && k < ARRAY_SIZE(path) - 1; k++) {
         path[k] = (unsigned char)name[k];
     }
@@ -659,12 +660,65 @@ static void corpus_open(void)
     us.Length = k * sizeof(WCHAR);
     us.MaximumLength = us.Length + sizeof(WCHAR);
     InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, NULL, NULL);
-    if (NtCreateFile(&xtd_corpus, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io,
-                     NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    if (NtCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io, NULL,
+                     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
                      FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL,
                      0) < 0) {
-        xtd_corpus = NULL;
+        return NULL;
     }
+    return h;
+}
+
+static void corpus_open(void)
+{
+    xtd_corpus = out_open(getenv("XTCG_DIRECT_CORPUS"), "xtd-corpus", "bin");
+}
+
+/*
+ * Development: XTCG_DIRECT_MAP=DIR writes DIR\\xtd-map-<pid>.txt, each unit
+ * as it is published: "U start end entry lo hi", then "I word rip" for
+ * each instruction, "X word rip src" for each exit and "M word why" for
+ * each main-line materialization of deferred flags (words as host
+ * addresses).
+ */
+static HANDLE xtd_map;
+
+static void map_unit(uint32_t *dst, const XtdBuild *b, vaddr entry)
+{
+    static char buf[1 << 16];
+    IO_STATUS_BLOCK io;
+    size_t n;
+    int word;
+    vaddr rip, src;
+
+    n = snprintf(buf, sizeof(buf), "U %p %p %" PRIx64 " %" PRIx64 " %"
+                 PRIx64 "\n", dst, dst + b->words, (uint64_t)entry,
+                 (uint64_t)b->lo, (uint64_t)b->hi);
+    for (int k = 0; k < b->insns && n < sizeof(buf) - 64; k++) {
+        n += snprintf(buf + n, sizeof(buf) - n, "I %p %" PRIx64 "\n",
+                      dst + xtd_build_insn_word(k),
+                      (uint64_t)xtd_build_insn(k));
+    }
+    for (int k = 0; k < xtd_build_nexits() && n < sizeof(buf) - 80; k++) {
+        if (xtd_build_exit(k, &word, &rip, &src)) {
+            n += snprintf(buf + n, sizeof(buf) - n, "X %p %" PRIx64 " %"
+                          PRIx64 "\n", dst + word, (uint64_t)rip,
+                          (uint64_t)src);
+        }
+    }
+    for (int k = 0; k < xtd_build_nmats() && n < sizeof(buf) - 48; k++) {
+        int why;
+
+        xtd_build_mat(k, &word, &why);
+        n += snprintf(buf + n, sizeof(buf) - n, "M %p %d\n", dst + word, why);
+    }
+    for (int k = 0; k < xtd_build_ncfinv() && n < sizeof(buf) - 48; k++) {
+        int why;
+
+        xtd_build_cfinv(k, &word, &why);
+        n += snprintf(buf + n, sizeof(buf) - n, "C %p %d\n", dst + word, why);
+    }
+    NtWriteFile(xtd_map, NULL, NULL, NULL, &io, buf, n, NULL, NULL);
 }
 
 static void corpus_rec(uint32_t tag, uint32_t hflags, uint64_t addr,
@@ -1112,6 +1166,9 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
         rc->stub = (uintptr_t)(dst + stub);
     }
     xtd_nrecs += b.nrec;
+    if (xtd_map) {
+        map_unit(dst, &b, pc);
+    }
     xtd_pcs[xtd_npcs++] = pc;
     qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
 
@@ -2110,6 +2167,7 @@ void xt_direct_print_stats(void)
 void xt_direct_init(void)
 {
     corpus_open();
+    xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
     tcg_direct_ok = xtd_ok;
     tcg_direct_invalidate = direct_invalidate;
 }

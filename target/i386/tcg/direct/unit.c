@@ -175,6 +175,7 @@ typedef struct XtdUnit {
 
     /* The flags' representation while emitting. */
     bool c_normal;          /* NZCV's carry is CF, not !CF */
+    bool mat_cn;            /* the last materialization left C = CF */
     /*
      * Flags an export needs but no guest reader does, not computed: the
      * recipe of their producer (CH-105-design §8), materialized only when
@@ -194,6 +195,13 @@ typedef struct XtdUnit {
     int fuse_reg, fuse_src;
     int fused;              /* how many MOVs were elided */
     int deferred_mat;       /* materializations on the main line */
+    /* Development maps: each such materialization's word and why. */
+    int mat_at[XTD_MAX_INSNS];
+    uint8_t mat_why[XTD_MAX_INSNS];
+    /* And each CFINV's word and why (CF_*). */
+    int ncf;
+    int cf_at[XTD_MAX_INSNS];
+    uint8_t cf_why[XTD_MAX_INSNS];
     /*
      * Two address caches: XTD_T0 holds base + (index << scale) while
      * a_valid (computed by an access); guest register L_DST (host L_REG)
@@ -1372,32 +1380,91 @@ static uint16_t implicit_writes(const XtdInsn *in)
     }
 }
 
+/*
+ * Development, measurement only: XTCG_DT_OFF=pfaf leaves PF and AF out of
+ * the exports' roots (exits, polls, records), as though nothing outside a
+ * unit read them; pfret, pfcall, pfjmpm, pfexit, pfback and pfland out of
+ * one kind of root each (returns, direct and indirect calls, indirect
+ * jumps, static exits, back edges' polls, return landings).  carry, and
+ * cfret ... cfland, do the same for CF, and leave out the CFINV that would
+ * put it in the convention there.  Wrong wherever something does read
+ * them.
+ */
+enum { PFR_RET, PFR_CALL, PFR_JMPM, PFR_EXIT, PFR_BACK, PFR_LAND, PFR_N };
+
+static uint8_t pf_root(int k)
+{
+    static const char *const name[PFR_N] = {
+        "ret", "call", "jmpm", "exit", "back", "land",
+    };
+    static int16_t mask[PFR_N] = { -1, -1, -1, -1, -1, -1 };
+
+    if (mask[k] < 0) {
+        const char *l = getenv("XTCG_DT_OFF");
+        char pf[16], cf[16];
+
+        snprintf(pf, sizeof(pf), "pf%s", name[k]);
+        snprintf(cf, sizeof(cf), "cf%s", name[k]);
+        mask[k] = F_ALL;
+        if (l && (strstr(l, "pfaf") || strstr(l, pf))) {
+            mask[k] &= ~(F_P | F_A);
+        }
+        if (l && (strstr(l, "carry") || strstr(l, cf))) {
+            mask[k] &= ~F_C;
+        }
+    }
+    return mask[k];
+}
+
+/* Whether CF is left out of root K (pf_root). */
+static bool cf_unrooted(int k)
+{
+    return !(pf_root(k) & F_C);
+}
+
+static bool cf_unrooted_any(void)
+{
+    for (int k = 0; k < PFR_N; k++) {
+        if (cf_unrooted(k)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void liveness_pass(XtdUnit *u, bool exports)
 {
     uint8_t live_in[XTD_MAX_INSNS];
     uint8_t root = exports ? F_ALL : 0;
+    uint8_t r[PFR_N];
     bool changed = true;
     int rounds = 0;
 
-    memset(live_in, exports ? F_ALL : 0, sizeof(live_in));
+    for (int k = 0; k < PFR_N; k++) {
+        r[k] = root & pf_root(k);
+    }
+    memset(live_in, root, sizeof(live_in));
     while (changed && rounds++ < 4) {
         changed = false;
         for (int i = u->n - 1; i >= 0; i--) {
             XtdInsn *in = &u->insn[i];
             uint8_t out = 0, li;
 
-            if (in->op == XTD_CALL || in->op == XTD_CALLM ||
-                in->op == XTD_RET || in->op == XTD_JMPM) {
-                out |= root;    /* leaves the unit (a landing is an entry) */
+            if (in->op == XTD_CALL || in->op == XTD_CALLM) {
+                out |= r[PFR_CALL];     /* leaves the unit */
+            } else if (in->op == XTD_RET) {
+                out |= r[PFR_RET];
+            } else if (in->op == XTD_JMPM) {
+                out |= r[PFR_JMPM];
             } else if (in->ft != -2) {
-                out |= in->ft >= 0 ? live_in[in->ft] : root;
+                out |= in->ft >= 0 ? live_in[in->ft] : r[PFR_EXIT];
             }
             if (in->op == XTD_JCC || in->op == XTD_JMP) {
                 if (in->target < 0) {
-                    out |= root;
+                    out |= r[PFR_EXIT];
                 } else if (in->target <= i) {
                     /* A back edge: its own poll, then the target. */
-                    out |= root | live_in[in->target];
+                    out |= r[PFR_BACK] | live_in[in->target];
                 } else {
                     out |= live_in[in->target];
                 }
@@ -1408,8 +1475,11 @@ static void liveness_pass(XtdUnit *u, bool exports)
                 in->freal = out;
             }
             li = (out & ~in->fdef) | in->fuse;
-            if (in->landing || may_leave(in)) {
-                li |= root;     /* its poll, or its exit, may leave before it */
+            if (in->landing) {
+                li |= r[PFR_LAND];      /* an entry */
+            }
+            if (may_leave(in)) {
+                li |= root;     /* its exit may leave before it */
             }
             if (li != live_in[i]) {
                 live_in[i] = li;
@@ -2090,6 +2160,41 @@ static void movi(XtdUnit *u, int t, uint64_t v)
     }
 }
 
+/* Why a CFINV is emitted (the development map's). */
+enum {
+    CF_ADC = 1,         /* ADC/SBB: the carry's polarity for the operation */
+    CF_SHIFT,           /* a variable shift or rotate's carry */
+    CF_COND,            /* a condition read in the other polarity */
+    CF_JOIN,            /* an edge into a join */
+    CF_BACK,            /* a back edge, into the loop's head */
+    CF_BACK_SLOW,       /* a back edge's poll, leaving */
+    CF_JCC,             /* a forward Jcc into a join */
+    CF_OUT,             /* a call, return or indirect jump */
+    CF_REC,             /* a record's recovery stub */
+    CF_STUB,            /* an exit stub */
+    CF_MAT = 10,        /* + the recipe's kind: a materialization */
+};
+
+static void cfinv(XtdUnit *u, int why)
+{
+    if (u->ncf < XTD_MAX_INSNS) {
+        u->cf_at[u->ncf] = u->nc;
+        u->cf_why[u->ncf] = why;
+        u->ncf++;
+    }
+    emit(u, a64_cfinv());
+}
+
+/* A materialization's CFINV: left out under XTCG_DT_OFF's carry for no CF. */
+static void mat_cfinv(XtdUnit *u, uint8_t mask, int kind)
+{
+    if (!(mask & F_C) && cf_unrooted_any()) {
+        u->mat_cn = true;
+        return;
+    }
+    cfinv(u, CF_MAT + kind);
+}
+
 /*
  * Compute deferred flags MASK into NZCV, x9 and x24 from a recipe: KIND 0
  * sub/cmp, 1 add, 2 logic (RES the result), 3 shift (RES the result, B the
@@ -2104,6 +2209,7 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
 {
     uint32_t enc = 0;
 
+    u->mat_cn = false;
     if (mask & F_NZCV) {
         switch (kind) {
         case 0:
@@ -2120,7 +2226,7 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
                                      A64_LSL, 0));
             }
             if (kind == 1) {
-                emit(u, a64_cfinv());
+                mat_cfinv(u, mask, kind);
             }
             break;
         case 2:
@@ -2137,12 +2243,12 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
             } else {
                 emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
             }
-            emit(u, a64_cfinv());       /* CF = 0: C = 1 in the convention */
+            mat_cfinv(u, mask, kind); /* CF = 0: C = 1 in the convention */
             break;
         case 3:
             emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
             emit(u, a64_rmif(b, 63, 2));
-            emit(u, a64_cfinv());
+            mat_cfinv(u, mask, kind);
             break;
         case 4:
             if (nsh) {
@@ -2150,7 +2256,7 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
             }
             a64_limm(imm << nsh, sf, &enc);
             emit(u, a64_logic_i(3, sf, A64_ZR, nsh ? XTD_T3 : a, enc));
-            emit(u, a64_cfinv());
+            mat_cfinv(u, mask, kind);
             break;
         }
     }
@@ -2213,18 +2319,39 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
     }
 }
 
-static void materialize(XtdUnit *u)
+/* Why a deferred recipe is materialized on the main line (the map's). */
+enum {
+    MAT_READ = 1,       /* a reader of a deferred flag */
+    MAT_RSP,            /* RSP, a source, written */
+    MAT_PARTIAL,        /* a producer of some of its flags */
+    MAT_CLOBBER,        /* a source register written */
+    MAT_JOIN,           /* an edge into a join */
+    MAT_JCC,            /* a forward Jcc into a join: both paths */
+    MAT_BACK,           /* a back edge */
+    MAT_OUT,            /* a call, return or indirect jump */
+};
+
+static void materialize_why(XtdUnit *u, int why)
 {
     if (u->dfr) {
+        if (u->deferred_mat < XTD_MAX_INSNS) {
+            u->mat_at[u->deferred_mat] = u->nc;
+            u->mat_why[u->deferred_mat] = why;
+        }
         materialize_from(u, u->dfr, u->dfr_kind, u->dfr_sf, u->dfr_a,
                          u->dfr_b, u->dfr_res, u->dfr_bimm, u->dfr_imm,
                          u->dfr_nsh);
         u->deferred_mat++;
         if (u->dfr & F_NZCV) {
-            u->c_normal = false;        /* materialized in the convention */
+            u->c_normal = u->mat_cn;    /* materialized in the convention */
         }
         u->dfr = 0;
     }
+}
+
+static void materialize(XtdUnit *u)
+{
+    materialize_why(u, MAT_OUT);
 }
 
 /* Defer flags MASK of a producer as a recipe (after any older ones). */
@@ -2269,13 +2396,13 @@ static void deferred_before(XtdUnit *u, const XtdInsn *in)
          * A reader of a deferred flag (a shift by CL, which may keep them
          * all); not a Jcc a TEST is fused into, which tests the register.
          */
-        materialize(u);
+        materialize_why(u, MAT_READ);
         return;
     }
     if (u->dfr && writes_rsp(in) &&
         (u->dfr_a == XTD_RSP || u->dfr_b == XTD_RSP ||
          u->dfr_res == XTD_RSP)) {
-        materialize(u);
+        materialize_why(u, MAT_RSP);
         return;
     }
     if (!u->dfr) {
@@ -2292,11 +2419,11 @@ static void deferred_before(XtdUnit *u, const XtdInsn *in)
      */
     if ((in->fdef & u->dfr) ||
         ((u->dfr & F_NZCV) && (in->fdef & F_NZCV))) {
-        materialize(u);
+        materialize_why(u, MAT_PARTIAL);
         return;
     }
     if (w >= 0 && (w == u->dfr_a || w == u->dfr_b || w == u->dfr_res)) {
-        materialize(u);
+        materialize_why(u, MAT_CLOBBER);
         return;
     }
     for (int n = 0; imp && n < 16; n++) {
@@ -2304,7 +2431,7 @@ static void deferred_before(XtdUnit *u, const XtdInsn *in)
 
         if ((imp & (1u << n)) &&
             (h == u->dfr_a || h == u->dfr_b || h == u->dfr_res)) {
-            materialize(u);
+            materialize_why(u, MAT_CLOBBER);
             return;
         }
     }
@@ -3398,7 +3525,7 @@ static bool lower_adc_narrow(XtdUnit *u, XtdInsn *in)
         }
     }
     if (u->c_normal != adc) {
-        emit(u, a64_cfinv());
+        cfinv(u, CF_ADC);
     }
     if (want & F_A) {
         emit(u, a64_logic_r(2, false, XTD_AF, XTD_T1, XTD_T2));
@@ -3443,7 +3570,7 @@ static bool lower_adc(XtdUnit *u, XtdInsn *in)
         b = bval ? const_reg(u, XTD_T2, bval) : A64_ZR;
     }
     if (u->c_normal != adc) {
-        emit(u, a64_cfinv());
+        cfinv(u, CF_ADC);
     }
     if (want & F_A) {
         emit(u, a64_logic_r(2, sf, XTD_AF, a, b));
@@ -3551,7 +3678,7 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
         }
         if (live & F_C) {
             if (var && !pol) {
-                emit(u, a64_cfinv());
+                cfinv(u, CF_SHIFT);
             }
             u->c_normal = var ? pol : true;
         }
@@ -3991,7 +4118,7 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
             emit(u, a64_mov_r(sf, XTD_PF, XTD_T2));
         }
         if (var && !pol) {
-            emit(u, a64_cfinv());
+            cfinv(u, CF_SHIFT);
         }
         u->c_normal = var ? pol : true;
         if (skip >= 0) {
@@ -4076,7 +4203,7 @@ static bool a64_cond(XtdUnit *u, int cc, int *out)
             return true;
         }
         if (cc == 6 || cc == 7) {
-            emit(u, a64_cfinv());
+            cfinv(u, CF_COND);
             u->c_normal = false;
         }
     }
@@ -4093,11 +4220,11 @@ static void normalize(XtdUnit *u, int t)
     uint8_t m = u->insn[t].lin;
 
     if (u->dfr & m) {
-        materialize(u);
+        materialize_why(u, MAT_JOIN);
     }
     u->dfr = 0;
     if (u->c_normal && (m & F_C)) {
-        emit(u, a64_cfinv());
+        cfinv(u, CF_JOIN);
     }
     u->c_normal = false;
     vnorm(u, &u->jv[t]);
@@ -4137,10 +4264,10 @@ static void poll_back(XtdUnit *u, int t)
     }
     vnorm(u, &u->jv[t]);
     if (u->dfr & u->insn[t].lin) {
-        materialize(u);
+        materialize_why(u, MAT_BACK);
     }
     if (u->c_normal && (u->insn[t].lin & F_C)) {
-        emit(u, a64_cfinv());
+        cfinv(u, CF_BACK);
         u->c_normal = false;
     }
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
@@ -4158,8 +4285,8 @@ static void poll_back(XtdUnit *u, int t)
                          u->dfr_b, u->dfr_res, u->dfr_bimm, u->dfr_imm,
                          u->dfr_nsh);
     }
-    if (u->c_normal && !(u->dfr & F_NZCV)) {
-        emit(u, a64_cfinv());
+    if (u->c_normal && !(u->dfr & F_NZCV) && !cf_unrooted(PFR_BACK)) {
+        cfinv(u, CF_BACK_SLOW);
     }
     add_fix(u, 3, -1, -1, k);
     emit(u, a64_ldr_lit(XTD_T0, 0));
@@ -4183,10 +4310,10 @@ static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
     u->tf_kind = 0;
     if (t > i && (u->dfr & u->insn[t].lin)) {
         /* Into a join: the flags it needs computed on both paths. */
-        materialize(u);
+        materialize_why(u, MAT_JCC);
     }
     if (t > i && u->c_normal && (u->insn[t].lin & F_C)) {
-        emit(u, a64_cfinv());
+        cfinv(u, CF_JCC);
         u->c_normal = false;
     }
     if (cc == 10 || cc == 11) {
@@ -4333,11 +4460,14 @@ uint64_t xtd_lut_base;
  */
 static void flags_out(XtdUnit *u)
 {
+    int k = !u->cur ? PFR_CALL : u->cur->op == XTD_RET ? PFR_RET
+            : u->cur->op == XTD_JMPM ? PFR_JMPM : PFR_CALL;
+
     materialize(u);
-    if (u->c_normal) {
-        emit(u, a64_cfinv());
-        u->c_normal = false;
+    if (u->c_normal && !cf_unrooted(k)) {
+        cfinv(u, CF_OUT);
     }
+    u->c_normal = false;
     vout(u);
 }
 
@@ -6934,9 +7064,10 @@ static bool fusable(XtdUnit *u, int i)
     return true;
 }
 
+static int stub_word[XTD_MAX_STUBS];
+
 static void compile(XtdUnit *u, vaddr entry)
 {
-    static int stub_word[XTD_MAX_STUBS];
     int lit_word;
 
     xtd_nstub = 0;
@@ -6946,7 +7077,7 @@ static void compile(XtdUnit *u, vaddr entry)
     u->ndisp = u->nback = u->nflt = u->nlink = 0;
     u->cur = NULL;
     u->overflow = false;
-    u->fused = u->deferred_mat = 0;
+    u->fused = u->deferred_mat = u->ncf = 0;
     u->dfr = 0;
     u->a_valid = u->k_valid = u->a_new = u->l_valid = false;
     u->zx_reg = -1;
@@ -7094,7 +7225,7 @@ static void compile(XtdUnit *u, vaddr entry)
                                  st->dfr_bimm, st->dfr_imm, st->dfr_nsh);
             }
             if (st->c_normal && !(st->dfr & F_NZCV)) {
-                emit(u, a64_cfinv());
+                cfinv(u, CF_REC);
             }
             if (st->fuse_reg >= 0) {
                 emit(u, a64_mov_r(st->fuse_w == MO_64, st->fuse_reg,
@@ -7124,8 +7255,9 @@ static void compile(XtdUnit *u, vaddr entry)
                              st->dfr_b, st->dfr_res, st->dfr_bimm,
                              st->dfr_imm, st->dfr_nsh);
         }
-        if (st->c_normal && !(st->dfr & F_NZCV)) {
-            emit(u, a64_cfinv());
+        if (st->c_normal && !(st->dfr & F_NZCV) &&
+            ((st->rip & XTD_RIP_TCG) || !cf_unrooted(PFR_EXIT))) {
+            cfinv(u, CF_STUB);
         }
         if (rip_first()) {
             add_fix(u, 3, -1, -1, k);
@@ -7398,6 +7530,51 @@ void xtd_build_landing(int k, vaddr *rip, int *word)
 vaddr xtd_build_insn(int k)
 {
     return xtd_built.insn[k].pc;
+}
+
+int xtd_build_insn_word(int k)
+{
+    return xtd_built.insn[k].code_start;
+}
+
+int xtd_build_nmats(void)
+{
+    return MIN(xtd_built.deferred_mat, XTD_MAX_INSNS);
+}
+
+void xtd_build_mat(int k, int *word, int *why)
+{
+    *word = xtd_built.mat_at[k];
+    *why = xtd_built.mat_why[k];
+}
+
+int xtd_build_ncfinv(void)
+{
+    return xtd_built.ncf;
+}
+
+void xtd_build_cfinv(int k, int *word, int *why)
+{
+    *word = xtd_built.cf_at[k];
+    *why = xtd_built.cf_why[k];
+}
+
+int xtd_build_nexits(void)
+{
+    return xtd_nstub;
+}
+
+bool xtd_build_exit(int k, int *word, vaddr *rip, vaddr *src)
+{
+    const XtdStub *st = &xtd_stub[k];
+
+    if (st->to_insn >= 0 || st->rec || st->x10) {
+        return false;
+    }
+    *word = stub_word[k];
+    *rip = st->rip;
+    *src = st->src;
+    return true;
 }
 
 void xtd_build_join(int k, vaddr *rip, int *word)

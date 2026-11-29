@@ -381,5 +381,18 @@ void xtd_build_link(int k, int *word, vaddr *rip);
 void xtd_build_join(int k, vaddr *rip, int *word);
 /* The RIP of the unit's instruction K, of B->insns, in address order. */
 vaddr xtd_build_insn(int k);
+/*
+ * Development maps: instruction K's word; the stubs (xtd_build_nexits),
+ * each an exit (true) with its word, its RIP and its instruction's.
+ */
+int xtd_build_insn_word(int k);
+int xtd_build_nexits(void);
+bool xtd_build_exit(int k, int *word, vaddr *rip, vaddr *src);
+/* The main line's materializations of deferred flags: word, why (1-8). */
+int xtd_build_nmats(void);
+void xtd_build_mat(int k, int *word, int *why);
+/* Its CFINVs: word, why (CF_* in unit.c). */
+int xtd_build_ncfinv(void);
+void xtd_build_cfinv(int k, int *word, int *why);
 
 #endif
