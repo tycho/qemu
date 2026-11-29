@@ -861,6 +861,46 @@ static inline uint32_t a64_ins_g(int size, int rd, int i, int rn)
     return 0x4e001c00 | ((((i << 1) | 1) << size) << 16) | (rn << 5) | rd;
 }
 
+/* DUP Vd.T, Rn (W, or X for 64-bit elements), 128-bit: 8 << SIZE bits */
+static inline uint32_t a64_dupg(int size, int rd, int rn)
+{
+    return 0x4e000c00 | ((1u << size) << 16) | (rn << 5) | rd;
+}
+
+/* UQXTN Vd.2S, Vn.2D: each doubleword saturated to 32 bits, unsigned */
+static inline uint32_t a64_uqxtn_2s(int rd, int rn)
+{
+    return 0x2ea14800 | (rn << 5) | rd;
+}
+
+/* MOVI Vd.4S, #IMM: each word IMM */
+static inline uint32_t a64_movi_4s(int rd, uint8_t imm)
+{
+    return 0x4f000400 | ((imm >> 5) << 16) | ((imm & 31) << 5) | rd;
+}
+
+/* NEG Vd.4S, Vn.4S */
+static inline uint32_t a64_neg_4s(int rd, int rn)
+{
+    return 0x6ea0b800 | (rn << 5) | rd;
+}
+
+/* URHADD, 128-bit: each element (a + b + 1) >> 1, of 8 << SIZE bits */
+static inline uint32_t a64_urhadd(int size, int rd, int rn, int rm)
+{
+    return 0x6e201400 | (size << 22) | (rm << 16) | (rn << 5) | rd;
+}
+
+/*
+ * USHL (UN) / SSHL, 128-bit: each element of RN shifted by the signed low
+ * byte of RM's: left if positive, right if negative (SSHL arithmetic).
+ */
+static inline uint32_t a64_vshl(bool un, int size, int rd, int rn, int rm)
+{
+    return 0x4e204400 | ((uint32_t)un << 29) | (size << 22) | (rm << 16) |
+           (rn << 5) | rd;
+}
+
 /* DUP Vd, Vn.T[0], 128-bit: elements of 8 << SIZE bits */
 static inline uint32_t a64_dup0(int size, int rd, int rn)
 {
