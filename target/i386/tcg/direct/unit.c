@@ -972,6 +972,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op == XTD_FCMP && dt_off("lockcmp")) {
         return XTD_NONE;
     }
+    if (op >= XTD_FMA_FIRST && op <= XTD_FMA_LAST && dt_off("fma")) {
+        return XTD_NONE;
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -1452,9 +1455,12 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
 
     *use = *def = *usee = 0;
     if (in->ds.prefix & PREFIX_VEX) {
-        /* Three operands: operand 0 written, 1 and 2 read. */
+        /* Three operands: operand 0 written, 1 and 2 read (an FMA's 0 too). */
         *def = in->op == XTD_VZEROUPPER ? 0 : xbit(d);
         *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
+        if (in->op >= XTD_FMA_FIRST && in->op <= XTD_FMA_LAST) {
+            *use |= xbit(d);
+        }
         if (in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB) {
             *use |= xbit((in->d.immediate & 0xff) >> 4);
         }
@@ -1680,7 +1686,7 @@ static void vprefs(XtdUnit *u)
                 cur[xreg(&o[1])] = VF_R;
             }
             break;
-        case XTD_MOVQ ... XTD_FCMP:
+        case XTD_MOVQ ... XTD_FMA_LAST:
             /* In x86 order: what they read is wanted so. */
             if (d >= 0) {
                 uint16_t use, def, usee;
@@ -4856,6 +4862,45 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         vwrite(u, d, r, VF_X);
         return true;
     }
+    case XTD_FMA_FIRST ... XTD_FMA_LAST: {
+        /*
+         * As TCG's native form (gen_fma_native_s): operands A * B + C in
+         * x86 order (231: 1, 2, 0; 213: 1, 0, 2; 132: 0, 2, 1), one host
+         * instruction by kind (VFMADD: FMADD; VFNMADD, C - A * B: FMSUB;
+         * VFMSUB, A * B - C: FNMSUB; VFNMSUB: FNMADD), whose other
+         * elements are C's: with C operand 0, into d's place; else into
+         * VT1 and INS'd into element 0 of d's own register.
+         */
+        static const int8_t fa[] = { 1, 1, 0 }, fb[] = { 2, 0, 2 };
+        static const int8_t fc[] = { 0, 2, 1 }, kop[] = { 0, 1, 3, 2 };
+        int k = in->op - XTD_FMA_FIRST, f = k % 3, v[3];
+        bool w = in->ds.vex_w;
+
+        if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != (w ? MO_64 : MO_32))) {
+            return NO(u);
+        }
+        vconv(u, d, VF_X);
+        vconv(u, a, VF_X);
+        l = vsrc(u, in, 2, w ? 3 : 2);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        v[0] = u->vs.x[d].loc;
+        v[1] = u->vs.x[a].loc;
+        v[2] = l;
+        if (fc[f] == 0) {
+            r = vdest(u, d);
+            emit(u, a64_fp3(kop[k / 3], w, r, v[fa[f]], v[fb[f]], v[0]));
+        } else {
+            emit(u, a64_fp3(kop[k / 3], w, XTD_VT1, v[fa[f]], v[fb[f]],
+                            v[fc[f]]));
+            r = vown(u, d);
+            emit(u, w ? a64_ins_d(r, 0, XTD_VT1, 0)
+                      : a64_ins_s(r, 0, XTD_VT1, 0));
+        }
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
     case XTD_FSQRT: case XTD_CVTSS2SD: case XTD_CVTSD2SS: {
         bool sdbl = in->op == XTD_FSQRT ? dbl : in->op == XTD_CVTSD2SS;
 
@@ -5598,7 +5643,7 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         emit(u, a64_fmov_gv(false, false, xtd_gpr[o[0].n], XTD_VT0));
         break;
     }
-    case XTD_MOVSS_LD ... XTD_FCMP:
+    case XTD_MOVSS_LD ... XTD_FMA_LAST:
         return lower_fp(u, in) && !u->vfail;
     case XTD_PMULLW ... XTD_PBLENDVB:
         return avx_binop(u, in, false);

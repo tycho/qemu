@@ -607,6 +607,18 @@ static inline uint32_t a64_fp2(int op, bool dbl, int rd, int rn, int rm)
            (rn << 5) | rd;
 }
 
+/*
+ * Three sources: OP 0 FMADD (ra + rn * rm), 1 FMSUB (ra - rn * rm), 2 FNMADD
+ * (-ra - rn * rm), 3 FNMSUB (-ra + rn * rm); one rounding.  Under FPCR.NEP
+ * the other elements are those of Ra.
+ */
+static inline uint32_t a64_fp3(int op, bool dbl, int rd, int rn, int rm,
+                               int ra)
+{
+    return 0x1f000000 | ((uint32_t)dbl << 22) | ((op >> 1) << 21) |
+           (rm << 16) | ((op & 1) << 15) | (ra << 10) | (rn << 5) | rd;
+}
+
 /* One source, of type DBL: OP 3 FSQRT, 4 FCVT to single, 5 to double */
 static inline uint32_t a64_fp1(int op, bool dbl, int rd, int rn)
 {

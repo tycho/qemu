@@ -220,7 +220,26 @@ typedef enum XtdOp {
     XTD_UCOMI,      /* UCOMISS/UCOMISD */
     XTD_COMI,       /* COMISS/COMISD */
     XTD_FCMP,       /* CMPPS/PD/SS/SD, predicates 0-7 */
+    /*
+     * The scalar FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB SS/SD), by kind then
+     * form: 231, 213, 132.
+     */
+    XTD_FMADD231,
+    XTD_FMADD213,
+    XTD_FMADD132,
+    XTD_FNMADD231,
+    XTD_FNMADD213,
+    XTD_FNMADD132,
+    XTD_FMSUB231,
+    XTD_FMSUB213,
+    XTD_FMSUB132,
+    XTD_FNMSUB231,
+    XTD_FNMSUB213,
+    XTD_FNMSUB132,
 } XtdOp;
+
+#define XTD_FMA_FIRST XTD_FMADD231
+#define XTD_FMA_LAST XTD_FNMSUB132
 
 #define XTD_FPMOV_FIRST XTD_MOVSS_LD
 #define XTD_FP_FIRST XTD_FADD
