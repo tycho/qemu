@@ -654,6 +654,42 @@ static inline uint32_t a64_vfp3(int op, bool dbl, int rd, int rn, int rm)
     return base[op] | ((uint32_t)dbl << 22) | (rm << 16) | (rn << 5) | rd;
 }
 
+/*
+ * FCMEQ / FCMGE / FCMGT (OP 0, 1, 2) Vd, Vn, Vm, .4s or .2d (DBL); SCALAR:
+ * the scalar form, Sd or Dd, the rest of Vd zeroed
+ */
+static inline uint32_t a64_fcm(int op, bool scalar, bool dbl, int rd, int rn,
+                               int rm)
+{
+    static const uint32_t base[3] = { 0x0e20e400, 0x2e20e400, 0x2ea0e400 };
+
+    return base[op] | (scalar ? 0x50000000 : 0x40000000) |
+           ((uint32_t)dbl << 22) | (rm << 16) | (rn << 5) | rd;
+}
+
+/* NOT Vd.16b, Vn.16b */
+static inline uint32_t a64_vnot(int rd, int rn)
+{
+    return 0x6e205800 | (rn << 5) | rd;
+}
+
+/* ORN Vd.16b, Vn.16b, Vm.16b: Vn | ~Vm */
+static inline uint32_t a64_vorn(int rd, int rn, int rm)
+{
+    return 0x4ee01c00 | (rm << 16) | (rn << 5) | rd;
+}
+
+/*
+ * LDADDAL / LDCLRAL / LDEORAL / LDSETAL (OP 0-3) Rs, Rt, [Rn]: the atomic
+ * read-modify-write of 8 << SIZE bits at Rn with Rs, acquire and release,
+ * the old value into Rt (zero-extended)
+ */
+static inline uint32_t a64_ldopal(int size, int op, int rs, int rt, int rn)
+{
+    return 0x38e00000 | ((uint32_t)size << 30) | (rs << 16) | (op << 12) |
+           (rn << 5) | rt;
+}
+
 /* FSQRT Vd, Vn, .4s or .2d */
 static inline uint32_t a64_vfsqrt(bool dbl, int rd, int rn)
 {

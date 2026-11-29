@@ -969,6 +969,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op >= XTD_FP_FIRST && (!tcg_ssefp_native || dt_off("fp"))) {
         return XTD_NONE;
     }
+    if (op == XTD_FCMP && dt_off("lockcmp")) {
+        return XTD_NONE;
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -1549,7 +1552,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
     case XTD_MOVSS_RR ... XTD_MOVHLPS:
-    case XTD_FADD ... XTD_FMAX:
+    case XTD_FADD ... XTD_FMAX: case XTD_FCMP:
     case XTD_CVTSI2SX: case XTD_CVTSS2SD: case XTD_CVTSD2SS:
         /* d's other elements are kept (packed: d an operand). */
         *def = xbit(d);
@@ -1677,7 +1680,7 @@ static void vprefs(XtdUnit *u)
                 cur[xreg(&o[1])] = VF_R;
             }
             break;
-        case XTD_MOVQ ... XTD_COMI:
+        case XTD_MOVQ ... XTD_FCMP:
             /* In x86 order: what they read is wanted so. */
             if (d >= 0) {
                 uint16_t use, def, usee;
@@ -1911,6 +1914,36 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
     } else {
         emit(u, a64_stlr(size, rt, base));
     }
+    return true;
+}
+
+/*
+ * A LOCK read-modify-write of the memory operand: the LSE operation OP
+ * (a64_ldopal's: 0 add, 1 bit clear, 2 eor, 3 set) of SRC, acquire and
+ * release, which x86's locked instructions' order needs no more than (a
+ * fully ordered read-modify-write, as TCG's atomics are on the host); the
+ * old value into RT, zero-extended.  The address in x7, which units leave
+ * free.  Under a record, as a load: a fault there (one crossing 16 bytes
+ * included) leaves with nothing written.
+ */
+#define XTD_ADDR 7
+static bool atomic_rmw(XtdUnit *u, const XtdInsn *in, MemOp ot, int op,
+                       int src, int rt)
+{
+    int base, off;
+    bool ordered;
+
+    if (!address(u, in, &base, &off, &ordered) || off <= -4096 ||
+        off >= 4096) {
+        return NO(u);
+    }
+    if (off) {
+        emit(u, a64_addsub_i(off < 0 ? 2 : 0, true, XTD_ADDR, base,
+                             off < 0 ? -off : off, false));
+        base = XTD_ADDR;
+    }
+    record(u);
+    emit(u, a64_ldopal(ot, op, src, rt, base));
     return true;
 }
 
@@ -2535,6 +2568,7 @@ static bool exported_soon(XtdUnit *u, int i)
 static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want)
 {
     bool sf = ot == MO_64, narrow = ot < MO_32;
+    bool lock = in->ds.prefix & PREFIX_LOCK;
     int nsh = narrow ? (ot == MO_8 ? 24 : 16) : 0;
     bool arith = in->op == XTD_ADD || in->op == XTD_SUB;
     int as = in->op == XTD_SUB ? 2 : 0;
@@ -2546,11 +2580,40 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want)
     uint64_t aval, bval = 0;
     uint32_t enc;
 
-    if (!operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
-        !operand(u, in, 2, XTD_T3, &b, &bimm, &bval)) {
+    if (lock) {
+        /*
+         * LOCK OP [m], b: the atomic operation, the old value in a; SUB as
+         * an add of -b, AND as a clear of ~b.
+         */
+        static const int8_t lse[] = {
+            [XTD_ADD] = 0, [XTD_SUB] = 0, [XTD_AND] = 1, [XTD_XOR] = 2,
+            [XTD_OR] = 3,
+        };
+        int src;
+
+        if (!operand(u, in, 2, XTD_T3, &b, &bimm, &bval)) {
+            return false;
+        }
+        bval &= mask;
+        src = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
+        if (in->op == XTD_SUB) {
+            emit(u, a64_addsub_r(2, true, 6, A64_ZR, src, A64_LSL, 0));
+            src = 6;
+        } else if (in->op == XTD_AND) {
+            emit(u, a64_orn(true, 6, A64_ZR, src));
+            src = 6;
+        }
+        if (!atomic_rmw(u, in, ot, lse[in->op], src, XTD_T1)) {
+            return false;
+        }
+        a = XTD_T1;
+    } else if (!operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
+               !operand(u, in, 2, XTD_T3, &b, &bimm, &bval)) {
         return false;
     }
-    bval &= mask;
+    if (!lock) {
+        bval &= mask;
+    }
     if (arith && bimm && bval < 4096) {
         emit(u, a64_addsub_i(as, sf, res, a, bval, false));
     } else if (!arith && bimm && a64_limm(bval, sf, &enc)) {
@@ -2561,7 +2624,7 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want)
         emit(u, arith ? a64_addsub_r(as, sf, res, a, bb, A64_LSL, 0)
                       : a64_logic_r(lo, sf, res, a, bb));
     }
-    if (!store(u, in, ot, res)) {
+    if (!lock && !store(u, in, ot, res)) {
         return false;
     }
     if (want & F_NZCV) {
@@ -2623,7 +2686,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
     if (lower_test_branch(u, in, i, ot)) {
         return true;
     }
-    if (mem_dst && want) {
+    if (mem_dst && (want || (in->ds.prefix & PREFIX_LOCK))) {
         return lower_alu_rmw(u, in, ot, want);
     }
     if (narrow && (nzcv || pa || later)) {
@@ -2978,6 +3041,7 @@ static bool rmw_out(XtdUnit *u, XtdInsn *in, MemOp ot, int res)
     return write_reg(u, in, in->d.op[0].n, ot, res);
 }
 
+
 /*
  * INC/DEC: CF kept.  8/16 bits: SETF8/SETF16 on the sign-extended operand
  * plus or minus one give N, Z and V and leave C.  32/64: ADDS/SUBS, C saved
@@ -2989,6 +3053,7 @@ static bool lower_incdec(XtdUnit *u, XtdInsn *in)
 {
     MemOp ot = in->d.op[0].ot;
     bool sf = ot == MO_64, narrow = ot < MO_32, mem = in->d.op[0].has_ea;
+    bool lock = in->ds.prefix & PREFIX_LOCK;
     uint8_t want = in->flive & in->fdef;
     bool nzv = want & (F_Z | F_S | F_O), keep_c = in->flive & F_C;
     int op = in->op == XTD_INC ? 0 : 2;
@@ -3001,14 +3066,21 @@ static bool lower_incdec(XtdUnit *u, XtdInsn *in)
         emit(u, a64_addsub_i(op, sf, r, r, 1, false));
         return true;
     }
-    if (!rmw_src(u, in, ot, &a)) {
+    if (lock) {
+        /* LOCK INC/DEC [m]: an atomic add of 1 or -1, the old value in a. */
+        emit(u, a64_movw(op ? 0 : 2, true, 6, op ? 0 : 1, 0));
+        if (!atomic_rmw(u, in, ot, 0, 6, XTD_T1)) {
+            return false;
+        }
+        a = XTD_T1;
+    } else if (!rmw_src(u, in, ot, &a)) {
         return false;
     }
     if (narrow) {
         /* T3 = the sign-extended operand +/- 1: its low bits the result. */
         emit(u, a64_sxt(XTD_T3, a, ot));
         emit(u, a64_addsub_i(op, false, XTD_T3, XTD_T3, 1, false));
-        if (mem && !store(u, in, ot, XTD_T3)) {
+        if (mem && !lock && !store(u, in, ot, XTD_T3)) {
             return false;
         }
         if (want & F_A) {
@@ -3025,7 +3097,7 @@ static bool lower_incdec(XtdUnit *u, XtdInsn *in)
     r = mem ? XTD_T2 : greg(u, in, in->d.op[0].n, ot);
     if (mem) {
         emit(u, a64_addsub_i(op, sf, r, a, 1, false));
-        if (!store(u, in, ot, r)) {
+        if (!lock && !store(u, in, ot, r)) {
             return false;
         }
     } else if (want & F_A) {
@@ -3800,7 +3872,7 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
     if (live) {
         u->a_valid = false;     /* T0 is a temporary from here */
         if (var) {
-            uint32_t enc;
+            uint32_t enc = 0;
 
             a64_limm(sf ? 63 : 31, false, &enc);
             emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
@@ -4725,6 +4797,65 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         vwrite(u, d, r, VF_X);
         return true;
     }
+    case XTD_FCMP: {
+        /*
+         * As TCG's native forms (gen_fcmp_native, gen_fcmp_native_s): EQ,
+         * LT or LE by FCMEQ, FCMGT or FCMGE (the operands swapped), then
+         * for UNORD and ORD the NaN test of both (by their bits, no FP
+         * flag) with EQ's result, for NEQ, NLT and NLE its complement.
+         * The scalar forms' result into element 0 of a copy of a.  Into
+         * VT1; the NaN test's in two v-registers of v18-v31 and VT1.
+         */
+        int k = in->d.immediate & (in->ds.prefix & PREFIX_VEX ? 31 : 7);
+        int c = k & 3, es = dbl ? 3 : 2, t1, t2, inf2;
+
+        if (k >= 8 || d < 0 || a < 0 ||
+            (o[2].has_ea && o[2].ot != (sz ? lg : MO_128))) {
+            return NO(u);
+        }
+        inf2 = -1;
+        if (c == 3) {
+            inf2 = dbl ? vcache_lit(u, 0xffe0000000000000ull,
+                                    0xffe0000000000000ull)
+                       : vcache_lit(u, 0xff000000ff000000ull,
+                                    0xff000000ff000000ull);
+        }
+        vconv(u, a, VF_X);
+        l = vsrc(u, in, 2, lg);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        dl = u->vs.x[a].loc;
+        emit(u, c == 0 || c == 3 ? a64_fcm(0, sz, dbl, XTD_VT1, dl, l)
+                                 : a64_fcm(c == 1 ? 2 : 1, sz, dbl, XTD_VT1,
+                                           l, dl));
+        if (c == 3) {
+            t1 = vtemp(u, -1);
+            t2 = vtemp(u, t1);
+            if (u->vfail) {
+                return NO(u);
+            }
+            emit(u, a64_vshift_i(0, es, t1, dl, 1));
+            emit(u, a64_cmgt(true, es, t1, t1, inf2));
+            emit(u, a64_vshift_i(0, es, t2, l, 1));
+            emit(u, a64_cmgt(true, es, t2, t2, inf2));
+            emit(u, a64_v3(1, t1, t1, t2));
+            emit(u, k == 3 ? a64_vbic(XTD_VT1, t1, XTD_VT1)
+                           : a64_vorn(XTD_VT1, XTD_VT1, t1));
+        } else if (k >= 4) {
+            emit(u, a64_vnot(XTD_VT1, XTD_VT1));
+        }
+        if (sz) {
+            r = vbase(u, d, a, l);
+            emit(u, dbl ? a64_ins_d(r, 0, XTD_VT1, 0)
+                        : a64_ins_s(r, 0, XTD_VT1, 0));
+        } else {
+            r = vdest(u, d);
+            emit(u, a64_vmov(r, XTD_VT1));
+        }
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
     case XTD_FSQRT: case XTD_CVTSS2SD: case XTD_CVTSD2SS: {
         bool sdbl = in->op == XTD_FSQRT ? dbl : in->op == XTD_CVTSD2SS;
 
@@ -5467,7 +5598,7 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         emit(u, a64_fmov_gv(false, false, xtd_gpr[o[0].n], XTD_VT0));
         break;
     }
-    case XTD_MOVSS_LD ... XTD_COMI:
+    case XTD_MOVSS_LD ... XTD_FCMP:
         return lower_fp(u, in) && !u->vfail;
     case XTD_PMULLW ... XTD_PBLENDVB:
         return avx_binop(u, in, false);
@@ -6452,8 +6583,18 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return NO(u);
     }
     if (in->ds.prefix & PREFIX_LOCK) {
-        return NO(u);           /* atomic: TCG's */
+        /*
+         * Atomic: LSE's read-modify-writes for INC, DEC and the ALU group
+         * on memory (the fourth list); the rest TCG's.
+         */
+        if (dt_off("lockcmp") || !in->d.op[0].has_ea ||
+            !(in->op == XTD_INC || in->op == XTD_DEC || in->op == XTD_ADD ||
+              in->op == XTD_SUB || in->op == XTD_AND || in->op == XTD_OR ||
+              in->op == XTD_XOR)) {
+            return NO(u);
+        }
     }
+
     for (int k = 0; k < 3 && !is_vec(in); k++) {
         /* Segment, control and debug registers (MOV Sreg): TCG's. */
         if (in->d.op[k].unit != X86_OP_SKIP &&
