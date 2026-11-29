@@ -819,7 +819,7 @@ static void flag_effects(XtdInsn *in)
     switch (in->op) {
     case XTD_ADD: case XTD_SUB: case XTD_CMP: case XTD_NEG:
     case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST:
-    case XTD_IMUL3:
+    case XTD_IMUL3: case XTD_XADD:
         in->fdef = F_ALL;
         break;
     case XTD_ADC: case XTD_SBB:
@@ -955,9 +955,10 @@ static bool (*xtd_unit_join)(vaddr pc, vaddr entry, bool *holds);
 static bool dt_off(const char *name);
 
 /*
- * The floating point operations as lowered: UNPCKLPx and UNPCKHPx as the
- * integer unpacks of their element size; none of the arithmetic without
- * the guest's FP mode on the host (x-ssefp=native).
+ * The operations as lowered: UNPCKLPx and UNPCKHPx as the integer unpacks
+ * of their element size; none of the floating point arithmetic without the
+ * guest's FP mode on the host (x-ssefp=native); none of a group its
+ * development switch (XTCG_DT_OFF) leaves out.
  */
 static XtdOp fp_op(const XtdInsn *in, XtdOp op)
 {
@@ -973,6 +974,10 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
         return XTD_NONE;
     }
     if (op >= XTD_FMA_FIRST && op <= XTD_FMA_LAST && dt_off("fma")) {
+        return XTD_NONE;
+    }
+    if ((op == XTD_XADD || (op >= XTD_LFENCE && op <= XTD_MFENCE) ||
+         (op >= XTD_PAVGB && op <= XTD_PSRAD_R)) && dt_off("misc")) {
         return XTD_NONE;
     }
     if (op == XTD_UNPCKLP) {
@@ -2571,14 +2576,15 @@ static bool exported_soon(XtdUnit *u, int i)
  * written (the store's record leaves with the flags as they were), then
  * the flags from the loaded value and B.
  */
-static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want)
+static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
+                          uint8_t want)
 {
     bool sf = ot == MO_64, narrow = ot < MO_32;
     bool lock = in->ds.prefix & PREFIX_LOCK;
     int nsh = narrow ? (ot == MO_8 ? 24 : 16) : 0;
-    bool arith = in->op == XTD_ADD || in->op == XTD_SUB;
-    int as = in->op == XTD_SUB ? 2 : 0;
-    int lo = in->op == XTD_AND ? 0 : in->op == XTD_OR ? 1 : 2;
+    bool arith = op == XTD_ADD || op == XTD_SUB;
+    int as = op == XTD_SUB ? 2 : 0;
+    int lo = op == XTD_AND ? 0 : op == XTD_OR ? 1 : 2;
     uint64_t mask = ot == MO_8 ? 0xff : ot == MO_16 ? 0xffff
                     : sf ? ~0ull : 0xffffffffull;
     int a, b, res = XTD_T2;
@@ -2602,14 +2608,14 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want)
         }
         bval &= mask;
         src = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
-        if (in->op == XTD_SUB) {
+        if (op == XTD_SUB) {
             emit(u, a64_addsub_r(2, true, 6, A64_ZR, src, A64_LSL, 0));
             src = 6;
-        } else if (in->op == XTD_AND) {
+        } else if (op == XTD_AND) {
             emit(u, a64_orn(true, 6, A64_ZR, src));
             src = 6;
         }
-        if (!atomic_rmw(u, in, ot, lse[in->op], src, XTD_T1)) {
+        if (!atomic_rmw(u, in, ot, lse[op], src, XTD_T1)) {
             return false;
         }
         a = XTD_T1;
@@ -2655,7 +2661,7 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want)
             emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
         }
         /* ADDS: C is CF; SUBS: !CF; ANDS: 0, CF's 0. */
-        u->c_normal = in->op != XTD_SUB;
+        u->c_normal = op != XTD_SUB;
     }
     if (want & F_P) {
         emit(u, a64_mov_r(sf, XTD_PF, res));
@@ -2664,6 +2670,25 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want)
         af_source(u, a, b, bimm, bval, sf);
     }
     return true;
+}
+
+/*
+ * LOCK XADD [m], r: LOCK ADD's atomic and flags, the old value in T1, then
+ * into r.  The other forms (and a byte register) are TCG's.
+ */
+static bool lower_xadd(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *r = &in->d.op[2];
+    MemOp ot = in->d.op[0].ot;
+
+    if (!(in->ds.prefix & PREFIX_LOCK) || !in->d.op[0].has_ea ||
+        ot == MO_8 || r->unit != X86_OP_INT || r->has_ea) {
+        return NO(u);
+    }
+    if (!lower_alu_rmw(u, in, XTD_ADD, ot, in->flive & in->fdef)) {
+        return false;
+    }
+    return write_reg(u, in, r->n, ot, XTD_T1);
 }
 
 /* ADD/SUB/CMP and the logic group. */
@@ -2693,7 +2718,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
         return true;
     }
     if (mem_dst && (want || (in->ds.prefix & PREFIX_LOCK))) {
-        return lower_alu_rmw(u, in, ot, want);
+        return lower_alu_rmw(u, in, in->op, ot, want);
     }
     if (narrow && (nzcv || pa || later)) {
         return lower_alu_narrow(u, in, is_cmp, ot, want, real);
@@ -4222,6 +4247,9 @@ static void address_after(XtdUnit *u, const XtdInsn *in, int words_before)
 
     if (d->unit == X86_OP_INT && !d->has_ea) {
         wr |= 1u << gnum(in, d);
+    }
+    if (in->op == XTD_XADD) {
+        wr |= 1u << gnum(in, &in->d.op[2]);
     }
     if (u->a_new) {
         u->a_new = false;   /* its own LEA */
@@ -5832,6 +5860,30 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_v3(0, rd, rd, t3));
         break;
     }
+    case XTD_PAVGB: case XTD_PAVGW:
+        emit(u, a64_urhadd(op - XTD_PAVGB, rd, rn, rm));
+        break;
+    case XTD_PSLLW_R ... XTD_PSRAD_R: {
+        /*
+         * By RM's low quadword, unsigned: a count of the element's width or
+         * more gives 0 (PSRA: the sign).  USHL/SSHL by the count saturated
+         * to 32 bits and clamped to the width (negated for a right shift),
+         * in every element of T2; VT1 (free in a 128-bit form) holds it.
+         * No NZCV: the guest's flags may be live across.
+         */
+        static const int8_t esz[] = { 1, 2, 3, 1, 2, 3, 1, 2 };
+        int j = op - XTD_PSLLW_R, sz = esz[j];
+
+        emit(u, a64_uqxtn_2s(XTD_VT1, rm));
+        emit(u, a64_movi_4s(t2, 8 << sz));
+        emit(u, a64_minmax(true, true, 2, XTD_VT1, XTD_VT1, t2));
+        if (j >= 3) {
+            emit(u, a64_neg_4s(XTD_VT1, XTD_VT1));
+        }
+        emit(u, a64_dup0(sz, t2, XTD_VT1));
+        emit(u, a64_vshl(j < 6, sz, rd, rn, t2));
+        break;
+    }
     case XTD_BLENDVPS ... XTD_PBLENDVB:
         /* t2 holds the mask's sign as all-ones elements (blend_mask). */
         if (rd == rm) {
@@ -5923,7 +5975,8 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     }
     al = u->vs.x[a].loc;
     r = vdest(u, d);
-    if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || sign || blend) {
+    if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || sign || blend ||
+        (in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R)) {
         t2 = vtemp(u, r);
         if (sign) {
             k = vtemp(u, r);    /* PSIGN's second scratch */
@@ -6619,7 +6672,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return NO(u);
     }
     if (dt_off("list3") &&
-        ((in->op >= XTD_PMAXSB && in->op <= XTD_PBLENDVB) ||
+        ((in->op >= XTD_PMAXSB && in->op <= XTD_PSIGND) ||
+         (in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB) ||
          in->op == XTD_PINSRB || in->op == XTD_PINSR)) {
         return NO(u);
     }
@@ -6635,7 +6689,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         if (dt_off("lockcmp") || !in->d.op[0].has_ea ||
             !(in->op == XTD_INC || in->op == XTD_DEC || in->op == XTD_ADD ||
               in->op == XTD_SUB || in->op == XTD_AND || in->op == XTD_OR ||
-              in->op == XTD_XOR)) {
+              in->op == XTD_XOR || in->op == XTD_XADD)) {
             return NO(u);
         }
     }
@@ -6659,6 +6713,13 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_imul(u, in, i);
     case XTD_INC: case XTD_DEC:
         return lower_incdec(u, in);
+    case XTD_XADD:
+        return lower_xadd(u, in);
+    case XTD_LFENCE: case XTD_SFENCE: case XTD_MFENCE:
+        /* As TCG's barriers on the host: DMB ISHLD, ISHST, ISH. */
+        emit(u, in->op == XTD_LFENCE ? 0xd50339bf
+                : in->op == XTD_SFENCE ? 0xd5033abf : 0xd5033bbf);
+        return true;
     case XTD_SHL: case XTD_SHR: case XTD_SAR:
         return lower_shift(u, in);
     case XTD_JCC:

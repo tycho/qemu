@@ -62,6 +62,10 @@ typedef enum XtdOp {
     XTD_BTR,
     XTD_SHLD,       /* SHLD/SHRD r/m, r, imm */
     XTD_SHRD,
+    XTD_XADD,       /* LOCK XADD m, r */
+    XTD_LFENCE,
+    XTD_SFENCE,
+    XTD_MFENCE,
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
      * some, 128 or 256 bits (the YMM upper halves in env).
@@ -164,6 +168,16 @@ typedef enum XtdOp {
     XTD_PSIGNB,
     XTD_PSIGNW,
     XTD_PSIGND,
+    XTD_PAVGB,          /* PAVGB, PAVGW */
+    XTD_PAVGW,
+    XTD_PSLLW_R,        /* shifts by an XMM's or m128's low quadword */
+    XTD_PSLLD_R,
+    XTD_PSLLQ_R,
+    XTD_PSRLW_R,
+    XTD_PSRLD_R,
+    XTD_PSRLQ_R,
+    XTD_PSRAW_R,
+    XTD_PSRAD_R,
     XTD_BLENDVPS,       /* by the mask's sign bits: XMM0, or VEX's fourth */
     XTD_BLENDVPD,
     XTD_PBLENDVB,
