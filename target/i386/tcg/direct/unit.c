@@ -6,7 +6,8 @@
  * following both edges of conditional branches and direct jumps within the
  * entry's page and the next (CH-105-design §3), and laid out in address
  * order; an edge to an instruction outside it is an exit, and a branch to
- * an instruction at or before its own is a back edge, which polls.  Guest
+ * an instruction at or before its own is a back edge, which polls (as do
+ * backward exits and lookups: every way back to code already run).  Guest
  * registers live in ARM64EC's x64 places for the whole unit, the
  * arithmetic flags in NZCV (the carry inverted at boundaries) and x9/x24
  * (PF's and AF's sources), env in x28.  XMM registers are in their places
@@ -270,6 +271,7 @@ typedef struct XtdUnit {
 /* Stubs: one per exit (a target RIP, the flags' conversion). */
 typedef struct XtdStub {
     vaddr rip;
+    vaddr src;              /* the exiting instruction's RIP (or RIP) */
     bool c_normal;
     bool poll;
     bool x10;               /* RIP already in x10 (a lookup's miss or poll) */
@@ -328,6 +330,26 @@ static void add_fix(XtdUnit *u, int kind, int to_insn, int to_stub,
 static XtdUnit *xtd_cur;
 bool xtd_build_linkable;
 
+/*
+ * Where units poll (CH-105-design §6).  By default as Prism does: back
+ * edges, backward exits and lookups, so that every way back to code
+ * already run polls; a poll-free run moves forward but for returns to
+ * landings pushed before it, which the ring's depth bounds.  With
+ * XTCG_DIRECT_POLL=all (development) also every entry, every return
+ * landing and every exit.
+ */
+static bool poll_all(void)
+{
+    static int all = -1;
+
+    if (all < 0) {
+        const char *e = getenv("XTCG_DIRECT_POLL");
+
+        all = e && !strcmp(e, "all");
+    }
+    return all;
+}
+
 static int add_stub(vaddr rip, bool c_normal, bool poll)
 {
     XtdUnit *u = xtd_cur;
@@ -339,7 +361,8 @@ static int add_stub(vaddr rip, bool c_normal, bool poll)
         return 0;
     }
     xtd_stub[xtd_nstub] = (XtdStub) {
-        .rip = rip, .c_normal = c_normal, .poll = poll,
+        .rip = rip, .src = u && u->cur ? u->cur->pc : rip,
+        .c_normal = c_normal, .poll = poll,
         .dfr = u ? u->dfr : 0, .dfr_kind = u ? u->dfr_kind : 0,
         .dfr_a = u ? u->dfr_a : -1, .dfr_b = u ? u->dfr_b : -1,
         .dfr_res = u ? u->dfr_res : -1, .dfr_sf = u ? u->dfr_sf : false,
@@ -6946,7 +6969,9 @@ static void compile(XtdUnit *u, vaddr entry)
      * converted to the entry's join state.
      */
     u->c_normal = false;
-    poll(u, entry);
+    if (poll_all()) {
+        poll(u, entry);
+    }
     if (u->entry_idx >= 0) {
         vnorm(u, &u->jv[u->entry_idx]);
     }
@@ -6973,8 +6998,8 @@ static void compile(XtdUnit *u, vaddr entry)
         }
         in->code_start = mark = u->nc;
         u->cur = in;
-        if (in->landing) {
-            poll(u, in->pc);        /* every return landing polls (§6) */
+        if (in->landing && poll_all()) {
+            poll(u, in->pc);        /* XTCG_DIRECT_POLL=all: landings poll */
         }
         deferred_before(u, in);
         u->no_line = 0;
@@ -7092,14 +7117,17 @@ static void compile(XtdUnit *u, vaddr entry)
         emit(u, a64_ldr_lit(XTD_T0, 0));
         if (xtd_build_linkable && !st->poll) {
             /*
-             * A static exit that may link: it polls itself, as the
-             * dispatcher would, so that its branch may go to any unit's
-             * code for RIP, polling or not.
+             * A static exit that may link, to any unit's code for RIP (none
+             * of which polls at its start): a backward one polls first, as
+             * the dispatcher would; a forward one needn't (§6).
              */
-            emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
-                             (int)(offsetof(CPUState, neg.icount_decr.u32) -
-                                   sizeof(CPUState))));
-            emit(u, a64_tb(true, XTD_T1, 31, 8));
+            if (poll_all() || st->rip <= st->src) {
+                emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                                 (int)(offsetof(CPUState,
+                                                neg.icount_decr.u32) -
+                                       sizeof(CPUState))));
+                emit(u, a64_tb(true, XTD_T1, 31, 8));
+            }
             u->link_at[u->nlink] = u->nc;
             u->link_rip[u->nlink++] = st->rip;
             u->disp_at[u->ndisp++] = u->nc;
@@ -7117,7 +7145,8 @@ static void compile(XtdUnit *u, vaddr entry)
         XtdVState c;
 
         vcanon(&c);
-        in->enter_at = i == u->entry_idx ? 2 : in->code_start;
+        in->enter_at = i != u->entry_idx ? in->code_start
+                       : poll_all() ? 2 : 0;
         if (i == u->entry_idx || !in->join || vjoin_eq(&c, &u->jv[i])) {
             continue;
         }
@@ -7383,9 +7412,10 @@ static void report(XtdUnit *u, const char *name, vaddr entry)
         }
     }
     fprintf(stderr, "\n");
-    fprintf(stderr, "   host words: main line %d (poll 2), stubs and pool %d;"
+    fprintf(stderr, "   host words: main line %d (poll %d), stubs and pool %d;"
             " literals %d; records %d; MOVs fused %d; deferred flags"
-            " materialized on the main line %d%s\n", body, u->nc - body,
+            " materialized on the main line %d%s\n", body,
+            poll_all() ? 2 : 0, u->nc - body,
             u->nlit, u->records, u->fused, u->deferred_mat,
             u->overflow ? "; OVER A LIMIT" : "");
     fprintf(stderr, "   vectors: records with XMM moved or reversed %d;"
@@ -8760,11 +8790,14 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
             break;
         }
         /*
-         * A back edge polls; so does a landing reached from inside the run
-         * (its poll fires in the poll run, NBACK 1).
+         * A back edge polls; with XTCG_DIRECT_POLL=all so does a landing
+         * reached from inside the run (its poll fires in the poll run,
+         * NBACK 1).
          */
-        if (last >= 0 && (idx <= last || (nback == 1 && u->insn[idx].landing))
-            && ++backs == nback) {
+        if (last >= 0 &&
+            (idx <= last ||
+             (nback == 1 && poll_all() && u->insn[idx].landing)) &&
+            ++backs == nback) {
             break;
         }
         last = idx;
@@ -9082,7 +9115,7 @@ static int enter_word(XtdUnit *u, int start, int mode)
     if (mode == 1) {
         return 0;
     }
-    if (mode == 0 && u->insn[start].landing) {
+    if (mode == 0 && u->insn[start].landing && poll_all()) {
         return u->insn[start].code_start + 2;
     }
     return u->insn[start].enter_at;
@@ -9218,16 +9251,18 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
         }
         in.ring = (uintptr_t)ring + (1 << 15);
 
-        /* The entry poll fires: nothing runs, the state comes back. */
-        memcpy(dscr, pre, XTD_SCR_SIZE);
-        xpages_set(xpre);
-        d = in;
-        *pollw = 0xffff0000;
-        ymm_to_env(fenv + XTD_FENV_AT, &d);
-        xtd_enter_asm(&d, code, fenv + XTD_FENV_AT);
-        ymm_from_env(fenv + XTD_FENV_AT, &d);
-        compare(name, "entry", s, 0, &in, ef, &in, ef, 0, &d, pre, dscr,
-                &rs, xpages_are(xpre));
+        if (poll_all()) {
+            /* The entry poll fires: nothing runs, the state comes back. */
+            memcpy(dscr, pre, XTD_SCR_SIZE);
+            xpages_set(xpre);
+            d = in;
+            *pollw = 0xffff0000;
+            ymm_to_env(fenv + XTD_FENV_AT, &d);
+            xtd_enter_asm(&d, code, fenv + XTD_FENV_AT);
+            ymm_from_env(fenv + XTD_FENV_AT, &d);
+            compare(name, "entry", s, 0, &in, ef, &in, ef, 0, &d, pre,
+                    dscr, &rs, xpages_are(xpre));
+        }
 
         /*
          * Mode 0: the first back edge's poll firing, from the entry or (half

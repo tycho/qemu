@@ -815,8 +815,9 @@ static bool join_query(vaddr pc, vaddr entry, bool *holds)
  */
 
 /*
- * Links (CH-105-design §14, L1).  A static exit's stub polls, then
- * branches to the dispatcher by a branch of its own (xtd_build_link),
+ * Links (CH-105-design §14, L1).  A static exit's stub (polling first if
+ * the exit goes backward) branches to the dispatcher by a branch of its
+ * own (xtd_build_link),
  * which points instead at the unit code the lookup table would give for
  * the exit's RIP while that code is published.  Each such branch is a
  * link record, in one of two chains: the incoming links of the unit it
