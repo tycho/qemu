@@ -5566,6 +5566,8 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VCVTSS2SD, XTD_CVTSS2SD }, { gen_VCVTSD2SS, XTD_CVTSD2SS },
         { gen_VUCOMI, XTD_UCOMI }, { gen_VCOMI, XTD_COMI },
         { gen_VCMP, XTD_FCMP },
+        { gen_VCVTDQ2PD, XTD_CVTDQ2PD }, { gen_VCVTTPD2DQ, XTD_CVTTPD2DQ },
+        { gen_VCVTPD2DQ, XTD_CVTPD2DQ },
         { gen_VFMADD231Sx, XTD_FMADD231 }, { gen_VFMADD213Sx, XTD_FMADD213 },
         { gen_VFMADD132Sx, XTD_FMADD132 },
         { gen_VFNMADD231Sx, XTD_FNMADD231 },
