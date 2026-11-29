@@ -219,6 +219,7 @@ typedef enum XtdOp {
     XTD_RCP,
     XTD_UCOMI,      /* UCOMISS/UCOMISD */
     XTD_COMI,       /* COMISS/COMISD */
+    XTD_FCMP,       /* CMPPS/PD/SS/SD, predicates 0-7 */
 } XtdOp;
 
 #define XTD_FPMOV_FIRST XTD_MOVSS_LD

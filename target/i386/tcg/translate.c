@@ -5565,6 +5565,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VCVTSI2Sx, XTD_CVTSI2SX }, { gen_VCVTTSx2SI, XTD_CVTTSX2SI },
         { gen_VCVTSS2SD, XTD_CVTSS2SD }, { gen_VCVTSD2SS, XTD_CVTSD2SS },
         { gen_VUCOMI, XTD_UCOMI }, { gen_VCOMI, XTD_COMI },
+        { gen_VCMP, XTD_FCMP },
         { gen_PCMPGTB, XTD_PCMPGTB }, { gen_PCMPGTW, XTD_PCMPGTW },
         { gen_PCMPGTD, XTD_PCMPGTD }, { gen_PCMPGTQ, XTD_PCMPGTQ },
         { gen_PACKSSWB, XTD_PACKSSWB }, { gen_PACKSSDW, XTD_PACKSSDW },
