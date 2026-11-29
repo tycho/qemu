@@ -816,10 +816,10 @@ static bool join_query(vaddr pc, vaddr entry, bool *holds)
 
 /*
  * Links (CH-105-design §14, L1).  A static exit's stub (polling first if
- * the exit goes backward) branches to the dispatcher by a branch of its
- * own (xtd_build_link),
- * which points instead at the unit code the lookup table would give for
- * the exit's RIP while that code is published.  Each such branch is a
+ * the exit goes backward) has a branch of its own (xtd_build_link) that
+ * goes on to the next word, which loads the exit's RIP for the
+ * dispatcher, or points instead at the unit code the lookup table would
+ * give for that RIP while that code is published.  Each such branch is a
  * link record, in one of two chains: the incoming links of the unit it
  * points into, or the pending links of its RIP's bucket, waiting for a
  * unit there.  Records stay; a pending one whose owner retired is dropped
@@ -884,7 +884,7 @@ static void link_add(uint32_t *site, uint32_t owner, vaddr rip,
             !VirtualAlloc(xtd_links + xtd_links_cap,
                           XTD_LINKS_STEP * sizeof(XtdLink), MEM_COMMIT,
                           PAGE_READWRITE)) {
-            return;         /* the branch stays the dispatcher's */
+            return;         /* the branch stays unlinked */
         }
         xtd_links_cap += XTD_LINKS_STEP;
     }
@@ -963,7 +963,9 @@ static void unlink_unit(XtdUnitInfo *ui, XtdSync *y)
         uint32_t *head = pend_bucket(l->rip);
 
         ui->in = l->next;
-        link_point(y, (uint32_t *)xtd_code + l->site, xtd_disp);
+        /* On to the next word: the RIP's load and the dispatcher. */
+        link_point(y, (uint32_t *)xtd_code + l->site,
+                   (uintptr_t)((uint32_t *)xtd_code + l->site + 1));
         l->target = XTD_UNLINKED;
         l->next = *head;
         *head = l - xtd_links + 1;

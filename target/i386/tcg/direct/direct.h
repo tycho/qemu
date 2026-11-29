@@ -372,9 +372,9 @@ void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live);
 void xtd_build_landing(int k, vaddr *rip, int *word);
 /*
  * With xtd_build_linkable, a static exit's stub (polling first if the
- * exit goes backward) branches to the dispatcher by a branch of its own
- * (xtd_build_link), which the module may point at the unit for the exit's
- * RIP instead.
+ * exit goes backward) has a branch of its own (xtd_build_link) to its next
+ * word, which loads the RIP for the dispatcher; the module may point it at
+ * the unit for the exit's RIP instead.
  */
 extern bool xtd_build_linkable;
 void xtd_build_link(int k, int *word, vaddr *rip);

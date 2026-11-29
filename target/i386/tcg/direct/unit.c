@@ -350,6 +350,20 @@ static bool poll_all(void)
     return all;
 }
 
+/*
+ * Development: XTCG_DIRECT_RIP_FIRST=1 loads a linkable exit's RIP before
+ * its link branch, where a linked exit runs it too.
+ */
+static bool rip_first(void)
+{
+    static int first = -1;
+
+    if (first < 0) {
+        first = getenv("XTCG_DIRECT_RIP_FIRST") != NULL;
+    }
+    return first;
+}
+
 static int add_stub(vaddr rip, bool c_normal, bool poll)
 {
     XtdUnit *u = xtd_cur;
@@ -7113,13 +7127,17 @@ static void compile(XtdUnit *u, vaddr entry)
         if (st->c_normal && !(st->dfr & F_NZCV)) {
             emit(u, a64_cfinv());
         }
-        add_fix(u, 3, -1, -1, k);
-        emit(u, a64_ldr_lit(XTD_T0, 0));
+        if (rip_first()) {
+            add_fix(u, 3, -1, -1, k);
+            emit(u, a64_ldr_lit(XTD_T0, 0));
+        }
         if (xtd_build_linkable && !st->poll) {
             /*
              * A static exit that may link, to any unit's code for RIP (none
-             * of which polls at its start): a backward one polls first, as
-             * the dispatcher would; a forward one needn't (§6).
+             * of which polls at its start or reads x10): a backward one
+             * polls first, as the dispatcher would; a forward one needn't
+             * (§6).  Unlinked, its branch goes on to the RIP's load and the
+             * dispatcher.
              */
             if (poll_all() || st->rip <= st->src) {
                 emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
@@ -7130,8 +7148,11 @@ static void compile(XtdUnit *u, vaddr entry)
             }
             u->link_at[u->nlink] = u->nc;
             u->link_rip[u->nlink++] = st->rip;
-            u->disp_at[u->ndisp++] = u->nc;
-            emit(u, a64_b(0));      /* the dispatcher, or the target's unit */
+            emit(u, a64_b(4));      /* the next word, or the target's unit */
+        }
+        if (!rip_first()) {
+            add_fix(u, 3, -1, -1, k);
+            emit(u, a64_ldr_lit(XTD_T0, 0));
         }
         u->disp_at[u->ndisp++] = u->nc;
         emit(u, a64_b(0));          /* the dispatcher: linked at run time */
@@ -9596,6 +9617,8 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     /* The lookup table, aligned to its size, before any unit's lookup. */
     xtd_lut_base = (uintptr_t)qemu_memalign(16u << XTD_LUT_BITS,
                                             16u << XTD_LUT_BITS);
+    /* Static exits as the module builds them, left unlinked. */
+    xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     fprintf(stderr, "xtd run: seed %" PRIx64 ", %" PRIu64 " states per"
             " region, guest_base %" PRIxPTR "\n", xtd_rng, nstates,
             guest_base);
