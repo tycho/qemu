@@ -751,6 +751,19 @@ static inline uint32_t a64_vscvtf(bool dbl, int rd, int rn)
     return 0x4e21d800 | ((uint32_t)dbl << 22) | (rn << 5) | rd;
 }
 
+/* FRINT32X (X) / FRINT32Z, 128-bit: to an integral value in int32's range */
+static inline uint32_t a64_vfrint32(bool x, bool dbl, int rd, int rn)
+{
+    return 0x4e21e800 | ((uint32_t)x << 29) | ((uint32_t)dbl << 22) |
+           (rn << 5) | rd;
+}
+
+/* XTN Vd.T, Vn: the halves of 16 << SIZE-bit elements; the upper 64 zeroed */
+static inline uint32_t a64_xtn(int size, int rd, int rn)
+{
+    return 0x0e212800 | (size << 22) | (rn << 5) | rd;
+}
+
 static inline uint32_t a64_vfrintx(bool dbl, int rd, int rn)
 {
     return 0x6e219800 | ((uint32_t)dbl << 22) | (rn << 5) | rd;

@@ -980,6 +980,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
          (op >= XTD_PAVGB && op <= XTD_PSRAD_R)) && dt_off("misc")) {
         return XTD_NONE;
     }
+    if (op >= XTD_CVTDQ2PD && op <= XTD_CVTPD2DQ && dt_off("cvtpd")) {
+        return XTD_NONE;
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -1544,7 +1547,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *def = xbit(d);
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
-    case XTD_CVTDQ2PS ... XTD_CVTPS2DQ:
+    case XTD_CVTDQ2PS ... XTD_CVTPD2DQ:
         *def = xbit(d);
         *use = xbit(xreg(&o[2]));
         break;
@@ -5054,6 +5057,36 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         emit(u, a64_cmeq(2, t2, r, c2));
         emit(u, a64_v3(2, r, r, t2));
         emit(u, a64_v3(1, r, r, m));
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
+    case XTD_CVTDQ2PD: case XTD_CVTTPD2DQ: case XTD_CVTPD2DQ: {
+        /*
+         * As TCG's native forms (gen_cvtdq2pd_native, gen_cvtpd2dq_native):
+         * CVTDQ2PD: SXTL and SCVTF of the low two int32s (exact); CVTPD2DQ
+         * (CVTTPD2DQ): FRINT32X (FRINT32Z), whose -2^31 for a NaN or an
+         * out-of-range value is x86's indefinite, FCVTZS (exact), XTN,
+         * whose upper half is zero.
+         */
+        bool wide = in->op == XTD_CVTDQ2PD;
+
+        if (d < 0 || (o[2].has_ea && o[2].ot != (wide ? MO_64 : MO_128)) ||
+            (!wide && !(cpuinfo & CPUINFO_FRINTTS))) {
+            return NO(u);
+        }
+        l = vsrc(u, in, 2, wide ? 3 : 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        if (wide) {
+            emit(u, a64_xtl(true, false, 2, r, l));
+            emit(u, a64_vscvtf(true, r, r));
+        } else {
+            emit(u, a64_vfrint32(in->op == XTD_CVTPD2DQ, true, r, l));
+            emit(u, a64_vfcvtzs(true, r, r));
+            emit(u, a64_xtn(2, r, r));
+        }
         vwrite(u, d, r, VF_X);
         return true;
     }
