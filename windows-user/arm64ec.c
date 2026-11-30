@@ -2935,6 +2935,20 @@ void ec_leave(XtThread *t, XtEcFrame *f, int trapnr)
         xt_event(t, XT_EV_SYSCALL, x.nr, 0);
         leave_syscall(t);
     case XT_EXIT_SUSPEND:
+        if (xt_is_ec_code(t->env->eip)) {
+            /*
+             * The stop was seen on the way into native code: past an x64
+             * call's push, a jump or a return, with RIP the target.  Windows
+             * would run that context's RIP natively, with the x64 stack as
+             * it is (a call's return address still on it).  So the
+             * transfer is made instead, as any other: its exit stub finds
+             * the doorbell, if Windows rang it, and completes the
+             * suspension there, consistent; a stop not Windows' has
+             * nothing more to do.
+             */
+            t->native_target = t->env->eip;
+            leave_native(t, t->native_target);
+        }
         leave_suspend(t, f);
     default:
         leave_exception(t, &x);
