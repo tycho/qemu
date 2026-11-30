@@ -7267,8 +7267,9 @@ static bool avx_fma(XtdUnit *u, XtdInsn *in)
 
 /*
  * One lane of a packed floating point operation as lower_fp's: FADD to
- * FMAX (RD = RN OP RM), FSQRT, CVTDQ2PS, CVT(T)PS2DQ (RD = f(RM); T and T2
- * scratches, C1 and C2 its constants).
+ * FMAX and FCMP (RD = RN OP RM), FSQRT, CVTDQ2PS and CVT(T)PS2DQ (RD =
+ * f(RM)); T and T2 scratches, C1 and C2 constants (CVT(T)PS2DQ's; C1
+ * FCMP's NaN bound).
  */
 static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
                     int t, int t2, int c1, int c2)
@@ -7286,6 +7287,27 @@ static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
     case XTD_CVTDQ2PS:
         emit(u, a64_vscvtf(false, rd, rm));
         break;
+    case XTD_FCMP: {
+        /* As lower_fp's; the NaN test first, as RD may be RN or RM. */
+        int k = in->d.immediate & 31, c = k & 3, es = dbl ? 3 : 2;
+
+        if (c == 3) {
+            emit(u, a64_vshift_i(0, es, t, rn, 1));
+            emit(u, a64_cmgt(true, es, t, t, c1));
+            emit(u, a64_vshift_i(0, es, t2, rm, 1));
+            emit(u, a64_cmgt(true, es, t2, t2, c1));
+            emit(u, a64_v3(1, t, t, t2));
+        }
+        emit(u, c == 0 || c == 3 ? a64_fcm(0, false, dbl, rd, rn, rm)
+                                 : a64_fcm(c == 1 ? 2 : 1, false, dbl, rd,
+                                           rm, rn));
+        if (c == 3) {
+            emit(u, k == 3 ? a64_vbic(rd, t, rd) : a64_vorn(rd, rd, t));
+        } else if (k >= 4) {
+            emit(u, a64_vnot(rd, rd));
+        }
+        break;
+    }
     default:
         emit(u, a64_vshift_i(0, 2, t, rm, 1));
         emit(u, a64_cmgt(true, 2, t, t, c1));
@@ -7312,19 +7334,25 @@ static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
 static bool avx_fp(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = in->d.op;
-    bool two = in->op >= XTD_FADD && in->op <= XTD_FMAX;
+    bool fcmp = in->op == XTD_FCMP, dbl = in->ds.prefix & PREFIX_DATA;
+    bool two = (in->op >= XTD_FADD && in->op <= XTD_FMAX) || fcmp;
     bool cvt = in->op == XTD_CVTTPS2DQ || in->op == XTD_CVTPS2DQ;
+    bool nan = fcmp && (in->d.immediate & 3) == 3;
     bool wide = in->op == XTD_CVTPS2PD;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
     int c1 = -1, c2 = -1, t = -1, t2 = -1, al = -1, base, off, bl, r;
 
     if (d < 0 || (two && a < 0) || (b < 0 && !o[2].has_ea) ||
-        o[2].ot != (wide ? MO_128 : MO_256)) {
+        o[2].ot != (wide ? MO_128 : MO_256) ||
+        (fcmp && (in->d.immediate & 31) >= 8)) {
         return NO(u);
     }
     if (cvt) {
         c1 = vcache_lit(u, 0xff000000ff000000ull, 0xff000000ff000000ull);
         c2 = vcache_lit(u, 0x7fffffff7fffffffull, 0x7fffffff7fffffffull);
+    } else if (nan) {
+        c1 = dbl ? vcache_lit(u, 0xffe0000000000000ull, 0xffe0000000000000ull)
+                 : vcache_lit(u, 0xff000000ff000000ull, 0xff000000ff000000ull);
     }
     if (two) {
         vconv(u, a, VF_X);
@@ -7359,7 +7387,7 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
         al = u->vs.x[a].loc;
     }
     r = vdest(u, d);
-    if (cvt) {
+    if (cvt || nan) {
         t = vtemp(u, r);
         t2 = vtemp2(u, r, t);
         if (u->vfail) {
@@ -7404,7 +7432,7 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
             return avx_fma(u, in);
         }
         break;
-    case XTD_FADD ... XTD_FSQRT:
+    case XTD_FADD ... XTD_FSQRT: case XTD_FCMP:
         if (fp_scalar(in)) {
             break;
         }
