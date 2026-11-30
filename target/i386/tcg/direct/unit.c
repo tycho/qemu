@@ -880,7 +880,7 @@ static void flag_effects(XtdInsn *in)
         break;
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
     case XTD_MUL: case XTD_IMUL1:
-    case XTD_UCOMI: case XTD_COMI:
+    case XTD_UCOMI: case XTD_COMI: case XTD_PTEST:
         in->fdef = F_ALL;
         break;
     case XTD_ROL: case XTD_ROR:
@@ -1624,6 +1624,9 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         break;
     case XTD_EXTRACTPS:
         *use = xbit(xreg(&o[1]));
+        break;
+    case XTD_PTEST:
+        *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
         break;
     case XTD_SHA1RNDS4:
         *def = xbit(d);
@@ -5552,6 +5555,7 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
  * one doesn't raise #GP.
  */
 static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex);
+static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_pinsrw(XtdUnit *u, XtdInsn *in, bool vex);
 
@@ -6098,6 +6102,8 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         return avx_pmovx(u, in, false);
     case XTD_PINSRW ... XTD_PINSR:
         return avx_pinsrw(u, in, false);
+    case XTD_PTEST:
+        return avx_ptest(u, in, false);
     default:
         return NO(u);
     }
@@ -7118,6 +7124,84 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * PTEST/VPTEST: ZF = (a & b) == 0, CF = (b & ~a) == 0, the others 0.  Both
+ * reduced to their largest dword (UMAXP twice; a 256-bit form's upper
+ * halves ORed in first): T3's low word a & b's, its high b & ~a's.  In the
+ * convention (C = !CF): ANDS of the low word for N, Z, C and V clear, then
+ * C from the high word (RMIF).  PF and AF as a floating point compare's
+ * (XTD_PF 1, PF clear; AF's source equal to it, AF clear).
+ */
+static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = vex && in->ds.vex_l;
+    int a = xreg(&o[1]), b = xreg(&o[2]), base, off, bl, p, q, t;
+    uint32_t lo, hi;
+
+    if (a < 0 || (b < 0 && !o[2].has_ea) ||
+        o[2].ot != (y ? MO_256 : MO_128) ||
+        !a64_limm(0xffffffffull, true, &lo) ||
+        !a64_limm(0xffffffff00000000ull, true, &hi)) {
+        return NO(u);
+    }
+    if (!vex) {
+        u->vstamp++;
+        u->vfail = false;
+    }
+    vconv(u, a, VF_X);
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        bl = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        if (y) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        bl = XTD_VT0;
+    }
+    p = vtemp(u, -1);
+    q = vtemp2(u, p, p);
+    t = y ? vtemp2(u, p, q) : -1;
+    if (u->vfail) {
+        return NO(u);
+    }
+    emit(u, a64_v3(0, p, u->vs.x[a].loc, bl));
+    emit(u, a64_vbic(q, bl, u->vs.x[a].loc));
+    if (y) {
+        yld(u, XTD_VT0, a);
+        if (b >= 0) {
+            yld(u, XTD_VT1, b);
+        }
+        emit(u, a64_v3(0, t, XTD_VT0, XTD_VT1));
+        emit(u, a64_v3(1, p, p, t));
+        emit(u, a64_vbic(t, XTD_VT1, XTD_VT0));
+        emit(u, a64_v3(1, q, q, t));
+    }
+    emit(u, a64_umaxp_4s(p, p, q));
+    emit(u, a64_umaxp_4s(p, p, p));
+    if (in->flive & F_PA) {
+        emit(u, a64_movw(2, false, XTD_PF, 1, 0));
+    }
+    if (in->flive & F_A) {
+        emit(u, a64_mov_r(false, XTD_AF, XTD_PF));
+    }
+    if (in->flive & F_NZCV) {
+        emit(u, a64_fmov_gv(false, true, XTD_T3, p));
+        emit(u, a64_logic_i(3, true, A64_ZR, XTD_T3, hi));
+        emit(u, a64_csinc(false, XTD_T1, A64_ZR, A64_ZR, A64_EQ));
+        emit(u, a64_logic_i(3, true, A64_ZR, XTD_T3, lo));
+        emit(u, a64_rmif(XTD_T1, 63, 2));
+    }
+    u->c_normal = false;
+    return !u->vfail;
+}
+
+/*
  * VPDPBUSD/VPDPBUSDS: each dword of d plus the four products of a's
  * unsigned bytes and b's signed ones, as TCG's native form: USDOT into
  * zero, then added (VPDPBUSDS: with saturation; four products can't
@@ -7427,6 +7511,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         return avx_binop(u, in, true);
     case XTD_PDPBUSD: case XTD_PDPBUSDS:
         return avx_vnni(u, in);
+    case XTD_PTEST:
+        return avx_ptest(u, in, true);
     case XTD_FMA_FIRST ... XTD_FMA_LAST:
         if (!(in->d.b & 1)) {
             return avx_fma(u, in);
@@ -7839,7 +7925,8 @@ static void compile(XtdUnit *u, vaddr entry)
         in->code_end = u->nc;
         u->fuse_reg = u->fuse_src = -1;
         if (in->fdef & F_P) {
-            u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI;
+            u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
+                         in->op == XTD_PTEST;
         }
         address_after(u, in, mark);
         if (!u->zx_set) {
