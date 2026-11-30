@@ -211,7 +211,7 @@ typedef struct XtDirectThread {
     uint64_t top;
     uint32_t gen;
     struct {
-        bool pending, cross, maperr, pair;
+        bool pending, cross, maperr, replay;
         uint32_t code;
         vaddr addr;
         MMUAccessType access;
@@ -1486,8 +1486,8 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
             d->f.addr = f->addr;
             d->f.access = f->access;
             d->f.maperr = !(page_get_flags(f->addr) & PAGE_VALID);
-            d->f.live = rc->live & ~XTD_REC_PAIR;
-            d->f.pair = rc->live & XTD_REC_PAIR;
+            d->f.live = rc->live & ~XTD_REC_REPLAY;
+            d->f.replay = rc->live & XTD_REC_REPLAY;
             qatomic_inc(&xtd_stats.faults);
             return rc->stub;
         }
@@ -1659,18 +1659,32 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
  * Whether an exit to PC with XTD_RIP_TCG is a unit's (a DIV/IDIV at PC),
  * not a guest's jump to a non-canonical RIP.
  */
+/*
+ * Whether the instruction at PC is one a unit leaves for TCG to run
+ * (XTD_RIP_TCG): DIV or IDIV r/m (F7 /6, /7), or a gather (VEX 0F38
+ * 90-93).  Not so, the RIP is the guest's own, non-canonical.
+ */
 static bool once_exit(vaddr pc)
 {
-    uint8_t b[8];
+    uint8_t b[12] = { 0 };
     int i = 0;
 
-    if (tcg_cache_gcopy(b, (void *)(uintptr_t)pc, sizeof(b))) {
+    /* The bytes it may read, or those up to the page's end. */
+    if (tcg_cache_gcopy(b, (void *)(uintptr_t)pc, sizeof(b)) &&
+        tcg_cache_gcopy(b, (void *)(uintptr_t)pc,
+                        MIN(sizeof(b), 4096 - (pc & 4095)))) {
         return false;
     }
     while (i < 4 && (b[i] == 0x26 || b[i] == 0x2e || b[i] == 0x36 ||
                      b[i] == 0x3e || b[i] == 0x64 || b[i] == 0x65 ||
                      b[i] == 0x67 || b[i] == 0xf2 || b[i] == 0xf3)) {
         i++;
+    }
+    if (b[i] == 0xc4) {
+        /* VEX, three bytes: the map in the second's low five bits */
+        int map = b[i + 1] & 0x1f, op = b[i + 3];
+
+        return map == 2 && op >= 0x90 && op <= 0x93;
     }
     if ((b[i] & 0xf0) == 0x40) {
         i++;
@@ -1916,13 +1930,15 @@ int xt_direct_run(XtThread *t, bool entry)
             end = XTD_END_CROSS;
             break;
         }
-        if (d->f.pair && (d->f.code != STATUS_GUARD_PAGE_VIOLATION ||
-                          xt_guard_restore(d->f.addr))) {
+        if (d->f.replay && (d->f.code != STATUS_GUARD_PAGE_VIOLATION ||
+                            xt_guard_restore(d->f.addr))) {
             /*
-             * An access performing two instructions' (PUSH r; PUSH r2):
-             * the fault may be the second's.  TCG runs the first, then
-             * units go on, and a fault is raised at its own instruction.
-             * A guard the fault took is put back for that.
+             * An access performing two instructions' (PUSH r; PUSH r2),
+             * whose fault may be the second's, or a gather's element,
+             * where x86 leaves the elements before it loaded.  TCG runs
+             * the instruction, then units go on, and a fault is raised
+             * at its own instruction with its own state.  A guard the
+             * fault took is put back for that.
              */
             qatomic_inc(&xtd_stats.pairs);
             d->tcg_once = env->eip;

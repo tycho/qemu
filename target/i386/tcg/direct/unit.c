@@ -1154,6 +1154,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
         dt_off("imgml")) {
         return XTD_NONE;
     }
+    if ((op == XTD_VPGATHERD || op == XTD_VPGATHERQ) && dt_off("gather")) {
+        return XTD_NONE;
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -1490,9 +1493,11 @@ static void discover(XtdUnit *u, vaddr entry)
  * Whether IN may leave the unit before it executes, to its own RIP, with
  * the state before it: DIV/IDIV off their fast path.
  */
+/* Whether IN's lowering may leave for TCG to run it (XTD_RIP_TCG). */
 static bool may_leave(const XtdInsn *in)
 {
-    return in->op == XTD_DIV || in->op == XTD_IDIV;
+    return in->op == XTD_DIV || in->op == XTD_IDIV ||
+           in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ;
 }
 
 /* The guest registers IN writes other than its destination operand. */
@@ -1713,6 +1718,12 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
          */
         *def = in->op == XTD_VZEROUPPER ? 0 : xbit(d);
         *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
+        if (in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ) {
+            /* The mask (operand 1) is cleared; the index is VSIB's. */
+            *def |= xbit(xreg(&o[1]));
+            *use |= xbit(in->d.mem.index);
+            return;
+        }
         if ((in->op >= XTD_FMA_FIRST && in->op <= XTD_FMA_LAST) ||
             in->op == XTD_PDPBUSD || in->op == XTD_PDPBUSDS) {
             *use |= xbit(d);
@@ -4845,15 +4856,16 @@ static int stack_pair(XtdUnit *u, const XtdInsn *in, int i, int r)
 }
 
 /*
- * The record of an access that performs two guest instructions' (a pair
- * of PUSHes or POPs): a fault there may be the second's, so the engine
- * runs the first alone before raising anything.
+ * The record of an access whose fault TCG raises, running the instruction
+ * again (XTD_REC_REPLAY): one that performs two guest instructions' (a
+ * pair of PUSHes or POPs), whose fault may be the second's, or a gather's
+ * element.
  */
-static void record_pair(XtdUnit *u)
+static void record_replay(XtdUnit *u)
 {
     record(u);
     if (!u->overflow) {
-        u->rec_live[u->records - 1] |= XTD_REC_PAIR;
+        u->rec_live[u->records - 1] |= XTD_REC_REPLAY;
     }
 }
 
@@ -4890,7 +4902,7 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
             r2 = r == XTD_RSP || o->ot != MO_64 ? -1 : stack_pair(u, in, i, r);
             if (r2 >= 0) {
                 /* PUSH r; PUSH r2: r2 at the lower address. */
-                record_pair(u);
+                record_replay(u);
                 emit(u, a64_stp_pre(r2, r, XTD_RSP, -16));
                 u->skip_next = true;
                 return true;
@@ -4916,7 +4928,7 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
 
             if (r2 >= 0) {
                 /* POP r; POP r2: r from the lower address. */
-                record_pair(u);
+                record_replay(u);
                 emit(u, a64_ldp_post(r, r2, XTD_RSP, 16));
                 u->skip_next = true;
                 return true;
@@ -7810,6 +7822,118 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
     return !u->vfail;
 }
 
+/*
+ * The gathers (VPGATHERDD/DQ/QD/QQ, VGATHERDPS/DPD/QPS/QPD) when every
+ * mask element's sign bit is set, as after VPCMPEQD of the mask with
+ * itself; any other mask leaves for TCG to run the instruction
+ * (XTD_RIP_TCG), as TCG's own fast path leaves it to the helper.  All or
+ * nothing: each element is loaded into a scratch under its own record
+ * before anything is written, so that a fault leaves with the instruction
+ * undone, and TCG runs it from the start, giving x86's partial state and
+ * the fault at the lowest faulting element (XTD_REC_REPLAY: the engine
+ * has TCG raise it).  Then the destination is the
+ * scratch and the mask zero; a destination or mask narrower than 256 bits
+ * has its upper half zeroed.  The elements are plain loads, as the
+ * helper's are.
+ */
+static bool avx_gather(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    const AddressParts *m = &in->d.mem;
+    bool y = in->ds.vex_l, qidx = in->op == XTD_VPGATHERQ;
+    int esz = in->ds.vex_w ? 3 : 2, isz = qidx ? 3 : 2;
+    int n = (y ? 32 : 16) >> MAX(esz, isz);
+    int per = 16 >> esz, iper = 16 >> isz, bytes = n << esz;
+    int d = xreg(&o[0]), k = xreg(&o[1]), x = m->index;
+    int b, src, lo, hi = -1, ih = -1, r;
+    target_long disp = m->disp;
+
+    if (d < 0 || k < 0 || x < 0 || d == k || d == x || k == x ||
+        !o[2].has_ea || in->ds.aflag != MO_64 || in->ds.override >= 0 ||
+        m->base == -2) {
+        return NO(u);
+    }
+    vconv(u, k, VF_X);
+    vconv(u, x, VF_X);
+    if (u->vfail) {
+        return NO(u);
+    }
+
+    /* Each mask element's sign: any clear, TCG runs the instruction. */
+    src = u->vs.x[k].loc;
+    if (bytes == 32) {
+        emit(u, a64_v3(0, XTD_VT0, src, yr(u, k, XTD_VT0)));
+        src = XTD_VT0;
+    }
+    emit(u, a64_cmge0(esz, XTD_VT0, src));
+    if (bytes > 8) {
+        emit(u, a64_umaxp_4s(XTD_VT0, XTD_VT0, XTD_VT0));
+    }
+    emit(u, a64_fmov_gv(false, true, XTD_T1, XTD_VT0));
+    self_exit(u, in, 1, a64_cb(true, true, XTD_T1, 0));
+
+    /* The base plus the displacement. */
+    u->a_valid = false;
+    if (m->base >= 0 && disp == 0) {
+        b = xtd_gpr[m->base];
+    } else {
+        b = XTD_T0;
+        if (m->base < 0) {
+            movi(u, XTD_T0, disp);
+        } else if (disp > 0 && disp < 4096) {
+            emit(u, a64_addsub_i(0, true, XTD_T0, xtd_gpr[m->base], disp,
+                                 false));
+        } else if (disp < 0 && -disp < 4096) {
+            emit(u, a64_addsub_i(2, true, XTD_T0, xtd_gpr[m->base], -disp,
+                                 false));
+        } else {
+            movi(u, XTD_T0, disp);
+            emit(u, a64_addsub_r(0, true, XTD_T0, XTD_T0, xtd_gpr[m->base],
+                                 A64_LSL, 0));
+        }
+    }
+
+    lo = vtemp(u, -1);
+    if (bytes > 16) {
+        hi = yfresh(u, d, XTD_VT1);
+    }
+    if (n > iper) {
+        ih = yr(u, x, XTD_VT0);
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    for (int i = 0; i < n; i++) {
+        int v = i < iper ? u->vs.x[x].loc : ih, j = i % iper;
+        int rt = i < per ? lo : hi, l = i % per;
+
+        if (isz == 2) {
+            emit(u, a64_umov_s(XTD_T1, v, j));
+            emit(u, a64_add_sxtw(XTD_T2, b, XTD_T1, m->scale));
+        } else {
+            emit(u, a64_umov_d(XTD_T1, v, j));
+            emit(u, a64_addsub_r(0, true, XTD_T2, b, XTD_T1, A64_LSL,
+                                 m->scale));
+        }
+        record_replay(u);
+        /* An element 0 by LDR, which zeroes the rest of the register. */
+        emit(u, l ? a64_ld1_lane(esz, rt, l, XTD_T2)
+                  : a64_vldst_u(esz, true, rt, XTD_T2, 0));
+    }
+
+    vwrite(u, d, lo, VF_X);
+    if (hi >= 0) {
+        ydone(u, d, hi);
+    } else {
+        yzero(u, d);
+    }
+    r = vdest(u, k);
+    emit(u, a64_movi16b(r, 0));
+    vwrite(u, k, r, VF_X);
+    yzero(u, k);
+    return !u->vfail;
+}
+
 static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o = in->d.op;
@@ -7835,6 +7959,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         return avx_vnni(u, in);
     case XTD_PTEST:
         return avx_ptest(u, in, true);
+    case XTD_VPGATHERD: case XTD_VPGATHERQ:
+        return avx_gather(u, in);
     case XTD_FMA_FIRST ... XTD_FMA_LAST:
         if (!(in->d.b & 1)) {
             return avx_fma(u, in);
@@ -9724,6 +9850,46 @@ static bool stack_ea(CPUX86State *env, const XtdInsn *in, uint64_t *a)
  * access's alignment fault, the runtime's CROSSING record).
  */
 /* IN's memory operand's index (-1: none) and address. */
+static bool is_gather(const XtdInsn *in)
+{
+    return in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ;
+}
+
+/*
+ * A gather's element count, element and index sizes (log2), and element
+ * I's address in ENV, or its mask element's sign.
+ */
+static int gather_n(const XtdInsn *in, int *esz, int *isz)
+{
+    *esz = in->ds.vex_w ? 3 : 2;
+    *isz = in->op == XTD_VPGATHERQ ? 3 : 2;
+    return (in->ds.vex_l ? 32 : 16) >> MAX(*esz, *isz);
+}
+
+static uint64_t gather_ea(CPUX86State *env, const XtdInsn *in, int i)
+{
+    const AddressParts *m = &in->d.mem;
+    const ZMMReg *x = &env->xmm_regs[m->index];
+    int esz, isz;
+    uint64_t a = m->disp;
+
+    gather_n(in, &esz, &isz);
+    if (m->base >= 0) {
+        a += env->regs[m->base];
+    }
+    return a + ((isz == 2 ? (int64_t)(int32_t)x->ZMM_L(i)
+                          : (int64_t)x->ZMM_Q(i)) << m->scale);
+}
+
+static bool gather_active(CPUX86State *env, const XtdInsn *in, int i)
+{
+    const ZMMReg *k = &env->xmm_regs[xreg(&in->d.op[1])];
+    int esz, isz;
+
+    gather_n(in, &esz, &isz);
+    return esz == 2 ? (int32_t)k->ZMM_L(i) < 0 : (int64_t)k->ZMM_Q(i) < 0;
+}
+
 static int ea_of(CPUX86State *env, const XtdInsn *in, uint64_t *addr)
 {
     const AddressParts *m = &in->d.mem;
@@ -9743,7 +9909,7 @@ static int ea_of(CPUX86State *env, const XtdInsn *in, uint64_t *addr)
     if (m->base >= 0) {
         a += env->regs[m->base];
     }
-    if (m->index >= 0) {
+    if (m->index >= 0 && !is_gather(in)) {
         a += env->regs[m->index] << m->scale;
     }
     if (in->ds.aflag == MO_32) {
@@ -9766,6 +9932,19 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
     if (i < 0) {
         return RUN_OK;
     }
+    if (is_gather(in)) {
+        /* Each element's address (the base the one to repair). */
+        int esz, isz, n = gather_n(in, &esz, &isz);
+
+        for (int e = 0; e < n; e++) {
+            uint64_t ea = gather_ea(env, in, e);
+
+            if (ea < XTD_SCR || ea > XTD_SCR + XTD_SCR_SIZE - 16) {
+                return RUN_OOB;
+            }
+        }
+        return RUN_OK;
+    }
     if (!in_xpage(a, 1u << in->d.op[i].ot) &&
         !(i > 0 && a - xtd_code_lo <= xtd_code_hi - xtd_code_lo - 8)) {
         if (in->ds.override == R_FS || in->ds.override == R_GS) {
@@ -9782,15 +9961,28 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
 }
 
 /*
- * Whether DIV/IDIV IN, about to run in ENV, is off the fast path its
- * lowering takes (lower_div): the unit leaves to it.
+ * Whether IN, about to run in ENV, is off the fast path its lowering
+ * takes: a DIV/IDIV (lower_div) or a gather (avx_gather); the unit leaves
+ * to it.
  */
-static bool div_slow(CPUX86State *env, const XtdInsn *in)
+static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
 {
     bool sf = in->d.op[1].ot == MO_64;
     uint64_t ax = env->regs[R_EAX], dx = env->regs[R_EDX], b, a;
 
-    if (!may_leave(in) || in->d.op[1].ot < MO_16) {
+    if (is_gather(in)) {
+        /* A gather with a mask element's sign clear (avx_gather). */
+        int esz, isz, n = gather_n(in, &esz, &isz);
+
+        for (int e = 0; e < n; e++) {
+            if (!gather_active(env, in, e)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ((in->op != XTD_DIV && in->op != XTD_IDIV) ||
+        in->d.op[1].ot < MO_16) {
         return false;
     }
     if (ea_of(env, in, &a) == 1) {
@@ -9987,7 +10179,7 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
 {
     const AddressParts *m = &in->d.mem;
     bool done = false;
-    int base = m->base, index = m->index;
+    int base = m->base, index = is_gather(in) ? -1 : m->index;
     uint64_t sa;
 
     if (stack_ea(env, in, &sa) &&
@@ -10000,7 +10192,7 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
      * Which of base and index is the pointer: the one already in the
      * scratch, else either (an unscaled index can be the pointer).
      */
-    if (base >= 0 && index >= 0 && m->scale == 0) {
+    if (base >= 0 && index >= 0 && m->scale == 0 && !is_gather(in)) {
         bool bp = env->regs[base] - XTD_SCR < XTD_SCR_SIZE ||
                   in_xpage(env->regs[base], 1) ||
                   env->regs[base] - xtd_code_lo < xtd_code_hi - xtd_code_lo;
@@ -10108,7 +10300,7 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
             *fail = idx;
             return r;
         }
-        if (div_slow(env, &u->insn[idx])) {
+        if (leaves_slow(env, &u->insn[idx])) {
             /* The unit leaves to it, with the state before it. */
             break;
         }

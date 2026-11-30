@@ -209,6 +209,8 @@ typedef enum XtdOp {
     XTD_PDPBUSD,        /* AVX-VNNI: VPDPBUSD, VPDPBUSDS */
     XTD_PDPBUSDS,
     XTD_PTEST,          /* PTEST, VPTEST */
+    XTD_VPGATHERD,      /* VPGATHERDD/DQ, VGATHERDPS/DPD: 32-bit indices */
+    XTD_VPGATHERQ,      /* VPGATHERQD/QQ, VGATHERQPS/QPD: 64-bit indices */
     /* SSE floating point moves (XTD_FPMOV_FIRST on) */
     XTD_MOVSS_LD,   /* MOVSS xmm, m32: the upper elements zeroed */
     XTD_MOVSD_LD,   /* MOVSD xmm, m64 */
@@ -381,10 +383,13 @@ bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault);
 /*
  * Record K: the word of its access, the word of its recovery stub, the
  * instruction's RIP and the flags live into it (CC_* bits' order: C, P, A,
- * Z, S, O as bits 0-5), with XTD_REC_PAIR where the access performs two
- * instructions' (a pair of PUSHes or POPs: a fault may be the second's).
+ * Z, S, O as bits 0-5), with XTD_REC_REPLAY where TCG is to run the
+ * instruction again before a fault there is raised: an access performing
+ * two instructions' (a pair of PUSHes or POPs: the fault may be the
+ * second's), or a gather's element (x86 leaves the elements before the
+ * faulting one loaded).
  */
-#define XTD_REC_PAIR 0x80
+#define XTD_REC_REPLAY 0x80
 void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live);
 void xtd_build_landing(int k, vaddr *rip, int *word);
 /*
