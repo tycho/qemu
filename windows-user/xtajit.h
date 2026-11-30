@@ -271,6 +271,11 @@ extern bool xt_rcu_stress;
 /* Testing (keywords exitstrict, exitreport): the process's end. */
 extern bool xt_exit_strict, xt_exit_report;
 /*
+ * Testing (suspnative): a stop asked for, as the doorbell watcher asks,
+ * wherever the engine finds the guest's next code native.
+ */
+extern bool xt_susp_native;
+/*
  * Testing (keyword lockcheck): each outer acquisition of the mmap lock
  * checked to be where a stop of the thread would wait for its release
  * (arm64ec.c); the misses counted, the first one's caller kept.

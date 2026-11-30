@@ -889,6 +889,10 @@ static void set_settings(Object *accel, const char *settings)
                 /* Testing: the gates' counts (arm64ec-gate.c). */
                 xt_gate_check = true;
                 applied++;
+            } else if (!strcmp(kv[i], "suspnative")) {
+                /* Testing: stops asked for at native code (xtajit.h). */
+                xt_susp_native = true;
+                applied++;
             } else if (!strcmp(kv[i], "exitreport")) {
                 /* The process's end's outcome, at the last call. */
                 xt_exit_report = true;
@@ -1041,6 +1045,7 @@ bool xt_native_harness;
 bool xt_diag;
 bool xt_rcu_stress;
 bool xt_exit_strict, xt_exit_report, xt_lock_check, xt_gate_check;
+bool xt_susp_native;
 int xt_rcu_inj_step;
 int xt_heap_cycle;
 int xt_term_hold_us;
