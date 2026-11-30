@@ -6173,8 +6173,48 @@ static bool yaddress(XtdUnit *u, const XtdInsn *in, bool y, int *base,
 static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
                      int z, int t2);
 
+/*
+ * One lane of SHUFPS (K its TBL index, T2 a scratch) or SHUFPD (by LANE's
+ * two bits of the immediate): two elements of RN, then two of RM.
+ */
+static void lane_shuf(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
+                      int k, int t2, int lane)
+{
+    unsigned imm = in->d.immediate & 0xff;
+
+    if (in->ds.prefix & PREFIX_DATA) {
+        imm = (imm >> (2 * lane)) & 3;
+        if (imm == 0 || imm == 3) {
+            emit(u, a64_zip(imm == 3, 3, rd, rn, rm));  /* {n0,m0}, {n1,m1} */
+        } else if (imm == 1) {
+            emit(u, a64_ext(rd, rn, rm, 8));            /* {n1, m0} */
+        } else if (rd == rm) {
+            emit(u, a64_ins_d(rd, 0, rn, 0));           /* {n0, m1} */
+        } else {
+            if (rd != rn) {
+                emit(u, a64_vmov(rd, rn));
+            }
+            emit(u, a64_ins_d(rd, 1, rm, 1));
+        }
+        return;
+    }
+    switch (imm) {
+    case 0x88: case 0xdd:                               /* the even, odd */
+        emit(u, a64_uzp(imm == 0xdd, 2, rd, rn, rm));
+        break;
+    case 0x44: case 0xee:                               /* the low, high */
+        emit(u, a64_zip(imm == 0xee, 3, rd, rn, rm));
+        break;
+    default:
+        emit(u, a64_tbl(t2, rm, k));
+        emit(u, a64_tbl(rd, rn, k));
+        emit(u, a64_ins_d(rd, 1, t2, 1));
+        break;
+    }
+}
+
 static void lane_op(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
-                    int t, int k, int t2)
+                    int t, int k, int t2, int lane)
 {
     int op = in->op;
 
@@ -6215,6 +6255,8 @@ static void lane_op(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_vsub(op - XTD_PSUBB, rd, rn, rm));
     } else if (op == XTD_PAND || op == XTD_POR) {
         emit(u, a64_v3(op == XTD_PAND ? 0 : 1, rd, rn, rm));
+    } else if (op == XTD_SHUF) {
+        lane_shuf(u, in, rd, rn, rm, k, t2, lane);
     } else {
         emit(u, a64_vbic(rd, rm, rn));                  /* PANDN */
     }
@@ -6425,6 +6467,8 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     bool blend = in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB;
     bool sign = in->op >= XTD_PSIGNB && in->op <= XTD_PSIGND;
     bool shiftv = in->op >= XTD_PSLLV && in->op <= XTD_PSRAV;
+    bool shufps = in->op == XTD_SHUF && !(in->ds.prefix & PREFIX_DATA);
+    unsigned i8 = in->d.immediate & 0xff;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
     int k = -1, k1 = -1, t2 = -1, m = -1, base, off, al, bl, r;
     static const int8_t bsz[] = { 2, 3, 0 };
@@ -6455,6 +6499,17 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
             blend_imm(in, 1, &lo, &hi);
             k1 = vcache_lit(u, lo, hi);
         }
+    } else if (shufps && i8 != 0x88 && i8 != 0xdd && i8 != 0x44 &&
+               i8 != 0xee) {
+        /* SHUFPS's TBL index: each dword's four bytes as the bits select. */
+        uint8_t ix[16];
+
+        for (int j = 0; j < 16; j++) {
+            ix[j] = 4 * ((i8 >> (2 * (j / 4))) & 3) + (j & 3);
+        }
+        memcpy(&lo, ix, 8);
+        memcpy(&hi, ix + 8, 8);
+        k = vcache_lit(u, lo, hi);
     }
     if (blend) {
         m = vex ? (in->d.immediate & 0xff) >> 4 : 0;
@@ -6483,7 +6538,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     r = vdest(u, d);
     if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || sign || blend ||
         (in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R) ||
-        in->op == XTD_PMULHRSW || shiftv) {
+        in->op == XTD_PMULHRSW || shiftv || (shufps && k >= 0)) {
         t2 = vtemp(u, r);
         if (sign) {
             k = vtemp(u, r);    /* PSIGN's second scratch */
@@ -6506,7 +6561,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
         /* The mask's sign bits as all-ones elements, before d is written. */
         emit(u, a64_cmlt0(bsz[in->op - XTD_BLENDVPS], t2, u->vs.x[m].loc));
     }
-    lane_op(u, in, r, al, bl, XTD_VT0, k, t2);
+    lane_op(u, in, r, al, bl, XTD_VT0, k, t2, 0);
     vwrite(u, d, r, VF_X);
     if (y) {
         yld(u, XTD_VT0, a);
@@ -6518,7 +6573,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
             emit(u, a64_cmlt0(bsz[in->op - XTD_BLENDVPS], t2, t2));
         }
         lane_op(u, in, XTD_VT0, XTD_VT0, XTD_VT1, XTD_VT1, k1 >= 0 ? k1 : k,
-                t2);
+                t2, 1);
         yst(u, XTD_VT0, d);
     } else if (vex) {
         yzero(u, d);
@@ -7339,6 +7394,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PADDD: case XTD_PXOR: case XTD_PSHUFB:
     case XTD_PUNPCKLBW ... XTD_POR:
     case XTD_PMULLW ... XTD_PBLENDVB:
+        return avx_binop(u, in, true);
+    case XTD_SHUF:
         return avx_binop(u, in, true);
     case XTD_PDPBUSD: case XTD_PDPBUSDS:
         return avx_vnni(u, in);
