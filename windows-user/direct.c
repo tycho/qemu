@@ -1850,6 +1850,10 @@ int xt_direct_run(XtThread *t, bool entry)
         uintptr_t host;
         uint64_t tu = 0;
 
+        if (unlikely(xt_susp_native) && xt_is_ec_code(env->eip)) {
+            qatomic_set(&t->suspend_req, 1);
+            cpu_exit(cs);
+        }
         if ((int32_t)qatomic_read(&cs->neg.icount_decr.u32) < 0 ||
             qatomic_read(&t->suspend_req)) {
             end = XTD_END_POLL;

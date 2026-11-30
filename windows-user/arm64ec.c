@@ -434,6 +434,10 @@ static bool ec_foreign_pc(CPUState *cs, vaddr pc, bool exit)
     if (!exit) {
         t->ec_seen = xt_is_ec_code(pc);
         t->ec_seen_pc = pc;
+        if (unlikely(xt_susp_native) && t->ec_seen) {
+            qatomic_set(&t->suspend_req, 1);
+            cpu_exit(cs);
+        }
         /* x-direct: a RIP the direct engine runs leaves cpu_exec too. */
         if (!t->ec_seen && tcg_direct && xt_direct_routes(t, pc)) {
             t->direct_seen = pc;
