@@ -5288,7 +5288,8 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         int k = in->op - XTD_FMA_FIRST, f = k % 3, v[3];
         bool w = in->ds.vex_w;
 
-        if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != (w ? MO_64 : MO_32))) {
+        if (d < 0 || a < 0 || !(in->d.b & 1) ||
+            (o[2].has_ea && o[2].ot != (w ? MO_64 : MO_32))) {
             return NO(u);
         }
         vconv(u, d, VF_X);
@@ -6977,6 +6978,87 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * The packed FMAs, as TCG's native form (gen_fma_native): A * B + C with
+ * the operands as the scalar forms' (lower_fp), into a copy of C: FMLA for
+ * VFMADD, FMLS for VFNMADD; VFMSUB and VFNMSUB with C negated (FNEG leaves
+ * a NaN alone under FPCR.AH).
+ */
+static bool avx_fma(XtdUnit *u, XtdInsn *in)
+{
+    static const int8_t fa[] = { 1, 1, 0 }, fb[] = { 2, 0, 2 };
+    static const int8_t fc[] = { 0, 2, 1 };
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l, w = in->ds.vex_w;
+    int k = in->op - XTD_FMA_FIRST, f = k % 3;
+    bool sub = (k / 3) & 1, neg = k / 3 >= 2;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int v[3], base, off, r, t, x;
+
+    if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
+        o[2].ot != (y ? MO_256 : MO_128)) {
+        return NO(u);
+    }
+    vconv(u, d, VF_X);
+    vconv(u, a, VF_X);
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        v[2] = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        if (y) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        v[2] = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    v[0] = u->vs.x[d].loc;
+    v[1] = u->vs.x[a].loc;
+    r = vdest(u, d);
+    t = vtemp(u, r);
+    if (u->vfail) {
+        return NO(u);
+    }
+    /* Into d's place, unless it holds a factor: then T. */
+    x = r == v[fa[f]] || r == v[fb[f]] ? t : r;
+    if (neg) {
+        emit(u, a64_vfneg(w, x, v[fc[f]]));
+    } else if (x != v[fc[f]]) {
+        emit(u, a64_vmov(x, v[fc[f]]));
+    }
+    emit(u, a64_vfmla(sub, w, x, v[fa[f]], v[fb[f]]));
+    if (x != r) {
+        emit(u, a64_vmov(r, x));
+    }
+    vwrite(u, d, r, VF_X);
+    if (!y) {
+        yzero(u, d);
+        return !u->vfail;
+    }
+    /* The upper halves: d's in T, a's in VT0, b's in VT1. */
+    v[0] = t;
+    v[1] = XTD_VT0;
+    v[2] = XTD_VT1;
+    yld(u, t, d);
+    yld(u, XTD_VT0, a);
+    if (b >= 0) {
+        yld(u, XTD_VT1, b);
+    }
+    if (neg) {
+        emit(u, a64_vfneg(w, v[fc[f]], v[fc[f]]));
+    }
+    emit(u, a64_vfmla(sub, w, v[fc[f]], v[fa[f]], v[fb[f]]));
+    yst(u, v[fc[f]], d);
+    return !u->vfail;
+}
+
+/*
  * One lane of a packed floating point operation as lower_fp's: FADD to
  * FMAX (RD = RN OP RM), FSQRT, CVTDQ2PS, CVT(T)PS2DQ (RD = f(RM); T and T2
  * scratches, C1 and C2 its constants).
@@ -7106,6 +7188,11 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PUNPCKLBW ... XTD_POR:
     case XTD_PMULLW ... XTD_PBLENDVB:
         return avx_binop(u, in, true);
+    case XTD_FMA_FIRST ... XTD_FMA_LAST:
+        if (!(in->d.b & 1)) {
+            return avx_fma(u, in);
+        }
+        break;
     case XTD_FADD ... XTD_FSQRT:
         if (fp_scalar(in)) {
             break;

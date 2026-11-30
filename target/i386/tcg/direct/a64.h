@@ -920,6 +920,19 @@ static inline uint32_t a64_dup0(int size, int rd, int rn)
     return 0x4e000400 | ((1u << size) << 16) | (rn << 5) | rd;
 }
 
+/* FMLA (SUB: FMLS) Vd, Vn, Vm, .4s or .2d (DBL): Vd +/-= Vn * Vm, fused */
+static inline uint32_t a64_vfmla(bool sub, bool dbl, int rd, int rn, int rm)
+{
+    return 0x4e20cc00 | ((uint32_t)sub << 23) | ((uint32_t)dbl << 22) |
+           (rm << 16) | (rn << 5) | rd;
+}
+
+/* FNEG Vd, Vn, .4s or .2d (DBL) */
+static inline uint32_t a64_vfneg(bool dbl, int rd, int rn)
+{
+    return 0x6ea0f800 | ((uint32_t)dbl << 22) | (rn << 5) | rd;
+}
+
 /* FCVTL Vd.2d, Vn.2s; TWO: FCVTL2, from Vn's upper half (.4s) */
 static inline uint32_t a64_fcvtl(bool two, int rd, int rn)
 {

@@ -5634,6 +5634,16 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VCVTSx2SI, XTD_CVTSX2SI }, { gen_VCVTDQ2PS, XTD_CVTDQ2PS },
         { gen_VCVTTPS2DQ, XTD_CVTTPS2DQ }, { gen_VCVTPS2DQ, XTD_CVTPS2DQ },
         { gen_VCVTPS2PD, XTD_CVTPS2PD },
+        { gen_VFMADD231Px, XTD_FMADD231 }, { gen_VFMADD213Px, XTD_FMADD213 },
+        { gen_VFMADD132Px, XTD_FMADD132 },
+        { gen_VFNMADD231Px, XTD_FNMADD231 },
+        { gen_VFNMADD213Px, XTD_FNMADD213 },
+        { gen_VFNMADD132Px, XTD_FNMADD132 },
+        { gen_VFMSUB231Px, XTD_FMSUB231 }, { gen_VFMSUB213Px, XTD_FMSUB213 },
+        { gen_VFMSUB132Px, XTD_FMSUB132 },
+        { gen_VFNMSUB231Px, XTD_FNMSUB231 },
+        { gen_VFNMSUB213Px, XTD_FNMSUB213 },
+        { gen_VFNMSUB132Px, XTD_FNMSUB132 },
     };
 
     *ext = decode->e.ext1 == X86_EXT_Signed ? XTD_EXT_SIGN
