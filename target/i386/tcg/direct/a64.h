@@ -977,6 +977,23 @@ static inline uint32_t a64_sqadd(int size, int rd, int rn, int rm)
     return 0x4e200c00 | (size << 22) | (rm << 16) | (rn << 5) | rd;
 }
 
+/*
+ * FRINT, of .4s or .2d (VEC, DBL) or Sd/Dd: MODE 0 FRINTN, 1 FRINTM, 2 FRINTP,
+ * 3 FRINTZ (x86's rounding control's order), 4 FRINTI (FPCR's mode), 5 FRINTX
+ * (FPCR's mode, inexact signalled)
+ */
+static inline uint32_t a64_frint(int mode, bool vec, bool dbl, int rd, int rn)
+{
+    static const uint32_t v[6] = {
+        0x4e218800, 0x4e219800, 0x4ea18800, 0x4ea19800, 0x6ea19800, 0x6e219800,
+    };
+    static const uint32_t s[6] = {
+        0x1e244000, 0x1e254000, 0x1e24c000, 0x1e25c000, 0x1e27c000, 0x1e274000,
+    };
+
+    return (vec ? v[mode] : s[mode]) | ((uint32_t)dbl << 22) | (rn << 5) | rd;
+}
+
 /* UMAXP Vd.4s, Vn.4s, Vm.4s */
 static inline uint32_t a64_umaxp_4s(int rd, int rn, int rm)
 {

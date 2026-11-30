@@ -246,6 +246,7 @@ typedef enum XtdOp {
     XTD_CVTTPD2DQ,
     XTD_CVTPD2DQ,
     XTD_CVTPS2PD,
+    XTD_ROUND,      /* ROUNDPS/PD/SS/SD: PD, SD by an odd opcode, SS, SD by 2 */
     XTD_RSQRT,      /* RSQRTSS/PS, RCPSS/PS: the host's estimates */
     XTD_RCP,
     XTD_UCOMI,      /* UCOMISS/UCOMISD */
