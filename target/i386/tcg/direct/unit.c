@@ -1669,7 +1669,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *def = xbit(d);
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
-    case XTD_CVTDQ2PS ... XTD_CVTPD2DQ:
+    case XTD_CVTDQ2PS ... XTD_CVTPS2PD:
         *def = xbit(d);
         *use = xbit(xreg(&o[2]));
         break;
@@ -5261,6 +5261,19 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         vwrite(u, d, r, VF_X);
         return true;
     }
+    case XTD_CVTPS2PD:
+        /* FCVTL: the low two singles widened, NaNs quieted as x86's. */
+        if (d < 0 || (o[2].has_ea && o[2].ot != MO_64)) {
+            return NO(u);
+        }
+        l = vsrc(u, in, 2, 3);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        emit(u, a64_fcvtl(false, r, l));
+        vwrite(u, d, r, VF_X);
+        return true;
     case XTD_FMA_FIRST ... XTD_FMA_LAST: {
         /*
          * As TCG's native form (gen_fma_native_s): operands A * B + C in
@@ -6310,16 +6323,24 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
     }
 }
 
-/* A free v-register of v18-v31 other than R: a scratch for one instruction. */
-static int vtemp(XtdUnit *u, int r)
+/*
+ * A free v-register of v18-v31 other than R and R2: a scratch for one
+ * instruction.
+ */
+static int vtemp2(XtdUnit *u, int r, int r2)
 {
     for (int t = XTD_VFIRST; t <= XTD_VLAST; t++) {
-        if (t != r && !vreg_used(u, t, -1)) {
+        if (t != r && t != r2 && !vreg_used(u, t, -1)) {
             return t;
         }
     }
     u->vfail = true;
     return XTD_VT1;
+}
+
+static int vtemp(XtdUnit *u, int r)
+{
+    return vtemp2(u, r, r);
 }
 
 /*
@@ -6955,6 +6976,120 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
     }
 }
 
+/*
+ * One lane of a packed floating point operation as lower_fp's: FADD to
+ * FMAX (RD = RN OP RM), FSQRT, CVTDQ2PS, CVT(T)PS2DQ (RD = f(RM); T and T2
+ * scratches, C1 and C2 its constants).
+ */
+static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
+                    int t, int t2, int c1, int c2)
+{
+    static const int8_t vop[] = { 0, 1, 2, 3, 5, 4 };
+    bool dbl = in->ds.prefix & PREFIX_DATA;
+
+    switch (in->op) {
+    case XTD_FADD ... XTD_FMAX:
+        emit(u, a64_vfp3(vop[in->op - XTD_FADD], dbl, rd, rn, rm));
+        break;
+    case XTD_FSQRT:
+        emit(u, a64_vfsqrt(dbl, rd, rm));
+        break;
+    case XTD_CVTDQ2PS:
+        emit(u, a64_vscvtf(false, rd, rm));
+        break;
+    default:
+        emit(u, a64_vshift_i(0, 2, t, rm, 1));
+        emit(u, a64_cmgt(true, 2, t, t, c1));
+        emit(u, a64_vshift_i(0, 2, t, t, 31));
+        if (in->op == XTD_CVTPS2DQ) {
+            emit(u, a64_vfrintx(false, rd, rm));
+            emit(u, a64_vfcvtzs(false, rd, rd));
+        } else {
+            emit(u, a64_vfcvtzs(false, rd, rm));
+        }
+        emit(u, a64_cmeq(2, t2, rd, c2));
+        emit(u, a64_v3(2, rd, rd, t2));
+        emit(u, a64_v3(1, rd, rd, t));
+        break;
+    }
+}
+
+/*
+ * The 256-bit packed floating point operations: a lane at a time as the
+ * 128-bit ones (fp_lane); VCVTPS2PD widens b's low half into d and its
+ * upper half into d's upper half.  Under the guest's FP mode, each lane's
+ * host operations raise its MXCSR flags.
+ */
+static bool avx_fp(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool two = in->op >= XTD_FADD && in->op <= XTD_FMAX;
+    bool cvt = in->op == XTD_CVTTPS2DQ || in->op == XTD_CVTPS2DQ;
+    bool wide = in->op == XTD_CVTPS2PD;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int c1 = -1, c2 = -1, t = -1, t2 = -1, al = -1, base, off, bl, r;
+
+    if (d < 0 || (two && a < 0) || (b < 0 && !o[2].has_ea) ||
+        o[2].ot != (wide ? MO_128 : MO_256)) {
+        return NO(u);
+    }
+    if (cvt) {
+        c1 = vcache_lit(u, 0xff000000ff000000ull, 0xff000000ff000000ull);
+        c2 = vcache_lit(u, 0x7fffffff7fffffffull, 0x7fffffff7fffffffull);
+    }
+    if (two) {
+        vconv(u, a, VF_X);
+    }
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        bl = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, !wide, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        if (!wide) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        bl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    if (wide) {
+        emit(u, a64_fcvtl(true, XTD_VT1, bl));
+        r = vdest(u, d);
+        emit(u, a64_fcvtl(false, r, bl));
+        vwrite(u, d, r, VF_X);
+        yst(u, XTD_VT1, d);
+        return !u->vfail;
+    }
+    if (two) {
+        al = u->vs.x[a].loc;
+    }
+    r = vdest(u, d);
+    if (cvt) {
+        t = vtemp(u, r);
+        t2 = vtemp2(u, r, t);
+        if (u->vfail) {
+            return NO(u);
+        }
+    }
+    fp_lane(u, in, r, al, bl, t, t2, c1, c2);
+    vwrite(u, d, r, VF_X);
+    if (two) {
+        yld(u, XTD_VT0, a);
+    }
+    if (b >= 0) {
+        yld(u, XTD_VT1, b);
+    }
+    fp_lane(u, in, XTD_VT0, XTD_VT0, XTD_VT1, t, t2, c1, c2);
+    yst(u, XTD_VT0, d);
+    return !u->vfail;
+}
+
 static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o = in->d.op;
@@ -6971,6 +7106,16 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PUNPCKLBW ... XTD_POR:
     case XTD_PMULLW ... XTD_PBLENDVB:
         return avx_binop(u, in, true);
+    case XTD_FADD ... XTD_FSQRT:
+        if (fp_scalar(in)) {
+            break;
+        }
+        /* fall through */
+    case XTD_CVTDQ2PS ... XTD_CVTPS2DQ: case XTD_CVTPS2PD:
+        if (y) {
+            return avx_fp(u, in);
+        }
+        break;
     case XTD_PMOVSXBW ... XTD_PMOVZXDQ:
         return avx_pmovx(u, in, true);
     case XTD_PINSRW ... XTD_PINSR:

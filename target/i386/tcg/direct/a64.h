@@ -920,6 +920,12 @@ static inline uint32_t a64_dup0(int size, int rd, int rn)
     return 0x4e000400 | ((1u << size) << 16) | (rn << 5) | rd;
 }
 
+/* FCVTL Vd.2d, Vn.2s; TWO: FCVTL2, from Vn's upper half (.4s) */
+static inline uint32_t a64_fcvtl(bool two, int rd, int rn)
+{
+    return 0x0e617800 | ((uint32_t)two << 30) | (rn << 5) | rd;
+}
+
 /* SHA1C/SHA1P/SHA1M Qd, Sn, Vm.4s: OP 0 c, 1 p, 2 m; SHA1SU0 is OP 3 */
 static inline uint32_t a64_sha1_3(int op, int rd, int rn, int rm)
 {

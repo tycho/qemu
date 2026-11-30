@@ -232,6 +232,7 @@ typedef enum XtdOp {
     XTD_CVTDQ2PD,   /* CVTDQ2PD, CVTTPD2DQ, CVTPD2DQ: 128-bit */
     XTD_CVTTPD2DQ,
     XTD_CVTPD2DQ,
+    XTD_CVTPS2PD,
     XTD_RSQRT,      /* RSQRTSS/PS, RCPSS/PS: the host's estimates */
     XTD_RCP,
     XTD_UCOMI,      /* UCOMISS/UCOMISD */
