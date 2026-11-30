@@ -2196,6 +2196,43 @@ static void mat_cfinv(XtdUnit *u, uint8_t mask, int kind)
 }
 
 /*
+ * A logic result's flags in the convention: CMP R, #0 is NZ of R, C = 1
+ * and V = 0, that is CF = OF = 0 (TST would leave C = 0, the other
+ * polarity).
+ */
+static void cmp_zero(XtdUnit *u, bool sf, int r)
+{
+    emit(u, a64_addsub_i(3, sf, A64_ZR, r, 0, false));
+}
+
+/*
+ * Development, measurement only: XTCG_DT_OFF=cmpzero emits a logic
+ * result's flags with TST, in the other polarity, as before the compare.
+ */
+static bool tst_logic(void)
+{
+    static int off = -1;
+
+    if (off < 0) {
+        const char *l = getenv("XTCG_DT_OFF");
+
+        off = l && strstr(l, "cmpzero");
+    }
+    return off;
+}
+
+/* CMP R, #0, or TST R, R under tst_logic(): whether C is CF. */
+static bool logic_flags(XtdUnit *u, bool sf, int r)
+{
+    if (tst_logic()) {
+        emit(u, a64_logic_r(3, sf, A64_ZR, r, r));
+        return true;
+    }
+    cmp_zero(u, sf, r);
+    return false;
+}
+
+/*
  * Compute deferred flags MASK into NZCV, x9 and x24 from a recipe: KIND 0
  * sub/cmp, 1 add, 2 logic (RES the result), 3 shift (RES the result, B the
  * carry-out bit), 4 test with the immediate IMM, 5 add and 6 sub whose
@@ -2208,6 +2245,7 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
                              int nsh)
 {
     uint32_t enc = 0;
+    bool pf_done = false;
 
     u->mat_cn = false;
     if (mask & F_NZCV) {
@@ -2229,28 +2267,62 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
                 mat_cfinv(u, mask, kind);
             }
             break;
-        case 2:
-            if (res < 0 && nsh) {
-                /* TEST r, r: no result register */
-                emit(u, a64_logic_r(0, false, XTD_T3, a, b));
-                emit(u, a64_lsl_i(false, XTD_T3, XTD_T3, nsh));
-                emit(u, a64_logic_r(3, false, A64_ZR, XTD_T3, XTD_T3));
-            } else if (res < 0) {
-                emit(u, a64_logic_r(3, sf, A64_ZR, a, b));
-            } else if (nsh) {
-                emit(u, a64_lsl_i(false, XTD_T3, res, nsh));
-                emit(u, a64_logic_r(3, false, A64_ZR, XTD_T3, XTD_T3));
-            } else {
-                emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
+        case 2: {
+            int t = res;
+
+            if (tst_logic()) {
+                if (res < 0 && nsh) {
+                    emit(u, a64_logic_r(0, false, XTD_T3, a, b));
+                    emit(u, a64_lsl_i(false, XTD_T3, XTD_T3, nsh));
+                    emit(u, a64_logic_r(3, false, A64_ZR, XTD_T3, XTD_T3));
+                } else if (res < 0) {
+                    emit(u, a64_logic_r(3, sf, A64_ZR, a, b));
+                } else if (nsh) {
+                    emit(u, a64_lsl_i(false, XTD_T3, res, nsh));
+                    emit(u, a64_logic_r(3, false, A64_ZR, XTD_T3, XTD_T3));
+                } else {
+                    emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
+                }
+                mat_cfinv(u, mask, kind);
+                break;
             }
-            mat_cfinv(u, mask, kind); /* CF = 0: C = 1 in the convention */
+            if (res < 0 && a == b) {
+                t = a;                  /* TEST r, r */
+            } else if (res < 0) {
+                /* TEST: no result register; a & b, PF's source if wanted */
+                t = mask & F_P ? XTD_PF : XTD_T3;
+                if (bimm) {
+                    a64_limm(imm, sf, &enc);
+                    emit(u, a64_logic_i(0, sf, t, a, enc));
+                } else {
+                    emit(u, a64_logic_r(0, sf, t, a, b));
+                }
+                pf_done = t == XTD_PF;
+            }
+            if (nsh) {
+                emit(u, a64_lsl_i(false, XTD_T3, t, nsh));
+                t = XTD_T3;
+            }
+            cmp_zero(u, sf, t);
             break;
+        }
         case 3:
             emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
             emit(u, a64_rmif(b, 63, 2));
             mat_cfinv(u, mask, kind);
             break;
         case 4:
+            if ((mask & F_P) && !tst_logic()) {
+                /* a & imm into PF's source, its flags from that */
+                a64_limm(imm, sf, &enc);
+                emit(u, a64_logic_i(0, sf, XTD_PF, a, enc));
+                pf_done = true;
+                if (nsh) {
+                    emit(u, a64_lsl_i(false, XTD_T3, XTD_PF, nsh));
+                }
+                cmp_zero(u, sf, nsh ? XTD_T3 : XTD_PF);
+                break;
+            }
             if (nsh) {
                 emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
             }
@@ -2283,7 +2355,7 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
         }
         return;
     }
-    if (mask & F_P) {
+    if ((mask & F_P) && !pf_done) {
         if (kind == 4) {
             a64_limm(imm, sf, &enc);
             emit(u, a64_logic_i(0, sf, XTD_PF, a, enc));
@@ -2632,8 +2704,7 @@ static bool lower_alu_narrow(XtdUnit *u, XtdInsn *in, bool cmp, MemOp ot,
             int ts = free_temp(u, a, b);
 
             emit(u, a64_lsl_i(false, ts, rd, nsh));
-            emit(u, a64_logic_r(3, false, A64_ZR, ts, ts));
-            u->c_normal = true;
+            u->c_normal = logic_flags(u, false, ts);
         }
         if (pa || (later & F_P)) {
             emit(u, a64_mov_r(false, XTD_PF, rd));
@@ -2807,6 +2878,8 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
         return false;
     }
     if (want & F_NZCV) {
+        bool cn = false;
+
         if (arith && (narrow || !bimm || bval >= 4096)) {
             int bb = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
 
@@ -2823,12 +2896,12 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
         } else if (narrow) {
             u->a_valid = false;
             emit(u, a64_lsl_i(false, XTD_T0, res, nsh));
-            emit(u, a64_logic_r(3, false, A64_ZR, XTD_T0, XTD_T0));
+            cn = logic_flags(u, false, XTD_T0);
         } else {
-            emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
+            cn = logic_flags(u, sf, res);
         }
-        /* ADDS: C is CF; SUBS: !CF; ANDS: 0, CF's 0. */
-        u->c_normal = op != XTD_SUB;
+        /* ADDS: C is CF; SUBS and the compare with zero: !CF. */
+        u->c_normal = arith ? op == XTD_ADD : cn;
     }
     if (want & F_P) {
         emit(u, a64_mov_r(sf, XTD_PF, res));
@@ -2952,11 +3025,15 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
                 : in->op == XTD_OR ? 1 : 2;
         int rr = rd == A64_ZR && in->op != XTD_TEST ? XTD_T2 : rd;
         uint32_t enc;
+        bool cz = false;
 
         if (o == 0 && nzcv) {
             o = 3;          /* ANDS */
         }
-        if (bimm && a64_limm(bval, sf, &enc)) {
+        if (o == 3 && rr == A64_ZR && !bimm && a == b && !tst_logic()) {
+            cmp_zero(u, sf, a);         /* TEST r, r */
+            cz = true;
+        } else if (bimm && a64_limm(bval, sf, &enc)) {
             emit(u, a64_logic_i(o, sf, rr, a, enc));
         } else {
             if (bimm) {
@@ -2966,10 +3043,10 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
             emit(u, a64_logic_r(o, sf, rr, a, b));
         }
         if (nzcv && o != 3) {
-            emit(u, a64_logic_r(3, sf, A64_ZR, rr, rr));    /* TST */
+            cz = !logic_flags(u, sf, rr);
         }
         if (nzcv) {
-            u->c_normal = true;     /* CF = 0 = C */
+            u->c_normal = !cz;      /* ANDS: CF = 0 = C */
         }
         rd = rr;
         break;
@@ -3725,8 +3802,7 @@ static bool lower_bitscan(XtdUnit *u, XtdInsn *in)
             a64_limm(sf ? 63 : 31, sf, &enc);
             emit(u, a64_logic_i(2, sf, XTD_T2, XTD_T2, enc));
         }
-        emit(u, a64_logic_r(3, sf, A64_ZR, s, s));  /* TST: Z for the CSEL */
-        u->c_normal = true;
+        u->c_normal = logic_flags(u, sf, s);    /* also Z for the CSEL */
         if (live & F_P) {
             emit(u, a64_mov_r(false, XTD_PF, s));
         }
