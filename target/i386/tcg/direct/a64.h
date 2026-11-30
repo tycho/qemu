@@ -570,6 +570,34 @@ static inline uint32_t a64_cmlt0(int size, int rd, int rn)
     return 0x4e20a800 | (size << 22) | (rn << 5) | rd;
 }
 
+/* CMGE Vd, Vn, #0, 128-bit: SIZE as a64_zip */
+static inline uint32_t a64_cmge0(int size, int rd, int rn)
+{
+    return 0x6e208800 | (size << 22) | (rn << 5) | rd;
+}
+
+/* LD1 {Vt.s}[LANE], [Xn] (SIZE 2) and LD1 {Vt.d}[LANE], [Xn] (SIZE 3) */
+static inline uint32_t a64_ld1_lane(int size, int rt, int lane, int rn)
+{
+    if (size == 2) {
+        return 0x0d408000 | ((uint32_t)(lane >> 1) << 30) |
+               ((lane & 1) << 12) | (rn << 5) | rt;
+    }
+    return 0x0d408400 | ((uint32_t)lane << 30) | (rn << 5) | rt;
+}
+
+/* UMOV Xd, Vn.d[LANE] */
+static inline uint32_t a64_umov_d(int rd, int rn, int lane)
+{
+    return 0x4e083c00 | (lane << 20) | (rn << 5) | rd;
+}
+
+/* ADD Xd, Xn, Wm, SXTW #AMT */
+static inline uint32_t a64_add_sxtw(int rd, int rn, int rm, int amt)
+{
+    return 0x8b20c000 | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+
 /* ADDV (SIZE 0 b, 1 h, 2 s; 128-bit); ADDP Dd, Vn.2d */
 static inline uint32_t a64_addv(int size, int rd, int rn)
 {
