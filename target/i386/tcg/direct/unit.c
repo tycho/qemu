@@ -1032,6 +1032,13 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op >= XTD_CVTDQ2PD && op <= XTD_CVTPD2DQ && dt_off("cvtpd")) {
         return XTD_NONE;
     }
+    if (((op >= XTD_PMULHRSW && op <= XTD_BLENDPD) ||
+         (op >= XTD_PDPBUSD && op <= XTD_PTEST) || op == XTD_CVTPS2PD ||
+         op == XTD_ROUND ||
+         (op >= XTD_FMA_FIRST && op <= XTD_FMA_LAST && !(in->d.b & 1))) &&
+        dt_off("imgml")) {
+        return XTD_NONE;
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -1627,6 +1634,11 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         break;
     case XTD_PTEST:
         *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
+        break;
+    case XTD_ROUND:
+        /* The scalar forms keep d's other elements. */
+        *def = xbit(d);
+        *use = in->d.b & 2 ? xbit(d) | xbit(xreg(&o[2])) : xbit(xreg(&o[1]));
         break;
     case XTD_SHA1RNDS4:
         *def = xbit(d);
@@ -5113,6 +5125,27 @@ static int vbase(XtdUnit *u, int d, int a, int l)
  * loaded before anything is computed, so a record's recovery has raised no
  * FP flag of its instruction.
  */
+/*
+ * ROUNDPS/PD/SS/SD's rounding of RN into RD, as TCG's native form
+ * (fp_native_round_mode): immediate bit 2 rounds in MXCSR's mode (FRINTX,
+ * or FRINTI with bit 3), else bits 1:0 give the mode; without bit 3,
+ * inexact is signalled (FRINTX into T first, where the mode is given).
+ */
+static void round_op(XtdUnit *u, const XtdInsn *in, bool vec, bool dbl,
+                     int rd, int rn, int t)
+{
+    unsigned imm = in->d.immediate & 0xff;
+
+    if (imm & 4) {
+        emit(u, a64_frint(imm & 8 ? 4 : 5, vec, dbl, rd, rn));
+        return;
+    }
+    if (!(imm & 8)) {
+        emit(u, a64_frint(5, vec, dbl, t, rn));
+    }
+    emit(u, a64_frint(imm & 3, vec, dbl, rd, rn));
+}
+
 static bool lower_fp(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = in->d.op;
@@ -5265,6 +5298,34 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
             r = vdest(u, d);
             emit(u, a64_vmov(r, XTD_VT1));
         }
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
+    case XTD_ROUND: {
+        /*
+         * As TCG's native form (gen_fp_native_round): the packed forms'
+         * source is operand 1, the scalar forms' operand 2 into a copy of
+         * a (one source: Rd's other elements, by FPCR.NEP).
+         */
+        bool sc = in->d.b & 2;
+        int k = sc ? 2 : 1, t;
+
+        dbl = in->d.b & 1;
+        lg = dbl ? 3 : 2;
+        if (d < 0 || (sc && a < 0) ||
+            (o[k].has_ea && o[k].ot != (sc ? lg : MO_128))) {
+            return NO(u);
+        }
+        if (sc) {
+            vconv(u, a, VF_X);
+        }
+        l = vsrc(u, in, k, sc ? lg : 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        t = l == XTD_VT0 ? XTD_VT1 : XTD_VT0;
+        r = sc ? vbase(u, d, a, l) : vdest(u, d);
+        round_op(u, in, !sc, dbl, r, l, t);
         vwrite(u, d, r, VF_X);
         return true;
     }
@@ -7351,9 +7412,9 @@ static bool avx_fma(XtdUnit *u, XtdInsn *in)
 
 /*
  * One lane of a packed floating point operation as lower_fp's: FADD to
- * FMAX and FCMP (RD = RN OP RM), FSQRT, CVTDQ2PS and CVT(T)PS2DQ (RD =
- * f(RM)); T and T2 scratches, C1 and C2 constants (CVT(T)PS2DQ's; C1
- * FCMP's NaN bound).
+ * FMAX and FCMP (RD = RN OP RM), FSQRT, CVTDQ2PS, CVT(T)PS2DQ and ROUND
+ * (RD = f(RM)); T and T2 scratches, C1 and C2 constants (CVT(T)PS2DQ's;
+ * C1 FCMP's NaN bound).
  */
 static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
                     int t, int t2, int c1, int c2)
@@ -7370,6 +7431,9 @@ static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         break;
     case XTD_CVTDQ2PS:
         emit(u, a64_vscvtf(false, rd, rm));
+        break;
+    case XTD_ROUND:
+        round_op(u, in, true, in->d.b & 1, rd, rm, t);
         break;
     case XTD_FCMP: {
         /* As lower_fp's; the NaN test first, as RD may be RN or RM. */
@@ -7423,11 +7487,12 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
     bool cvt = in->op == XTD_CVTTPS2DQ || in->op == XTD_CVTPS2DQ;
     bool nan = fcmp && (in->d.immediate & 3) == 3;
     bool wide = in->op == XTD_CVTPS2PD;
-    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int k = in->op == XTD_ROUND ? 1 : 2;        /* the (second) source */
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[k]);
     int c1 = -1, c2 = -1, t = -1, t2 = -1, al = -1, base, off, bl, r;
 
-    if (d < 0 || (two && a < 0) || (b < 0 && !o[2].has_ea) ||
-        o[2].ot != (wide ? MO_128 : MO_256) ||
+    if (d < 0 || (two && a < 0) || (b < 0 && !o[k].has_ea) ||
+        o[k].ot != (wide ? MO_128 : MO_256) ||
         (fcmp && (in->d.immediate & 31) >= 8)) {
         return NO(u);
     }
@@ -7471,7 +7536,7 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
         al = u->vs.x[a].loc;
     }
     r = vdest(u, d);
-    if (cvt || nan) {
+    if (cvt || nan || in->op == XTD_ROUND) {
         t = vtemp(u, r);
         t2 = vtemp2(u, r, t);
         if (u->vfail) {
@@ -7508,7 +7573,10 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PMULLW ... XTD_PBLENDVB:
         return avx_binop(u, in, true);
     case XTD_SHUF:
-        return avx_binop(u, in, true);
+        if (!dt_off("imgml")) {
+            return avx_binop(u, in, true);
+        }
+        break;
     case XTD_PDPBUSD: case XTD_PDPBUSDS:
         return avx_vnni(u, in);
     case XTD_PTEST:
@@ -7518,13 +7586,13 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
             return avx_fma(u, in);
         }
         break;
-    case XTD_FADD ... XTD_FSQRT: case XTD_FCMP:
-        if (fp_scalar(in)) {
-            break;
+    case XTD_FADD ... XTD_FSQRT: case XTD_FCMP: case XTD_ROUND:
+        if (fp_scalar(in) || (in->op == XTD_ROUND && (in->d.b & 2))) {
+            break;              /* the scalar forms */
         }
         /* fall through */
     case XTD_CVTDQ2PS ... XTD_CVTPS2DQ: case XTD_CVTPS2PD:
-        if (y) {
+        if (y && !dt_off("imgml")) {
             return avx_fp(u, in);
         }
         break;
