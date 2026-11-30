@@ -29,6 +29,7 @@
 #include "a64.h"
 #include "host/cpuinfo.h"
 #include "disas/disas.h"
+#include "fpu/softfloat-helpers.h"
 
 /* The direct ABI's register map (CH-105-design §1). */
 static const int8_t xtd_gpr[16] = {
@@ -1157,6 +1158,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if ((op == XTD_VPGATHERD || op == XTD_VPGATHERQ) && dt_off("gather")) {
         return XTD_NONE;
     }
+    if ((op == XTD_STMXCSR || op == XTD_LDMXCSR) && dt_off("mxcsr")) {
+        return XTD_NONE;
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -1497,7 +1501,8 @@ static void discover(XtdUnit *u, vaddr entry)
 static bool may_leave(const XtdInsn *in)
 {
     return in->op == XTD_DIV || in->op == XTD_IDIV ||
-           in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ;
+           in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ ||
+           in->op == XTD_LDMXCSR;
 }
 
 /* The guest registers IN writes other than its destination operand. */
@@ -4194,6 +4199,116 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
     emit(u, a64_div(sgn, true, XTD_T2, ax, b));
     emit(u, a64_msub(true, dx, XTD_T2, b, ax));
     emit(u, a64_mov_r(true, ax, XTD_T2));
+    return true;
+}
+
+/*
+ * Whether softfloat's exception flags are a float_status's first halfword
+ * and nothing else is (the compiler's bitfield layout), so that units can
+ * read and write them as one (lower_mxcsr).
+ */
+static bool xtd_sf_ok(void)
+{
+    static int ok = -1;
+
+    if (ok < 0) {
+        float_status a, b;
+        uint8_t z[sizeof(float_status)] = { 0 };
+        uint16_t ha, hb;
+
+        memset(&a, 0, sizeof(a));
+        set_float_exception_flags(0xffff, &a);
+        memset(&b, 0xff, sizeof(b));
+        set_float_exception_flags(0, &b);
+        memcpy(&ha, &a, 2);
+        memcpy(&hb, &b, 2);
+        ok = ha == 0xffff && hb == 0 &&
+             !memcmp((uint8_t *)&a + 2, z, sizeof(a) - 2);
+    }
+    return ok;
+}
+
+/*
+ * STMXCSR and LDMXCSR m32, with x-ssefp=native: while units run, FPCR
+ * holds the guest's FP mode and FPSR's cumulative flags are the guest's,
+ * as in TCG's code.  The MXCSR the guest sees is env->mxcsr, plus the
+ * flags softfloat raised in TCG's helpers, plus FPSR's
+ * (update_mxcsr_from_sse_status).
+ *
+ * STMXCSR stores that union and leaves it in env->mxcsr, as TCG does.
+ * Softfloat's flags and FPSR are left as they are: TCG also folds FPSR's
+ * into softfloat's, but every reader takes the union.  FPSR's IOC to IXC
+ * and softfloat's invalid to inexact share their bits; DE is FPSR.IDC or
+ * softfloat's input_denormal_used, and output_denormal_flushed is UE and
+ * PE.
+ *
+ * LDMXCSR of a value whose other bits are env->mxcsr's (only the flags
+ * change): env->mxcsr the value, softfloat's flags and FPSR its flags,
+ * FPCR unchanged, as cpu_set_mxcsr leaves them.  A value that changes the
+ * rounding, DAZ, FTZ, the masks or the reserved bits leaves for TCG to
+ * run the instruction (XTD_RIP_TCG).
+ */
+static bool lower_mxcsr(XtdUnit *u, XtdInsn *in)
+{
+    uint32_t sfo = offsetof(CPUX86State, sse_status);
+    uint32_t mxo = offsetof(CPUX86State, mxcsr);
+    uint32_t enc = 0;
+
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, mxcsr) % 4 ||
+                      offsetof(CPUX86State, mxcsr) >= 4096 * 4 ||
+                      offsetof(CPUX86State, sse_status) % 2 ||
+                      offsetof(CPUX86State, sse_status) >= 4096 * 2);
+    /* The m32: STMXCSR's operand 0, LDMXCSR's 1. */
+    if (!tcg_ssefp_native || !xtd_sf_ok() ||
+        !in->d.op[in->op == XTD_LDMXCSR].has_ea) {
+        return NO(u);
+    }
+    if (in->op == XTD_STMXCSR) {
+        emit(u, a64_mrs_fpsr(XTD_T1));
+        emit(u, a64_ldst_u(1, true, XTD_T2, XTD_ENV, sfo));
+        emit(u, a64_logic_r(1, false, XTD_T3, XTD_T1, XTD_T2));
+        /* IE at bit 0; ZE, OE, UE, PE from bits 1-4 to 2-5 (BFI #1, #5) */
+        emit(u, a64_bitfield(1, false, XTD_T3, XTD_T3, 31, 4));
+        /* DE (BFI #1, #1) */
+        emit(u, a64_bitfield(2, false, XTD_T1, XTD_T1, 7, 7));
+        emit(u, a64_logic_rs(1, false, XTD_T1, XTD_T1, XTD_T2, A64_LSR, 14));
+        emit(u, a64_bitfield(1, false, XTD_T3, XTD_T1, 31, 0));
+        a64_limm(0x3f, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T3, XTD_T3, enc));
+        /* UE and PE (SBFX #6, #1) */
+        emit(u, a64_bitfield(0, false, XTD_T2, XTD_T2, 6, 6));
+        a64_limm(0x30, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T2, XTD_T2, enc));
+        emit(u, a64_logic_r(1, false, XTD_T3, XTD_T3, XTD_T2));
+        emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV, mxo));
+        emit(u, a64_logic_r(1, false, XTD_T3, XTD_T3, XTD_T1));
+        if (!store(u, in, 2, XTD_T3)) {
+            return NO(u);
+        }
+        emit(u, a64_ldst_u(2, false, XTD_T3, XTD_ENV, mxo));
+        return true;
+    }
+    if (!load(u, in, 2, XTD_T3)) {
+        return NO(u);
+    }
+    emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV, mxo));
+    emit(u, a64_logic_r(2, false, XTD_T2, XTD_T3, XTD_T1));
+    a64_limm(0xffffffc0, false, &enc);
+    emit(u, a64_logic_i(0, false, XTD_T2, XTD_T2, enc));
+    self_exit(u, in, 1, a64_cb(true, false, XTD_T2, 0));
+    emit(u, a64_ldst_u(2, false, XTD_T3, XTD_ENV, mxo));
+    /* Softfloat's flags and FPSR's: IE, then ZE, OE, UE, PE at bits 1-4 */
+    emit(u, a64_lsr_i(false, XTD_T2, XTD_T3, 1));
+    emit(u, a64_bitfield(1, false, XTD_T2, XTD_T3, 0, 0));
+    a64_limm(0x1f, false, &enc);
+    emit(u, a64_logic_i(0, false, XTD_T2, XTD_T2, enc));
+    /* DE: FPSR.IDC, softfloat's input_denormal_used */
+    emit(u, a64_bitfield(2, false, XTD_T1, XTD_T3, 1, 1));
+    u->a_valid = false;
+    emit(u, a64_logic_rs(1, false, XTD_T0, XTD_T2, XTD_T1, A64_LSL, 7));
+    emit(u, a64_msr_fpsr(XTD_T0));
+    emit(u, a64_logic_rs(1, false, XTD_T2, XTD_T2, XTD_T1, A64_LSL, 14));
+    emit(u, a64_ldst_u(1, false, XTD_T2, XTD_ENV, sfo));
     return true;
 }
 
@@ -8178,6 +8293,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_btx(u, in);
     case XTD_SHLD: case XTD_SHRD:
         return lower_shd(u, in);
+    case XTD_STMXCSR: case XTD_LDMXCSR:
+        return lower_mxcsr(u, in);
     default:
         return is_vec(in) ? lower_vec(u, in, i) : NO(u);
     }
@@ -9488,6 +9605,13 @@ void xtd_corpus_tool(CPUX86State *env, const char *file)
  * update_mxcsr_from_sse_status maps them): a helper's detail flags (an
  * input flushed, an SNaN's invalid) aren't guest state.
  */
+/* Softfloat's rounding mode and flush modes, for comparison. */
+static int fp_mode(const float_status *s)
+{
+    return get_float_rounding_mode(s) | get_flush_to_zero(s) << 3 |
+           get_flush_inputs_to_zero(s) << 4;
+}
+
 static int fx_mxcsr(int f)
 {
     enum { IE = 1, DE = 2, ZE = 4, OE = 8, UE = 16, PE = 32 };
@@ -9962,8 +10086,8 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
 
 /*
  * Whether IN, about to run in ENV, is off the fast path its lowering
- * takes: a DIV/IDIV (lower_div) or a gather (avx_gather); the unit leaves
- * to it.
+ * takes: a DIV/IDIV (lower_div), a gather (avx_gather) or an LDMXCSR
+ * (lower_mxcsr); the unit leaves to it.
  */
 static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
 {
@@ -9980,6 +10104,11 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
             }
         }
         return false;
+    }
+    if (in->op == XTD_LDMXCSR) {
+        /* A change of the control bits (lower_mxcsr). */
+        return ea_of(env, in, &a) >= 0 &&
+               ((ldl_le_p(g2h_untagged(a)) ^ env->mxcsr) & ~0x3fu);
     }
     if ((in->op != XTD_DIV && in->op != XTD_IDIV) ||
         in->d.op[1].ot < MO_16) {
@@ -10636,6 +10765,26 @@ static void ymm_from_env(const void *env, XtdState *st)
     }
 }
 
+/*
+ * MXCSR and softfloat's state into the fake env the unit runs on, and
+ * back: the units read and write them there (lower_mxcsr).
+ */
+static void fp_to_fenv(void *fenv, const CPUX86State *env)
+{
+    CPUX86State *e = fenv;
+
+    e->mxcsr = env->mxcsr;
+    e->sse_status = env->sse_status;
+}
+
+static void fp_from_fenv(const void *fenv, CPUX86State *env)
+{
+    const CPUX86State *e = fenv;
+
+    env->mxcsr = e->mxcsr;
+    env->sse_status = e->sse_status;
+}
+
 static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                        uint64_t nstates, uint8_t *tscr, uint8_t *dscr)
 {
@@ -10695,7 +10844,9 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
         XtdState in, t, d;
         uint64_t ef, ef_t;
         uint32_t mx;
-        int fx_t, fx_d;
+        int fx_t, fx_d, fm_t, fm_d;
+        uint32_t mx_t, mx_d;
+        uint64_t fpcr_in, fpcr_d;
         uint8_t undef;
         int nback, r, fail, last = -1;
         uint64_t ring0;
@@ -10752,7 +10903,9 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             d = in;
             *pollw = 0xffff0000;
             ymm_to_env(fenv + XTD_FENV_AT, &d);
+            fp_to_fenv(fenv + XTD_FENV_AT, cpu_env(cs));
             xtd_enter_asm(&d, code, fenv + XTD_FENV_AT);
+            fp_from_fenv(fenv + XTD_FENV_AT, cpu_env(cs));
             ymm_from_env(fenv + XTD_FENV_AT, &d);
             compare(name, "entry", s, 0, &in, ef, &in, ef, 0, &d, pre,
                     dscr, &rs, xpages_are(xpre));
@@ -10866,14 +11019,22 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             xtd_hit = 0;
             /* MXCSR's flags as TCG's run left them, then the unit's. */
             fx_t = get_float_exception_flags(&cpu_env(cs)->sse_status);
+            mx_t = cpu_env(cs)->mxcsr;
+            fm_t = fp_mode(&cpu_env(cs)->sse_status);
             cpu_set_mxcsr(cpu_env(cs), mx);
             x86_host_fp_enter(cpu_env(cs));
+            asm volatile("mrs %0, fpcr" : "=r"(fpcr_in));
             ymm_to_env(fenv + XTD_FENV_AT, &d);
+            fp_to_fenv(fenv + XTD_FENV_AT, cpu_env(cs));
             xtd_enter_asm(&d, code + enter_word(u, start, mode),
                           fenv + XTD_FENV_AT);
+            asm volatile("mrs %0, fpcr" : "=r"(fpcr_d));
+            fp_from_fenv(fenv + XTD_FENV_AT, cpu_env(cs));
             ymm_from_env(fenv + XTD_FENV_AT, &d);
             x86_host_fp_exit(cpu_env(cs));
             fx_d = get_float_exception_flags(&cpu_env(cs)->sse_status);
+            mx_d = cpu_env(cs)->mxcsr;
+            fm_d = fp_mode(&cpu_env(cs)->sse_status);
             in.rip = u->entry;
             if (d.rip & XTD_RIP_TCG) {
                 /* For TCG to run (a DIV), or a guest's non-canonical RIP. */
@@ -10944,12 +11105,21 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                 fprintf(stderr, "   MXCSR %04x: FP flags tcg %02x direct %02x"
                         "\n", mx, fx_t, fx_d);
             }
+            /* env->mxcsr, softfloat's mode, FPCR as the unit found it. */
+            if ((mx_t != mx_d || fm_t != fm_d || fpcr_in != fpcr_d) &&
+                rs.bad < 8) {
+                fprintf(stderr, "   MXCSR %04x: env->mxcsr tcg %04x direct"
+                        " %04x, softfloat mode %02x %02x, FPCR %" PRIx64
+                        " then %" PRIx64 "\n", mx, mx_t, mx_d, fm_t, fm_d,
+                        fpcr_in, fpcr_d);
+            }
             if (compare(name, mode == 0 ? "poll" : mode == 1 ? "count"
                         : mode == 2 ? "join" : "record",
                         s, nback, &in, ef,
                         &t, ef_t, undef, &d, post, dscr, &rs,
                         xpages_are(xpost) &&
-                        fx_mxcsr(fx_t) == fx_mxcsr(fx_d))) {
+                        fx_mxcsr(fx_t) == fx_mxcsr(fx_d) && mx_t == mx_d &&
+                        fm_t == fm_d && fpcr_in == fpcr_d)) {
                 rs.rec_compared += stopped;
             }
             for (int e = 0;; e++) {

@@ -1661,8 +1661,9 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
  */
 /*
  * Whether the instruction at PC is one a unit leaves for TCG to run
- * (XTD_RIP_TCG): DIV or IDIV r/m (F7 /6, /7), or a gather (VEX 0F38
- * 90-93).  Not so, the RIP is the guest's own, non-canonical.
+ * (XTD_RIP_TCG): DIV or IDIV r/m (F7 /6, /7), LDMXCSR m32 (0F AE /2, or
+ * VEX's), or a gather (VEX 0F38 90-93).  Not so, the RIP is the guest's
+ * own, non-canonical.
  */
 static bool once_exit(vaddr pc)
 {
@@ -1680,14 +1681,23 @@ static bool once_exit(vaddr pc)
                      b[i] == 0x67 || b[i] == 0xf2 || b[i] == 0xf3)) {
         i++;
     }
+    if (b[i] == 0xc5) {
+        /* VEX, two bytes: map 0F */
+        return b[i + 2] == 0xae && ((b[i + 3] >> 3) & 7) == 2;
+    }
     if (b[i] == 0xc4) {
         /* VEX, three bytes: the map in the second's low five bits */
         int map = b[i + 1] & 0x1f, op = b[i + 3];
 
-        return map == 2 && op >= 0x90 && op <= 0x93;
+        return (map == 1 && op == 0xae && ((b[i + 4] >> 3) & 7) == 2) ||
+               (map == 2 && op >= 0x90 && op <= 0x93);
     }
     if ((b[i] & 0xf0) == 0x40) {
         i++;
+    }
+    if (b[i] == 0x0f) {
+        return b[i + 1] == 0xae && ((b[i + 2] >> 3) & 7) == 2 &&
+               (b[i + 2] >> 6) != 3;
     }
     return b[i] == 0xf7 && ((b[i + 1] >> 3) & 7) >= 6;
 }
