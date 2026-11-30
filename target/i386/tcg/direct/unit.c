@@ -2596,6 +2596,50 @@ static bool stable_reg(int r)
 }
 
 /*
+ * TEST r, r of an 8/16-bit register: the register sign-extended (SXTB,
+ * SXTH, or SBFX of bits 8-15 for a high byte), then CMP #0: N and Z are
+ * the narrow value's, C = 1 and V = 0 (CF = OF = 0 in the convention).
+ * The extension goes to x9 where the general form writes the result
+ * there: its low byte is the result's, and so is bit 4 (AF's).
+ * Development, measurement only: XTCG_DT_OFF=testself leaves it to the
+ * general form.
+ */
+static bool lower_test_self(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want,
+                            uint8_t real)
+{
+    const X86DecodedOp *o1 = &in->d.op[1], *o2 = &in->d.op[2];
+    uint8_t later = want & ~real & F_PA;
+    bool px = (real & F_PA) || (later & F_P);
+    int r, rd = px ? XTD_PF : XTD_T3;
+    bool isimm;
+    uint64_t imm;
+
+    if (dt_off("testself") ||
+        o1->unit != X86_OP_INT || o2->unit != X86_OP_INT ||
+        o1->has_ea || o2->has_ea || o1->n != o2->n) {
+        return false;
+    }
+    if (!(want & F_NZCV) && !px) {
+        return true;
+    }
+    if (hbyte(in, o1)) {
+        if (dt_off("hbyte")) {
+            return false;
+        }
+        emit(u, a64_bitfield(0, false, rd, xtd_gpr[o1->n - 4], 8, 15));
+    } else {
+        if (!operand(u, in, 1, XTD_T1, &r, &isimm, &imm) || isimm) {
+            return false;
+        }
+        emit(u, a64_bitfield(0, false, rd, r, 0, ot == MO_8 ? 7 : 15));
+    }
+    if (want & F_NZCV) {
+        u->c_normal = logic_flags(u, false, rd);
+    }
+    return true;
+}
+
+/*
  * The 8/16-bit forms with live flags: NZCV from the operands shifted up by
  * NSH (24 or 16) to bit 31, so N, Z, C and V are the narrow operation's;
  * PF from the low byte of the unshifted result, AF from bit 4 of a ^ b.
@@ -2617,6 +2661,9 @@ static bool lower_alu_narrow(XtdUnit *u, XtdInsn *in, bool cmp, MemOp ot,
     bool may_defer = later || (want & (F_S | F_O));
     bool a_zx, b_zx;
 
+    if (in->op == XTD_TEST && lower_test_self(u, in, ot, want, real)) {
+        return true;
+    }
     if (may_defer && hbyte(in, &in->d.op[1]) && hbyte(in, &in->d.op[2]) &&
         in->d.op[1].n != in->d.op[2].n) {
         return NO(u);       /* two high bytes: one DOP */
