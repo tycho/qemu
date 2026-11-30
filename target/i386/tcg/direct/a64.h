@@ -962,6 +962,21 @@ static inline uint32_t a64_uaddlp(int size, int rd, int rn)
     return 0x6e202800 | (size << 22) | (rn << 5) | rd;
 }
 
+/*
+ * USDOT Vd.4s, Vn.16b, Vm.16b (FEAT_I8MM): each word of Vd plus the four
+ * products of Vn's unsigned bytes and Vm's signed ones
+ */
+static inline uint32_t a64_usdot(int rd, int rn, int rm)
+{
+    return 0x4e809c00 | (rm << 16) | (rn << 5) | rd;
+}
+
+/* SQADD Vd, Vn, Vm, 128-bit: SIZE as a64_zip, signed saturation */
+static inline uint32_t a64_sqadd(int size, int rd, int rn, int rm)
+{
+    return 0x4e200c00 | (size << 22) | (rm << 16) | (rn << 5) | rd;
+}
+
 /* SHA1C/SHA1P/SHA1M Qd, Sn, Vm.4s: OP 0 c, 1 p, 2 m; SHA1SU0 is OP 3 */
 static inline uint32_t a64_sha1_3(int op, int rd, int rn, int rm)
 {

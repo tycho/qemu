@@ -5639,6 +5639,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VPSRAV, XTD_PSRAV },
         { gen_VPBLENDW, XTD_PBLENDW }, { gen_VBLENDPS, XTD_BLENDPS },
         { gen_VBLENDPD, XTD_BLENDPD },
+        { gen_VPDPBUSD, XTD_PDPBUSD }, { gen_VPDPBUSDS, XTD_PDPBUSDS },
         { gen_VCVTPS2PD, XTD_CVTPS2PD },
         { gen_VFMADD231Px, XTD_FMADD231 }, { gen_VFMADD213Px, XTD_FMADD213 },
         { gen_VFMADD132Px, XTD_FMADD132 },

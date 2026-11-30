@@ -206,6 +206,8 @@ typedef enum XtdOp {
     XTD_PINSRW,
     XTD_PINSRB,
     XTD_PINSR,          /* PINSRD, PINSRQ */
+    XTD_PDPBUSD,        /* AVX-VNNI: VPDPBUSD, VPDPBUSDS */
+    XTD_PDPBUSDS,
     /* SSE floating point moves (XTD_FPMOV_FIRST on) */
     XTD_MOVSS_LD,   /* MOVSS xmm, m32: the upper elements zeroed */
     XTD_MOVSD_LD,   /* MOVSD xmm, m64 */
