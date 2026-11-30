@@ -8812,8 +8812,8 @@ static void report(XtdUnit *u, const char *name, vaddr entry)
     fprintf(stderr, "== unit %s at %" VADDR_PRIx ": %d guest insns, entry"
             " insn %d\n", name, entry, u->n, u->entry_idx);
     for (int i = 0; i < u->nexcl; i++) {
-        fprintf(stderr, "   not lowered (an exit): %" VADDR_PRIx "\n",
-                u->excl[i]);
+        fprintf(stderr, "   not lowered (an exit): %" VADDR_PRIx " (L%d)\n",
+                u->excl[i], u->excl_line[i]);
     }
     fprintf(stderr, "   exits:");
     for (int i = 0; i < xtd_nstub; i++) {
