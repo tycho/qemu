@@ -939,6 +939,29 @@ static inline uint32_t a64_fcvtl(bool two, int rd, int rn)
     return 0x0e617800 | ((uint32_t)two << 30) | (rn << 5) | rd;
 }
 
+/*
+ * RSHRN Vd.4h, Vn.4s, #SH (1-16): each word (x + 2^(SH-1)) >> SH, its low
+ * half; TWO: RSHRN2, into the upper half (the lower kept), else the lower
+ * half, the upper zeroed.
+ */
+static inline uint32_t a64_rshrn_h(bool two, int rd, int rn, unsigned sh)
+{
+    return 0x0f008c00 | ((uint32_t)two << 30) | ((32 - sh) << 16) |
+           (rn << 5) | rd;
+}
+
+/* UABD Vd.16b, Vn.16b, Vm.16b: each byte |n - m|, unsigned */
+static inline uint32_t a64_uabd16b(int rd, int rn, int rm)
+{
+    return 0x6e207400 | (rm << 16) | (rn << 5) | rd;
+}
+
+/* UADDLP Vd, Vn, 128-bit: adjacent elements of 8 << SIZE bits summed wide */
+static inline uint32_t a64_uaddlp(int size, int rd, int rn)
+{
+    return 0x6e202800 | (size << 22) | (rn << 5) | rd;
+}
+
 /* SHA1C/SHA1P/SHA1M Qd, Sn, Vm.4s: OP 0 c, 1 p, 2 m; SHA1SU0 is OP 3 */
 static inline uint32_t a64_sha1_3(int op, int rd, int rn, int rm)
 {

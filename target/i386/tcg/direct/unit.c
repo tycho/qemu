@@ -6299,6 +6299,45 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_vshl(j < 6, sz, rd, rn, t2));
         break;
     }
+    case XTD_PMULHRSW:
+        /* The word products, then (p + 2^14) >> 15 of each, truncated. */
+        emit(u, a64_mull(false, true, 1, t2, rn, rm));
+        emit(u, a64_mull(false, false, 1, rd, rn, rm));
+        emit(u, a64_rshrn_h(false, rd, rd, 15));
+        emit(u, a64_rshrn_h(true, rd, t2, 15));
+        break;
+    case XTD_PSADBW:
+        /* Per quadword, the sum of its bytes' absolute differences. */
+        emit(u, a64_uabd16b(rd, rn, rm));
+        emit(u, a64_uaddlp(0, rd, rd));
+        emit(u, a64_uaddlp(1, rd, rd));
+        emit(u, a64_uaddlp(2, rd, rd));
+        break;
+    case XTD_PHADDW: case XTD_PHADDD:
+        emit(u, a64_addp(op == XTD_PHADDW ? 1 : 2, rd, rn, rm));
+        break;
+    case XTD_PSLLV ... XTD_PSRAV:
+        /*
+         * Each element by RM's, unsigned; Z holds the element size in each
+         * (VPSRAV's: one less).  Dwords: USHL/SSHL by the count clamped to
+         * it, negated for a right shift.  Quadwords (VPSLLV): USHL by the
+         * count's low byte, zeroed where the count is above 63.
+         */
+        if (in->ds.vex_w) {
+            emit(u, a64_cmgt(true, 3, t2, rm, z));
+            emit(u, a64_vshl(true, 3, rd, rn, rm));
+            emit(u, a64_vbic(rd, rd, t2));
+            break;
+        }
+        emit(u, a64_minmax(true, true, 2, t2, rm, z));
+        if (op != XTD_PSLLV) {
+            emit(u, a64_neg_4s(t2, t2));
+        }
+        emit(u, a64_vshl(op != XTD_PSRAV, 2, rd, rn, t2));
+        break;
+    case XTD_PBLENDW ... XTD_BLENDPD:
+        t2 = z;                 /* the immediate's elements as all-ones */
+        /* fall through */
     case XTD_BLENDVPS ... XTD_PBLENDVB:
         /* t2 holds the mask's sign as all-ones elements (blend_mask). */
         if (rd == rm) {
@@ -6345,6 +6384,32 @@ static int vtemp(XtdUnit *u, int r)
 }
 
 /*
+ * The mask of an immediate blend's LANE: the elements PBLENDW's 8 bits,
+ * BLENDPS's (VPBLENDD's) 4 a lane or BLENDPD's 2 a lane select, all-ones.
+ */
+static void blend_imm(const XtdInsn *in, int lane, uint64_t *lo, uint64_t *hi)
+{
+    unsigned imm = in->d.immediate & 0xff;
+    int sz = in->op == XTD_PBLENDW ? 1 : in->op == XTD_BLENDPS ? 2 : 3;
+    int n = 16 >> sz;
+    uint64_t q[2] = { 0, 0 };
+
+    if (sz > 1) {
+        imm >>= n * lane;
+    }
+    for (int j = 0; j < n; j++) {
+        if (imm & (1u << j)) {
+            int b = j << sz;
+
+            q[b / 8] |= (sz == 3 ? ~0ull : ((1ull << (8 << sz)) - 1))
+                        << (8 * (b % 8));
+        }
+    }
+    *lo = q[0];
+    *hi = q[1];
+}
+
+/*
  * d = a OP b, lane by lane (lane_op's); VEX: the three-operand form, whose
  * 128-bit form zeroes the upper half, else the legacy one (a is d).
  */
@@ -6355,13 +6420,16 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     bool aes = in->op >= XTD_AESENC && in->op <= XTD_AESDECLAST;
     bool blend = in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB;
     bool sign = in->op >= XTD_PSIGNB && in->op <= XTD_PSIGND;
+    bool shiftv = in->op >= XTD_PSLLV && in->op <= XTD_PSRAV;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
-    int k = -1, t2 = -1, m = -1, base, off, al, bl, r;
+    int k = -1, k1 = -1, t2 = -1, m = -1, base, off, al, bl, r;
     static const int8_t bsz[] = { 2, 3, 0 };
+    uint64_t lo, hi;
 
     if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
         o[2].ot != (y ? MO_256 : MO_128) ||
-        (aes && !(cpuinfo & CPUINFO_AES))) {
+        (aes && !(cpuinfo & CPUINFO_AES)) ||
+        (in->op == XTD_PSRLV && in->ds.vex_w)) {
         return NO(u);
     }
     if (!vex) {
@@ -6372,6 +6440,17 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
         k = vcache_lit(u, 0x8f8f8f8f8f8f8f8full, 0x8f8f8f8f8f8f8f8full);
     } else if (aes || in->op == XTD_PALIGNR) {
         k = vcache_lit(u, 0, 0);
+    } else if (shiftv) {
+        lo = in->ds.vex_w ? 63
+             : (in->op == XTD_PSRAV ? 31 : 32) * 0x100000001ull;
+        k = vcache_lit(u, lo, lo);
+    } else if (in->op >= XTD_PBLENDW && in->op <= XTD_BLENDPD) {
+        blend_imm(in, 0, &lo, &hi);
+        k = vcache_lit(u, lo, hi);
+        if (y) {
+            blend_imm(in, 1, &lo, &hi);
+            k1 = vcache_lit(u, lo, hi);
+        }
     }
     if (blend) {
         m = vex ? (in->d.immediate & 0xff) >> 4 : 0;
@@ -6399,7 +6478,8 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     al = u->vs.x[a].loc;
     r = vdest(u, d);
     if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || sign || blend ||
-        (in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R)) {
+        (in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R) ||
+        in->op == XTD_PMULHRSW || shiftv) {
         t2 = vtemp(u, r);
         if (sign) {
             k = vtemp(u, r);    /* PSIGN's second scratch */
@@ -6433,7 +6513,8 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
             yld(u, t2, m);
             emit(u, a64_cmlt0(bsz[in->op - XTD_BLENDVPS], t2, t2));
         }
-        lane_op(u, in, XTD_VT0, XTD_VT0, XTD_VT1, XTD_VT1, k, t2);
+        lane_op(u, in, XTD_VT0, XTD_VT0, XTD_VT1, XTD_VT1, k1 >= 0 ? k1 : k,
+                t2);
         yst(u, XTD_VT0, d);
     } else if (vex) {
         yzero(u, d);

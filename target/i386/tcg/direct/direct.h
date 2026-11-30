@@ -178,6 +178,16 @@ typedef enum XtdOp {
     XTD_PSRLQ_R,
     XTD_PSRAW_R,
     XTD_PSRAD_R,
+    XTD_PMULHRSW,
+    XTD_PSADBW,
+    XTD_PHADDW,         /* PHADDW, PHADDD */
+    XTD_PHADDD,
+    XTD_PSLLV,          /* VPSLLV, VPSRLV, VPSRAV: D, or Q by VEX.W */
+    XTD_PSRLV,
+    XTD_PSRAV,
+    XTD_PBLENDW,        /* by the immediate's bits: PBLENDW; BLENDPS and */
+    XTD_BLENDPS,        /* VPBLENDD; BLENDPD */
+    XTD_BLENDPD,
     XTD_BLENDVPS,       /* by the mask's sign bits: XMM0, or VEX's fourth */
     XTD_BLENDVPD,
     XTD_PBLENDVB,
