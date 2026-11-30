@@ -96,9 +96,23 @@ typedef struct XtdVCache {
 
 #define XTD_VCACHE 8
 
+/*
+ * YMM n's upper half (CH-105-design §1.1): at home in env (YH_HOME, as
+ * every boundary has it), held in v-register REG of v18-v31, env's copy
+ * the same (YH_CLEAN) or stale (YH_DIRTY), or known zero with env not yet
+ * written (YH_ZERO).  USED: the instruction that last used it.
+ */
+enum { YH_HOME, YH_CLEAN, YH_DIRTY, YH_ZERO };
+
+typedef struct XtdYh {
+    int8_t st, reg;
+    uint32_t used;
+} XtdYh;
+
 typedef struct XtdVState {
     XtdVec x[16];
     XtdVCache c[XTD_VCACHE];
+    XtdYh y[16];
 } XtdVState;
 
 enum {
@@ -252,6 +266,8 @@ typedef struct XtdUnit {
     uint16_t xver[16];      /* each XMM's version: bumped when written */
     uint32_t vstamp;        /* the instruction being lowered */
     bool vfail;             /* no register, or a dropped value: not lowered */
+    bool yhold;             /* upper halves held in registers (§1.1) */
+    uint32_t vres;          /* v18-v31 taken for the current instruction */
     XtdVState jv[XTD_MAX_INSNS];    /* by insn: a join's state */
     XtdVState bst[XTD_MAX_INSNS];   /* by insn: the state a back edge brings */
     bool bst_set[XTD_MAX_INSNS];
@@ -428,6 +444,11 @@ static void vcanon(XtdVState *s)
     }
 }
 
+static bool yheld(const XtdYh *h)
+{
+    return h->st == YH_CLEAN || h->st == YH_DIRTY;
+}
+
 static bool vcache_same(const XtdVCache *a, const XtdVCache *b)
 {
     return a->what == b->what && a->reg == b->reg &&
@@ -461,6 +482,15 @@ static bool vstate_is(XtdUnit *u, const XtdVState *t)
     }
     for (int c = 0; c < XTD_VCACHE; c++) {
         if (t->c[c].what && !vcache_present(u, &t->c[c])) {
+            return false;
+        }
+    }
+    /* T's upper halves held where T holds them; the others in env. */
+    for (int n = 0; n < 16; n++) {
+        const XtdYh *h = &u->vs.y[n];
+
+        if (yheld(&t->y[n]) ? !yheld(h) || h->reg != t->y[n].reg
+                            : h->st != YH_HOME && h->st != YH_CLEAN) {
             return false;
         }
     }
@@ -509,6 +539,12 @@ static bool vjoin_eq(const XtdVState *a, const XtdVState *b)
             return false;
         }
     }
+    for (int n = 0; n < 16; n++) {
+        if (yheld(&a->y[n]) != yheld(&b->y[n]) ||
+            (yheld(&a->y[n]) && a->y[n].reg != b->y[n].reg)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -531,6 +567,15 @@ static void vjoin_of(XtdUnit *u, XtdVState *t)
             t->c[k++] = *h;
         }
     }
+    /*
+     * Held upper halves stay held, dirty: another edge may bring env stale.
+     * A zero one goes home (an edge holding it elsewhere can't be zero).
+     */
+    for (int n = 0; n < 16; n++) {
+        if (yheld(&u->vs.y[n])) {
+            t->y[n] = (XtdYh) { .st = YH_DIRTY, .reg = u->vs.y[n].reg };
+        }
+    }
 }
 
 /* Whether v-register R holds a value of an XMM but EXCEPT, or a cache. */
@@ -549,13 +594,25 @@ static bool vreg_used(XtdUnit *u, int r, int except)
             return true;
         }
     }
-    return false;
+    for (int n = 0; n < 16; n++) {
+        if (yheld(&u->vs.y[n]) && u->vs.y[n].reg == r) {
+            return true;
+        }
+    }
+    return r >= XTD_VFIRST && (u->vres & (1u << r));
 }
 
-/* A free v-register of v18-v31, dropping the least recently used cache. */
+static uint32_t ymmh_off(int n);
+
+/*
+ * A free v-register of v18-v31, dropping the least recently used cache or
+ * held upper half (stored first if dirty) that the current instruction
+ * hasn't used.
+ */
 static int vreg_alloc(XtdUnit *u)
 {
-    int victim = -1;
+    int victim = -1, yv = -1;
+    uint32_t best = UINT32_MAX;
 
     for (int r = XTD_VFIRST; r <= XTD_VLAST; r++) {
         if (!vreg_used(u, r, -1)) {
@@ -565,10 +622,28 @@ static int vreg_alloc(XtdUnit *u)
     for (int c = 0; c < XTD_VCACHE; c++) {
         const XtdVCache *h = &u->vs.c[c];
 
-        if (h->what && h->used != u->vstamp &&
-            (victim < 0 || h->used < u->vs.c[victim].used)) {
+        if (h->what && h->used != u->vstamp && h->used < best) {
             victim = c;
+            best = h->used;
         }
+    }
+    for (int n = 0; n < 16; n++) {
+        const XtdYh *h = &u->vs.y[n];
+
+        if (yheld(h) && h->used != u->vstamp &&
+            !(u->vres & (1u << h->reg)) && h->used < best) {
+            yv = n;
+            best = h->used;
+        }
+    }
+    if (yv >= 0) {
+        XtdYh *h = &u->vs.y[yv];
+
+        if (h->st == YH_DIRTY) {
+            emit(u, a64_vldst_u(4, false, h->reg, XTD_ENV, ymmh_off(yv)));
+        }
+        h->st = YH_HOME;
+        return h->reg;
     }
     if (victim < 0) {
         u->vfail = true;
@@ -578,10 +653,21 @@ static int vreg_alloc(XtdUnit *u)
     return u->vs.c[victim].reg;
 }
 
+/* R taken for the instruction being lowered (upper halves held). */
+static void vreserve(XtdUnit *u, int r)
+{
+    if (u->yhold && r >= XTD_VFIRST && r <= XTD_VLAST) {
+        u->vres |= 1u << r;
+    }
+}
+
 /* Where a new value of XMM N goes: its place, unless another holds it. */
 static int vdest(XtdUnit *u, int n)
 {
-    return vreg_used(u, n, n) ? vreg_alloc(u) : n;
+    int r = vreg_used(u, n, n) ? vreg_alloc(u) : n;
+
+    vreserve(u, r);
+    return r;
 }
 
 static void vwrite(XtdUnit *u, int n, int r, int form)
@@ -748,13 +834,33 @@ static int vcache_mask(XtdUnit *u, int m, int sin, int sout)
 }
 
 /*
- * Into join state T: every XMM computed and moved to its place in T's form
- * (a parallel move), then T's caches made in their registers.
+ * Into join state T: the upper halves T doesn't hold where they are now
+ * sent home (stored if dirty or zero); every XMM computed and moved to its
+ * place in T's form (a parallel move); T's caches made in their registers;
+ * the upper halves T holds loaded into its registers where they aren't
+ * held there already.
  */
 static void vnorm(XtdUnit *u, const XtdVState *t)
 {
     int pending[16], np = 0;
+    bool zero = false;
 
+    for (int n = 0; n < 16; n++) {
+        XtdYh *h = &u->vs.y[n];
+
+        if (yheld(h) && yheld(&t->y[n]) && h->reg == t->y[n].reg) {
+            continue;
+        }
+        if (h->st == YH_ZERO && !zero) {
+            emit(u, a64_movi16b(XTD_VT0, 0));
+            zero = true;
+        }
+        if (h->st == YH_DIRTY || h->st == YH_ZERO) {
+            emit(u, a64_vldst_u(4, false, h->st == YH_ZERO ? XTD_VT0 : h->reg,
+                                XTD_ENV, ymmh_off(n)));
+        }
+        h->st = YH_HOME;
+    }
     for (int n = 0; n < 16; n++) {
         vplain(u, n);
     }
@@ -822,6 +928,15 @@ static void vnorm(XtdUnit *u, const XtdVState *t)
             u->vs.c[c].ver = u->xver[t->c[c].src];
         }
         u->vs.c[c].used = u->vstamp;
+    }
+    for (int n = 0; n < 16; n++) {
+        XtdYh *h = &u->vs.y[n];
+
+        if (yheld(&t->y[n]) && !(yheld(h) && h->reg == t->y[n].reg)) {
+            emit(u, a64_vldst_u(4, true, t->y[n].reg, XTD_ENV, ymmh_off(n)));
+        }
+        *h = t->y[n];
+        h->used = u->vstamp;
     }
 }
 
@@ -6172,12 +6287,14 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
 }
 
 /*
- * The VEX encodings.  The YMM upper halves (bits 128-255) stay in env,
- * where TCG keeps them: a 256-bit operation does its low half as the
- * 128-bit one does and its upper half on VT0/VT1, loaded from env and
- * stored back.  A VEX.128 write zeroes the destination's upper half.
- * Memory operands are loaded before anything is written, so that a
- * record's recovery leaves with the instruction undone.
+ * The VEX encodings.  The YMM upper halves (bits 128-255) are at home in
+ * env, where TCG keeps them, and held in v18-v31 between boundaries
+ * (XtdYh, CH-105-design §1.1): a 256-bit operation does its low half as
+ * the 128-bit one does, then its upper half on the sources' held
+ * registers (yr) into the destination's (yw, ydone).  A VEX.128 write
+ * makes the destination's upper half zero.  Memory operands are loaded
+ * before anything is written, so that a record's recovery leaves with the
+ * instruction undone.
  */
 static uint32_t ymmh_off(int n)
 {
@@ -6200,17 +6317,129 @@ static void yst(XtdUnit *u, int vt, int n)
     u->yz &= ~xbit(n);
 }
 
-/* XMM N's upper half zeroed (once in a block: yz). */
+/* XMM N's upper half zeroed. */
 static void yzero(XtdUnit *u, int n)
 {
     int z;
 
+    if (u->yhold) {
+        u->vs.y[n].st = YH_ZERO;
+        return;
+    }
     if (u->yz & xbit(n)) {
         return;
     }
     z = vcache_lit(u, 0, 0);
     emit(u, a64_vldst_u(4, false, z, XTD_ENV, ymmh_off(n)));
     u->yz |= xbit(n);
+}
+
+/*
+ * A register holding XMM N's upper half, to read: held, loaded (held
+ * clean), or the zero constant.  Not holding them: loaded into VT.
+ */
+static int yr(XtdUnit *u, int n, int vt)
+{
+    XtdYh *h = &u->vs.y[n];
+    int r;
+
+    if (!u->yhold) {
+        yld(u, vt, n);
+        return vt;
+    }
+    if (h->st == YH_ZERO) {
+        r = vcache_lit(u, 0, 0);
+        vreserve(u, r);
+        return r;
+    }
+    if (h->st == YH_HOME) {
+        r = vreg_alloc(u);
+        if (u->vfail) {
+            return XTD_VT1;
+        }
+        yld(u, r, n);
+        *h = (XtdYh) { .st = YH_CLEAN, .reg = r };
+    }
+    h->used = u->vstamp;
+    vreserve(u, h->reg);
+    return h->reg;
+}
+
+/*
+ * The register for XMM N's new upper half, which ydone then makes it: its
+ * held one, or a free one.  Not holding them: VT.
+ */
+static int yw(XtdUnit *u, int n, int vt)
+{
+    int r;
+
+    if (!u->yhold) {
+        return vt;
+    }
+    r = yheld(&u->vs.y[n]) ? u->vs.y[n].reg : vreg_alloc(u);
+    vreserve(u, r);
+    return r;
+}
+
+/* As yw, but never the held one: for a value written before a record. */
+static int yfresh(XtdUnit *u, int n, int vt)
+{
+    int r;
+
+    if (!u->yhold) {
+        return vt;
+    }
+    r = vreg_alloc(u);
+    vreserve(u, r);
+    return r;
+}
+
+/* XMM N's upper half is now R (not holding them: stored from R). */
+static void ydone(XtdUnit *u, int n, int r)
+{
+    if (!u->yhold) {
+        yst(u, r, n);
+        return;
+    }
+    u->vs.y[n] = (XtdYh) { .st = YH_DIRTY, .reg = r, .used = u->vstamp };
+}
+
+/* XMM D's upper half = XMM S's (D != S); VT the scratch when not holding. */
+static void ycopy(XtdUnit *u, int d, int s, int vt)
+{
+    const XtdYh *h = &u->vs.y[s];
+    int r;
+
+    if (!u->yhold) {
+        yld(u, vt, s);
+        yst(u, vt, d);
+        return;
+    }
+    if (h->st == YH_ZERO) {
+        yzero(u, d);
+        return;
+    }
+    r = yw(u, d, vt);
+    if (yheld(h)) {
+        emit(u, a64_vmov(r, h->reg));
+    } else {
+        yld(u, r, s);
+    }
+    ydone(u, d, r);
+}
+
+/* RD = XMM N's upper half, a copy. */
+static void yget(XtdUnit *u, int rd, int n)
+{
+    const XtdYh *h = &u->vs.y[n];
+
+    if (u->yhold && h->st == YH_ZERO) {
+        emit(u, a64_movi16b(rd, 0));
+    } else if (u->yhold && yheld(h)) {
+        emit(u, a64_vmov(rd, h->reg));
+    } else {
+        yld(u, rd, n);
+    }
 }
 
 /*
@@ -6482,10 +6711,21 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
  */
 static int vtemp2(XtdUnit *u, int r, int r2)
 {
-    for (int t = XTD_VFIRST; t <= XTD_VLAST; t++) {
+    int t;
+
+    for (t = XTD_VFIRST; t <= XTD_VLAST; t++) {
         if (t != r && t != r2 && !vreg_used(u, t, -1)) {
+            vreserve(u, t);
             return t;
         }
+    }
+    if (u->yhold) {
+        /* A held upper half or a cache given up (R and R2 are taken). */
+        vreserve(u, r);
+        vreserve(u, r2);
+        t = vreg_alloc(u);
+        vreserve(u, t);
+        return t;
     }
     u->vfail = true;
     return XTD_VT1;
@@ -6631,17 +6871,16 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     lane_op(u, in, r, al, bl, XTD_VT0, k, t2, 0);
     vwrite(u, d, r, VF_X);
     if (y) {
-        yld(u, XTD_VT0, a);
-        if (b >= 0) {
-            yld(u, XTD_VT1, b);
-        }
+        int ah = yr(u, a, XTD_VT0), dh;
+        int bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
+
         if (blend) {
-            yld(u, t2, m);
-            emit(u, a64_cmlt0(bsz[in->op - XTD_BLENDVPS], t2, t2));
+            emit(u, a64_cmlt0(bsz[in->op - XTD_BLENDVPS], t2,
+                              yr(u, m, t2)));
         }
-        lane_op(u, in, XTD_VT0, XTD_VT0, XTD_VT1, XTD_VT1, k1 >= 0 ? k1 : k,
-                t2, 1);
-        yst(u, XTD_VT0, d);
+        dh = yw(u, d, XTD_VT0);
+        lane_op(u, in, dh, ah, bh, XTD_VT1, k1 >= 0 ? k1 : k, t2, 1);
+        ydone(u, d, dh);
     } else if (vex) {
         yzero(u, d);
     }
@@ -6660,7 +6899,7 @@ static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex)
     bool y = vex && in->ds.vex_l;
     int k = in->op - XTD_PMOVSXBW, d = xreg(&o[0]), s = xreg(&o[2]);
     bool sg = k < 6;
-    int steps, lg, base, off, c, r;
+    int steps, lg, base, off, c, r, dh = -1;
 
     k %= 6;
     steps = dv[k] - sv[k];
@@ -6691,13 +6930,14 @@ static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex)
         c = XTD_VT0;
     }
     if (y) {
-        emit(u, a64_xtl(sg, true, dv[k] - 1, XTD_VT1, c));
+        dh = yw(u, d, XTD_VT1);
+        emit(u, a64_xtl(sg, true, dv[k] - 1, dh, c));
     }
     r = vdest(u, d);
     emit(u, a64_xtl(sg, false, dv[k] - 1, r, c));
     vwrite(u, d, r, VF_X);
     if (y) {
-        yst(u, XTD_VT1, d);
+        ydone(u, d, dh);
     } else if (vex) {
         yzero(u, d);
     }
@@ -6846,11 +7086,10 @@ static bool avx_unop(XtdUnit *u, XtdInsn *in)
     lane_un(u, in, r, sl, k, z);
     vwrite(u, d, r, VF_X);
     if (y) {
-        if (s >= 0) {
-            yld(u, XTD_VT1, s);
-        }
-        lane_un(u, in, XTD_VT0, XTD_VT1, k, z);
-        yst(u, XTD_VT0, d);
+        int sh = s >= 0 ? yr(u, s, XTD_VT1) : XTD_VT1, dh = yw(u, d, XTD_VT0);
+
+        lane_un(u, in, dh, sh, k, z);
+        ydone(u, d, dh);
     } else {
         yzero(u, d);
     }
@@ -6862,7 +7101,7 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = in->d.op;
     bool y = in->ds.vex_l;
-    int d = xreg(&o[0]), s = xreg(&o[2]), base, off, r, l;
+    int d = xreg(&o[0]), s = xreg(&o[2]), base, off, r, l, dh = -1, sh;
 
     if (o[0].ot != (y ? MO_256 : MO_128) || o[2].ot != o[0].ot) {
         return NO(u);
@@ -6873,8 +7112,7 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
             u->vs.x[d] = u->vs.x[s];
             u->xver[d]++;
             if (y) {
-                yld(u, XTD_VT0, s);
-                yst(u, XTD_VT0, d);
+                ycopy(u, d, s, XTD_VT0);
             }
         }
         if (!y) {
@@ -6887,15 +7125,16 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
             return NO(u);
         }
         if (y) {
+            dh = yfresh(u, d, XTD_VT1);
             record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+            emit(u, a64_vldur(4, true, dh, base, off + 16));
         }
         r = vdest(u, d);
         record(u);
         emit(u, a64_vldur(4, true, r, base, off));
         vwrite(u, d, r, VF_X);
         if (y) {
-            yst(u, XTD_VT1, d);
+            ydone(u, d, dh);
         } else {
             yzero(u, d);
         }
@@ -6915,7 +7154,7 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
         return true;
     }
     /* Both halves by one STP: one access, so a record's leaves none done. */
-    yld(u, XTD_VT0, s);
+    sh = yr(u, s, XTD_VT0);
     if (off & 15) {
         emit(u, off < 0 ? a64_addsub_i(2, true, XTD_T1, base, -off, false)
                         : a64_addsub_i(0, true, XTD_T1, base, off, false));
@@ -6923,7 +7162,7 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
         off = 0;
     }
     record(u);
-    emit(u, a64_stp_q(l, XTD_VT0, base, off));
+    emit(u, a64_stp_q(l, sh, base, off));
     return true;
 }
 
@@ -6946,8 +7185,7 @@ static bool avx_pmovmskb(XtdUnit *u, XtdInsn *in)
         int l = u->vs.x[s].loc;
 
         if (h) {
-            yld(u, XTD_VT0, s);
-            l = XTD_VT0;
+            l = yr(u, s, XTD_VT0);
         }
         emit(u, a64_cmlt0(0, XTD_VT0, l));
         emit(u, a64_v3(0, XTD_VT0, XTD_VT0, w));
@@ -6975,7 +7213,7 @@ static void perm2_src(XtdUnit *u, int t, unsigned sel, int a, int b,
         record(u);
         emit(u, a64_vldur(4, true, t, base, off + (sel & 1) * 16));
     } else if (sel & 1) {
-        yld(u, t, n);
+        yget(u, t, n);
     } else {
         l = u->vs.x[n].loc;
         if (l != t) {
@@ -6991,7 +7229,7 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
     bool y = in->ds.vex_l;
     unsigned imm = in->d.immediate & 0xff;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
-    int base = 0, off = 0, r, l, k0, k1;
+    int base = 0, off = 0, r, l, k0, k1, dh;
 
     switch (in->op) {
     case XTD_VZEROUPPER:
@@ -7010,7 +7248,11 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         record(u);
         emit(u, a64_vldur(4, true, r, base, off));
         vwrite(u, d, r, VF_X);
-        yst(u, r, d);
+        dh = yw(u, d, r);
+        if (dh != r) {
+            emit(u, a64_vmov(dh, r));
+        }
+        ydone(u, d, dh);
         return !u->vfail;
     case XTD_VINSERT128:
         if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea)) {
@@ -7033,15 +7275,18 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         }
         if (imm & 1) {
             /* b into the upper half; the low half a's. */
-            yst(u, l, d);
+            dh = yw(u, d, l);
+            if (dh != l) {
+                emit(u, a64_vmov(dh, l));
+            }
+            ydone(u, d, dh);
             if (d != a) {
                 u->vs.x[d] = u->vs.x[a];
                 u->xver[d]++;
             }
         } else {
             if (d != a) {
-                yld(u, XTD_VT0, a);
-                yst(u, XTD_VT0, d);
+                ycopy(u, d, a, XTD_VT0);
             }
             if (b < 0) {
                 r = vdest(u, d);
@@ -7064,7 +7309,7 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         if (d >= 0) {
             if (imm & 1) {
                 r = vdest(u, d);
-                yld(u, r, a);
+                yget(u, r, a);
                 vwrite(u, d, r, VF_X);
             } else if (d != a) {
                 u->vs.x[d] = u->vs.x[a];
@@ -7075,8 +7320,7 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         }
         l = u->vs.x[a].loc;
         if (imm & 1) {
-            yld(u, XTD_VT0, a);
-            l = XTD_VT0;
+            l = yr(u, a, XTD_VT0);
         }
         if (!vaddress(u, in, &base, &off)) {
             return NO(u);
@@ -7103,7 +7347,11 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         r = vdest(u, d);
         emit(u, a64_vmov(r, XTD_VT0));
         vwrite(u, d, r, VF_X);
-        yst(u, XTD_VT1, d);
+        dh = yw(u, d, XTD_VT1);
+        if (dh != XTD_VT1) {
+            emit(u, a64_vmov(dh, XTD_VT1));
+        }
+        ydone(u, d, dh);
         return !u->vfail;
     case XTD_VPERMQ: {
         /* {VT0, VT1} = the source, by TBL of both: the upper half first. */
@@ -7129,7 +7377,7 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
                 return NO(u);
             }
             emit(u, a64_vmov(XTD_VT0, u->vs.x[a].loc));
-            yld(u, XTD_VT1, a);
+            yget(u, XTD_VT1, a);
         } else {
             if (!yaddress(u, in, true, &base, &off)) {
                 return NO(u);
@@ -7143,8 +7391,9 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
             return NO(u);
         }
         r = vdest(u, d);
-        emit(u, a64_tbl2(r, XTD_VT0, k1));
-        yst(u, r, d);
+        dh = yw(u, d, r);
+        emit(u, a64_tbl2(dh, XTD_VT0, k1));
+        ydone(u, d, dh);
         emit(u, a64_tbl2(r, XTD_VT0, k0));
         vwrite(u, d, r, VF_X);
         return !u->vfail;
@@ -7173,7 +7422,11 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         emit(u, a64_dup0(sz, r, l));
         vwrite(u, d, r, VF_X);
         if (y) {
-            yst(u, r, d);
+            dh = yw(u, d, r);
+            if (dh != r) {
+                emit(u, a64_vmov(dh, r));
+            }
+            ydone(u, d, dh);
         } else {
             yzero(u, d);
         }
@@ -7234,13 +7487,12 @@ static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex)
     emit(u, a64_v3(0, p, u->vs.x[a].loc, bl));
     emit(u, a64_vbic(q, bl, u->vs.x[a].loc));
     if (y) {
-        yld(u, XTD_VT0, a);
-        if (b >= 0) {
-            yld(u, XTD_VT1, b);
-        }
-        emit(u, a64_v3(0, t, XTD_VT0, XTD_VT1));
+        int ah = yr(u, a, XTD_VT0);
+        int bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
+
+        emit(u, a64_v3(0, t, ah, bh));
         emit(u, a64_v3(1, p, p, t));
-        emit(u, a64_vbic(t, XTD_VT1, XTD_VT0));
+        emit(u, a64_vbic(t, bh, ah));
         emit(u, a64_v3(1, q, q, t));
     }
     emit(u, a64_umaxp_4s(p, p, q));
@@ -7273,7 +7525,7 @@ static bool avx_vnni(XtdUnit *u, XtdInsn *in)
     const X86DecodedOp *o = in->d.op;
     bool y = in->ds.vex_l, sat = in->op == XTD_PDPBUSDS;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
-    int base, off, bl, t, r, dh;
+    int base, off, bl, t, r, ah, bh, dold, dh;
 
     if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
         o[2].ot != (y ? MO_256 : MO_128) || !(cpuinfo & CPUINFO_I8MM)) {
@@ -7313,19 +7565,15 @@ static bool avx_vnni(XtdUnit *u, XtdInsn *in)
         yzero(u, d);
         return !u->vfail;
     }
-    yld(u, XTD_VT0, a);
-    if (b >= 0) {
-        yld(u, XTD_VT1, b);
-    }
+    ah = yr(u, a, XTD_VT0);
+    bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
     emit(u, a64_movi16b(t, 0));
-    emit(u, a64_usdot(t, XTD_VT0, XTD_VT1));
-    /* d's upper half: loaded already if d is a source. */
-    dh = d == a ? XTD_VT0 : d == b ? XTD_VT1 : XTD_VT0;
-    if (d != a && d != b) {
-        yld(u, XTD_VT0, d);
-    }
-    emit(u, sat ? a64_sqadd(2, XTD_VT0, dh, t) : a64_vadd(2, XTD_VT0, dh, t));
-    yst(u, XTD_VT0, d);
+    emit(u, a64_usdot(t, ah, bh));
+    /* d's upper half: read already if d is a source. */
+    dold = d == a ? ah : d == b ? bh : yr(u, d, XTD_VT0);
+    dh = yw(u, d, XTD_VT0);
+    emit(u, sat ? a64_sqadd(2, dh, dold, t) : a64_vadd(2, dh, dold, t));
+    ydone(u, d, dh);
     return !u->vfail;
 }
 
@@ -7393,20 +7641,25 @@ static bool avx_fma(XtdUnit *u, XtdInsn *in)
         yzero(u, d);
         return !u->vfail;
     }
-    /* The upper halves: d's in T, a's in VT0, b's in VT1. */
-    v[0] = t;
-    v[1] = XTD_VT0;
-    v[2] = XTD_VT1;
-    yld(u, t, d);
-    yld(u, XTD_VT0, a);
-    if (b >= 0) {
-        yld(u, XTD_VT1, b);
-    }
+    /*
+     * The upper halves (not holding them: d's in T, a's in VT0, b's in
+     * VT1), into d's new one unless that's a factor's register: then VT0.
+     */
+    v[0] = yr(u, d, t);
+    v[1] = yr(u, a, XTD_VT0);
+    v[2] = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
+    r = yw(u, d, v[fc[f]]);
+    x = r == v[fa[f]] || r == v[fb[f]] ? XTD_VT0 : r;
     if (neg) {
-        emit(u, a64_vfneg(w, v[fc[f]], v[fc[f]]));
+        emit(u, a64_vfneg(w, x, v[fc[f]]));
+    } else if (x != v[fc[f]]) {
+        emit(u, a64_vmov(x, v[fc[f]]));
     }
-    emit(u, a64_vfmla(sub, w, v[fc[f]], v[fa[f]], v[fb[f]]));
-    yst(u, v[fc[f]], d);
+    emit(u, a64_vfmla(sub, w, x, v[fa[f]], v[fb[f]]));
+    if (x != r) {
+        emit(u, a64_vmov(r, x));
+    }
+    ydone(u, d, r);
     return !u->vfail;
 }
 
@@ -7525,11 +7778,13 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
         return NO(u);
     }
     if (wide) {
-        emit(u, a64_fcvtl(true, XTD_VT1, bl));
+        int dh = yw(u, d, XTD_VT1);
+
+        emit(u, a64_fcvtl(true, dh, bl));
         r = vdest(u, d);
         emit(u, a64_fcvtl(false, r, bl));
         vwrite(u, d, r, VF_X);
-        yst(u, XTD_VT1, d);
+        ydone(u, d, dh);
         return !u->vfail;
     }
     if (two) {
@@ -7545,14 +7800,13 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
     }
     fp_lane(u, in, r, al, bl, t, t2, c1, c2);
     vwrite(u, d, r, VF_X);
-    if (two) {
-        yld(u, XTD_VT0, a);
+    {
+        int ah = two ? yr(u, a, XTD_VT0) : XTD_VT0;
+        int bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1, dh = yw(u, d, XTD_VT0);
+
+        fp_lane(u, in, dh, ah, bh, t, t2, c1, c2);
+        ydone(u, d, dh);
     }
-    if (b >= 0) {
-        yld(u, XTD_VT1, b);
-    }
-    fp_lane(u, in, XTD_VT0, XTD_VT0, XTD_VT1, t, t2, c1, c2);
-    yst(u, XTD_VT0, d);
     return !u->vfail;
 }
 
@@ -7910,6 +8164,8 @@ static void compile(XtdUnit *u, vaddr entry)
     u->zx_set = false;
     u->pf_bool = false;
     u->yz = 0;
+    u->yhold = !dt_off("ymmhold");
+    u->vres = 0;
     u->tf_kind = 0;
     u->skip_next = false;
     u->decline = NULL;
@@ -7974,6 +8230,7 @@ static void compile(XtdUnit *u, vaddr entry)
         }
         deferred_before(u, in);
         u->no_line = 0;
+        u->vres = 0;
         if (u->skip_next) {
             u->skip_next = false;       /* folded into the previous one */
         } else if (fusable(u, i)) {
@@ -7992,6 +8249,7 @@ static void compile(XtdUnit *u, vaddr entry)
         }
         in->code_end = u->nc;
         u->fuse_reg = u->fuse_src = -1;
+        u->vres = 0;
         if (in->fdef & F_P) {
             u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
                          in->op == XTD_PTEST;
@@ -8030,6 +8288,7 @@ static void compile(XtdUnit *u, vaddr entry)
 
         u->vs = st->vs;
         memcpy(u->xver, st->xver, sizeof(u->xver));
+        u->vres = 0;
         if (st->to_insn >= 0) {
             /* An edge into a join: the vectors into its state. */
             stub_word[s] = u->nc;
