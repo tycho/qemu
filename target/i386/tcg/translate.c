@@ -5633,6 +5633,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VRSQRT, XTD_RSQRT }, { gen_VRCP, XTD_RCP },
         { gen_VCVTSx2SI, XTD_CVTSX2SI }, { gen_VCVTDQ2PS, XTD_CVTDQ2PS },
         { gen_VCVTTPS2DQ, XTD_CVTTPS2DQ }, { gen_VCVTPS2DQ, XTD_CVTPS2DQ },
+        { gen_VCVTPS2PD, XTD_CVTPS2PD },
     };
 
     *ext = decode->e.ext1 == X86_EXT_Signed ? XTD_EXT_SIGN
