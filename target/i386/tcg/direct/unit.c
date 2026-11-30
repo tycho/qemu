@@ -1439,11 +1439,12 @@ static bool cf_unrooted_any(void)
 /*
  * The flags IN reads, with OUT live after it.  A shift or rotate by CL
  * reads the flags it writes only to keep them for a count of 0: where they
- * are dead after it, so are those reads.
+ * are dead after it, so are those reads.  Development, measurement only:
+ * XTCG_DT_OFF=clkeep takes them as read everywhere.
  */
 static uint8_t flags_read(const XtdInsn *in, uint8_t out)
 {
-    return in->fpass ? in->fuse & out : in->fuse;
+    return in->fpass && !dt_off("clkeep") ? in->fuse & out : in->fuse;
 }
 
 static void liveness_pass(XtdUnit *u, bool exports)
@@ -4633,6 +4634,48 @@ static void call_push(XtdUnit *u, XtdInsn *in, int i)
     in->ft_done = true;
 }
 
+/*
+ * The register of a PUSH or POP of a 64-bit register at I + 1 that pairs
+ * with IN's, which is R: the same operation, reached only by falling
+ * through, neither register RSP, and a POP's two registers distinct (LDP
+ * with Rt == Rt2 is unpredictable); or -1.  Development, measurement only:
+ * XTCG_DT_OFF=pairs pairs none.
+ */
+static int stack_pair(XtdUnit *u, const XtdInsn *in, int i, int r)
+{
+    const XtdInsn *nx = i + 1 < u->n ? &u->insn[i + 1] : NULL;
+    const X86DecodedOp *o;
+    int r2;
+
+    if (dt_off("pairs") ||
+        !nx || in->ft != i + 1 || nx->join || nx->landing ||
+        nx->op != in->op || (nx->ds.prefix & PREFIX_DATA)) {
+        return -1;
+    }
+    o = &nx->d.op[in->op == XTD_PUSH ? 1 : 0];
+    if (o->unit != X86_OP_INT || o->has_ea || o->ot != MO_64) {
+        return -1;
+    }
+    r2 = xtd_gpr[o->n];
+    if (r2 == XTD_RSP || (in->op == XTD_POP && r2 == r)) {
+        return -1;
+    }
+    return r2;
+}
+
+/*
+ * The record of an access that performs two guest instructions' (a pair
+ * of PUSHes or POPs): a fault there may be the second's, so the engine
+ * runs the first alone before raising anything.
+ */
+static void record_pair(XtdUnit *u)
+{
+    record(u);
+    if (!u->overflow) {
+        u->rec_live[u->records - 1] |= XTD_REC_PAIR;
+    }
+}
+
 static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o;
@@ -4660,7 +4703,17 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
                 return NO(u);
             }
         } else {
+            int r2;
+
             r = xtd_gpr[o->n];
+            r2 = r == XTD_RSP || o->ot != MO_64 ? -1 : stack_pair(u, in, i, r);
+            if (r2 >= 0) {
+                /* PUSH r; PUSH r2: r2 at the lower address. */
+                record_pair(u);
+                emit(u, a64_stp_pre(r2, r, XTD_RSP, -16));
+                u->skip_next = true;
+                return true;
+            }
         }
         record(u);
         if (r == XTD_RSP) {
@@ -4676,8 +4729,19 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
         if (o->unit != X86_OP_INT || o->has_ea) {
             return NO(u);
         }
-        record(u);
         r = xtd_gpr[o->n];
+        if (r != XTD_RSP && o->ot == MO_64) {
+            int r2 = stack_pair(u, in, i, r);
+
+            if (r2 >= 0) {
+                /* POP r; POP r2: r from the lower address. */
+                record_pair(u);
+                emit(u, a64_ldp_post(r, r2, XTD_RSP, 16));
+                u->skip_next = true;
+                return true;
+            }
+        }
+        record(u);
         emit(u, r == XTD_RSP ? a64_ldur(3, true, XTD_RSP, XTD_RSP, 0)
                              : a64_ldr_post(r, XTD_RSP, 8));
         return true;

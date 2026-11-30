@@ -366,8 +366,10 @@ bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault);
 /*
  * Record K: the word of its access, the word of its recovery stub, the
  * instruction's RIP and the flags live into it (CC_* bits' order: C, P, A,
- * Z, S, O as bits 0-5).
+ * Z, S, O as bits 0-5), with XTD_REC_PAIR where the access performs two
+ * instructions' (a pair of PUSHes or POPs: a fault may be the second's).
  */
+#define XTD_REC_PAIR 0x80
 void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live);
 void xtd_build_landing(int k, vaddr *rip, int *word);
 /*
