@@ -117,6 +117,7 @@ typedef struct XtdInsn {
     X86DecodedInsn d;
     uint8_t fdef;           /* flags it writes (undefined ones included) */
     uint8_t fuse;           /* flags it reads */
+    bool fpass;             /* reads them only to keep its own (count 0) */
     uint8_t flive;          /* flags live after it, exports included */
     uint8_t freal;          /* flags live after it for guest readers */
     int target;             /* JCC/JMP: the target's index, or -1 (an exit) */
@@ -886,6 +887,7 @@ static void flag_effects(XtdInsn *in)
         if (in->d.op[2].unit == X86_OP_INT) {
             /* By CL: a zero count changes nothing, so both are read too. */
             in->fdef = in->fuse = F_C | F_O;
+            in->fpass = true;
         } else if (in->d.op[2].unit == X86_OP_SKIP) {
             in->fdef = F_C | F_O;
         } else {
@@ -896,6 +898,7 @@ static void flag_effects(XtdInsn *in)
     case XTD_SHLD: case XTD_SHRD:
         if (in->d.e.op3 != X86_TYPE_I) {
             in->fdef = in->fuse = F_ALL;        /* by CL */
+            in->fpass = true;
         } else {
             in->fdef = (in->d.immediate &
                         (in->d.op[0].ot == MO_64 ? 63 : 31)) ? F_ALL : 0;
@@ -905,6 +908,7 @@ static void flag_effects(XtdInsn *in)
         if (in->d.op[2].unit == X86_OP_INT) {
             /* By CL: a zero count changes nothing, so all are read too. */
             in->fdef = in->fuse = F_ALL;
+            in->fpass = true;
         } else if (in->d.op[2].unit == X86_OP_SKIP) {
             in->fdef = F_ALL;           /* by one */
         } else {
@@ -1432,6 +1436,16 @@ static bool cf_unrooted_any(void)
     return false;
 }
 
+/*
+ * The flags IN reads, with OUT live after it.  A shift or rotate by CL
+ * reads the flags it writes only to keep them for a count of 0: where they
+ * are dead after it, so are those reads.
+ */
+static uint8_t flags_read(const XtdInsn *in, uint8_t out)
+{
+    return in->fpass ? in->fuse & out : in->fuse;
+}
+
 static void liveness_pass(XtdUnit *u, bool exports)
 {
     uint8_t live_in[XTD_MAX_INSNS];
@@ -1474,7 +1488,7 @@ static void liveness_pass(XtdUnit *u, bool exports)
             } else {
                 in->freal = out;
             }
-            li = (out & ~in->fdef) | in->fuse;
+            li = (out & ~in->fdef) | flags_read(in, out);
             if (in->landing) {
                 li |= r[PFR_LAND];      /* an entry */
             }
@@ -2463,7 +2477,7 @@ static void deferred_before(XtdUnit *u, const XtdInsn *in)
 
     /* Flags no longer live (exports included) need no recipe. */
     u->dfr &= in->lin;
-    if ((u->dfr & in->fuse) && !u->tf_kind) {
+    if ((u->dfr & flags_read(in, in->flive)) && !u->tf_kind) {
         /*
          * A reader of a deferred flag (a shift by CL, which may keep them
          * all); not a Jcc a TEST is fused into, which tests the register.
