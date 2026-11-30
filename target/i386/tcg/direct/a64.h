@@ -323,6 +323,25 @@ static inline uint32_t a64_ldur(int size, bool load, int rt, int rn, int imm9)
            ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
 }
 
+/* Plain LDR/STR (unsigned offset, scaled by the size), zero-extending */
+static inline uint32_t a64_ldst_u(int size, bool load, int rt, int rn,
+                                  uint32_t off)
+{
+    return 0x39000000 | ((uint32_t)size << 30) | ((uint32_t)load << 22) |
+           ((off >> size) << 10) | (rn << 5) | rt;
+}
+
+/* MRS Xt, FPSR and MSR FPSR, Xt */
+static inline uint32_t a64_mrs_fpsr(int rt)
+{
+    return 0xd53b4420 | rt;
+}
+
+static inline uint32_t a64_msr_fpsr(int rt)
+{
+    return 0xd51b4420 | rt;
+}
+
 /* Plain LDR/STR [rn, rm, lsl #size] (register offset, scaled when S) */
 static inline uint32_t a64_ldst_rr(int size, bool load, int rt, int rn,
                                    int rm, bool s)
