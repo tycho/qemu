@@ -1585,10 +1585,14 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
 
     *use = *def = *usee = 0;
     if (in->ds.prefix & PREFIX_VEX) {
-        /* Three operands: operand 0 written, 1 and 2 read (an FMA's 0 too). */
+        /*
+         * Three operands: operand 0 written, 1 and 2 read (an FMA's and a
+         * dot product's 0 too).
+         */
         *def = in->op == XTD_VZEROUPPER ? 0 : xbit(d);
         *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
-        if (in->op >= XTD_FMA_FIRST && in->op <= XTD_FMA_LAST) {
+        if ((in->op >= XTD_FMA_FIRST && in->op <= XTD_FMA_LAST) ||
+            in->op == XTD_PDPBUSD || in->op == XTD_PDPBUSDS) {
             *use |= xbit(d);
         }
         if (in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB) {
@@ -7059,6 +7063,73 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * VPDPBUSD/VPDPBUSDS: each dword of d plus the four products of a's
+ * unsigned bytes and b's signed ones, as TCG's native form: USDOT into
+ * zero, then added (VPDPBUSDS: with saturation; four products can't
+ * overflow).
+ */
+static bool avx_vnni(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l, sat = in->op == XTD_PDPBUSDS;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int base, off, bl, t, r, dh;
+
+    if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
+        o[2].ot != (y ? MO_256 : MO_128) || !(cpuinfo & CPUINFO_I8MM)) {
+        return NO(u);
+    }
+    vconv(u, d, VF_X);
+    vconv(u, a, VF_X);
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        bl = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        if (y) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        bl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    r = vdest(u, d);
+    t = vtemp(u, r);
+    if (u->vfail) {
+        return NO(u);
+    }
+    emit(u, a64_movi16b(t, 0));
+    emit(u, a64_usdot(t, u->vs.x[a].loc, bl));
+    emit(u, sat ? a64_sqadd(2, r, u->vs.x[d].loc, t)
+                : a64_vadd(2, r, u->vs.x[d].loc, t));
+    vwrite(u, d, r, VF_X);
+    if (!y) {
+        yzero(u, d);
+        return !u->vfail;
+    }
+    yld(u, XTD_VT0, a);
+    if (b >= 0) {
+        yld(u, XTD_VT1, b);
+    }
+    emit(u, a64_movi16b(t, 0));
+    emit(u, a64_usdot(t, XTD_VT0, XTD_VT1));
+    /* d's upper half: loaded already if d is a source. */
+    dh = d == a ? XTD_VT0 : d == b ? XTD_VT1 : XTD_VT0;
+    if (d != a && d != b) {
+        yld(u, XTD_VT0, d);
+    }
+    emit(u, sat ? a64_sqadd(2, XTD_VT0, dh, t) : a64_vadd(2, XTD_VT0, dh, t));
+    yst(u, XTD_VT0, d);
+    return !u->vfail;
+}
+
+/*
  * The packed FMAs, as TCG's native form (gen_fma_native): A * B + C with
  * the operands as the scalar forms' (lower_fp), into a copy of C: FMLA for
  * VFMADD, FMLS for VFNMADD; VFMSUB and VFNMSUB with C negated (FNEG leaves
@@ -7269,6 +7340,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PUNPCKLBW ... XTD_POR:
     case XTD_PMULLW ... XTD_PBLENDVB:
         return avx_binop(u, in, true);
+    case XTD_PDPBUSD: case XTD_PDPBUSDS:
+        return avx_vnni(u, in);
     case XTD_FMA_FIRST ... XTD_FMA_LAST:
         if (!(in->d.b & 1)) {
             return avx_fma(u, in);
