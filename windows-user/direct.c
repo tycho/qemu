@@ -211,7 +211,7 @@ typedef struct XtDirectThread {
     uint64_t top;
     uint32_t gen;
     struct {
-        bool pending, cross, maperr;
+        bool pending, cross, maperr, pair;
         uint32_t code;
         vaddr addr;
         MMUAccessType access;
@@ -274,7 +274,7 @@ static void decline_note(const uint8_t *p, size_t avail)
 static struct {
     uint64_t builds, insns, words, recs, landings;
     uint64_t declined_build, declined_page, full;
-    uint64_t activations, entries, faults, crosses, retired, recentred;
+    uint64_t activations, entries, faults, crosses, pairs, retired, recentred;
     uint64_t tcg_once;
     uint64_t threads, threads_freed, resident;
     uint64_t build_ticks;
@@ -1486,7 +1486,8 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
             d->f.addr = f->addr;
             d->f.access = f->access;
             d->f.maperr = !(page_get_flags(f->addr) & PAGE_VALID);
-            d->f.live = rc->live;
+            d->f.live = rc->live & ~XTD_REC_PAIR;
+            d->f.pair = rc->live & XTD_REC_PAIR;
             qatomic_inc(&xtd_stats.faults);
             return rc->stub;
         }
@@ -1915,6 +1916,19 @@ int xt_direct_run(XtThread *t, bool entry)
             end = XTD_END_CROSS;
             break;
         }
+        if (d->f.pair && (d->f.code != STATUS_GUARD_PAGE_VIOLATION ||
+                          xt_guard_restore(d->f.addr))) {
+            /*
+             * An access performing two instructions' (PUSH r; PUSH r2):
+             * the fault may be the second's.  TCG runs the first, then
+             * units go on, and a fault is raised at its own instruction.
+             * A guard the fault took is put back for that.
+             */
+            qatomic_inc(&xtd_stats.pairs);
+            d->tcg_once = env->eip;
+            end = XTD_END_ONCE;
+            break;
+        }
         if (getenv("XTCG_DIRECT_DIAG")) {
             fprintf(stderr, "direct: fault code %08x addr %" VADDR_PRIx
                     " rip %" VADDR_PRIx " access %d\n", d->f.code,
@@ -2124,7 +2138,8 @@ void xt_direct_print_stats(void)
             "); declined: by the build %" PRIu64 " (entry %" PRIu64
             ", size %" PRIu64 ", other %" PRIu64 "), by the page %" PRIu64
             ", full %" PRIu64 "; activations %" PRIu64 ", unit entries %"
-            PRIu64 "; faults %" PRIu64 " (crossings %" PRIu64 "); to TCG once %"
+            PRIu64 "; faults %" PRIu64 " (crossings %" PRIu64 ", pairs %" PRIu64
+            "); to TCG once %"
             PRIu64 "; retired %"
             PRIu64 "; TCG-resident %" PRIu64 "; rings recentred %" PRIu64
             "; threads %" PRIu64
@@ -2134,7 +2149,8 @@ void xt_direct_print_stats(void)
             xtd_stats.why[0], xtd_stats.why[1], xtd_stats.why[2],
             xtd_stats.declined_page, xtd_stats.full, xtd_stats.activations,
             xtd_stats.entries, xtd_stats.faults, xtd_stats.crosses,
-            xtd_stats.tcg_once, xtd_stats.retired, xtd_stats.resident,
+            xtd_stats.pairs, xtd_stats.tcg_once, xtd_stats.retired,
+            xtd_stats.resident,
             xtd_stats.recentred,
             xtd_stats.threads,
             xtd_stats.threads_freed, xtd_code_used / KiB);
