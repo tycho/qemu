@@ -8472,6 +8472,24 @@ void xtd_corpus_tool(CPUX86State *env, const char *file)
  * RIP, the flags the executed path left defined, and the scratch memory.
  */
 
+/*
+ * Softfloat's exception flags as MXCSR shows them to the guest (as
+ * update_mxcsr_from_sse_status maps them): a helper's detail flags (an
+ * input flushed, an SNaN's invalid) aren't guest state.
+ */
+static int fx_mxcsr(int f)
+{
+    enum { IE = 1, DE = 2, ZE = 4, OE = 8, UE = 16, PE = 32 };
+
+    return (f & float_flag_invalid ? IE : 0) |
+           (f & float_flag_input_denormal_used ? DE : 0) |
+           (f & float_flag_divbyzero ? ZE : 0) |
+           (f & float_flag_overflow ? OE : 0) |
+           (f & float_flag_underflow ? UE : 0) |
+           (f & float_flag_inexact ? PE : 0) |
+           (f & float_flag_output_denormal_flushed ? UE | PE : 0);
+}
+
 typedef struct XtdState {
     uint64_t r[16];
     uint64_t rip, nzcv, pf, af;
@@ -9845,7 +9863,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                         u->insn[start].pc, u->insn[start].landing, last,
                         enter_word(u, start, mode), d.rip);
             }
-            if (fx_t != fx_d && rs.bad < 8) {
+            if (fx_mxcsr(fx_t) != fx_mxcsr(fx_d) && rs.bad < 8) {
                 fprintf(stderr, "   MXCSR %04x: FP flags tcg %02x direct %02x"
                         "\n", mx, fx_t, fx_d);
             }
@@ -9853,7 +9871,8 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                         : mode == 2 ? "join" : "record",
                         s, nback, &in, ef,
                         &t, ef_t, undef, &d, post, dscr, &rs,
-                        xpages_are(xpost) && fx_t == fx_d)) {
+                        xpages_are(xpost) &&
+                        fx_mxcsr(fx_t) == fx_mxcsr(fx_d))) {
                 rs.rec_compared += stopped;
             }
             for (int e = 0;; e++) {
