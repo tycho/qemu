@@ -5741,18 +5741,21 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
     }
     case XTD_CVTDQ2PS: case XTD_CVTTPS2DQ: case XTD_CVTPS2DQ: {
         /*
-         * CVTDQ2PS: SCVTF.  CVT(T)PS2DQ as TCG's native form: (FRINTX,)
-         * FCVTZS, then x86's indefinite 0x80000000 for a NaN (the source's
-         * bits << 1 above 0xff000000) and for an overflow (the saturated
-         * INT32_MAX; the saturated INT32_MIN is it already).
+         * CVTDQ2PS: SCVTF.  CVT(T)PS2DQ as TCG's native forms: with
+         * FEAT_FRINTTS, FRINT32X (FRINT32Z), whose -2^31 for a NaN or an
+         * out-of-range value is x86's indefinite, then FCVTZS (exact);
+         * else (FRINTX,) FCVTZS, then the indefinite 0x80000000 for a NaN
+         * (the source's bits << 1 above 0xff000000) and for an overflow
+         * (the saturated INT32_MAX; the saturated INT32_MIN is it already).
          */
+        bool f32 = (cpuinfo & CPUINFO_FRINTTS) && !dt_off("frint32");
         int c1, c2, m, t2;
 
         if (d < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
             return NO(u);
         }
         c1 = c2 = -1;
-        if (in->op != XTD_CVTDQ2PS) {
+        if (in->op != XTD_CVTDQ2PS && !f32) {
             c1 = vcache_lit(u, 0xff000000ff000000ull, 0xff000000ff000000ull);
             c2 = vcache_lit(u, 0x7fffffff7fffffffull, 0x7fffffff7fffffffull);
         }
@@ -5760,9 +5763,14 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         if (l < 0 || u->vfail) {
             return NO(u);
         }
-        if (in->op == XTD_CVTDQ2PS) {
+        if (in->op == XTD_CVTDQ2PS || f32) {
             r = vdest(u, d);
-            emit(u, a64_vscvtf(false, r, l));
+            if (in->op == XTD_CVTDQ2PS) {
+                emit(u, a64_vscvtf(false, r, l));
+            } else {
+                emit(u, a64_vfrint32(in->op == XTD_CVTPS2DQ, false, r, l));
+                emit(u, a64_vfcvtzs(false, r, r));
+            }
             vwrite(u, d, r, VF_X);
             return true;
         }
@@ -7843,8 +7851,8 @@ static bool avx_fma(XtdUnit *u, XtdInsn *in)
 /*
  * One lane of a packed floating point operation as lower_fp's: FADD to
  * FMAX and FCMP (RD = RN OP RM), FSQRT, CVTDQ2PS, CVT(T)PS2DQ and ROUND
- * (RD = f(RM)); T and T2 scratches, C1 and C2 constants (CVT(T)PS2DQ's;
- * C1 FCMP's NaN bound).
+ * (RD = f(RM)); T and T2 scratches, C1 and C2 constants (CVT(T)PS2DQ's
+ * without FEAT_FRINTTS; C1 FCMP's NaN bound).
  */
 static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
                     int t, int t2, int c1, int c2)
@@ -7887,6 +7895,11 @@ static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         break;
     }
     default:
+        if ((cpuinfo & CPUINFO_FRINTTS) && !dt_off("frint32")) {
+            emit(u, a64_vfrint32(in->op == XTD_CVTPS2DQ, false, rd, rm));
+            emit(u, a64_vfcvtzs(false, rd, rd));
+            break;
+        }
         emit(u, a64_vshift_i(0, 2, t, rm, 1));
         emit(u, a64_cmgt(true, 2, t, t, c1));
         emit(u, a64_vshift_i(0, 2, t, t, 31));
@@ -7926,7 +7939,9 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
         (fcmp && (in->d.immediate & 31) >= 8)) {
         return NO(u);
     }
-    if (cvt) {
+    if (cvt && (cpuinfo & CPUINFO_FRINTTS) && !dt_off("frint32")) {
+        cvt = false;            /* no constants or scratches */
+    } else if (cvt) {
         c1 = vcache_lit(u, 0xff000000ff000000ull, 0xff000000ff000000ull);
         c2 = vcache_lit(u, 0x7fffffff7fffffffull, 0x7fffffff7fffffffull);
     } else if (nan) {
