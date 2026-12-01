@@ -853,6 +853,13 @@ static inline uint32_t a64_uzp(bool two, int size, int rd, int rn, int rm)
            (rn << 5) | rd;
 }
 
+/* TRN1 (TWO: TRN2) Vd, Vn, Vm, 128-bit: SIZE as a64_zip */
+static inline uint32_t a64_trn(bool two, int size, int rd, int rn, int rm)
+{
+    return (two ? 0x4e006800 : 0x4e002800) | (size << 22) | (rm << 16) |
+           (rn << 5) | rd;
+}
+
 /* ADDP Vd, Vn, Vm, 128-bit: SIZE as a64_zip */
 static inline uint32_t a64_addp(int size, int rd, int rn, int rm)
 {
