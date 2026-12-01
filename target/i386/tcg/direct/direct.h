@@ -227,6 +227,9 @@ typedef enum XtdOp {
     XTD_MOVHLPS,
     XTD_UNPCKLP,    /* UNPCKLPS, UNPCKLPD */
     XTD_UNPCKHP,    /* UNPCKHPS, UNPCKHPD */
+    XTD_MOVSLDUP,   /* MOVSLDUP, MOVSHDUP: the even, odd elements twice */
+    XTD_MOVSHDUP,
+    XTD_MOVDDUP,    /* MOVDDUP: the low quadword twice (m64; VEX.256 m256) */
     /*
      * SSE floating point (XTD_FP_FIRST on): scalar by a REP prefix, else
      * packed; under the guest's FP mode (x-ssefp=native).

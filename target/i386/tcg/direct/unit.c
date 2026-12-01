@@ -1808,6 +1808,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
                (in->op >= XTD_BLENDVPS ? xbit(0) : 0);
         break;
     case XTD_PMOVSXBW ... XTD_PMOVZXDQ:
+    case XTD_MOVSLDUP ... XTD_MOVDDUP:
         *def = xbit(d);
         *use = xbit(xreg(&o[2]));
         break;
@@ -5388,6 +5389,16 @@ static void round_op(XtdUnit *u, const XtdInsn *in, bool vec, bool dbl,
     emit(u, a64_frint(imm & 3, vec, dbl, rd, rn));
 }
 
+/* One 128-bit lane of MOVSLDUP, MOVSHDUP (TRN1, TRN2) or MOVDDUP (DUP). */
+static void dup_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn)
+{
+    if (in->op == XTD_MOVDDUP) {
+        emit(u, a64_dup0(3, rd, rn));
+    } else {
+        emit(u, a64_trn(in->op == XTD_MOVSHDUP, 2, rd, rn, rn));
+    }
+}
+
 static bool lower_fp(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = in->d.op;
@@ -5424,6 +5435,19 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         record(u);
         emit(u, a64_vldur(in->op == XTD_MOVSS_ST ? 2 : 3, false, l, base,
                           off));
+        return true;
+    case XTD_MOVSLDUP ... XTD_MOVDDUP:
+        /* MOVDDUP's memory operand is 8 bytes. */
+        if (d < 0) {
+            return NO(u);
+        }
+        l = vsrc(u, in, 2, in->op == XTD_MOVDDUP ? 3 : 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        dup_lane(u, in, r, l);
+        vwrite(u, d, r, VF_X);
         return true;
     case XTD_MOVSS_RR: case XTD_MOVSD_RR: case XTD_MOVLHPS: case XTD_MOVHLPS:
     case XTD_MOVLP_LD: case XTD_MOVHP_LD:
@@ -8067,6 +8091,44 @@ static bool avx_gather(XtdUnit *u, XtdInsn *in)
     return !u->vfail;
 }
 
+/* VMOVSLDUP, VMOVSHDUP and VMOVDDUP ymm, ymm/m256: each lane as dup_lane. */
+static bool avx_dup(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), s = xreg(&o[2]), base, off, sl, sh = XTD_VT1, r;
+    int dh;
+
+    if (d < 0) {
+        return NO(u);
+    }
+    if (s >= 0) {
+        vconv(u, s, VF_X);
+        sl = u->vs.x[s].loc;
+    } else {
+        if (!o[2].has_ea || !yaddress(u, in, true, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        sl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    r = vdest(u, d);
+    dup_lane(u, in, r, sl);
+    vwrite(u, d, r, VF_X);
+    if (s >= 0) {
+        sh = yr(u, s, XTD_VT1);
+    }
+    dh = yw(u, d, XTD_VT0);
+    dup_lane(u, in, dh, sh);
+    ydone(u, d, dh);
+    return !u->vfail;
+}
+
 static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o = in->d.op;
@@ -8123,6 +8185,11 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PMOVMSKB: case XTD_MOVMSK:
         if (y) {
             return avx_movmsk(u, in);
+        }
+        break;
+    case XTD_MOVSLDUP ... XTD_MOVDDUP:
+        if (y) {
+            return avx_dup(u, in);
         }
         break;
     default:
