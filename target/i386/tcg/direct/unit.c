@@ -2316,22 +2316,66 @@ static bool operand(XtdUnit *u, const XtdInsn *in, int i, int t, int *reg,
     return true;
 }
 
-/* An immediate into T (sign-extended to 64 bits). */
-static void movi(XtdUnit *u, int t, uint64_t v)
+/*
+ * V into X register T in the fewest instructions; their number returned,
+ * and emitted unless U is NULL.  One MOVZ, one MOVN (its W form when V
+ * fits in 32 bits) or an ORR of a logical immediate; else MOVZ or MOVN,
+ * whichever leaves fewer halfwords to set, and a MOVK for each.
+ */
+static int movi_n(XtdUnit *u, int t, uint64_t v)
 {
-    bool first = true;
+    bool w = !(v >> 32);
+    int nh = w ? 2 : 4, z = 0, n = 0, k = 0;
+    uint32_t enc;
 
+    for (int hw = 0; hw < 4; hw++) {
+        z += ((v >> (16 * hw)) & 0xffff) != 0;
+    }
+    for (int hw = 0; hw < nh; hw++) {
+        n += ((v >> (16 * hw)) & 0xffff) != 0xffff;
+    }
+    if (z > 1 && n > 1 && !dt_off("movn")) {
+        bool sf = a64_limm(v, true, &enc);
+
+        if (sf || (w && a64_limm(v, false, &enc))) {
+            if (u) {
+                emit(u, a64_logic_i(1, sf, t, A64_ZR, enc));
+            }
+            return 1;
+        }
+    }
+    if (n < z && !dt_off("movn")) {
+        /* MOVN sets every other halfword (of the W form's two) to ones. */
+        for (int hw = 0; hw < nh; hw++) {
+            uint16_t part = v >> (16 * hw);
+
+            if (part != 0xffff || (hw == nh - 1 && !k)) {
+                if (u) {
+                    emit(u, a64_movw(k ? 3 : 0, !w, t,
+                                     k ? part : (uint16_t)~part, hw));
+                }
+                k++;
+            }
+        }
+        return k;
+    }
     for (int hw = 0; hw < 4; hw++) {
         uint16_t part = v >> (16 * hw);
 
-        if (part || (hw == 3 && first)) {
-            emit(u, a64_movw(first ? 2 : 3, true, t, part, hw));
-            first = false;
+        if (part || (hw == 3 && !k)) {
+            if (u) {
+                emit(u, a64_movw(k ? 3 : 2, true, t, part, hw));
+            }
+            k++;
         }
     }
-    if (first) {
-        emit(u, a64_movw(2, true, t, 0, 0));
-    }
+    return k;
+}
+
+/* An immediate into T (sign-extended to 64 bits). */
+static void movi(XtdUnit *u, int t, uint64_t v)
+{
+    movi_n(u, t, v);
 }
 
 /* Why a CFINV is emitted (the development map's). */
@@ -2695,12 +2739,7 @@ static void deferred_before(XtdUnit *u, const XtdInsn *in)
 /* A register holding V: T for a one-instruction constant, else x14. */
 static int const_reg(XtdUnit *u, int t, uint64_t v)
 {
-    int parts = 0;
-
-    for (int hw = 0; hw < 4; hw++) {
-        parts += ((v >> (16 * hw)) & 0xffff) != 0;
-    }
-    if (parts <= 1) {
+    if (movi_n(NULL, t, v) <= 1) {
         movi(u, t, v);
         return t;
     }
