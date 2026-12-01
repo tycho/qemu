@@ -5853,6 +5853,51 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * PMOVMSKB's, MOVMSKPS's and MOVMSKPD's element size (log2), and the
+ * register of the weights msk_bits ANDs the elements' signs with.
+ */
+static int msk_size(const XtdInsn *in)
+{
+    return in->op == XTD_PMOVMSKB ? 0 : in->ds.prefix & PREFIX_DATA ? 3 : 2;
+}
+
+static int msk_weights(XtdUnit *u, int sz)
+{
+    switch (sz) {
+    case 0:
+        return vcache_lit(u, 0x8040201008040201ull, 0x8040201008040201ull);
+    case 2:
+        return vcache_lit(u, 0x0000000200000001ull, 0x0000000800000004ull);
+    default:
+        return vcache_lit(u, 1, 2);
+    }
+}
+
+/*
+ * The sign bits of L's elements of SZ (log2) into RT, zero-extended: CMLT,
+ * AND with their weights (W, msk_weights), summed.  VT0 and VT1 scratch.
+ */
+static void msk_bits(XtdUnit *u, int sz, int l, int w, int rt)
+{
+    emit(u, a64_cmlt0(sz, XTD_VT0, l));
+    emit(u, a64_v3(0, XTD_VT0, XTD_VT0, w));
+    switch (sz) {
+    case 0:
+        emit(u, a64_ext(XTD_VT1, XTD_VT0, XTD_VT0, 8));
+        emit(u, a64_zip(false, 0, XTD_VT0, XTD_VT0, XTD_VT1));
+        emit(u, a64_addv(1, XTD_VT0, XTD_VT0));
+        break;
+    case 2:
+        emit(u, a64_addv(2, XTD_VT0, XTD_VT0));
+        break;
+    default:
+        emit(u, a64_addp_d(XTD_VT0, XTD_VT0));
+        break;
+    }
+    emit(u, a64_fmov_gv(false, false, rt, XTD_VT0));
+}
+
+/*
  * The SSE instructions (legacy encodings, 128-bit).  The aligned forms'
  * memory operands are accessed as the unaligned forms' are: a misaligned
  * one doesn't raise #GP.
@@ -6367,34 +6412,15 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         break;
     }
     case XTD_PMOVMSKB: case XTD_MOVMSK: {
-        /* The sign bits: CMLT, AND with their weights, summed. */
-        bool pd = in->ds.prefix & PREFIX_DATA;
+        int sz = msk_size(in);
 
         s = xreg(&o[2]);
         if (s < 0 || o[0].unit != X86_OP_INT || o[0].has_ea) {
             return NO(u);
         }
+        base = msk_weights(u, sz);
         vconv(u, s, VF_X);
-        l = u->vs.x[s].loc;
-        if (in->op == XTD_PMOVMSKB) {
-            base = vcache_lit(u, 0x8040201008040201ull, 0x8040201008040201ull);
-            emit(u, a64_cmlt0(0, XTD_VT0, l));
-            emit(u, a64_v3(0, XTD_VT0, XTD_VT0, base));
-            emit(u, a64_ext(XTD_VT1, XTD_VT0, XTD_VT0, 8));
-            emit(u, a64_zip(false, 0, XTD_VT0, XTD_VT0, XTD_VT1));
-            emit(u, a64_addv(1, XTD_VT0, XTD_VT0));
-        } else if (!pd) {
-            base = vcache_lit(u, 0x0000000200000001ull, 0x0000000800000004ull);
-            emit(u, a64_cmlt0(2, XTD_VT0, l));
-            emit(u, a64_v3(0, XTD_VT0, XTD_VT0, base));
-            emit(u, a64_addv(2, XTD_VT0, XTD_VT0));
-        } else {
-            base = vcache_lit(u, 1, 2);
-            emit(u, a64_cmlt0(3, XTD_VT0, l));
-            emit(u, a64_v3(0, XTD_VT0, XTD_VT0, base));
-            emit(u, a64_addp_d(XTD_VT0, XTD_VT0));
-        }
-        emit(u, a64_fmov_gv(false, false, xtd_gpr[o[0].n], XTD_VT0));
+        msk_bits(u, sz, u->vs.x[s].loc, base, xtd_gpr[o[0].n]);
         break;
     }
     case XTD_MOVSS_LD ... XTD_FMA_LAST:
@@ -7293,36 +7319,28 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
     return true;
 }
 
-/* VPMOVMSKB r32, ymm: the low half's 16 sign bits, then the upper's. */
-static bool avx_pmovmskb(XtdUnit *u, XtdInsn *in)
+/*
+ * VPMOVMSKB, VMOVMSKPS and VMOVMSKPD r32, ymm: the low half's sign bits,
+ * then the upper's.
+ */
+static bool avx_movmsk(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = in->d.op;
-    int s = xreg(&o[2]), w, g;
+    int s = xreg(&o[2]), sz = msk_size(in), w, g;
 
     if (s < 0 || o[0].unit != X86_OP_INT || o[0].has_ea) {
         return NO(u);
     }
-    w = vcache_lit(u, 0x8040201008040201ull, 0x8040201008040201ull);
+    w = msk_weights(u, sz);
     vconv(u, s, VF_X);
     if (u->vfail) {
         return NO(u);
     }
     g = xtd_gpr[o[0].n];
-    for (int h = 0; h < 2; h++) {
-        int l = u->vs.x[s].loc;
-
-        if (h) {
-            l = yr(u, s, XTD_VT0);
-        }
-        emit(u, a64_cmlt0(0, XTD_VT0, l));
-        emit(u, a64_v3(0, XTD_VT0, XTD_VT0, w));
-        emit(u, a64_ext(XTD_VT1, XTD_VT0, XTD_VT0, 8));
-        emit(u, a64_zip(false, 0, XTD_VT0, XTD_VT0, XTD_VT1));
-        emit(u, a64_addv(1, XTD_VT0, XTD_VT0));
-        emit(u, a64_fmov_gv(false, false, h ? XTD_T1 : g, XTD_VT0));
-    }
-    emit(u, a64_logic_rs(1, false, g, g, XTD_T1, A64_LSL, 16));
-    return true;
+    msk_bits(u, sz, u->vs.x[s].loc, w, g);
+    msk_bits(u, sz, yr(u, s, XTD_VT0), w, XTD_T1);
+    emit(u, a64_logic_rs(1, false, g, g, XTD_T1, A64_LSL, 16 >> sz));
+    return !u->vfail;
 }
 
 /*
@@ -8102,9 +8120,9 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         return avx_mov(u, in);
     case XTD_VZEROUPPER ... XTD_VPBROADCASTQ:
         return avx_only(u, in);
-    case XTD_PMOVMSKB:
+    case XTD_PMOVMSKB: case XTD_MOVMSK:
         if (y) {
-            return avx_pmovmskb(u, in);
+            return avx_movmsk(u, in);
         }
         break;
     default:
