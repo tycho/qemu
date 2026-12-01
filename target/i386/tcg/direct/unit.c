@@ -5509,10 +5509,22 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         if (l < 0 || u->vfail) {
             return NO(u);
         }
-        dl = u->vs.x[a].loc;
-        r = vdest(u, d);
-        emit(u, sz ? a64_fp2(sop[k], dbl, r, dl, l)
-                   : a64_vfp3(vop[k], dbl, r, dl, l));
+        /*
+         * The scalar forms in place, into a copy of a: under FPCR.NEP some
+         * cores (Qualcomm Oryon) make a scalar operation wait for its
+         * destination's old value even when the other elements come from
+         * the first source, which would chain this operation to whatever
+         * last wrote the register.
+         */
+        if (sz && !dt_off("inplace")) {
+            r = vbase(u, d, a, l);
+            emit(u, a64_fp2(sop[k], dbl, r, r, l));
+        } else {
+            dl = u->vs.x[a].loc;
+            r = vdest(u, d);
+            emit(u, sz ? a64_fp2(sop[k], dbl, r, dl, l)
+                       : a64_vfp3(vop[k], dbl, r, dl, l));
+        }
         vwrite(u, d, r, VF_X);
         return true;
     }
