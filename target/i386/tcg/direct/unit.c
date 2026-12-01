@@ -289,6 +289,7 @@ typedef struct XtdUnit {
     int rec_at[XTD_MAX_REC], rec_stub[XTD_MAX_REC];
     int rec_word[XTD_MAX_REC];      /* the stub's word, after emission */
     uint8_t rec_live[XTD_MAX_REC];  /* flags live into the instruction */
+    int8_t rec_elem[XTD_MAX_REC];   /* a masked move's element, or -1 */
     int flt_at[XTD_MAX_REC];        /* recovery stubs' fault-exit branches */
     int nflt;
     bool overflow;          /* code, stubs, fixes or records past a limit */
@@ -1159,6 +1160,12 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
         return XTD_NONE;
     }
     if ((op == XTD_STMXCSR || op == XTD_LDMXCSR) && dt_off("mxcsr")) {
+        return XTD_NONE;
+    }
+    if (op >= XTD_MOVSLDUP && op <= XTD_MOVDDUP && dt_off("dup")) {
+        return XTD_NONE;
+    }
+    if ((op == XTD_MASKMOV_LD || op == XTD_MASKMOV_ST) && dt_off("maskmov")) {
         return XTD_NONE;
     }
     if (op == XTD_UNPCKLP) {
@@ -2145,6 +2152,7 @@ static void record(XtdUnit *u)
     u->rec_at[u->records] = u->nc;
     u->rec_stub[u->records] = s;
     u->rec_live[u->records] = u->cur->lin;
+    u->rec_elem[u->records] = -1;
     u->records++;
 }
 
@@ -8129,6 +8137,117 @@ static bool avx_dup(XtdUnit *u, XtdInsn *in)
     return !u->vfail;
 }
 
+/* A record for a masked move's element I, reached only with its mask set. */
+static void rec_elem(XtdUnit *u, int i)
+{
+    record(u);
+    if (!u->overflow) {
+        u->rec_elem[u->records - 1] = i;
+    }
+}
+
+/*
+ * VPMASKMOVD/Q and VMASKMOVPS/PD, loads and stores: only the elements
+ * whose mask element's sign bit is set are accessed, so that the others
+ * can't fault (the vector may reach into an unmapped page), as the
+ * helper's.  The mask's sign bits are gathered into T2 (as VMOVMSKPS/PD's)
+ * and each element tested (TBZ) around its access, in ascending order,
+ * each access under its own record.  A load's elements go into a scratch,
+ * zero where not loaded, which becomes the destination after the last:
+ * a fault leaves the destination unchanged.  A store's are stored one by
+ * one, as the helper's: a fault leaves the elements before it stored,
+ * which x86 allows.  The accesses are plain, as the helper's are.
+ */
+static bool avx_maskmov(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l, st = in->op == XTD_MASKMOV_ST;
+    int esz = (in->d.b & 0xfd) == 0x8c ? (in->ds.vex_w ? 3 : 2)
+                                       : (in->d.b & 1 ? 3 : 2);
+    int n = (y ? 32 : 16) >> esz, per = 16 >> esz;
+    int d = xreg(&o[0]), v = xreg(&o[st ? 1 : 2]), k = xreg(&o[st ? 2 : 1]);
+    int w, base, off, lo, hi = -1, vl = -1, vh = -1;
+
+    if (k < 0 || (st ? v < 0 : d < 0) || !o[st ? 0 : 2].has_ea) {
+        return NO(u);
+    }
+    w = msk_weights(u, esz);
+    vconv(u, k, VF_X);
+    if (st) {
+        vconv(u, v, VF_X);
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+
+    /* The mask's sign bits, element I's bit I. */
+    msk_bits(u, esz, u->vs.x[k].loc, w, XTD_T2);
+    if (y) {
+        msk_bits(u, esz, yr(u, k, XTD_VT0), w, XTD_T1);
+        emit(u, a64_logic_rs(1, false, XTD_T2, XTD_T2, XTD_T1, A64_LSL,
+                             per));
+    }
+
+    /* Each element's offset in reach of an imm9. */
+    if (!vaddress(u, in, &base, &off)) {
+        return NO(u);
+    }
+    if (off + ((n - 1) << esz) > 255) {
+        emit(u, a64_addsub_i(0, true, XTD_T3, base, off, false));
+        base = XTD_T3;
+        off = 0;
+    }
+
+    if (st) {
+        vl = u->vs.x[v].loc;
+        if (y) {
+            vh = yr(u, v, XTD_VT1);
+        }
+    } else {
+        lo = vtemp(u, -1);
+        emit(u, a64_movi16b(lo, 0));
+        if (y) {
+            hi = yfresh(u, d, XTD_VT1);
+            emit(u, a64_movi16b(hi, 0));
+        }
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    for (int i = 0; i < n; i++) {
+        int l = i % per, at = off + (i << esz), skip = u->nc;
+
+        emit(u, a64_tb(false, XTD_T2, i, 0));
+        if (st) {
+            int r = i < per ? vl : vh;
+
+            if (l) {
+                emit(u, esz == 3 ? a64_umov_d(XTD_T1, r, l)
+                                 : a64_umov_s(XTD_T1, r, l));
+                rec_elem(u, i);
+                emit(u, a64_ldur(esz, false, XTD_T1, base, at));
+            } else {
+                rec_elem(u, i);
+                emit(u, a64_vldur(esz, false, r, base, at));
+            }
+        } else {
+            rec_elem(u, i);
+            emit(u, a64_ldur(esz, true, XTD_T1, base, at));
+            emit(u, a64_ins_g(esz, i < per ? lo : hi, l, XTD_T1));
+        }
+        u->code[skip] = a64_tb(false, XTD_T2, i, 4 * (u->nc - skip));
+    }
+    if (!st) {
+        vwrite(u, d, lo, VF_X);
+        if (y) {
+            ydone(u, d, hi);
+        } else {
+            yzero(u, d);
+        }
+    }
+    return !u->vfail;
+}
+
 static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o = in->d.op;
@@ -8183,7 +8302,7 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_VZEROUPPER ... XTD_VPBROADCASTQ:
         return avx_only(u, in);
     case XTD_PMOVMSKB: case XTD_MOVMSK:
-        if (y) {
+        if (y && (in->op == XTD_PMOVMSKB || !dt_off("movmsky"))) {
             return avx_movmsk(u, in);
         }
         break;
@@ -8192,6 +8311,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
             return avx_dup(u, in);
         }
         break;
+    case XTD_MASKMOV_LD: case XTD_MASKMOV_ST:
+        return avx_maskmov(u, in);
     default:
         break;
     }
@@ -10099,6 +10220,50 @@ static bool gather_active(CPUX86State *env, const XtdInsn *in, int i)
     return esz == 2 ? (int32_t)k->ZMM_L(i) < 0 : (int64_t)k->ZMM_Q(i) < 0;
 }
 
+/*
+ * A masked move's element size (log2), as avx_maskmov's, and whether
+ * element I's mask sign is set in ENV.
+ */
+static int maskmov_esz(const XtdInsn *in)
+{
+    return (in->d.b & 0xfd) == 0x8c ? (in->ds.vex_w ? 3 : 2)
+                                    : (in->d.b & 1 ? 3 : 2);
+}
+
+static bool maskmov_active(CPUX86State *env, const XtdInsn *in, int i)
+{
+    bool st = in->op == XTD_MASKMOV_ST;
+    const ZMMReg *k = &env->xmm_regs[xreg(&in->d.op[st ? 2 : 1])];
+
+    return maskmov_esz(in) == 2 ? (int32_t)k->ZMM_L(i) < 0
+                                : (int64_t)k->ZMM_Q(i) < 0;
+}
+
+static int ea_of(CPUX86State *env, const XtdInsn *in, uint64_t *addr);
+
+/*
+ * A masked store's elements before element J stored, where enabled, as
+ * the helper stores them before a fault at J.
+ */
+static void maskmov_before(CPUX86State *env, const XtdInsn *in, int j)
+{
+    const ZMMReg *v = &env->xmm_regs[xreg(&in->d.op[1])];
+    int esz = maskmov_esz(in);
+    uint64_t a;
+
+    ea_of(env, in, &a);
+    for (int i = 0; i < j; i++) {
+        if (!maskmov_active(env, in, i)) {
+            continue;
+        }
+        if (esz == 2) {
+            stl_le_p(g2h_untagged(a + 4 * i), v->ZMM_L(i));
+        } else {
+            stq_le_p(g2h_untagged(a + 8 * i), v->ZMM_Q(i));
+        }
+    }
+}
+
 static int ea_of(CPUX86State *env, const XtdInsn *in, uint64_t *addr)
 {
     const AddressParts *m = &in->d.mem;
@@ -10465,7 +10630,8 @@ static int lowered_index(XtdUnit *u, int nlow, vaddr pc)
 static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
                    const XtdState *in, uint64_t ef, int nback, XtdState *out,
                    uint64_t *ef_out, uint8_t *undef, uint64_t *hits,
-                   int *fail, int *last_out, vaddr stop_pc, bool *stopped)
+                   int *fail, int *last_out, vaddr stop_pc, int stop_elem,
+                   bool *stopped)
 {
     CPUX86State *env = cpu_env(cs);
     int backs = 0, steps;
@@ -10518,11 +10684,17 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
             /* The unit leaves to it, with the state before it. */
             break;
         }
-        if (stop_pc && env->eip == stop_pc) {
+        if (stop_pc && env->eip == stop_pc &&
+            (stop_elem < 0 || maskmov_active(env, &u->insn[idx], stop_elem))) {
             /*
              * The record's instruction, not executed: its accesses before
-             * the record's are the direct side's, checked above.
+             * the record's are the direct side's, checked above.  A masked
+             * move's record is reached where its element's mask is set,
+             * a store's earlier elements stored.
              */
+            if (stop_elem > 0 && u->insn[idx].op == XTD_MASKMOV_ST) {
+                maskmov_before(env, &u->insn[idx], stop_elem);
+            }
             *stopped = true;
             break;
         }
@@ -11034,7 +11206,8 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                 cpu_set_mxcsr(cpu_env(cs), mx);
                 r = tcg_run(cs, u, nlow, u->insn[start].pc, &in, ef, nback,
                             &t, &ef_t, &undef, rs.hits, &fail, &last,
-                            stop_pc, &stopped);
+                            stop_pc, rk >= 0 ? u->rec_elem[rk] : -1,
+                            &stopped);
                 if ((r != RUN_OOB && r != RUN_CROSS) || tries == 32 ||
                     !src_repair(cpu_env(cs), &u->insn[fail], &in, pre,
                                 r == RUN_CROSS)) {
