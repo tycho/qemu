@@ -2427,9 +2427,18 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
         case 0:
         case 1:
             if (nsh) {
+                int rb = b;
+
+                if (bimm) {
+                    /* Shifted as a register: the immediate into x12. */
+                    rb = imm ? XTD_T2 : A64_ZR;
+                    if (imm) {
+                        movi(u, XTD_T2, imm);
+                    }
+                }
                 emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
                 emit(u, a64_addsub_r(kind == 0 ? 3 : 1, false, A64_ZR, XTD_T3,
-                                     b, A64_LSL, nsh));
+                                     rb, A64_LSL, nsh));
             } else if (bimm) {
                 emit(u, a64_addsub_i(kind == 0 ? 3 : 1, sf, A64_ZR, a,
                                      imm & 0xfff, false));
@@ -2855,16 +2864,18 @@ static bool lower_alu_narrow(XtdUnit *u, XtdInsn *in, bool cmp, MemOp ot,
         }
         u->c_normal = false;
         if ((want & (F_S | F_O)) || later) {
-            if (bimm) {
+            if (bimm && dt_off("cmpimm")) {
                 b = bval ? const_reg(u, XTD_T2, bval) : A64_ZR;
                 if (!stable_reg(b)) {
                     materialize_from(u, (want & F_NZCV) | later, 0, false, a,
                                      b, -1, false, 0, nsh);
                     return true;
                 }
+                bimm = false;
             }
-            defer(u, (want & (F_S | F_O)) | later, 0, false, a, b, -1, false,
-                  0, nsh);
+            /* An immediate is deferred as one: no register to keep. */
+            defer(u, (want & (F_S | F_O)) | later, 0, false, a, bimm ? -1 : b,
+                  -1, bimm, bval, nsh);
         }
         return true;
     }
