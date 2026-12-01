@@ -213,6 +213,8 @@ typedef enum XtdOp {
     XTD_PTEST,          /* PTEST, VPTEST */
     XTD_VPGATHERD,      /* VPGATHERDD/DQ, VGATHERDPS/DPD: 32-bit indices */
     XTD_VPGATHERQ,      /* VPGATHERQD/QQ, VGATHERQPS/QPD: 64-bit indices */
+    XTD_MASKMOV_LD,     /* VPMASKMOVD/Q, VMASKMOVPS/PD: load, store */
+    XTD_MASKMOV_ST,
     /* SSE floating point moves (XTD_FPMOV_FIRST on) */
     XTD_MOVSS_LD,   /* MOVSS xmm, m32: the upper elements zeroed */
     XTD_MOVSD_LD,   /* MOVSD xmm, m64 */
