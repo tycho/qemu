@@ -391,17 +391,11 @@ static bool rip_first(void)
     return first;
 }
 
-static int add_stub(vaddr rip, bool c_normal, bool poll)
+/* An exit's state, as its stub starts from it. */
+static XtdStub stub_state(vaddr rip, bool c_normal, bool poll)
 {
     XtdUnit *u = xtd_cur;
-
-    if (xtd_nstub == XTD_MAX_STUBS) {
-        if (u) {
-            u->overflow = true;
-        }
-        return 0;
-    }
-    xtd_stub[xtd_nstub] = (XtdStub) {
+    XtdStub st = (XtdStub) {
         .rip = rip, .src = u && u->cur ? u->cur->pc : rip,
         .c_normal = c_normal, .poll = poll,
         .dfr = u ? u->dfr : 0, .dfr_kind = u ? u->dfr_kind : 0,
@@ -411,10 +405,23 @@ static int add_stub(vaddr rip, bool c_normal, bool poll)
         .dfr_nsh = u ? u->dfr_nsh : 0, .to_insn = -1,
         .fuse_reg = -1,
     };
+
     if (u) {
-        xtd_stub[xtd_nstub].vs = u->vs;
-        memcpy(xtd_stub[xtd_nstub].xver, u->xver, sizeof(u->xver));
+        st.vs = u->vs;
+        memcpy(st.xver, u->xver, sizeof(u->xver));
     }
+    return st;
+}
+
+static int add_stub(vaddr rip, bool c_normal, bool poll)
+{
+    if (xtd_nstub == XTD_MAX_STUBS) {
+        if (xtd_cur) {
+            xtd_cur->overflow = true;
+        }
+        return 0;
+    }
+    xtd_stub[xtd_nstub] = stub_state(rip, c_normal, poll);
     return xtd_nstub++;
 }
 
@@ -4830,11 +4837,101 @@ static void vout(XtdUnit *u)
     vnorm(u, &c);
 }
 
-/* An exit to RIP: a branch to its stub. */
+/*
+ * A plain exit's stub, from its state ST: the vectors canonical, the
+ * deferred flags, the carry to the convention, RIP into x10, to the
+ * dispatcher; or, one that may link, its link word first.
+ */
+static void stub_exit(XtdUnit *u, const XtdStub *st)
+{
+    int k = add_lit(u, st->rip);
+
+    if (u->ndisp == ARRAY_SIZE(u->disp_at) || u->nlink == XTD_MAX_STUBS) {
+        u->overflow = true;
+        return;
+    }
+    vout(u);
+    if (st->dfr) {
+        materialize_from(u, st->dfr, st->dfr_kind, st->dfr_sf, st->dfr_a,
+                         st->dfr_b, st->dfr_res, st->dfr_bimm,
+                         st->dfr_imm, st->dfr_nsh);
+    }
+    if (st->c_normal && !(st->dfr & F_NZCV) &&
+        ((st->rip & XTD_RIP_TCG) || !cf_unrooted(PFR_EXIT))) {
+        cfinv(u, CF_STUB);
+    }
+    if (rip_first()) {
+        add_fix(u, 3, -1, -1, k);
+        emit(u, a64_ldr_lit(XTD_T0, 0));
+    }
+    if (xtd_build_linkable && !st->poll) {
+        /*
+         * A static exit that may link, to any unit's code for RIP (none
+         * of which polls at its start or reads x10): a backward one
+         * polls first, as the dispatcher would; a forward one needn't
+         * (§6).  Unlinked, a NOP: on to the RIP's load and the
+         * dispatcher.
+         */
+        if (poll_all() || st->rip <= st->src) {
+            emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                             (int)(offsetof(CPUState,
+                                            neg.icount_decr.u32) -
+                                   sizeof(CPUState))));
+            emit(u, a64_tb(true, XTD_T1, 31, 8));
+        }
+        u->link_at[u->nlink] = u->nc;
+        u->link_rip[u->nlink++] = st->rip;
+        /* or a branch to the target's unit */
+        emit(u, dt_off("nopnext") ? a64_b(4) : a64_nop());
+    }
+    if (!rip_first()) {
+        add_fix(u, 3, -1, -1, k);
+        emit(u, a64_ldr_lit(XTD_T0, 0));
+    }
+    u->disp_at[u->ndisp++] = u->nc;
+    emit(u, a64_b(0));          /* the dispatcher: linked at run time */
+}
+
+/*
+ * An unconditional exit to RIP that may link, as its stub in place (none
+ * of it skipped when the exit is taken): linked, the exit is one branch.
+ * The state is kept for the code after it, which other edges enter.
+ */
+static bool stub_in_place(XtdUnit *u, vaddr rip, bool c_normal)
+{
+    XtdStub st;
+    bool cn = u->c_normal, k_valid = u->k_valid;
+    uint8_t dfr = u->dfr;
+    XtdVState vs = u->vs;
+    uint16_t xver[16];
+    uint32_t vres = u->vres;
+
+    if (!xtd_build_linkable || dt_off("stubin")) {
+        return false;
+    }
+    st = stub_state(rip, c_normal, false);
+    memcpy(xver, u->xver, sizeof(xver));
+    u->vres = 0;
+    stub_exit(u, &st);
+    u->c_normal = cn;
+    u->k_valid = k_valid;
+    u->dfr = dfr;
+    u->vs = vs;
+    memcpy(u->xver, xver, sizeof(xver));
+    u->vres = vres;
+    u->a_valid = false;     /* x10 holds RIP on the way out */
+    return true;
+}
+
+/* An exit to RIP: a branch to its stub, or an unconditional one in place. */
 static void branch_exit(XtdUnit *u, int kind, int cond, vaddr rip)
 {
-    int s = add_stub(rip, u->c_normal, false);
+    int s;
 
+    if (kind == 0 && stub_in_place(u, rip, u->c_normal)) {
+        return;
+    }
+    s = add_stub(rip, u->c_normal, false);
     add_fix(u, kind, -1, s, -1);
     emit(u, kind == 1 ? a64_bcond(cond, 0) : a64_b(0));
 }
@@ -5251,6 +5348,9 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
 
         flags_out(u);
         call_push(u, in, i);
+        if (stub_in_place(u, in->target_pc, false)) {
+            return true;
+        }
         st = add_stub(in->target_pc, false, false);
         add_fix(u, 0, -1, st, -1);
         emit(u, a64_b(0));          /* the callee: linked, or the stub */
@@ -9023,49 +9123,8 @@ static void compile(XtdUnit *u, vaddr entry)
             emit(u, a64_b(0));
             continue;
         }
-        k = add_lit(u, st->rip);
-
         stub_word[s] = u->nc;
-        vout(u);
-        if (st->dfr) {
-            materialize_from(u, st->dfr, st->dfr_kind, st->dfr_sf, st->dfr_a,
-                             st->dfr_b, st->dfr_res, st->dfr_bimm,
-                             st->dfr_imm, st->dfr_nsh);
-        }
-        if (st->c_normal && !(st->dfr & F_NZCV) &&
-            ((st->rip & XTD_RIP_TCG) || !cf_unrooted(PFR_EXIT))) {
-            cfinv(u, CF_STUB);
-        }
-        if (rip_first()) {
-            add_fix(u, 3, -1, -1, k);
-            emit(u, a64_ldr_lit(XTD_T0, 0));
-        }
-        if (xtd_build_linkable && !st->poll) {
-            /*
-             * A static exit that may link, to any unit's code for RIP (none
-             * of which polls at its start or reads x10): a backward one
-             * polls first, as the dispatcher would; a forward one needn't
-             * (§6).  Unlinked, a NOP: on to the RIP's load and the
-             * dispatcher.
-             */
-            if (poll_all() || st->rip <= st->src) {
-                emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
-                                 (int)(offsetof(CPUState,
-                                                neg.icount_decr.u32) -
-                                       sizeof(CPUState))));
-                emit(u, a64_tb(true, XTD_T1, 31, 8));
-            }
-            u->link_at[u->nlink] = u->nc;
-            u->link_rip[u->nlink++] = st->rip;
-            /* or a branch to the target's unit */
-            emit(u, dt_off("nopnext") ? a64_b(4) : a64_nop());
-        }
-        if (!rip_first()) {
-            add_fix(u, 3, -1, -1, k);
-            emit(u, a64_ldr_lit(XTD_T0, 0));
-        }
-        u->disp_at[u->ndisp++] = u->nc;
-        emit(u, a64_b(0));          /* the dispatcher: linked at run time */
+        stub_exit(u, st);
     }
     /*
      * Entries at joins other than the unit's (the run tool's): canonical
