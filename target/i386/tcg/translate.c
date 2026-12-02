@@ -5592,6 +5592,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VINSERTx128, XTD_VINSERT128 },
         { gen_VEXTRACTx128, XTD_VEXTRACT128 },
         { gen_VPERM2x128, XTD_VPERM2X128 }, { gen_VPERMQ, XTD_VPERMQ },
+        { gen_VPERMD, XTD_VPERMD },
         { gen_VPBROADCASTB, XTD_VPBROADCASTB },
         { gen_VPBROADCASTW, XTD_VPBROADCASTW },
         { gen_VPBROADCASTD, XTD_VPBROADCASTD },
