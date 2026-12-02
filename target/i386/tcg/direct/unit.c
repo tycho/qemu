@@ -7939,6 +7939,60 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         vwrite(u, d, r, VF_X);
         return !u->vfail;
     }
+    case XTD_VPERMD: {
+        /*
+         * Dword i of the result is b's dword (a's dword i & 7): a TBL of
+         * b's 32 bytes in {VT0, VT1}, each byte's index 4 * (a & 7) plus
+         * its place in the dword, as AND 7, MUL by 0x04040404 (the index
+         * in every byte), ORR 0x03020100.  Every read before the writes.
+         */
+        int k2, i0, i1, ah;
+
+        if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) || !y ||
+            dt_off("vpermd")) {
+            return NO(u);
+        }
+        k0 = vcache_lit(u, 0x0000000700000007ull, 0x0000000700000007ull);
+        k1 = vcache_lit(u, 0x0404040404040404ull, 0x0404040404040404ull);
+        k2 = vcache_lit(u, 0x0302010003020100ull, 0x0302010003020100ull);
+        vconv(u, a, VF_X);
+        if (b >= 0) {
+            vconv(u, b, VF_X);
+        } else if (!yaddress(u, in, true, &base, &off)) {
+            return NO(u);
+        }
+        if (u->vfail) {
+            return NO(u);
+        }
+        if (b >= 0) {
+            emit(u, a64_vmov(XTD_VT0, u->vs.x[b].loc));
+            yget(u, XTD_VT1, b);
+        } else {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        i0 = vtemp(u, -1);
+        i1 = vtemp2(u, i0, i0);
+        if (u->vfail) {
+            return NO(u);
+        }
+        ah = yr(u, a, i1);
+        emit(u, a64_v3(0, i1, ah, k0));
+        emit(u, a64_vmul(2, i1, i1, k1));
+        emit(u, a64_v3(1, i1, i1, k2));
+        emit(u, a64_v3(0, i0, u->vs.x[a].loc, k0));
+        emit(u, a64_vmul(2, i0, i0, k1));
+        emit(u, a64_v3(1, i0, i0, k2));
+        r = vdest(u, d);
+        dh = yw(u, d, i1);
+        emit(u, a64_tbl2(dh, XTD_VT0, i1));
+        ydone(u, d, dh);
+        emit(u, a64_tbl2(r, XTD_VT0, i0));
+        vwrite(u, d, r, VF_X);
+        return !u->vfail;
+    }
     case XTD_VPBROADCASTB ... XTD_VPBROADCASTQ: {
         int sz = in->op - XTD_VPBROADCASTB;
 
