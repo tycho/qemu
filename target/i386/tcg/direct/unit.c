@@ -2512,12 +2512,18 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
                 emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
                 emit(u, a64_addsub_r(kind == 0 ? 3 : 1, false, A64_ZR, XTD_T3,
                                      rb, A64_LSL, nsh));
-            } else if (bimm) {
-                emit(u, a64_addsub_i(kind == 0 ? 3 : 1, sf, A64_ZR, a,
-                                     imm & 0xfff, false));
             } else {
-                emit(u, a64_addsub_r(kind == 0 ? 3 : 1, sf, A64_ZR, a, b,
-                                     A64_LSL, 0));
+                /* With PF wanted, its source from the same SUBS or ADDS. */
+                int d = (mask & F_P) && !dt_off("cmppf") ? XTD_PF : A64_ZR;
+
+                if (bimm) {
+                    emit(u, a64_addsub_i(kind == 0 ? 3 : 1, sf, d, a,
+                                         imm & 0xfff, false));
+                } else {
+                    emit(u, a64_addsub_r(kind == 0 ? 3 : 1, sf, d, a, b,
+                                         A64_LSL, 0));
+                }
+                pf_done = d == XTD_PF;
             }
             if (kind == 1) {
                 mat_cfinv(u, mask, kind);
@@ -2559,11 +2565,20 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
                 emit(u, a64_lsl_i(false, XTD_T3, t, nsh));
                 t = XTD_T3;
             }
-            cmp_zero(u, sf, t);
+            if ((mask & F_P) && !pf_done && !nsh && !dt_off("cmppf")) {
+                /* The compare with zero writes PF's source: t itself */
+                emit(u, a64_addsub_i(3, sf, XTD_PF, t, 0, false));
+                pf_done = true;
+            } else {
+                cmp_zero(u, sf, t);
+            }
             break;
         }
         case 3:
-            emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
+            /* With PF wanted, its source from the same ANDS. */
+            emit(u, a64_logic_r(3, sf, (mask & F_P) && !dt_off("cmppf")
+                                ? XTD_PF : A64_ZR, res, res));
+            pf_done = (mask & F_P) && !dt_off("cmppf");
             emit(u, a64_rmif(b, 63, 2));
             mat_cfinv(u, mask, kind);
             break;
@@ -2597,7 +2612,7 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
             int o = kind == 5 ? 2 : 0;
 
             if (bimm) {
-                uint64_t ai = imm & 0x10;
+                uint64_t ai = dt_off("afbit") ? imm : imm & 0x10;
 
                 emit(u, a64_addsub_i(o, sf, XTD_AF, a, imm & 0xfff, false));
                 if (ai && a64_limm(ai, sf, &enc)) {
@@ -2636,7 +2651,7 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
         }
     }
     if ((mask & F_A) && kind <= 1) {
-        uint64_t ai = imm & 0x10;
+        uint64_t ai = dt_off("afbit") ? imm : imm & 0x10;
 
         if (bimm && ai == 0) {
             emit(u, a64_mov_r(sf, XTD_AF, a));
@@ -2792,7 +2807,9 @@ static void af_source(XtdUnit *u, int a, int b, bool bimm, uint64_t imm,
     if (bimm) {
         uint32_t enc;
 
-        imm &= 0x10;        /* AF reads bit 4 alone: a logical immediate */
+        if (!dt_off("afbit")) {
+            imm &= 0x10;    /* AF reads bit 4 alone: a logical immediate */
+        }
         if (imm == 0) {
             emit(u, a64_mov_r(sf, XTD_AF, a));
         } else if (a64_limm(imm, sf, &enc)) {
@@ -3286,6 +3303,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
     bool mem_dst = in->d.op[0].has_ea && !cmp;
     bool af_done = false;
     bool xzero, ones = false;
+    bool pf_own;
 
     if (lower_test_branch(u, in, i, ot)) {
         return true;
@@ -3307,7 +3325,16 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
     if (bimm && !sf) {
         bval = (uint32_t)bval;      /* a W-form operation's immediate */
     }
-    rd = cmp ? (pa ? XTD_PF : A64_ZR)
+    /*
+     * A compare whose PF an export may read writes PF's source itself:
+     * SUBS or ANDS for CMP or TST, SUBS r, #0 for TEST r, r's compare with
+     * zero.  No more instructions, and nothing to make later.
+     */
+    pf_own = cmp && !pa && (later & F_P) && !dt_off("cmppf");
+    if (pf_own) {
+        later &= ~F_P;
+    }
+    rd = cmp ? (pa || pf_own ? XTD_PF : A64_ZR)
              : (in->d.op[0].has_ea || narrow ? (b == XTD_T2 ? XTD_T3 : XTD_T2)
                 : greg(u, in, in->d.op[0].n, ot));
     if (rd < 0) {
@@ -3401,8 +3428,10 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
         }
         if (ones) {
             movi(u, rr, sf ? ~0ull : 0xffffffffull);
-        } else if (o == 3 && rr == A64_ZR && !bimm && a == b && !tst_logic()) {
-            cmp_zero(u, sf, a);         /* TEST r, r */
+        } else if (o == 3 && (rr == A64_ZR || pf_own) && !bimm && a == b &&
+                   !tst_logic()) {
+            /* TEST r, r; with PF's source, SUBS x9, r, #0 */
+            emit(u, a64_addsub_i(3, sf, rr, a, 0, false));
             cz = true;
         } else if (bimm && a64_limm(bval, sf, &enc)) {
             emit(u, a64_logic_i(o, sf, rr, a, enc));
@@ -3441,11 +3470,11 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
         if (!later) {
             /* AF done above; nothing deferred. */
         } else if (stable) {
-            defer(u, later, kind, sf, a, b, rd == A64_ZR ? -1 : rd, bimm,
-                  bval, 0);
+            defer(u, later, kind, sf, a, b,
+                  rd == A64_ZR || pf_own ? -1 : rd, bimm, bval, 0);
         } else {
             materialize_from(u, later, kind, sf, a, b,
-                             rd == A64_ZR ? -1 : rd, bimm, bval, 0);
+                             rd == A64_ZR || pf_own ? -1 : rd, bimm, bval, 0);
         }
     }
     if (cmp) {
