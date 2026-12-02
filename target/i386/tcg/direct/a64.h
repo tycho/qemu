@@ -323,6 +323,12 @@ static inline uint32_t a64_ldur(int size, bool load, int rt, int rn, int imm9)
            ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
 }
 
+/* PRFUM: prefetch operation PRFOP for [Rn, #imm9] (unscaled) */
+static inline uint32_t a64_prfum(int prfop, int rn, int imm9)
+{
+    return 0xf8800000 | ((imm9 & 0x1ff) << 12) | (rn << 5) | prfop;
+}
+
 /* Plain LDR/STR (unsigned offset, scaled by the size), zero-extending */
 static inline uint32_t a64_ldst_u(int size, bool load, int rt, int rn,
                                   uint32_t off)
