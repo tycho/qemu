@@ -8880,7 +8880,7 @@ static void compile(XtdUnit *u, vaddr entry)
              * A static exit that may link, to any unit's code for RIP (none
              * of which polls at its start or reads x10): a backward one
              * polls first, as the dispatcher would; a forward one needn't
-             * (§6).  Unlinked, its branch goes on to the RIP's load and the
+             * (§6).  Unlinked, a NOP: on to the RIP's load and the
              * dispatcher.
              */
             if (poll_all() || st->rip <= st->src) {
@@ -8892,7 +8892,7 @@ static void compile(XtdUnit *u, vaddr entry)
             }
             u->link_at[u->nlink] = u->nc;
             u->link_rip[u->nlink++] = st->rip;
-            emit(u, a64_b(4));      /* the next word, or the target's unit */
+            emit(u, a64_nop());     /* or a branch to the target's unit */
         }
         if (!rip_first()) {
             add_fix(u, 3, -1, -1, k);
@@ -8948,7 +8948,7 @@ static void compile(XtdUnit *u, vaddr entry)
 
         switch (x->kind) {
         case 0:
-            u->code[x->at] = a64_b(disp);
+            u->code[x->at] = a64_b_or_nop(disp);
             break;
         case 1:
         case 3:
