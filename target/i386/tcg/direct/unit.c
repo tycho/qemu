@@ -1177,6 +1177,27 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     return op;
 }
 
+/*
+ * OR r, r and AND r, r of a 64-bit register, as compilers emit for TEST r,
+ * r: the same flags, and the register written with its own value.  As a
+ * TEST it isn't written (and a following Jcc can take CBZ/CBNZ).  At 32
+ * bits the write zero-extends, so those stay.
+ */
+static XtdOp self_test(XtdInsn *in, XtdOp op)
+{
+    X86DecodedOp *o = in->d.op;
+
+    if ((op != XTD_OR && op != XTD_AND) || o[0].ot != MO_64 ||
+        o[0].unit != X86_OP_INT || o[1].unit != X86_OP_INT ||
+        o[2].unit != X86_OP_INT || o[0].has_ea || o[1].has_ea ||
+        o[2].has_ea || o[1].n != o[0].n || o[2].n != o[0].n ||
+        (in->ds.prefix & PREFIX_LOCK)) {
+        return op;
+    }
+    o[0].unit = X86_OP_SKIP;
+    return XTD_TEST;
+}
+
 static void stop(XtdUnit *u, vaddr pc, int kind)
 {
     for (int i = 0; i < u->nstop; i++) {
@@ -1257,7 +1278,8 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
                 stop(u, pc, XTD_STOP_DECODE);
                 break;
             }
-            in->op = fp_op(in, x86_direct_op(&in->d, &in->ext));
+            in->op = self_test(in, fp_op(in, x86_direct_op(&in->d,
+                                                           &in->ext)));
             if (in->op == XTD_NONE) {
                 stop(u, pc, XTD_STOP_OP);
                 break;
