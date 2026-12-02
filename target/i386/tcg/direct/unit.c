@@ -3251,7 +3251,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
     bool cmp = is_cmp;
     bool mem_dst = in->d.op[0].has_ea && !cmp;
     bool af_done = false;
-    bool xzero;
+    bool xzero, ones = false;
 
     if (lower_test_branch(u, in, i, ot)) {
         return true;
@@ -3280,22 +3280,37 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
         return NO(u);
     }
     /*
-     * XOR r, r, x86's zeroing idiom: the result from the zero register, as
-     * MOV (ORR) from WZR, which no core waits on; EOR r, r would wait for
-     * r's last writer.  Flags that only an export reads are deferred as a
-     * logic result's (AF is undefined), so a later producer drops them.
+     * x86's idioms whose result doesn't depend on the register's value:
+     * XOR r, r, SUB r, r and AND r, 0 are 0; OR r, -1 is all ones.  The
+     * result from the zero register (MOV from WZR, which no core waits on;
+     * EOR r, r would wait for r's last writer), or MOVN.  Flags that only
+     * an export reads are deferred as the operation's on zero (AF is
+     * undefined after a logic operation), so a later producer drops them.
      */
     xzero = in->op == XTD_XOR && !narrow && !bimm && a == b && rd == a &&
             !in->d.op[0].has_ea && !dt_off("xorzero");
+    if (!narrow && !in->d.op[0].has_ea && rd == a) {
+        uint64_t m = sf ? ~0ull : 0xffffffffull;
+
+        xzero |= (in->op == XTD_SUB && !bimm && a == b) ||
+                 (in->op == XTD_AND && bimm && !(bval & m));
+        ones = in->op == XTD_OR && bimm && (bval & m) == m;
+    }
     if (xzero) {
         a = b = A64_ZR;
+        bimm = false;
         if (!(in->freal & in->fdef)) {
             emit(u, a64_mov_r(false, rd, A64_ZR));
-            if (want & ~F_A) {
+            if (in->op == XTD_SUB && want) {
+                defer(u, want, 0, sf, A64_ZR, A64_ZR, rd, false, 0, 0);
+            } else if (want & ~F_A) {
                 defer(u, want & ~F_A, 2, sf, A64_ZR, A64_ZR, rd, false, 0, 0);
             }
             return true;
         }
+    }
+    if (ones) {
+        a = A64_ZR;
     }
     /*
      * A destination that is a source (add r, x): AF's source a ^ b before
@@ -3344,10 +3359,15 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
         uint32_t enc;
         bool cz = false;
 
+        if (xzero) {
+            o = nzcv ? 0 : 1;   /* zero's logic flags by ANDS, else MOV */
+        }
         if (o == 0 && nzcv) {
             o = 3;          /* ANDS */
         }
-        if (o == 3 && rr == A64_ZR && !bimm && a == b && !tst_logic()) {
+        if (ones) {
+            movi(u, rr, sf ? ~0ull : 0xffffffffull);
+        } else if (o == 3 && rr == A64_ZR && !bimm && a == b && !tst_logic()) {
             cmp_zero(u, sf, a);         /* TEST r, r */
             cz = true;
         } else if (bimm && a64_limm(bval, sf, &enc)) {
@@ -3962,6 +3982,9 @@ static bool lower_adc(XtdUnit *u, XtdInsn *in)
     if (bimm) {
         bval = sf ? bval : (uint32_t)bval;
         b = bval ? const_reg(u, XTD_T2, bval) : A64_ZR;
+    }
+    if (!adc && !bimm && a == b) {
+        a = b = A64_ZR;     /* SBB r, r is -CF: from the zero register */
     }
     if (u->c_normal != adc) {
         cfinv(u, CF_ADC);
