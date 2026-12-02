@@ -3224,6 +3224,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
     bool cmp = is_cmp;
     bool mem_dst = in->d.op[0].has_ea && !cmp;
     bool af_done = false;
+    bool xzero;
 
     if (lower_test_branch(u, in, i, ot)) {
         return true;
@@ -3250,6 +3251,24 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
                 : greg(u, in, in->d.op[0].n, ot));
     if (rd < 0) {
         return NO(u);
+    }
+    /*
+     * XOR r, r, x86's zeroing idiom: the result from the zero register, as
+     * MOV (ORR) from WZR, which no core waits on; EOR r, r would wait for
+     * r's last writer.  Flags that only an export reads are deferred as a
+     * logic result's (AF is undefined), so a later producer drops them.
+     */
+    xzero = in->op == XTD_XOR && !narrow && !bimm && a == b && rd == a &&
+            !in->d.op[0].has_ea;
+    if (xzero) {
+        a = b = A64_ZR;
+        if (!(in->freal & in->fdef)) {
+            emit(u, a64_mov_r(false, rd, A64_ZR));
+            if (want & ~F_A) {
+                defer(u, want & ~F_A, 2, sf, A64_ZR, A64_ZR, rd, false, 0, 0);
+            }
+            return true;
+        }
     }
     /*
      * A destination that is a source (add r, x): AF's source a ^ b before
@@ -3293,7 +3312,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
     }
     default: {
         int o = in->op == XTD_AND || in->op == XTD_TEST ? 0
-                : in->op == XTD_OR ? 1 : 2;
+                : in->op == XTD_OR || xzero ? 1 : 2;
         int rr = rd == A64_ZR && in->op != XTD_TEST ? XTD_T2 : rd;
         uint32_t enc;
         bool cz = false;
