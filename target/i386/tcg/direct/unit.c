@@ -4030,7 +4030,7 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
                    : in->d.immediate & (w - 1);
     uint8_t live = in->flive & in->fdef;
     bool pol = u->c_normal;
-    int r, cx = xtd_gpr[R_ECX], skip = -1;
+    int r, res, cx = xtd_gpr[R_ECX], skip = -1;
 
     if (ot < MO_32 && !var && !in->d.op[0].has_ea &&
         greg(u, in, in->d.op[0].n, ot) >= 0) {
@@ -4041,18 +4041,20 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
         return NO(u);
     }
     r = greg(u, in, in->d.op[0].n, ot);
+    /* OF compares the result with the source; else into the register. */
+    res = live & F_O ? XTD_T2 : r;
     if (var && rol) {
         emit(u, a64_addsub_r(2, false, XTD_T1, A64_ZR, cx, A64_LSL, 0));
-        emit(u, a64_rorv(sf, XTD_T2, r, XTD_T1));
+        emit(u, a64_rorv(sf, res, r, XTD_T1));
     } else if (var) {
-        emit(u, a64_rorv(sf, XTD_T2, r, cx));
+        emit(u, a64_rorv(sf, res, r, cx));
     } else if (cnt == 0) {
         if (!sf) {
             emit(u, a64_mov_r(false, r, r));
         }
         return true;
     } else {
-        emit(u, a64_ror_i(sf, XTD_T2, r, rol ? w - cnt : cnt));
+        emit(u, a64_ror_i(sf, res, r, rol ? w - cnt : cnt));
     }
     if (live & (F_C | F_O)) {
         if (var) {
@@ -4064,7 +4066,7 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
             emit(u, a64_cb(false, false, XTD_T3, 0));
         }
         if (live & F_C) {
-            emit(u, a64_rmif(XTD_T2, rol ? 63 : w - 2, 2));
+            emit(u, a64_rmif(res, rol ? 63 : w - 2, 2));
         }
         if (live & F_O) {
             emit(u, a64_logic_r(2, sf, XTD_T3, r, XTD_T2));
@@ -4080,7 +4082,9 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
             u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
         }
     }
-    emit(u, a64_mov_r(sf, r, XTD_T2));
+    if (res != r) {
+        emit(u, a64_mov_r(sf, r, XTD_T2));
+    }
     return true;
 }
 
@@ -4497,6 +4501,11 @@ static bool lower_shd(XtdUnit *u, XtdInsn *in)
         }
         return true;
     }
+    if (!live) {
+        emit(u, shl ? a64_extr(sf, r, r, s, w - cnt)
+                    : a64_extr(sf, r, s, r, cnt));
+        return true;
+    }
     emit(u, shl ? a64_extr(sf, XTD_T2, r, s, w - cnt)
                 : a64_extr(sf, XTD_T2, s, r, cnt));
     if (live) {
@@ -4537,7 +4546,7 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
     int kind = in->op == XTD_SHL ? 0 : in->op == XTD_SHR ? 1 : 2;
     uint8_t live = in->flive & in->fdef;
     bool pol = u->c_normal;
-    int a, src, cx = -1, skip = -1;
+    int a, src, cx = -1, skip = -1, res = XTD_T2;
 
     if (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8)) {
         return NO(u);
@@ -4546,6 +4555,9 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
         return false;
     }
     src = a;
+    if (!live && !mem && !narrow) {
+        res = a;        /* no flags to take from the source: into it */
+    }
     if (narrow && kind == 2) {
         emit(u, a64_sxt(XTD_T1, a, ot));
         src = XTD_T1;
@@ -4555,7 +4567,7 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
     }
     if (var) {
         cx = xtd_gpr[R_ECX];
-        emit(u, a64_shiftv(kind, sf, XTD_T2, src, cx));
+        emit(u, a64_shiftv(kind, sf, res, src, cx));
     } else if (cnt == 0) {
         /* Nothing changes (but a 32-bit register is zero-extended). */
         if (!mem && ot == MO_32) {
@@ -4563,9 +4575,9 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
         }
         return true;
     } else {
-        emit(u, kind == 0 ? a64_lsl_i(sf, XTD_T2, src, cnt)
-             : kind == 1 ? a64_lsr_i(sf, XTD_T2, src, cnt)
-             : a64_asr_i(sf, XTD_T2, src, cnt));
+        emit(u, kind == 0 ? a64_lsl_i(sf, res, src, cnt)
+             : kind == 1 ? a64_lsr_i(sf, res, src, cnt)
+             : a64_asr_i(sf, res, src, cnt));
     }
     if (mem && !store(u, in, ot, XTD_T2)) {
         return false;
@@ -4632,7 +4644,9 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
         return true;
     }
     if (ot == MO_64 || ot == MO_32) {
-        emit(u, a64_mov_r(sf, a, XTD_T2));
+        if (res != a) {
+            emit(u, a64_mov_r(sf, a, XTD_T2));
+        }
         return true;
     }
     return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
