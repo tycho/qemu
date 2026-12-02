@@ -2597,11 +2597,13 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
             int o = kind == 5 ? 2 : 0;
 
             if (bimm) {
+                uint64_t ai = imm & 0x10;
+
                 emit(u, a64_addsub_i(o, sf, XTD_AF, a, imm & 0xfff, false));
-                if (a64_limm(imm, sf, &enc)) {
+                if (ai && a64_limm(ai, sf, &enc)) {
                     emit(u, a64_logic_i(2, sf, XTD_AF, XTD_AF, enc));
-                } else {
-                    movi(u, XTD_T3, imm);
+                } else if (ai) {
+                    movi(u, XTD_T3, ai);
                     emit(u, a64_logic_r(2, sf, XTD_AF, XTD_AF, XTD_T3));
                 }
             } else {
@@ -2634,12 +2636,14 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
         }
     }
     if ((mask & F_A) && kind <= 1) {
-        if (bimm && imm == 0) {
+        uint64_t ai = imm & 0x10;
+
+        if (bimm && ai == 0) {
             emit(u, a64_mov_r(sf, XTD_AF, a));
-        } else if (bimm && a64_limm(imm, sf, &enc)) {
+        } else if (bimm && a64_limm(ai, sf, &enc)) {
             emit(u, a64_logic_i(2, sf, XTD_AF, a, enc));
         } else if (bimm) {
-            movi(u, XTD_T3, imm);
+            movi(u, XTD_T3, ai);
             emit(u, a64_logic_r(2, sf, XTD_AF, a, XTD_T3));
         } else {
             emit(u, a64_logic_r(2, sf, XTD_AF, a, b));
@@ -2788,6 +2792,7 @@ static void af_source(XtdUnit *u, int a, int b, bool bimm, uint64_t imm,
     if (bimm) {
         uint32_t enc;
 
+        imm &= 0x10;        /* AF reads bit 4 alone: a logical immediate */
         if (imm == 0) {
             emit(u, a64_mov_r(sf, XTD_AF, a));
         } else if (a64_limm(imm, sf, &enc)) {
