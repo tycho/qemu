@@ -1191,7 +1191,7 @@ static XtdOp self_test(XtdInsn *in, XtdOp op)
         o[0].unit != X86_OP_INT || o[1].unit != X86_OP_INT ||
         o[2].unit != X86_OP_INT || o[0].has_ea || o[1].has_ea ||
         o[2].has_ea || o[1].n != o[0].n || o[2].n != o[0].n ||
-        (in->ds.prefix & PREFIX_LOCK)) {
+        (in->ds.prefix & PREFIX_LOCK) || dt_off("orself")) {
         return op;
     }
     o[0].unit = X86_OP_SKIP;
@@ -3311,7 +3311,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
      */
     xzero = in->op == XTD_XOR && !narrow && !bimm && a == b && rd == a &&
             !in->d.op[0].has_ea && !dt_off("xorzero");
-    if (!narrow && !in->d.op[0].has_ea && rd == a) {
+    if (!narrow && !in->d.op[0].has_ea && rd == a && !dt_off("zeroops")) {
         uint64_t m = sf ? ~0ull : 0xffffffffull;
 
         xzero |= (in->op == XTD_SUB && !bimm && a == b) ||
@@ -3381,7 +3381,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
         uint32_t enc;
         bool cz = false;
 
-        if (xzero) {
+        if (xzero && !dt_off("zeroops")) {
             o = nzcv ? 0 : 1;   /* zero's logic flags by ANDS, else MOV */
         }
         if (o == 0 && nzcv) {
@@ -4007,7 +4007,7 @@ static bool lower_adc(XtdUnit *u, XtdInsn *in)
         bval = sf ? bval : (uint32_t)bval;
         b = bval ? const_reg(u, XTD_T2, bval) : A64_ZR;
     }
-    if (!adc && !bimm && a == b) {
+    if (!adc && !bimm && a == b && !dt_off("zeroops")) {
         a = b = A64_ZR;     /* SBB r, r is -CF: from the zero register */
     }
     if (u->c_normal != adc) {
@@ -4089,7 +4089,7 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
     }
     r = greg(u, in, in->d.op[0].n, ot);
     /* OF compares the result with the source; else into the register. */
-    res = live & F_O ? XTD_T2 : r;
+    res = (live & F_O) || dt_off("shreg") ? XTD_T2 : r;
     if (var && rol) {
         emit(u, a64_addsub_r(2, false, XTD_T1, A64_ZR, cx, A64_LSL, 0));
         emit(u, a64_rorv(sf, res, r, XTD_T1));
@@ -4548,7 +4548,7 @@ static bool lower_shd(XtdUnit *u, XtdInsn *in)
         }
         return true;
     }
-    if (!live) {
+    if (!live && !dt_off("shreg")) {
         emit(u, shl ? a64_extr(sf, r, r, s, w - cnt)
                     : a64_extr(sf, r, s, r, cnt));
         return true;
@@ -4602,7 +4602,7 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
         return false;
     }
     src = a;
-    if (!live && !mem && !narrow) {
+    if (!live && !mem && !narrow && !dt_off("shreg")) {
         res = a;        /* no flags to take from the source: into it */
     }
     if (narrow && kind == 2) {
@@ -4704,11 +4704,11 @@ static bool lower_shift(XtdUnit *u, XtdInsn *in)
     MemOp ot = in->d.op[0].ot;
     bool sf = ot == MO_64;
     unsigned w = sf ? 64 : 32;
-    bool one = in->d.op[2].unit == X86_OP_SKIP;
+    bool one = in->d.op[2].unit == X86_OP_SKIP && !dt_off("shlone");
     unsigned cnt = one ? 1 : in->d.immediate & (w - 1);
     uint8_t live = in->flive & in->fdef;
     /* OF of a shift by one: SHL's from ADDS, SAR's 0 (TST's V), SHR's here. */
-    bool of1 = cnt == 1 && (live & F_O);
+    bool of1 = cnt == 1 && (live & F_O) && !dt_off("shlone");
     int r, src;
 
     if (in->d.op[0].has_ea || ot < MO_32 ||
@@ -4724,7 +4724,7 @@ static bool lower_shift(XtdUnit *u, XtdInsn *in)
         }
         return true;
     }
-    if (in->op == XTD_SHL && cnt == 1 && live) {
+    if (in->op == XTD_SHL && cnt == 1 && live && !dt_off("shlone")) {
         /*
          * SHL by one is r + r: ADDS gives CF (the bit shifted out), OF
          * (MSB(result) ^ CF), SF and ZF; AF is undefined, its source left.
@@ -6134,6 +6134,28 @@ static void msk_bits(XtdUnit *u, int sz, int l, int w, int rt)
 }
 
 /*
+ * An operation on two copies of one register whose result doesn't depend
+ * on it: PCMPEQ (all ones), PSUB and PXOR (zero), by MOVI into RD, which
+ * waits for nothing, where CMEQ, SUB or EOR would wait for the register's
+ * last writer.  Whether it was one.
+ */
+static bool vself_idiom(XtdUnit *u, int op, int rd, int rn, int rm)
+{
+    if (rn != rm || dt_off("vself")) {
+        return false;
+    }
+    if (op >= XTD_PCMPEQB && op <= XTD_PCMPEQQ) {
+        emit(u, a64_movi16b(rd, 0xff));
+        return true;
+    }
+    if ((op >= XTD_PSUBB && op <= XTD_PSUBQ) || op == XTD_PXOR) {
+        emit(u, a64_movi16b(rd, 0));
+        return true;
+    }
+    return false;
+}
+
+/*
  * The SSE instructions (legacy encodings, 128-bit).  The aligned forms'
  * memory operands are accessed as the unaligned forms' are: a misaligned
  * one doesn't raise #GP.
@@ -6461,7 +6483,9 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         }
         dl = u->vs.x[d].loc;
         r = vdest(u, d);
-        if (op <= XTD_PUNPCKHQDQ) {
+        if (vself_idiom(u, op, r, dl, l)) {
+            /* PCMPEQ x, x or PSUB x, x: a constant */
+        } else if (op <= XTD_PUNPCKHQDQ) {
             emit(u, a64_zip(op >= XTD_PUNPCKHBW, (op - XTD_PUNPCKLBW) & 3,
                             r, dl, l));
         } else if (op <= XTD_PCMPEQQ) {
@@ -6903,7 +6927,9 @@ static void lane_op(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
 {
     int op = in->op;
 
-    if (op >= XTD_PMULLW && op <= XTD_PBLENDVB) {
+    if (vself_idiom(u, op, rd, rn, rm)) {
+        /* VPCMPEQ, VPSUB, VPXOR of a register with itself: a constant */
+    } else if (op >= XTD_PMULLW && op <= XTD_PBLENDVB) {
         lane_op2(u, in, rd, rn, rm, k, t2);
     } else if (op == XTD_PADDD) {
         emit(u, a64_vadd(2, rd, rn, rm));
@@ -8765,6 +8791,9 @@ static bool fusable(XtdUnit *u, int i)
         }
         break;
     case XTD_NOT:
+        if (dt_off("mvnfuse")) {
+            return false;
+        }
         break;
     default:
         return false;
