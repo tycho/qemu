@@ -4657,12 +4657,16 @@ static bool lower_shift(XtdUnit *u, XtdInsn *in)
     MemOp ot = in->d.op[0].ot;
     bool sf = ot == MO_64;
     unsigned w = sf ? 64 : 32;
-    unsigned cnt = in->d.immediate & (w - 1);
+    bool one = in->d.op[2].unit == X86_OP_SKIP;
+    unsigned cnt = one ? 1 : in->d.immediate & (w - 1);
     uint8_t live = in->flive & in->fdef;
+    /* OF of a shift by one: SHL's from ADDS, SAR's 0 (TST's V), SHR's here. */
+    bool of1 = cnt == 1 && (live & F_O);
     int r, src;
 
-    if (in->d.op[0].has_ea || ot < MO_32 || in->d.op[2].unit != X86_OP_IMM ||
-        (cnt == 1 && (live & F_O))) {
+    if (in->d.op[0].has_ea || ot < MO_32 ||
+        (in->d.op[2].unit != X86_OP_IMM && !one) ||
+        (cnt == 1 && (live & F_O) && !of1)) {
         return lower_shift_gen(u, in);
     }
     r = greg(u, in, in->d.op[0].n, ot);
@@ -4673,13 +4677,33 @@ static bool lower_shift(XtdUnit *u, XtdInsn *in)
         }
         return true;
     }
+    if (in->op == XTD_SHL && cnt == 1 && live) {
+        /*
+         * SHL by one is r + r: ADDS gives CF (the bit shifted out), OF
+         * (MSB(result) ^ CF), SF and ZF; AF is undefined, its source left.
+         * PF only an export reads is deferred.
+         */
+        emit(u, a64_addsub_r(1, sf, r, src, src, A64_LSL, 0));
+        u->c_normal = true;
+        if ((live & F_P) && (in->freal & in->fdef & F_P)) {
+            emit(u, a64_mov_r(sf, XTD_PF, r));
+        } else if (live & F_P) {
+            defer(u, F_P, 5, sf, r, -1, -1, false, 0, 0);
+        }
+        return true;
+    }
+    if (of1 && in->op == XTD_SHR) {
+        /* SHR by one's OF: the source's MSB, taken before the shift. */
+        u->a_valid = false;     /* T0 is a temporary from here */
+        emit(u, a64_lsr_i(sf, XTD_T0, src, w - 1));
+    }
     if (live & (F_C | F_Z | F_S | F_O | F_P)) {
         /* CF: the last bit shifted out, taken before the shift. */
         unsigned bit = in->op == XTD_SHL ? w - cnt : cnt - 1;
 
         emit(u, a64_bitfield(2, sf, XTD_CFBIT, src, bit, bit));
     }
-    if (live && !(in->freal & in->fdef)) {
+    if (live && !(in->freal & in->fdef) && !(of1 && in->op == XTD_SHR)) {
         /* For exports only: a recipe of the result and the carry-out. */
         emit(u, in->op == XTD_SHL ? a64_lsl_i(sf, r, src, cnt)
              : in->op == XTD_SHR ? a64_lsr_i(sf, r, src, cnt)
@@ -4694,6 +4718,9 @@ static bool lower_shift(XtdUnit *u, XtdInsn *in)
         /* ZF, SF from the result (OF undefined past one bit), CF in C. */
         emit(u, a64_logic_r(3, sf, A64_ZR, r, r));
         emit(u, a64_rmif(XTD_CFBIT, 63, 2));
+        if (of1 && in->op == XTD_SHR) {
+            emit(u, a64_rmif(XTD_T0, 0, 1));
+        }
         u->c_normal = true;
     }
     if (live & F_P) {
