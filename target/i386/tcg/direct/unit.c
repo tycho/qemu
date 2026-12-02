@@ -3819,7 +3819,9 @@ static bool lower_not(XtdUnit *u, XtdInsn *in)
         return false;
     }
     r = in->d.op[0].has_ea || ot < MO_32 ? XTD_T2 : a;
-    emit(u, a64_orn(ot == MO_64, r, A64_ZR, a));
+    /* MOV r, s; NOT r: MVN r, s (the MOV fused into it). */
+    emit(u, a64_orn(ot == MO_64, r, A64_ZR,
+                    r == u->fuse_reg ? u->fuse_src : a));
     return r == a || rmw_out(u, in, ot, r);
 }
 
@@ -8729,9 +8731,9 @@ static void poll(XtdUnit *u, vaddr rip)
 
 /*
  * MOV r, s followed by an operation that reads r as its first operand and
- * writes r (ADD r, x; IMUL r, x ...): elide the MOV and let the operation
- * read s (its intermediate r is never observable: a fault in the second
- * restores r = s, the record's one recipe).
+ * writes r (ADD r, x; IMUL r, x; NOT r ...): elide the MOV and let the
+ * operation read s (its intermediate r is never observable: a fault in the
+ * second restores r = s, the record's one recipe).
  */
 static bool fusable(XtdUnit *u, int i)
 {
@@ -8761,6 +8763,8 @@ static bool fusable(XtdUnit *u, int i)
         if (nx->d.op[2].unit != X86_OP_IMM) {
             return false;
         }
+        break;
+    case XTD_NOT:
         break;
     default:
         return false;
