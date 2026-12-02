@@ -9451,6 +9451,8 @@ void xtd_compile_tool(CPUX86State *env, uint32_t hflags, const char *file)
         fprintf(stderr, "xtd: can't open %s\n", file);
         exit(1);
     }
+    /* XTCG_DT_LINKABLE: static exits as the module builds them. */
+    xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     while (fgets(line, sizeof(line), f)) {
         static char name[64], hex[36000];
         uint64_t base, entry;
@@ -9751,6 +9753,8 @@ void xtd_corpus_tool(CPUX86State *env, const char *file)
     vaddr pc_only = pc_env ? g_ascii_strtoull(pc_env, NULL, 16) : 0;
     GHashTable *picks = g_hash_table_new(g_str_hash, g_str_equal);
 
+    /* XTCG_DT_LINKABLE: static exits as the module builds them. */
+    xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     if (!f) {
         fprintf(stderr, "xtd: can't open %s\n", file);
         exit(1);
