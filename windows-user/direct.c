@@ -870,18 +870,19 @@ static bool join_query(vaddr pc, vaddr entry, bool *holds)
 
 /*
  * Links (CH-105-design §14, L1).  A static exit's stub (polling first if
- * the exit goes backward) has a branch of its own (xtd_build_link) that
- * goes on to the next word, which loads the exit's RIP for the
- * dispatcher, or points instead at the unit code the lookup table would
- * give for that RIP while that code is published.  Each such branch is a
- * link record, in one of two chains: the incoming links of the unit it
+ * the exit goes backward) has a word of its own (xtd_build_link): a NOP,
+ * on to the next word, which loads the exit's RIP for the dispatcher, or
+ * a branch to the unit code the lookup table would give for that RIP
+ * while that code is published.  Each such word is a link record, in one
+ * of two chains: the incoming links of the unit it
  * points into, or the pending links of its RIP's bucket, waiting for a
  * unit there.  Records stay; a pending one whose owner retired is dropped
  * from its chain when next seen.  Everything here is under the
  * translation lock (the mmap lock).
  *
- * A branch changes by one aligned word store of another B, which another
- * core may run either way until the word is synchronized: both are
+ * The word changes by one aligned store, between a NOP and a B or from
+ * one B to another, which another core may run either way until the word
+ * is synchronized: the architecture allows that for both, and both are
  * valid.  A branch is pointed at code only after that code's own
  * synchronization (publication's), and back at the dispatcher before the
  * unit's routes go, synchronized before its retirement completes.
@@ -904,7 +905,7 @@ typedef struct XtdSync {
 
 static void link_point(XtdSync *y, uint32_t *site, uintptr_t to)
 {
-    qatomic_set(site, a64_b((intptr_t)to - (intptr_t)site));
+    qatomic_set(site, a64_b_or_nop((intptr_t)to - (intptr_t)site));
     if (y->n < ARRAY_SIZE(y->site)) {
         y->site[y->n] = site;
     }

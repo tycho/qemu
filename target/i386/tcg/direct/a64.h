@@ -361,6 +361,20 @@ static inline uint32_t a64_b(int offset)
     return 0x14000000 | ((offset >> 2) & 0x3ffffff);
 }
 
+static inline uint32_t a64_nop(void)
+{
+    return 0xd503201f;
+}
+
+/*
+ * A branch to OFFSET, or a NOP where that is the next instruction: an
+ * always-taken branch to the next word is mispredicted on some cores.
+ */
+static inline uint32_t a64_b_or_nop(int offset)
+{
+    return offset == 4 ? a64_nop() : a64_b(offset);
+}
+
 static inline uint32_t a64_bcond(int cond, int offset)
 {
     return 0x54000000 | (((offset >> 2) & 0x7ffff) << 5) | cond;
