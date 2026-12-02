@@ -3081,6 +3081,31 @@ static bool exported_soon(XtdUnit *u, int i)
 }
 
 /*
+ * Whether flags MASK of IN would be materialized at a forward Jcc into a
+ * join that reads them, before any instruction defines or reads a flag:
+ * the recipe would then be computed on the main line after IN's own
+ * NZCV, where with IN they cost one instruction less (CMP and TEST write
+ * PF's source as SUBS and ANDS do).
+ */
+static bool joined_soon(XtdUnit *u, int i, uint8_t mask)
+{
+    for (int k = 0, j = u->insn[i].ft; k < 32 && j >= 0; k++) {
+        const XtdInsn *in = &u->insn[j];
+
+        if (in->op == XTD_JCC) {
+            return in->target > j && (u->insn[in->target].lin & mask);
+        }
+        if (in->fdef || in->fuse || in->op == XTD_JMP ||
+            in->op == XTD_CALL || in->op == XTD_CALLM ||
+            in->op == XTD_RET || in->op == XTD_JMPM) {
+            return false;
+        }
+        j = in->ft;
+    }
+    return false;
+}
+
+/*
  * OP [m], b with flags live: the result is stored before any flag is
  * written (the store's record leaves with the flags as they were), then
  * the flags from the loaded value and B.
@@ -3211,7 +3236,9 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
     uint8_t want = in->flive & in->fdef, real = in->freal & in->fdef;
     bool nzcv, pa;
 
-    if ((want & ~real & F_PA) && exported_soon(u, i)) {
+    if ((want & ~real & F_PA) &&
+        (exported_soon(u, i) ||
+         (!dt_off("joined") && joined_soon(u, i, want & ~real & F_PA)))) {
         real |= want & F_PA;
     }
     nzcv = want & F_NZCV;
@@ -3259,7 +3286,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
      * logic result's (AF is undefined), so a later producer drops them.
      */
     xzero = in->op == XTD_XOR && !narrow && !bimm && a == b && rd == a &&
-            !in->d.op[0].has_ea;
+            !in->d.op[0].has_ea && !dt_off("xorzero");
     if (xzero) {
         a = b = A64_ZR;
         if (!(in->freal & in->fdef)) {
@@ -8911,7 +8938,8 @@ static void compile(XtdUnit *u, vaddr entry)
             }
             u->link_at[u->nlink] = u->nc;
             u->link_rip[u->nlink++] = st->rip;
-            emit(u, a64_nop());     /* or a branch to the target's unit */
+            /* or a branch to the target's unit */
+            emit(u, dt_off("nopnext") ? a64_b(4) : a64_nop());
         }
         if (!rip_first()) {
             add_fix(u, 3, -1, -1, k);
@@ -8967,7 +8995,8 @@ static void compile(XtdUnit *u, vaddr entry)
 
         switch (x->kind) {
         case 0:
-            u->code[x->at] = a64_b_or_nop(disp);
+            u->code[x->at] = dt_off("nopnext") ? a64_b(disp)
+                             : a64_b_or_nop(disp);
             break;
         case 1:
         case 3:

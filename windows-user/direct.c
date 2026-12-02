@@ -293,6 +293,8 @@ static struct {
  */
 static bool xtd_calls = true;
 
+/* Development: XTCG_DT_OFF=nopnext unlinks to a branch, not a NOP. */
+static bool xtd_dt_nopnext;
 /* Development: XTCG_DIRECT_LINK=0 leaves every exit to the dispatcher. */
 static bool xtd_link = true;
 
@@ -474,6 +476,8 @@ static bool xtd_ok(void)
         xtd_keep = false;
     }
     xtd_build_linkable = xtd_link;
+    xtd_dt_nopnext = getenv("XTCG_DT_OFF") &&
+                     strstr(getenv("XTCG_DT_OFF"), "nopnext");
     if (getenv("XTCG_DIRECT_TRIM")) {
         xtd_trim = atoi(getenv("XTCG_DIRECT_TRIM"));
     }
@@ -905,7 +909,8 @@ typedef struct XtdSync {
 
 static void link_point(XtdSync *y, uint32_t *site, uintptr_t to)
 {
-    qatomic_set(site, a64_b_or_nop((intptr_t)to - (intptr_t)site));
+    qatomic_set(site, xtd_dt_nopnext ? a64_b((intptr_t)to - (intptr_t)site)
+                : a64_b_or_nop((intptr_t)to - (intptr_t)site));
     if (y->n < ARRAY_SIZE(y->site)) {
         y->site[y->n] = site;
     }
