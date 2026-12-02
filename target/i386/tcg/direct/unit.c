@@ -8716,6 +8716,41 @@ static bool dt_off(const char *name)
 }
 
 /*
+ * A NOP; PREFETCH (0F 18 /0-/3, and 0F 0D's 3DNow! and PREFETCHW forms)
+ * as PRFUM with the same hint: T0, T1, T2 to L1, L2, L3, NTA streaming,
+ * PREFETCHW for a store.  A prefetch never faults, so it needs no record;
+ * an address the units don't form (32-bit, a segment) stays a NOP.  Among
+ * the NOPs the opcode's low byte is enough: 18 and 0D are 0F's alone.
+ */
+static bool lower_nop(XtdUnit *u, XtdInsn *in)
+{
+    static const uint8_t pld[4] = { 1, 0, 2, 4 };   /* NTA, T0, T1, T2 */
+    int reg = (in->ds.modrm >> 3) & 7, base, off, prfop;
+    bool ordered;
+
+    if (!in->d.op[0].has_ea || dt_off("prfm") || in->ds.aflag != MO_64 ||
+        (in->ds.override >= 0 && in->ds.override != R_FS &&
+         in->ds.override != R_GS)) {
+        return true;
+    }
+    if (in->d.b == 0x18 && reg < 4) {                 /* 0F 18 */
+        prfop = pld[reg];
+    } else if (in->d.b == 0x0d) {                      /* 0F 0D */
+        prfop = reg == 1 || reg == 2 ? 0x10 : 0;     /* PSTL1KEEP, PLDL1KEEP */
+    } else {
+        return true;
+    }
+    if (dt_off("prfhint")) {
+        prfop = (prfop & 0x18) | 2;     /* every hint as L2, KEEP */
+    }
+    if (!address(u, in, &base, &off, &ordered)) {
+        return false;
+    }
+    emit(u, a64_prfum(prfop, base, off));
+    return true;
+}
+
+/*
  * The forms that ended loops once TCG residency was off: 16-bit DIV, 8-
  * and 16-bit ADC/SBB, PCMPGT, PACK, the shifts by an immediate, the
  * rounding and packed conversions (XTCG_DT_OFF=list leaves them out).
@@ -8838,7 +8873,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         }
         return true;
     case XTD_NOP:
-        return true;
+        return lower_nop(u, in);
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_JMPM:
         return lower_stack(u, in, i);
