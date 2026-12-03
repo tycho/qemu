@@ -2067,13 +2067,42 @@ static bool sf_of(MemOp ot)
 }
 
 /*
+ * Whether OFF fits a plain LDR/STR of 1 << SCALE bytes: LDUR/STUR's imm9,
+ * or LDR/STR's unsigned offset scaled by the size.
+ */
+static bool plain_off(int scale, target_long off)
+{
+    return (off >= -256 && off <= 255) ||
+           (scale >= 0 && off >= 0 && !(off & ((1 << scale) - 1)) &&
+            (off >> scale) < 4096);
+}
+
+/* A plain guest load or store of SIZE (log2) at RN + OFF (plain_off's). */
+static uint32_t ldst(int size, bool load, int rt, int rn, int off)
+{
+    return off >= -256 && off <= 255 ? a64_ldur(size, load, rt, rn, off)
+                                     : a64_ldst_u(size, load, rt, rn, off);
+}
+
+/* The same of a vector register: SIZE 2 S, 3 D, 4 Q. */
+static uint32_t vldst(int size, bool load, int vt, int rn, int off)
+{
+    return off >= -256 && off <= 255 ? a64_vldur(size, load, vt, rn, off)
+                                     : a64_vldst_u(size, load, vt, rn, off);
+}
+
+/*
  * The address of a memory operand into a register plus an imm9 offset:
  * returns the base register and sets *OFF, emitting at most a few
  * instructions into XTD_T0.  false: not lowered (RIP-relative beyond the
  * literal pool, 32-bit addressing, a segment other than FS/GS 0).
+ *
+ * SCALE >= 0: the caller emits the access by ldst() or vldst(), of
+ * 1 << SCALE bytes, when it is plain (PLAIN, or not *ORDERED); then the
+ * offset is anything plain_off() takes.
  */
-static bool address(XtdUnit *u, const XtdInsn *in, int *base_out,
-                    int *off_out, bool *ordered)
+static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
+                      int *off_out, bool *ordered, int scale, bool plain)
 {
     const AddressParts *m = &in->d.mem;
     target_long disp = m->disp;
@@ -2137,7 +2166,7 @@ static bool address(XtdUnit *u, const XtdInsn *in, int *base_out,
         emit(u, a64_addsub_r(0, true, XTD_T0, base, 18, A64_LSL, 0));
         base = XTD_T0;
     }
-    if (disp < -256 || disp > 255) {
+    if (!plain_off((plain || !*ordered) ? scale : -1, disp)) {
         u->a_valid = false;     /* T0 is base + disp, not the cache's */
         if (disp >= 0 && disp < 4096) {
             emit(u, a64_addsub_i(0, true, XTD_T0, base, disp, false));
@@ -2158,6 +2187,12 @@ static bool address(XtdUnit *u, const XtdInsn *in, int *base_out,
     *base_out = base;
     *off_out = disp;
     return true;
+}
+
+static bool address(XtdUnit *u, const XtdInsn *in, int *base_out,
+                    int *off_out, bool *ordered)
+{
+    return address_s(u, in, base_out, off_out, ordered, -1, false);
 }
 
 /*
@@ -2194,12 +2229,12 @@ static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
     int base, off;
     bool ordered;
 
-    if (!address(u, in, &base, &off, &ordered)) {
+    if (!address_s(u, in, &base, &off, &ordered, size, false)) {
         return NO(u);
     }
     record(u);
     if (!ordered) {
-        emit(u, a64_ldur(size, true, rt, base, off));
+        emit(u, ldst(size, true, rt, base, off));
     } else if (off) {
         emit(u, a64_ldapur(size, true, rt, base, off));
     } else {
@@ -2230,12 +2265,12 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
     int base, off;
     bool ordered;
 
-    if (!address(u, in, &base, &off, &ordered)) {
+    if (!address_s(u, in, &base, &off, &ordered, size, false)) {
         return NO(u);
     }
     record(u);
     if (!ordered) {
-        emit(u, a64_ldur(size, false, rt, base, off));
+        emit(u, ldst(size, false, rt, base, off));
     } else if (off) {
         emit(u, a64_ldapur(size, false, rt, base, off));
     } else {
@@ -5661,12 +5696,16 @@ static int vfuse_xor(XtdUnit *u, int i, int d, int *xr)
     return -1;
 }
 
-/* A vector memory operand's address; false if not lowered. */
-static bool vaddress(XtdUnit *u, const XtdInsn *in, int *base, int *off)
+/*
+ * A vector memory operand's address; false if not lowered.  SIZE >= 0:
+ * the access is one vldst() of 1 << SIZE bytes at *BASE + *OFF.
+ */
+static bool vaddress(XtdUnit *u, const XtdInsn *in, int size, int *base,
+                     int *off)
 {
     bool ordered;
 
-    return address(u, in, base, off, &ordered);
+    return address_s(u, in, base, off, &ordered, size, true);
 }
 
 /* SHA1RNDS4's round constants and functions (SHA1C, SHA1P, SHA1M, SHA1P). */
@@ -5782,11 +5821,11 @@ static int vsrc(XtdUnit *u, const XtdInsn *in, int k, int size)
         vconv(u, s, VF_X);
         return u->vs.x[s].loc;
     }
-    if (!o->has_ea || !vaddress(u, in, &base, &off)) {
+    if (!o->has_ea || !vaddress(u, in, size, &base, &off)) {
         return -1;
     }
     record(u);
-    emit(u, a64_vldur(size, true, XTD_VT0, base, off));
+    emit(u, vldst(size, true, XTD_VT0, base, off));
     return XTD_VT0;
 }
 
@@ -5905,17 +5944,18 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
     int a = xreg(&o[1]);        /* VEX: the first source; legacy: d */
     bool dbl = sz ? sz == 8 : (in->ds.prefix & PREFIX_DATA);
     int lg = sz == 8 ? 3 : sz == 4 ? 2 : 4;
+    /* MOVSS's access, or MOVSD's, MOVLPx's, MOVHPx's */
+    int ms = in->op == XTD_MOVSS_LD || in->op == XTD_MOVSS_ST ? 2 : 3;
     int base, off, r, l, dl;
 
     switch (in->op) {
     case XTD_MOVSS_LD: case XTD_MOVSD_LD:
-        if (d < 0 || !o[2].has_ea || !vaddress(u, in, &base, &off)) {
+        if (d < 0 || !o[2].has_ea || !vaddress(u, in, ms, &base, &off)) {
             return NO(u);
         }
         r = vdest(u, d);
         record(u);
-        emit(u, a64_vldur(in->op == XTD_MOVSS_LD ? 2 : 3, true, r, base,
-                          off));
+        emit(u, vldst(ms, true, r, base, off));
         vwrite(u, d, r, VF_X);
         return true;
     case XTD_MOVSS_ST: case XTD_MOVLP_ST: case XTD_MOVHP_ST:
@@ -5924,7 +5964,7 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         }
         vconv(u, s, VF_X);
         l = u->vs.x[s].loc;
-        if (u->vfail || !vaddress(u, in, &base, &off)) {
+        if (u->vfail || !vaddress(u, in, ms, &base, &off)) {
             return NO(u);
         }
         if (in->op == XTD_MOVHP_ST) {
@@ -5932,8 +5972,7 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
             l = XTD_VT0;
         }
         record(u);
-        emit(u, a64_vldur(in->op == XTD_MOVSS_ST ? 2 : 3, false, l, base,
-                          off));
+        emit(u, vldst(ms, false, l, base, off));
         return true;
     case XTD_MOVSLDUP ... XTD_MOVDDUP:
         /* MOVDDUP's memory operand is 8 bytes. */
@@ -6501,12 +6540,12 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
             break;
         }
         if (d >= 0) {
-            if (!vaddress(u, in, &base, &off)) {
+            if (!vaddress(u, in, 4, &base, &off)) {
                 return NO(u);
             }
             r = vdest(u, d);
             record(u);
-            emit(u, a64_vldur(4, true, r, base, off));
+            emit(u, vldst(4, true, r, base, off));
             vwrite(u, d, r, VF_X);
             break;
         }
@@ -6519,11 +6558,11 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
             vrev(u, XTD_VT0, r);
             r = XTD_VT0;
         }
-        if (!vaddress(u, in, &base, &off)) {
+        if (!vaddress(u, in, 4, &base, &off)) {
             return NO(u);
         }
         record(u);
-        emit(u, a64_vldur(4, false, r, base, off));
+        emit(u, vldst(4, false, r, base, off));
         break;
     case XTD_PSHUFD: {
         unsigned imm = in->d.immediate & 0xff;
@@ -6617,12 +6656,12 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
             return NO(u);
         }
         if (o[2].has_ea) {
-            if (!vaddress(u, in, &base, &off)) {
+            if (!vaddress(u, in, ot == MO_64 ? 3 : 2, &base, &off)) {
                 return NO(u);
             }
             r = vdest(u, d);
             record(u);
-            emit(u, a64_vldur(ot == MO_64 ? 3 : 2, true, r, base, off));
+            emit(u, vldst(ot == MO_64 ? 3 : 2, true, r, base, off));
         } else if (o[2].unit == X86_OP_INT) {
             r = vdest(u, d);
             emit(u, a64_fmov_gv(true, ot == MO_64, r, xtd_gpr[o[2].n]));
@@ -6690,7 +6729,7 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         }
         l = u->vs.x[s].loc;
         if (o[0].has_ea) {
-            if (!vaddress(u, in, &base, &off)) {
+            if (!vaddress(u, in, 2, &base, &off)) {
                 return NO(u);
             }
             if (lane) {
@@ -6698,7 +6737,7 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
                 l = XTD_VT0;
             }
             record(u);
-            emit(u, a64_vldur(2, false, l, base, off));
+            emit(u, vldst(2, false, l, base, off));
         } else {
             r = xtd_gpr[o[0].n];
             emit(u, lane ? a64_umov_s(r, l, lane)
@@ -6863,23 +6902,23 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
             emit(u, a64_fmov_d(r, l));
             vwrite(u, d, r, VF_X);
         } else if (d >= 0) {
-            if (!o[2].has_ea || !vaddress(u, in, &base, &off)) {
+            if (!o[2].has_ea || !vaddress(u, in, 3, &base, &off)) {
                 return NO(u);
             }
             r = vdest(u, d);
             record(u);
-            emit(u, a64_vldur(3, true, r, base, off));
+            emit(u, vldst(3, true, r, base, off));
             vwrite(u, d, r, VF_X);
         } else {
             if (s < 0 || !o[0].has_ea) {
                 return NO(u);
             }
             vconv(u, s, VF_X);
-            if (!vaddress(u, in, &base, &off)) {
+            if (!vaddress(u, in, 3, &base, &off)) {
                 return NO(u);
             }
             record(u);
-            emit(u, a64_vldur(3, false, u->vs.x[s].loc, base, off));
+            emit(u, vldst(3, false, u->vs.x[s].loc, base, off));
         }
         break;
     case XTD_MOVD_FROM: {
@@ -6892,11 +6931,11 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         vconv(u, s, VF_X);
         l = u->vs.x[s].loc;
         if (o[0].has_ea) {
-            if (!vaddress(u, in, &base, &off)) {
+            if (!vaddress(u, in, ot == MO_64 ? 3 : 2, &base, &off)) {
                 return NO(u);
             }
             record(u);
-            emit(u, a64_vldur(ot == MO_64 ? 3 : 2, false, l, base, off));
+            emit(u, vldst(ot == MO_64 ? 3 : 2, false, l, base, off));
         } else if (o[0].unit == X86_OP_INT) {
             emit(u, a64_fmov_gv(false, ot == MO_64, xtd_gpr[o[0].n], l));
         } else {
@@ -6922,7 +6961,7 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         vconv(u, s, VF_X);
         l = u->vs.x[s].loc;
         if (o[0].has_ea) {
-            if (!vaddress(u, in, &base, &off)) {
+            if (!vaddress(u, in, sz, &base, &off)) {
                 return NO(u);
             }
             if (lane) {
@@ -6930,7 +6969,7 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
                 l = XTD_VT0;
             }
             record(u);
-            emit(u, a64_vldur(sz, false, l, base, off));
+            emit(u, vldst(sz, false, l, base, off));
         } else {
             emit(u, a64_umov(sz, xtd_gpr[o[0].n], l, lane));
         }
@@ -7192,7 +7231,7 @@ static void yget(XtdUnit *u, int rd, int n)
 static bool yaddress(XtdUnit *u, const XtdInsn *in, bool y, int *base,
                      int *off)
 {
-    if (!vaddress(u, in, base, off)) {
+    if (!vaddress(u, in, -1, base, off)) {
         return false;
     }
     if (y && *off > 255 - 16) {
@@ -7660,11 +7699,11 @@ static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex)
         vconv(u, s, VF_X);
         c = u->vs.x[s].loc;
     } else {
-        if (!vaddress(u, in, &base, &off)) {
+        if (!vaddress(u, in, lg, &base, &off)) {
             return NO(u);
         }
         record(u);
-        emit(u, a64_vldur(lg, true, XTD_VT0, base, off));
+        emit(u, vldst(lg, true, XTD_VT0, base, off));
         c = XTD_VT0;
     }
     if (u->vfail) {
@@ -7890,12 +7929,12 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
     }
     vconv(u, s, VF_X);
     l = u->vs.x[s].loc;
-    if (u->vfail || !vaddress(u, in, &base, &off)) {
+    if (u->vfail || !vaddress(u, in, y ? -1 : 4, &base, &off)) {
         return NO(u);
     }
     if (!y) {
         record(u);
-        emit(u, a64_vldur(4, false, l, base, off));
+        emit(u, vldst(4, false, l, base, off));
         return true;
     }
     /* Both halves by one STP: one access, so a record's leaves none done. */
@@ -7978,12 +8017,12 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         }
         return !u->vfail;
     case XTD_VBROADCAST128:
-        if (d < 0 || !o[2].has_ea || !vaddress(u, in, &base, &off)) {
+        if (d < 0 || !o[2].has_ea || !vaddress(u, in, 4, &base, &off)) {
             return NO(u);
         }
         r = vdest(u, d);
         record(u);
-        emit(u, a64_vldur(4, true, r, base, off));
+        emit(u, vldst(4, true, r, base, off));
         vwrite(u, d, r, VF_X);
         dh = yw(u, d, r);
         if (dh != r) {
@@ -8000,11 +8039,11 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
             vconv(u, b, VF_X);
             l = u->vs.x[b].loc;
         } else {
-            if (!vaddress(u, in, &base, &off)) {
+            if (!vaddress(u, in, 4, &base, &off)) {
                 return NO(u);
             }
             record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off));
+            emit(u, vldst(4, true, XTD_VT1, base, off));
             l = XTD_VT1;
         }
         if (u->vfail) {
@@ -8059,11 +8098,11 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         if (imm & 1) {
             l = yr(u, a, XTD_VT0);
         }
-        if (!vaddress(u, in, &base, &off)) {
+        if (!vaddress(u, in, 4, &base, &off)) {
             return NO(u);
         }
         record(u);
-        emit(u, a64_vldur(4, false, l, base, off));
+        emit(u, vldst(4, false, l, base, off));
         return true;
     case XTD_VPERM2X128:
         /* The upper result into VT1, then the low one; every read first. */
@@ -8199,11 +8238,11 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
             vconv(u, b, VF_X);
             l = u->vs.x[b].loc;
         } else {
-            if (!vaddress(u, in, &base, &off)) {
+            if (!vaddress(u, in, sz, &base, &off)) {
                 return NO(u);
             }
             record(u);
-            emit(u, a64_vldur(sz, true, XTD_VT0, base, off));
+            emit(u, vldst(sz, true, XTD_VT0, base, off));
             l = XTD_VT0;
         }
         if (u->vfail) {
@@ -8810,7 +8849,7 @@ static bool avx_maskmov(XtdUnit *u, XtdInsn *in)
     }
 
     /* Each element's offset in reach of an imm9. */
-    if (!vaddress(u, in, &base, &off)) {
+    if (!vaddress(u, in, -1, &base, &off)) {
         return NO(u);
     }
     if (off + ((n - 1) << esz) > 255) {
