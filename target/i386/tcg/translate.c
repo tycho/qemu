@@ -5600,7 +5600,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VPBROADCASTQ, XTD_VPBROADCASTQ },
         { gen_SHLD, XTD_SHLD }, { gen_SHRD, XTD_SHRD },
         { gen_XADD, XTD_XADD }, { gen_CMPXCHG, XTD_CMPXCHG },
-        { gen_XCHG, XTD_XCHG },
+        { gen_XCHG, XTD_XCHG }, { gen_INT, XTD_INT },
         { gen_LFENCE, XTD_LFENCE },
         { gen_SFENCE, XTD_SFENCE }, { gen_MFENCE, XTD_MFENCE },
         { gen_STMXCSR, XTD_STMXCSR }, { gen_LDMXCSR, XTD_LDMXCSR },
@@ -5667,6 +5667,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VFNMSUB213Px, XTD_FNMSUB213 },
         { gen_VFNMSUB132Px, XTD_FNMSUB132 },
     };
+    unsigned check;
 
     *ext = decode->e.ext1 == X86_EXT_Signed ? XTD_EXT_SIGN
            : decode->e.ext1 == X86_EXT_Unsigned ? XTD_EXT_ZERO
@@ -5674,10 +5675,16 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
     /*
      * Not with a check the translator makes before emitting (privilege,
      * IOPL, mode) or an intercept: a NOP with one (WBINVD) is no NOP.
+     * INT's IOPL check is virtual-8086 mode's alone, which the units'
+     * 64-bit code (lower_int) never runs in.
      */
+    check = decode->e.check;
+    if (decode->e.gen == gen_INT) {
+        check &= ~X86_CHECK_vm86_iopl;
+    }
     if (decode->e.is_decode || decode->e.has_intercept ||
-        (decode->e.check & (X86_CHECK_cpl0 | X86_CHECK_iopl |
-                            X86_CHECK_prot | X86_CHECK_smm))) {
+        (check & (X86_CHECK_cpl0 | X86_CHECK_iopl |
+                  X86_CHECK_prot | X86_CHECK_smm))) {
         return XTD_NONE;
     }
     for (int i = 0; i < ARRAY_SIZE(map); i++) {

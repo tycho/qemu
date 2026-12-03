@@ -356,6 +356,7 @@ static void add_fix(XtdUnit *u, int kind, int to_insn, int to_stub,
 
 static XtdUnit *xtd_cur;
 bool xtd_build_linkable;
+bool xtd_build_counter;
 
 /*
  * Where units poll (CH-105-design §6).  By default as Prism does: back
@@ -1547,6 +1548,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
     switch (in->op) {
     case XTD_MUL: case XTD_IMUL1: case XTD_DIV: case XTD_IDIV:
         return 1u << R_EAX | 1u << R_EDX;
+    case XTD_INT:
+        return 1u << R_EAX;
     default:
         return 0;
     }
@@ -3395,6 +3398,21 @@ static bool lower_xchg(XtdUnit *u, XtdInsn *in)
         }
     }
     return write_reg(u, in, b->n, ot, XTD_T1);
+}
+
+/*
+ * INT 0x81 where it reads the host's counter (xtd_build_counter): MRS of
+ * CNTVCT_EL0 into RAX, as the module's own exit for it does, with no
+ * barrier; the flags kept.  Every other INT is TCG's.
+ */
+static bool lower_int(XtdUnit *u, XtdInsn *in)
+{
+    if (!xtd_build_counter || !(u->hflags & HF_CS64_MASK) ||
+        (uint8_t)in->d.immediate != 0x81 || dt_off("cntvct")) {
+        return NO(u);
+    }
+    emit(u, a64_mrs_cntvct(xtd_gpr[R_EAX]));
+    return true;
 }
 
 /* ADD/SUB/CMP and the logic group. */
@@ -9085,6 +9103,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_cmpxchg(u, in);
     case XTD_XCHG:
         return lower_xchg(u, in);
+    case XTD_INT:
+        return lower_int(u, in);
     case XTD_LFENCE: case XTD_SFENCE: case XTD_MFENCE:
         /* As TCG's barriers on the host: DMB ISHLD, ISHST, ISH. */
         emit(u, in->op == XTD_LFENCE ? 0xd50339bf
@@ -9818,6 +9838,8 @@ void xtd_compile_tool(CPUX86State *env, uint32_t hflags, const char *file)
     }
     /* XTCG_DT_LINKABLE: static exits as the module builds them. */
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
+    /* XTCG_DT_COUNTER: INT 0x81 as the Windows module builds it. */
+    xtd_build_counter = getenv("XTCG_DT_COUNTER") != NULL;
     while (fgets(line, sizeof(line), f)) {
         static char name[64], hex[36000];
         uint64_t base, entry;
@@ -10120,6 +10142,8 @@ void xtd_corpus_tool(CPUX86State *env, const char *file)
 
     /* XTCG_DT_LINKABLE: static exits as the module builds them. */
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
+    /* XTCG_DT_COUNTER: INT 0x81 as the Windows module builds it. */
+    xtd_build_counter = getenv("XTCG_DT_COUNTER") != NULL;
     if (!f) {
         fprintf(stderr, "xtd: can't open %s\n", file);
         exit(1);
