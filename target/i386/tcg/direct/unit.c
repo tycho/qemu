@@ -2166,6 +2166,9 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         emit(u, a64_addsub_r(0, true, XTD_T0, base, 18, A64_LSL, 0));
         base = XTD_T0;
     }
+    if (dt_off("scaled")) {
+        scale = -1;
+    }
     if (!plain_off((plain || !*ordered) ? scale : -1, disp)) {
         u->a_valid = false;     /* T0 is base + disp, not the cache's */
         if (disp >= 0 && disp < 4096) {
@@ -6065,10 +6068,12 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
          * for UNORD and ORD the NaN test of both (by their bits, no FP
          * flag) with EQ's result, for NEQ, NLT and NLE its complement.
          * The scalar forms' result into element 0 of a copy of a.  Into
-         * VT1; the NaN test's in two v-registers of v18-v31 and VT1.
+         * VT1, or for a packed form other than UNORD and ORD into the
+         * destination (each instruction reads its sources first); the
+         * NaN test's in two v-registers of v18-v31 and VT1.
          */
         int k = in->d.immediate & (in->ds.prefix & PREFIX_VEX ? 31 : 7);
-        int c = k & 3, es = dbl ? 3 : 2, t1, t2, inf2;
+        int c = k & 3, es = dbl ? 3 : 2, t, t1, t2, inf2;
 
         if (k >= 8 || d < 0 || a < 0 ||
             (o[2].has_ea && o[2].ot != (sz ? lg : MO_128))) {
@@ -6087,9 +6092,13 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
             return NO(u);
         }
         dl = u->vs.x[a].loc;
-        emit(u, c == 0 || c == 3 ? a64_fcm(0, sz, dbl, XTD_VT1, dl, l)
-                                 : a64_fcm(c == 1 ? 2 : 1, sz, dbl, XTD_VT1,
-                                           l, dl));
+        t = XTD_VT1;
+        if (!sz && c != 3 && !dt_off("cmpdst")) {
+            t = r = vdest(u, d);
+        }
+        emit(u, c == 0 || c == 3 ? a64_fcm(0, sz, dbl, t, dl, l)
+                                 : a64_fcm(c == 1 ? 2 : 1, sz, dbl, t, l,
+                                           dl));
         if (c == 3) {
             t1 = vtemp(u, -1);
             t2 = vtemp(u, t1);
@@ -6104,13 +6113,13 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
             emit(u, k == 3 ? a64_vbic(XTD_VT1, t1, XTD_VT1)
                            : a64_vorn(XTD_VT1, XTD_VT1, t1));
         } else if (k >= 4) {
-            emit(u, a64_vnot(XTD_VT1, XTD_VT1));
+            emit(u, a64_vnot(t, t));
         }
         if (sz) {
             r = vbase(u, d, a, l);
             emit(u, dbl ? a64_ins_d(r, 0, XTD_VT1, 0)
                         : a64_ins_s(r, 0, XTD_VT1, 0));
-        } else {
+        } else if (t == XTD_VT1) {
             r = vdest(u, d);
             emit(u, a64_vmov(r, XTD_VT1));
         }
@@ -6823,7 +6832,7 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
             unsigned i8 = in->d.immediate & 0xff;
             uint64_t lo, hi;
 
-            one = l == dl;
+            one = l == dl && !dt_off("shuf1");
             if (one && i8 == (i8 & 3) * 0x55) {
                 bcast = i8 & 3;
             } else {
