@@ -476,6 +476,7 @@ static bool xtd_ok(void)
         xtd_keep = false;
     }
     xtd_build_linkable = xtd_link;
+    xtd_build_counter = true;
     xtd_dt_nopnext = getenv("XTCG_DT_OFF") &&
                      strstr(getenv("XTCG_DT_OFF"), "nopnext");
     if (getenv("XTCG_DIRECT_TRIM")) {

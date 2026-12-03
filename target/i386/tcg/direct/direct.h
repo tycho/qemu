@@ -65,6 +65,7 @@ typedef enum XtdOp {
     XTD_XADD,       /* LOCK XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_XCHG,       /* XCHG r/m, r (with memory, locked) */
+    XTD_INT,        /* INT imm8: INT 0x81 with xtd_build_counter */
     XTD_LFENCE,
     XTD_SFENCE,
     XTD_MFENCE,
@@ -410,6 +411,12 @@ void xtd_build_landing(int k, vaddr *rip, int *word);
  * the unit for the exit's RIP instead.
  */
 extern bool xtd_build_linkable;
+/*
+ * With xtd_build_counter, INT 0x81 reads the host's virtual counter
+ * (CNTVCT_EL0) into RAX and goes on, as Windows' x64 code on Arm hosts
+ * reads it (QueryPerformanceCounter); without it, INT is TCG's.
+ */
+extern bool xtd_build_counter;
 void xtd_build_link(int k, int *word, vaddr *rip);
 void xtd_build_join(int k, vaddr *rip, int *word);
 /* The RIP of the unit's instruction K, of B->insns, in address order. */

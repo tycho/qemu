@@ -337,6 +337,12 @@ static inline uint32_t a64_ldst_u(int size, bool load, int rt, int rn,
            ((off >> size) << 10) | (rn << 5) | rt;
 }
 
+/* MRS Xt, CNTVCT_EL0 */
+static inline uint32_t a64_mrs_cntvct(int rt)
+{
+    return 0xd53be040 | rt;
+}
+
 /* MRS Xt, FPSR and MSR FPSR, Xt */
 static inline uint32_t a64_mrs_fpsr(int rt)
 {
