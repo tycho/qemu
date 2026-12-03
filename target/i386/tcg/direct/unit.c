@@ -1831,7 +1831,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
     case XTD_MOVD_FROM: case XTD_PMOVMSKB: case XTD_MOVMSK:
         *use = xbit(xreg(&o[2]));
         break;
-    case XTD_PEXTRW:
+    case XTD_PEXTRW: case XTD_PEXTR:
         *use = xbit(xreg(&o[1]));
         break;
     case XTD_PSRLW_I ... XTD_PSRLDQ:
@@ -6731,15 +6731,38 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         }
         break;
     }
-    case XTD_PEXTRW:
+    case XTD_PEXTRW: case XTD_PEXTR: {
+        /*
+         * PEXTRB, W, D, Q: the element the immediate selects (modulo the
+         * count) into a register, zero-extended, or stored.
+         */
+        int sz = in->op == XTD_PEXTRW ? MO_16
+                 : in->d.b == 0x14 ? MO_8 : o[0].ot;
+        int lane = in->d.immediate & ((16 >> sz) - 1);
+
         s = xreg(&o[1]);
-        if (s < 0 || o[0].unit != X86_OP_INT || o[0].has_ea) {
+        if (s < 0 || o[0].unit != X86_OP_INT || sz > MO_64 ||
+            ((in->ds.prefix & PREFIX_VEX) && in->ds.vex_l) ||
+            ((in->op == XTD_PEXTR || o[0].has_ea) && dt_off("pextr"))) {
             return NO(u);
         }
         vconv(u, s, VF_X);
-        emit(u, a64_umov_h(xtd_gpr[o[0].n], u->vs.x[s].loc,
-                           in->d.immediate & 7));
+        l = u->vs.x[s].loc;
+        if (o[0].has_ea) {
+            if (!vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            if (lane) {
+                emit(u, a64_dup_e(sz, XTD_VT0, l, lane));
+                l = XTD_VT0;
+            }
+            record(u);
+            emit(u, a64_vldur(sz, false, l, base, off));
+        } else {
+            emit(u, a64_umov(sz, xtd_gpr[o[0].n], l, lane));
+        }
         break;
+    }
     case XTD_PSRLW_I ... XTD_PSLLQ_I: {
         /*
          * USHR, SSHR, SHL: a count past the element size gives zeros, or

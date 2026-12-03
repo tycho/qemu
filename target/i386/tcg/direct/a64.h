@@ -625,6 +625,19 @@ static inline uint32_t a64_ld1_lane(int size, int rt, int lane, int rn)
     return 0x0d408400 | ((uint32_t)lane << 30) | (rn << 5) | rt;
 }
 
+/* UMOV Wd, Vn.T[LANE] (Xd for SIZE 3): an element of 8 << SIZE bits */
+static inline uint32_t a64_umov(int size, int rd, int rn, int lane)
+{
+    return 0x0e003c00 | ((uint32_t)(size == 3) << 30) |
+           ((((lane << 1) | 1) << size) << 16) | (rn << 5) | rd;
+}
+
+/* DUP Vd, Vn.T[LANE], scalar: the element alone, the rest of Vd zeroed */
+static inline uint32_t a64_dup_e(int size, int rd, int rn, int lane)
+{
+    return 0x5e000400 | ((((lane << 1) | 1) << size) << 16) | (rn << 5) | rd;
+}
+
 /* UMOV Xd, Vn.d[LANE] */
 static inline uint32_t a64_umov_d(int rd, int rn, int lane)
 {
