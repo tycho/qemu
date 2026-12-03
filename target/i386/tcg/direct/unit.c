@@ -2094,8 +2094,9 @@ static uint32_t vldst(int size, bool load, int vt, int rn, int off)
 /*
  * The address of a memory operand into a register plus an imm9 offset:
  * returns the base register and sets *OFF, emitting at most a few
- * instructions into XTD_T0.  false: not lowered (RIP-relative beyond the
- * literal pool, 32-bit addressing, a segment other than FS/GS 0).
+ * instructions into XTD_T0 (a RIP-relative address into XTD_K, which the
+ * caller doesn't write before the access).  false: not lowered (32-bit
+ * addressing, a segment other than FS/GS 0).
  *
  * SCALE >= 0: the caller emits the access by ldst() or vldst(), of
  * 1 << SCALE bytes, when it is plain (PLAIN, or not *ORDERED); then the
@@ -2114,15 +2115,27 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
     }
     *ordered = !(m->base == R_ESP && m->index < 0);
     if (m->base == -2) {
-        /* RIP-relative: a constant (the decoder has added the RIP). */
-        int k = add_lit(u, disp);
+        /*
+         * RIP-relative: a constant (the decoder has added the RIP), from
+         * the pool into x14, the constant register, where a later access
+         * whose address is in reach of its offset finds it.
+         */
+        int k;
 
-        u->a_valid = false;
-        add_fix(u, 3, -1, -1, k);
-        emit(u, a64_ldr_lit(XTD_T0, 0));
-        *base_out = XTD_T0;
-        *off_out = 0;
         *ordered = true;
+        if (u->k_valid && plain_off(plain ? scale : -1,
+                                    disp - (target_long)u->k_val)) {
+            *base_out = XTD_K;
+            *off_out = disp - (target_long)u->k_val;
+            return true;
+        }
+        k = add_lit(u, disp);
+        add_fix(u, 3, -1, -1, k);
+        emit(u, a64_ldr_lit(XTD_K, 0));
+        u->k_valid = true;
+        u->k_val = disp;
+        *base_out = XTD_K;
+        *off_out = 0;
         return true;
     }
     base = m->base >= 0 ? xtd_gpr[m->base] : -1;
