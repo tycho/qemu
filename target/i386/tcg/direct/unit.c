@@ -6800,6 +6800,8 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
          * ADD, SHUFPD's forms.
          */
         int op = in->op, dl, imm = in->d.immediate & 3, idx = -1;
+        int bcast = -1;
+        bool one = false;
 
         if (d < 0 || xreg(&o[1]) != d || o[2].ot != MO_128) {
             return NO(u);
@@ -6809,25 +6811,31 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         if (l < 0 || u->vfail) {
             return NO(u);
         }
+        dl = u->vs.x[d].loc;
         if (op == XTD_SHUF && !(in->ds.prefix & PREFIX_DATA)) {
             /*
              * SHUFPS's TBL index, two dwords of d then two of s: held
              * before the destination is chosen, which mustn't be its
-             * register.
+             * register.  Of one register (d and s the same value), a
+             * TBL of it, or a DUP where every selector is the same.
              */
             uint8_t ix[16];
             unsigned i8 = in->d.immediate & 0xff;
             uint64_t lo, hi;
 
-            for (int j = 0; j < 16; j++) {
-                ix[j] = (j >= 8 ? 16 : 0) + 4 * ((i8 >> (2 * (j / 4))) & 3) +
-                        (j & 3);
+            one = l == dl;
+            if (one && i8 == (i8 & 3) * 0x55) {
+                bcast = i8 & 3;
+            } else {
+                for (int j = 0; j < 16; j++) {
+                    ix[j] = (j >= 8 && !one ? 16 : 0) +
+                            4 * ((i8 >> (2 * (j / 4))) & 3) + (j & 3);
+                }
+                memcpy(&lo, ix, 8);
+                memcpy(&hi, ix + 8, 8);
+                idx = vcache_lit(u, lo, hi);
             }
-            memcpy(&lo, ix, 8);
-            memcpy(&hi, ix + 8, 8);
-            idx = vcache_lit(u, lo, hi);
         }
-        dl = u->vs.x[d].loc;
         r = vdest(u, d);
         if (vself_idiom(u, op, r, dl, l)) {
             /* PCMPEQ x, x or PSUB x, x: a constant */
@@ -6856,6 +6864,10 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
             emit(u, a64_v3(op == XTD_PAND ? 0 : 1, r, dl, l));
         } else if (op == XTD_PANDN) {
             emit(u, a64_vbic(r, l, dl));
+        } else if (bcast >= 0) {
+            emit(u, a64_dupv(2, r, dl, bcast));
+        } else if (one) {
+            emit(u, a64_tbl(r, dl, idx));
         } else if (idx >= 0) {
             /* SHUFPS: by TBL of both. */
             if (l != XTD_VT1) {

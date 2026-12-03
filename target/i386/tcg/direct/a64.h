@@ -1023,6 +1023,12 @@ static inline uint32_t a64_dup0(int size, int rd, int rn)
     return 0x4e000400 | ((1u << size) << 16) | (rn << 5) | rd;
 }
 
+/* DUP Vd.T, Vn.T[LANE], 128-bit: elements of 8 << SIZE bits */
+static inline uint32_t a64_dupv(int size, int rd, int rn, int lane)
+{
+    return 0x4e000400 | ((((lane << 1) | 1) << size) << 16) | (rn << 5) | rd;
+}
+
 /* FMLA (SUB: FMLS) Vd, Vn, Vm, .4s or .2d (DBL): Vd +/-= Vn * Vm, fused */
 static inline uint32_t a64_vfmla(bool sub, bool dbl, int rd, int rn, int rm)
 {
