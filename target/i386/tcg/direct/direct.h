@@ -121,7 +121,8 @@ typedef enum XtdOp {
     XTD_MOVMSK,     /* MOVMSKPS, MOVMSKPD */
     XTD_PSHUFLW,
     XTD_PSHUFHW,
-    XTD_PEXTRW,     /* PEXTRW r32, xmm, imm */
+    XTD_PEXTRW,     /* PEXTRW r32/m16, xmm, imm */
+    XTD_PEXTR,      /* PEXTRB, PEXTRD, PEXTRQ */
     XTD_PSRLW_I,    /* shifts by an immediate: PSRL W, D, Q; PSRA W, D; */
     XTD_PSRLD_I,    /* PSLL W, D, Q */
     XTD_PSRLQ_I,
