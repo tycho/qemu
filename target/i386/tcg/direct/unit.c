@@ -3824,6 +3824,20 @@ static bool lower_neg(XtdUnit *u, XtdInsn *in)
                 return false;
             }
         }
+        if (narrow && !mem && !dt_off("narrowng")) {
+            /*
+             * NEGS of a (the register itself: rmw_src takes no high
+             * byte) at the top of 32 bits: the narrow result's flags and
+             * the result in bits NSH-31, merged back from there.
+             */
+            emit(u, a64_addsub_r(3, false, XTD_T3, A64_ZR, a, A64_LSL, nsh));
+            u->c_normal = false;
+            if (want & F_P) {
+                emit(u, a64_lsr_i(false, XTD_PF, XTD_T3, nsh));
+            }
+            emit(u, a64_bitfield(1, true, a, XTD_T3, nsh, 31));
+            return true;
+        }
         if (narrow) {
             emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
             emit(u, a64_addsub_r(3, false, A64_ZR, A64_ZR, XTD_T3, A64_LSL,
@@ -3993,7 +4007,7 @@ static bool lower_adc_narrow(XtdUnit *u, XtdInsn *in)
         (in->d.op[2].unit == X86_OP_INT && hbyte(in, &in->d.op[2]))) {
         return NO(u);
     }
-    if (!adc && !bimm && a == b) {
+    if (!adc && !bimm && a == b && !dt_off("sbbself")) {
         /*
          * SBB r, r is -CF at any width, and every flag follows CF: SBCS
          * from the zero register gives them at 32 bits (N, Z and V as the
