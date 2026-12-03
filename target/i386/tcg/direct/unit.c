@@ -2114,6 +2114,9 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         return NO(u);
     }
     *ordered = !(m->base == R_ESP && m->index < 0);
+    if (dt_off("scaled")) {
+        scale = -1;
+    }
     if (m->base == -2) {
         /*
          * RIP-relative: a constant (the decoder has added the RIP), from
@@ -2123,6 +2126,15 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         int k;
 
         *ordered = true;
+        if (dt_off("ripk")) {
+            k = add_lit(u, disp);
+            u->a_valid = false;
+            add_fix(u, 3, -1, -1, k);
+            emit(u, a64_ldr_lit(XTD_T0, 0));
+            *base_out = XTD_T0;
+            *off_out = 0;
+            return true;
+        }
         if (u->k_valid && plain_off(plain ? scale : -1,
                                     disp - (target_long)u->k_val)) {
             *base_out = XTD_K;
@@ -2178,9 +2190,6 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         u->a_valid = false;
         emit(u, a64_addsub_r(0, true, XTD_T0, base, 18, A64_LSL, 0));
         base = XTD_T0;
-    }
-    if (dt_off("scaled")) {
-        scale = -1;
     }
     if (!plain_off((plain || !*ordered) ? scale : -1, disp)) {
         u->a_valid = false;     /* T0 is base + disp, not the cache's */
@@ -6822,7 +6831,7 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
          * ADD, SHUFPD's forms.
          */
         int op = in->op, dl, imm = in->d.immediate & 3, idx = -1;
-        int bcast = -1;
+        int bcast = -1, tab = XTD_VT0, uzp = -1, pzip = -1;
         bool one = false;
 
         if (d < 0 || xreg(&o[1]) != d || o[2].ot != MO_128) {
@@ -6839,18 +6848,42 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
              * SHUFPS's TBL index, two dwords of d then two of s: held
              * before the destination is chosen, which mustn't be its
              * register.  Of one register (d and s the same value), a
-             * TBL of it, or a DUP where every selector is the same.
+             * TBL of it, or a DUP where every selector is the same.  Of
+             * two: SHUFPD's forms where it takes 64-bit halves, UZP1 or
+             * UZP2 where it takes the even or odd elements, two ZIPs
+             * where every selector is the same; else a TBL of the two,
+             * in place when they are consecutive registers (either
+             * way), a memory operand's (VT0) beside a copy of d.
              */
             uint8_t ix[16];
             unsigned i8 = in->d.immediate & 0xff;
+            unsigned dlo = i8 & 15, shi = i8 >> 4;
+            bool sfirst = false, two = l != dl && !dt_off("shuf2");
             uint64_t lo, hi;
 
             one = l == dl && !dt_off("shuf1");
             if (one && i8 == (i8 & 3) * 0x55) {
                 bcast = i8 & 3;
+            } else if (two && (dlo == 4 || dlo == 14) &&
+                       (shi == 4 || shi == 14)) {
+                imm = (dlo == 14) | (shi == 14) << 1;
+            } else if (two && (i8 == 0x88 || i8 == 0xdd)) {
+                uzp = i8 == 0xdd;
+            } else if (two && i8 == (i8 & 3) * 0x55) {
+                pzip = i8 & 3;
             } else {
+                if (one) {
+                    tab = dl;
+                } else if (two && dl + 1 == l && dl < 31) {
+                    tab = dl;
+                } else if (two && l + 1 == dl && l < 31) {
+                    tab = l;
+                    sfirst = true;
+                } else if (two && l == XTD_VT0) {
+                    sfirst = true;
+                }
                 for (int j = 0; j < 16; j++) {
-                    ix[j] = (j >= 8 && !one ? 16 : 0) +
+                    ix[j] = (!one && (j >= 8) != sfirst ? 16 : 0) +
                             4 * ((i8 >> (2 * (j / 4))) & 3) + (j & 3);
                 }
                 memcpy(&lo, ix, 8);
@@ -6890,8 +6923,22 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
             emit(u, a64_dupv(2, r, dl, bcast));
         } else if (one) {
             emit(u, a64_tbl(r, dl, idx));
+        } else if (uzp >= 0) {
+            emit(u, a64_uzp(uzp, 2, r, dl, l));
+        } else if (pzip >= 0) {
+            /* a ZIP pairs d's element with s's, a ZIP of that repeats them */
+            emit(u, a64_zip(pzip >= 2, 2, XTD_VT1, dl, l));
+            emit(u, a64_zip(pzip & 1, 2, r, XTD_VT1, XTD_VT1));
+        } else if (idx >= 0 && tab != XTD_VT0) {
+            /* SHUFPS: by TBL of both in place */
+            emit(u, a64_tbl2(r, tab, idx));
+        } else if (idx >= 0 && l == XTD_VT0 && tab == XTD_VT0 &&
+                   !dt_off("shuf2")) {
+            /* ... of the memory operand's (VT0) and a copy of d */
+            emit(u, a64_vmov(XTD_VT1, dl));
+            emit(u, a64_tbl2(r, XTD_VT0, idx));
         } else if (idx >= 0) {
-            /* SHUFPS: by TBL of both. */
+            /* SHUFPS: by TBL of copies of both. */
             if (l != XTD_VT1) {
                 emit(u, a64_vmov(XTD_VT1, l));
             }
