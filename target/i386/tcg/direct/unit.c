@@ -3993,6 +3993,25 @@ static bool lower_adc_narrow(XtdUnit *u, XtdInsn *in)
         (in->d.op[2].unit == X86_OP_INT && hbyte(in, &in->d.op[2]))) {
         return NO(u);
     }
+    if (!adc && !bimm && a == b) {
+        /*
+         * SBB r, r is -CF at any width, and every flag follows CF: SBCS
+         * from the zero register gives them at 32 bits (N, Z and V as the
+         * narrow result's).  AF's source a ^ a is 0, so AF is the
+         * result's bit 4, CF; PF's byte is 0 or 0xff, even either way.
+         */
+        int t = want & F_P ? XTD_PF : XTD_T3;
+
+        if (u->c_normal) {
+            cfinv(u, CF_ADC);
+        }
+        if (want & F_A) {
+            emit(u, a64_mov_r(false, XTD_AF, A64_ZR));
+        }
+        emit(u, a64_adc(want ? 3 : 2, false, t, A64_ZR, A64_ZR));
+        u->c_normal = false;
+        return write_reg(u, in, in->d.op[0].n, ot, t);
+    }
     emit(u, a64_lsl_i(false, XTD_T1, a, sh));
     if (bimm) {
         movi(u, XTD_T2, (uint32_t)(bval << sh) | (adc ? low : 0));
