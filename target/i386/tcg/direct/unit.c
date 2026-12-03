@@ -2243,12 +2243,12 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
 
 /*
  * A LOCK read-modify-write of the memory operand: the LSE operation OP
- * (a64_ldopal's: 0 add, 1 bit clear, 2 eor, 3 set) of SRC, acquire and
- * release, which x86's locked instructions' order needs no more than (a
- * fully ordered read-modify-write, as TCG's atomics are on the host); the
- * old value into RT, zero-extended.  The address in x7, which units leave
- * free.  Under a record, as a load: a fault there (one crossing 16 bytes
- * included) leaves with nothing written.
+ * (a64_ldopal's: 0 add, 1 bit clear, 2 eor, 3 set, 8 swap) of SRC,
+ * acquire and release, which x86's locked instructions' order needs no
+ * more than (a fully ordered read-modify-write, as TCG's atomics are on
+ * the host); the old value into RT, zero-extended.  The address in x7,
+ * which units leave free.  Under a record, as a load: a fault there (one
+ * crossing 16 bytes included) leaves with nothing written.
  */
 #define XTD_ADDR 7
 static bool atomic_address(XtdUnit *u, const XtdInsn *in, int *base)
@@ -2782,6 +2782,10 @@ static void deferred_before(XtdUnit *u, const XtdInsn *in)
     if (w >= 0 && (w == u->dfr_a || w == u->dfr_b || w == u->dfr_res)) {
         materialize_why(u, MAT_CLOBBER);
         return;
+    }
+    if (in->op == XTD_XCHG) {
+        /* XCHG writes its second operand too. */
+        imp |= 1u << gnum(in, &in->d.op[2]);
     }
     for (int n = 0; imp && n < 16; n++) {
         int h = xtd_gpr[n];
@@ -3354,6 +3358,43 @@ static bool lower_cmpxchg(XtdUnit *u, XtdInsn *in)
         break;
     }
     return true;
+}
+
+/*
+ * XCHG r/m, r.  With memory (locked, whether or not it has the prefix):
+ * SWPAL of r, the old value into T1 and then r, under a record as LOCK
+ * ADD's atomic.  Two registers: the first copied to T1, the second written
+ * to the first, T1 to the second, each a write of OT (32 bits
+ * zero-extending, as XCHG EAX, EAX does).  A high-byte register is TCG's.
+ */
+static bool lower_xchg(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *a = &in->d.op[0], *b = &in->d.op[2];
+    MemOp ot = b->ot;
+    int rb = b->unit == X86_OP_INT && !b->has_ea ? greg(u, in, b->n, ot) : -1;
+
+    if (rb < 0 || a->unit != X86_OP_INT || dt_off("xswap")) {
+        return NO(u);
+    }
+    if (a->has_ea) {
+        if (!(in->ds.prefix & PREFIX_LOCK)) {
+            return NO(u);
+        }
+        if (!atomic_rmw(u, in, ot, 8, rb, XTD_T1)) {
+            return false;
+        }
+    } else {
+        int ra = greg(u, in, a->n, ot);
+
+        if (ra < 0) {
+            return NO(u);
+        }
+        emit(u, a64_mov_r(true, XTD_T1, ra));
+        if (!write_reg(u, in, a->n, ot, rb)) {
+            return false;
+        }
+    }
+    return write_reg(u, in, b->n, ot, XTD_T1);
 }
 
 /* ADD/SUB/CMP and the logic group. */
@@ -5248,7 +5289,7 @@ static void address_after(XtdUnit *u, const XtdInsn *in, int words_before)
     if (d->unit == X86_OP_INT && !d->has_ea) {
         wr |= 1u << gnum(in, d);
     }
-    if (in->op == XTD_XADD) {
+    if (in->op == XTD_XADD || in->op == XTD_XCHG) {
         wr |= 1u << gnum(in, &in->d.op[2]);
     }
     if (in->op == XTD_CMPXCHG) {
@@ -9014,7 +9055,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
             !(in->op == XTD_INC || in->op == XTD_DEC || in->op == XTD_ADD ||
               in->op == XTD_SUB || in->op == XTD_AND || in->op == XTD_OR ||
               in->op == XTD_XOR || in->op == XTD_XADD ||
-              in->op == XTD_CMPXCHG)) {
+              in->op == XTD_CMPXCHG || in->op == XTD_XCHG)) {
             return NO(u);
         }
     }
@@ -9042,6 +9083,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_xadd(u, in);
     case XTD_CMPXCHG:
         return lower_cmpxchg(u, in);
+    case XTD_XCHG:
+        return lower_xchg(u, in);
     case XTD_LFENCE: case XTD_SFENCE: case XTD_MFENCE:
         /* As TCG's barriers on the host: DMB ISHLD, ISHST, ISH. */
         emit(u, in->op == XTD_LFENCE ? 0xd50339bf

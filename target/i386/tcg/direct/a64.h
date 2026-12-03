@@ -772,9 +772,9 @@ static inline uint32_t a64_vorn(int rd, int rn, int rm)
 }
 
 /*
- * LDADDAL / LDCLRAL / LDEORAL / LDSETAL (OP 0-3) Rs, Rt, [Rn]: the atomic
- * read-modify-write of 8 << SIZE bits at Rn with Rs, acquire and release,
- * the old value into Rt (zero-extended)
+ * LDADDAL / LDCLRAL / LDEORAL / LDSETAL (OP 0-3), SWPAL (OP 8) Rs, Rt,
+ * [Rn]: the atomic read-modify-write of 8 << SIZE bits at Rn with Rs,
+ * acquire and release, the old value into Rt (zero-extended)
  */
 static inline uint32_t a64_ldopal(int size, int op, int rs, int rt, int rn)
 {
