@@ -782,6 +782,16 @@ static inline uint32_t a64_ldopal(int size, int op, int rs, int rt, int rn)
            (rn << 5) | rt;
 }
 
+/*
+ * CASALB / CASALH / CASAL (SIZE 0-3) Rs, Rt, [Rn]: compare 8 << SIZE bits
+ * at Rn with Rs and, if equal, store Rt; acquire and release; the old
+ * value into Rs (zero-extended)
+ */
+static inline uint32_t a64_casal(int size, int rs, int rt, int rn)
+{
+    return 0x08e0fc00 | ((uint32_t)size << 30) | (rs << 16) | (rn << 5) | rt;
+}
+
 /* FSQRT Vd, Vn, .4s or .2d */
 static inline uint32_t a64_vfsqrt(bool dbl, int rd, int rn)
 {

@@ -989,7 +989,7 @@ static void flag_effects(XtdInsn *in)
     switch (in->op) {
     case XTD_ADD: case XTD_SUB: case XTD_CMP: case XTD_NEG:
     case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST:
-    case XTD_IMUL3: case XTD_XADD:
+    case XTD_IMUL3: case XTD_XADD: case XTD_CMPXCHG:
         in->fdef = F_ALL;
         break;
     case XTD_ADC: case XTD_SBB:
@@ -2251,20 +2251,30 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
  * included) leaves with nothing written.
  */
 #define XTD_ADDR 7
-static bool atomic_rmw(XtdUnit *u, const XtdInsn *in, MemOp ot, int op,
-                       int src, int rt)
+static bool atomic_address(XtdUnit *u, const XtdInsn *in, int *base)
 {
-    int base, off;
+    int off;
     bool ordered;
 
-    if (!address(u, in, &base, &off, &ordered) || off <= -4096 ||
+    if (!address(u, in, base, &off, &ordered) || off <= -4096 ||
         off >= 4096) {
         return NO(u);
     }
     if (off) {
-        emit(u, a64_addsub_i(off < 0 ? 2 : 0, true, XTD_ADDR, base,
+        emit(u, a64_addsub_i(off < 0 ? 2 : 0, true, XTD_ADDR, *base,
                              off < 0 ? -off : off, false));
-        base = XTD_ADDR;
+        *base = XTD_ADDR;
+    }
+    return true;
+}
+
+static bool atomic_rmw(XtdUnit *u, const XtdInsn *in, MemOp ot, int op,
+                       int src, int rt)
+{
+    int base;
+
+    if (!atomic_address(u, in, &base)) {
+        return false;
     }
     record(u);
     emit(u, a64_ldopal(ot, op, src, rt, base));
@@ -3276,6 +3286,74 @@ static bool lower_xadd(XtdUnit *u, XtdInsn *in)
         return false;
     }
     return write_reg(u, in, r->n, ot, XTD_T1);
+}
+
+/*
+ * LOCK CMPXCHG [m], r: CASAL of rAX's low OT bits with r, the old value in
+ * T1, under a record as LOCK ADD's atomic; then the flags as CMP rAX, old,
+ * and rAX the old value where they differ.  CASAL's acquire and release
+ * order it as LOCK ADD's (a failed compare is an acquire load, after
+ * earlier store-releases).  A failed compare writes nothing where x86
+ * writes the old value back; the Apple and Qualcomm cores this runs on
+ * still check it for a write, so a page that isn't writable faults, and
+ * TCG raises the guest's fault.  A high-byte register is TCG's.
+ */
+static bool lower_cmpxchg(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *r = &in->d.op[2];
+    MemOp ot = r->ot;
+    bool sf = ot == MO_64;
+    int nsh = ot == MO_8 ? 24 : ot == MO_16 ? 16 : 0;
+    uint8_t want = in->flive & in->fdef;
+    int ax = xtd_gpr[R_EAX], src, base;
+
+    if (!(in->ds.prefix & PREFIX_LOCK) || !in->d.op[0].has_ea ||
+        r->unit != X86_OP_INT || r->has_ea || dt_off("cmpxchg")) {
+        return NO(u);
+    }
+    src = greg(u, in, r->n, ot);
+    if (src < 0 || !atomic_address(u, in, &base)) {
+        return NO(u);
+    }
+    emit(u, a64_mov_r(true, XTD_T1, ax));
+    record(u);
+    emit(u, a64_casal(ot, XTD_T1, src, base));
+
+    /* The compare: Z also selects rAX's 32-bit write below. */
+    if ((want & F_NZCV) || ot == MO_32) {
+        if (nsh) {
+            emit(u, a64_lsl_i(false, XTD_T0, ax, nsh));
+            emit(u, a64_addsub_r(3, false, A64_ZR, XTD_T0, XTD_T1, A64_LSL,
+                                 nsh));
+        } else {
+            emit(u, a64_addsub_r(3, sf, A64_ZR, ax, XTD_T1, A64_LSL, 0));
+        }
+        u->c_normal = false;
+    }
+    if (want & F_P) {
+        emit(u, a64_addsub_r(2, sf, XTD_PF, ax, XTD_T1, A64_LSL, 0));
+    }
+    if (want & F_A) {
+        af_source(u, ax, XTD_T1, false, 0, sf);
+    }
+
+    /*
+     * rAX: where the compare succeeds the old value equals its low OT
+     * bits, so a 64-bit or narrow write of it changes nothing; a 32-bit
+     * one would clear the upper half, and is made only where it fails.
+     */
+    switch (ot) {
+    case MO_64:
+        emit(u, a64_mov_r(true, ax, XTD_T1));
+        break;
+    case MO_32:
+        emit(u, a64_csel(true, ax, ax, XTD_T1, A64_EQ));
+        break;
+    default:
+        emit(u, a64_bitfield(1, true, ax, XTD_T1, 0, ot == MO_8 ? 7 : 15));
+        break;
+    }
+    return true;
 }
 
 /* ADD/SUB/CMP and the logic group. */
@@ -5172,6 +5250,9 @@ static void address_after(XtdUnit *u, const XtdInsn *in, int words_before)
     }
     if (in->op == XTD_XADD) {
         wr |= 1u << gnum(in, &in->d.op[2]);
+    }
+    if (in->op == XTD_CMPXCHG) {
+        wr |= 1u << R_EAX;
     }
     if (u->a_new) {
         u->a_new = false;   /* its own LEA */
@@ -8932,7 +9013,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         if (dt_off("lockcmp") || !in->d.op[0].has_ea ||
             !(in->op == XTD_INC || in->op == XTD_DEC || in->op == XTD_ADD ||
               in->op == XTD_SUB || in->op == XTD_AND || in->op == XTD_OR ||
-              in->op == XTD_XOR || in->op == XTD_XADD)) {
+              in->op == XTD_XOR || in->op == XTD_XADD ||
+              in->op == XTD_CMPXCHG)) {
             return NO(u);
         }
     }
@@ -8958,6 +9040,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_incdec(u, in);
     case XTD_XADD:
         return lower_xadd(u, in);
+    case XTD_CMPXCHG:
+        return lower_cmpxchg(u, in);
     case XTD_LFENCE: case XTD_SFENCE: case XTD_MFENCE:
         /* As TCG's barriers on the host: DMB ISHLD, ISHST, ISH. */
         emit(u, in->op == XTD_LFENCE ? 0xd50339bf

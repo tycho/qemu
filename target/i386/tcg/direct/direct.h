@@ -63,6 +63,7 @@ typedef enum XtdOp {
     XTD_SHLD,       /* SHLD/SHRD r/m, r, imm */
     XTD_SHRD,
     XTD_XADD,       /* LOCK XADD m, r */
+    XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_LFENCE,
     XTD_SFENCE,
     XTD_MFENCE,
