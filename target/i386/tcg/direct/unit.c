@@ -4795,6 +4795,76 @@ static bool lower_btx(XtdUnit *u, XtdInsn *in)
  * flag: they are computed only past a CBZ, in the carry's polarity here.
  */
 /*
+ * SHLD/SHRD of a 32- or 64-bit register by CL: the count C masked to the
+ * width (T3).  SHLD is r << c OR'd with s >> (w - c), that taken as a
+ * shift by one and then by c ^ (w - 1), so that a count of 0 leaves r;
+ * SHRD the mirror.  The flags as the immediate form's, past a CBZ on the
+ * count (a count of 0 changes none) and in the carry's polarity there:
+ * CF the last bit out of r, OF SHLD's CF ^ the result's sign, SHRD's the
+ * result's sign ^ that of the operands shifted one less (s's bit c - 1 ^
+ * bit c - 2, or r's sign when c is 1: bit c - 1 of s ^ EXTR(s, r, w - 1)).
+ */
+static bool lower_shd_cl(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, shl = in->op == XTD_SHLD;
+    unsigned w = sf ? 64 : 32;
+    uint8_t live = in->flive & in->fdef;
+    bool pol = u->c_normal;
+    int r = xtd_gpr[in->d.op[0].n], s = xtd_gpr[in->d.op[2].n];
+    uint32_t enc = 0;
+    int skip;
+
+    a64_limm(w - 1, false, &enc);
+    u->a_valid = false;     /* T0 is a temporary from here */
+    emit(u, a64_logic_i(0, false, XTD_T3, xtd_gpr[R_ECX], enc));
+    emit(u, a64_logic_i(2, false, XTD_T0, XTD_T3, enc));
+    emit(u, a64_shiftv(shl ? 0 : 1, sf, XTD_T2, r, XTD_T3));
+    emit(u, shl ? a64_lsr_i(sf, XTD_T1, s, 1) : a64_lsl_i(sf, XTD_T1, s, 1));
+    emit(u, a64_shiftv(shl ? 1 : 0, sf, XTD_T1, XTD_T1, XTD_T0));
+    emit(u, a64_logic_r(1, sf, XTD_T2, XTD_T2, XTD_T1));
+    if (live) {
+        skip = u->nc;
+        emit(u, a64_cb(false, false, XTD_T3, 0));
+        if (shl) {
+            /* CF: bit w - c of r; OF: CF ^ the result's sign. */
+            emit(u, a64_addsub_r(2, false, XTD_CFBIT, A64_ZR, XTD_T3,
+                                 A64_LSL, 0));
+            emit(u, a64_shiftv(1, sf, XTD_CFBIT, r, XTD_CFBIT));
+            if (live & F_O) {
+                emit(u, a64_logic_rs(2, sf, XTD_T0, XTD_CFBIT, XTD_T2,
+                                     A64_LSR, w - 1));
+            }
+        } else {
+            /* CF: bit c - 1 of r. */
+            u->k_valid = false;
+            emit(u, a64_addsub_i(2, false, XTD_K, XTD_T3, 1, false));
+            emit(u, a64_shiftv(1, sf, XTD_CFBIT, r, XTD_K));
+            if (live & F_O) {
+                emit(u, a64_extr(sf, XTD_T0, s, r, w - 1));
+                emit(u, a64_logic_r(2, sf, XTD_T0, XTD_T0, s));
+                emit(u, a64_shiftv(1, sf, XTD_T0, XTD_T0, XTD_K));
+            }
+        }
+        emit(u, a64_logic_r(3, sf, A64_ZR, XTD_T2, XTD_T2));
+        emit(u, a64_rmif(XTD_CFBIT, 63, 2));
+        if (live & F_O) {
+            emit(u, a64_rmif(XTD_T0, 0, 1));
+        }
+        if (live & F_P) {
+            emit(u, a64_mov_r(sf, XTD_PF, XTD_T2));
+        }
+        if (!pol) {
+            cfinv(u, CF_SHIFT);
+        }
+        u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
+        u->c_normal = pol;
+    }
+    emit(u, a64_mov_r(sf, r, XTD_T2));
+    return true;
+}
+
+/*
  * SHLD/SHRD of a 32- or 64-bit register by an immediate: EXTR.  The flags
  * as SHL's and SHR's (CF the last bit out, OF the sign's change against
  * the operand shifted one less), AF left; a count of 0 changes nothing.
@@ -4807,9 +4877,12 @@ static bool lower_shd(XtdUnit *u, XtdInsn *in)
     uint8_t live = in->flive & in->fdef;
     int r, s, bit;
 
-    if (ot < MO_32 || in->d.op[0].has_ea || in->d.e.op3 != X86_TYPE_I ||
-        in->d.op[2].unit != X86_OP_INT || dt_off("shd")) {
+    if (ot < MO_32 || in->d.op[0].has_ea || in->d.op[2].unit != X86_OP_INT ||
+        in->d.op[2].has_ea || dt_off("shd")) {
         return NO(u);
+    }
+    if (in->d.e.op3 != X86_TYPE_I) {
+        return lower_shd_cl(u, in);
     }
     r = xtd_gpr[in->d.op[0].n];
     s = xtd_gpr[in->d.op[2].n];
