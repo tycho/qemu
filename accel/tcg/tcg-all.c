@@ -985,6 +985,26 @@ static void tcg_set_partrans(Object *obj, const char *value, Error **errp)
 #endif
 }
 
+static char *tcg_get_ncfpcr(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_ncfpcr_native ? "native" : "qemu");
+}
+
+static void tcg_set_ncfpcr(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "qemu")) {
+        tcg_ncfpcr_native = false;
+    } else if (!strcmp(value, "native")) {
+        if (!tcg_ec_callout_fn) {
+            error_setg(errp, "x-ncfpcr=native: the x64 Windows module only");
+            return;
+        }
+        tcg_ncfpcr_native = true;
+    } else {
+        error_setg(errp, "Invalid 'x-ncfpcr' value: %s", value);
+    }
+}
+
 static char *tcg_get_tblayout(Object *obj, Error **errp)
 {
     return g_strdup(tcg_tblayout ? "split" : "packed");
@@ -1513,6 +1533,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-direct",
         "In the x64 Windows module: run guest code with the direct "
         "translator where it can, TCG the rest");
+
+    object_class_property_add_str(oc, "x-ncfpcr", tcg_get_ncfpcr,
+                                  tcg_set_ncfpcr);
+    object_class_property_set_description(oc, "x-ncfpcr",
+        "In the x64 Windows module, with x-ssefp=native: the FP mode "
+        "native code called from guest code runs in: qemu (QEMU's own), "
+        "or native (MXCSR's, as Windows maps it; the mode and flags native "
+        "code leaves come back into MXCSR)");
 
     object_class_property_add_str(oc, "x-partrans", tcg_get_partrans,
                                   tcg_set_partrans);

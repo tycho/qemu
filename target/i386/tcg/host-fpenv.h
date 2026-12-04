@@ -28,11 +28,16 @@ void x86_host_fp_fold(CPUX86State *env);
 void x86_host_fp_sync(CPUX86State *env);
 /* cpu_exec's exit, with FPSR's flags as given rather than the host's. */
 void x86_host_fp_exit_fpsr(CPUX86State *env, uint64_t fpsr);
+/* x-ncfpcr: a departure to native code from C, and an entry from it. */
+void x86_host_fp_depart(CPUX86State *env);
+void x86_host_fp_return(CPUX86State *env);
 #else
 static inline void x86_host_fp_enter(CPUX86State *env) {}
 static inline void x86_host_fp_exit(CPUX86State *env) {}
 static inline void x86_host_fp_fold(CPUX86State *env) {}
 static inline void x86_host_fp_sync(CPUX86State *env) {}
+static inline void x86_host_fp_depart(CPUX86State *env) {}
+static inline void x86_host_fp_return(CPUX86State *env) {}
 #endif
 
 #endif /* I386_TCG_HOST_FPENV_H */

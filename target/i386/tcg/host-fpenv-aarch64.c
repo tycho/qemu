@@ -38,6 +38,37 @@ static uint64_t guest_fpcr(uint32_t mxcsr)
     return fpcr;
 }
 
+/*
+ * The mode native code is given for MXCSR, as Windows gives it to native
+ * code an x64 caller reaches: RMode from RC, FZ from FTZ, and FPCR bit 19
+ * (FZ16) from DAZ; AH and NEP clear.  The mode bits it maps are those of
+ * NATIVE_FPCR_MODE.
+ */
+#define NATIVE_FPCR_DAZ     (1u << 19)
+#define NATIVE_FPCR_MODE    ((3u << HOST_FPCR_RMODE_SHIFT) | HOST_FPCR_FZ | \
+                             NATIVE_FPCR_DAZ)
+
+static uint64_t native_fpcr(uint32_t mxcsr)
+{
+    uint64_t fpcr = guest_fpcr(mxcsr) & ~(uint64_t)HOST_FP_CONTROL_QEMU;
+
+    if (fpcr & HOST_FPCR_FIZ) {
+        fpcr = (fpcr & ~(uint64_t)HOST_FPCR_FIZ) | NATIVE_FPCR_DAZ;
+    }
+    return fpcr;
+}
+
+/* MXCSR's RC, FTZ and DAZ for native code's mode, native_fpcr's inverse. */
+static uint32_t mxcsr_mode(uint64_t fpcr)
+{
+    /* FPCR.RMode: nearest, up, down, zero; x86 RC: nearest, down, up, zero. */
+    static const uint8_t rc[4] = { 0, 2, 1, 3 };
+
+    return (rc[(fpcr >> HOST_FPCR_RMODE_SHIFT) & 3] << 13) |
+           (fpcr & HOST_FPCR_FZ ? 0x8000 : 0) |
+           (fpcr & NATIVE_FPCR_DAZ ? 0x0040 : 0);
+}
+
 static uint64_t fpsr_from_flags(int flags)
 {
     return (flags & float_flag_invalid ? HOST_FPSR_IOC : 0) |
@@ -72,7 +103,8 @@ static uint64_t guest_modes(CPUX86State *env)
     uint64_t fpcr = guest_fpcr(env->mxcsr);
 
     env->host_fpcr_guest = fpcr;
-    env->host_fpcr_native = HOST_FP_CONTROL_QEMU;
+    env->host_fpcr_native = tcg_ncfpcr_native ? native_fpcr(env->mxcsr)
+                                              : HOST_FP_CONTROL_QEMU;
     env->host_fpcr_held = fpcr == env->host_fpcr_native ? X86_HOST_FPCR_SAME
                                                         : X86_HOST_FPCR_GUEST;
     return fpcr;
@@ -107,6 +139,7 @@ void x86_host_fp_exit(CPUX86State *env)
     if (cs->host_fp_guest) {
         x86_host_fp_fold(env);
         tcg_host_fp_release(cs);
+        env->host_fpcr_held = X86_HOST_FPCR_GUEST;
     }
 }
 
@@ -121,6 +154,54 @@ void x86_host_fp_exit_fpsr(CPUX86State *env, uint64_t fpsr)
             float_raise(flags, &env->sse_status);
         }
         tcg_host_fp_release(cs);
+        env->host_fpcr_held = X86_HOST_FPCR_GUEST;
+    }
+}
+
+/*
+ * x-ncfpcr=native.  A departure to native code with the state released:
+ * native code's mode for MXCSR, and the guest's flags, as a departure
+ * from the units leaves them (env->host_fpcr_held NATIVE).
+ */
+void x86_host_fp_depart(CPUX86State *env)
+{
+    if (tcg_ncfpcr_native && tcg_ssefp_native) {
+        uint64_t fpcr = native_fpcr(env->mxcsr);
+
+        env->host_fpcr_native = fpcr;
+        env->host_fpcr_held = X86_HOST_FPCR_NATIVE;
+        host_fp_status_write(guest_fpsr(env));
+        host_fp_control_write(fpcr);
+    }
+}
+
+/*
+ * x-ncfpcr=native.  An entry from native code, before anything else
+ * loads FPCR or FPSR: where native code was given its mode (by either
+ * departure), the flags it raised and the mode it set go into MXCSR.
+ * With the state still held (a departure from the units kept it), the
+ * change loads the guest's new mode as LDMXCSR would.
+ */
+void x86_host_fp_return(CPUX86State *env)
+{
+    CPUState *cs = env_cpu(env);
+    uint64_t fpcr;
+    int flags;
+
+    if (!tcg_ncfpcr_native || env->host_fpcr_held != X86_HOST_FPCR_NATIVE) {
+        return;
+    }
+    flags = flags_from_fpsr(host_fp_status_read());
+    if (flags & ~get_float_exception_flags(&env->sse_status)) {
+        float_raise(flags, &env->sse_status);
+    }
+    fpcr = host_fp_control_read();
+    if ((fpcr ^ env->host_fpcr_native) & NATIVE_FPCR_MODE) {
+        update_mxcsr_from_sse_status(env);
+        cpu_set_mxcsr(env, (env->mxcsr & ~0xe040) | mxcsr_mode(fpcr));
+    }
+    if (!cs->host_fp_guest) {
+        env->host_fpcr_held = X86_HOST_FPCR_GUEST;
     }
 }
 
