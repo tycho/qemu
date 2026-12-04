@@ -79,6 +79,11 @@ static uint64_t native_fpcr(uint32_t mxcsr)
     return fpcr;
 }
 
+uint64_t x86_native_fpcr(uint32_t mxcsr)
+{
+    return native_fpcr(mxcsr);
+}
+
 /*
  * MXCSR as native code's mode FPCR leaves it, native_fpcr's inverse: RC,
  * FTZ and DAZ, and where the host keeps the trap enables, the masks but
