@@ -1186,6 +1186,26 @@ static void tcg_set_ecfast(Object *obj, bool value, Error **errp)
     tcg_ecfast = value;
 }
 
+static char *tcg_get_ncfpcr(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_ncfpcr_native ? "native" : "qemu");
+}
+
+static void tcg_set_ncfpcr(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "qemu")) {
+        tcg_ncfpcr_native = false;
+    } else if (!strcmp(value, "native")) {
+        if (!tcg_ec_callout_fn) {
+            error_setg(errp, "x-ncfpcr=native: the x64 Windows module only");
+            return;
+        }
+        tcg_ncfpcr_native = true;
+    } else {
+        error_setg(errp, "Invalid 'x-ncfpcr' value: %s", value);
+    }
+}
+
 static bool tcg_get_sysret(Object *obj, Error **errp)
 {
     return tcg_sysret;
@@ -1844,6 +1864,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "with the default FP control keeps the flags lazy and the host FP "
         "state across the call, and its return takes the flags from the "
         "native code's");
+
+    object_class_property_add_str(oc, "x-ncfpcr", tcg_get_ncfpcr,
+                                  tcg_set_ncfpcr);
+    object_class_property_set_description(oc, "x-ncfpcr",
+        "In the x64 Windows module, with x-ssefp=native: the FP mode "
+        "native code called from guest code runs in: qemu (QEMU's own), "
+        "or native (MXCSR's, as Windows maps it; the mode and flags native "
+        "code leaves come back into MXCSR)");
 
     object_class_property_add_str(oc, "x-partrans", tcg_get_partrans,
                                   tcg_set_partrans);

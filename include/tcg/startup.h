@@ -554,6 +554,14 @@ extern bool tcg_ecinline;
  * and its return takes the flags from the incoming state.
  */
 extern bool tcg_ecfast;
+/*
+ * tcg_ncfpcr_native (x-ncfpcr=native, the x64 Windows module, with
+ * x-ssefp=native): native code called from guest code runs in the host
+ * FP mode the guest's MXCSR maps to, as Windows gives it, and the mode
+ * and flags it leaves come back into MXCSR.  Otherwise it runs in QEMU's
+ * own mode.
+ */
+extern bool tcg_ncfpcr_native;
 extern TCGEcCallout (*tcg_ec_callout_fn)(uintptr_t sp, void *env);
 extern const void *tcg_ec_leave_fn;
 extern const void *tcg_ec_callout_entry;

@@ -1007,7 +1007,8 @@ xt_ec_fast_resume:
  * not ready (xt_ec_fast_asm), a test injection, a target that isn't EC
  * code (the EC bitmap), any of ec_callout's declines (a kept frame, a
  * fault continuation, one-shot cflags, a request), the FP state not the
- * default (held, MXCSR's control default), the segments not as an
+ * default (held, MXCSR's control default, native code's mode QEMU's
+ * too: env->host_fpcr_native), the segments not as an
  * entry loads them, single stepping or a breakpoint, or no landing on
  * the return stack's top (x28, in the ring the C departure found, fr_lo
  * and fr_hi: 0 before).  Scratch: x0-x7, x16, x17 and x30.  Then
@@ -1060,6 +1061,9 @@ xt_ec_fast_depart:
     ldr     w17, [x19, #E_MXCSR]
     mov     w30, #0xe040                /* RC, FTZ, DAZ */
     and     w17, w17, w30
+    orr     x16, x16, x17
+    ldr     w17, [x19, #E_FPCR_NATIVE]  /* native code's mode QEMU's too */
+    eor     w17, w17, #FPCR_QEMU
     orr     x16, x16, x17
     ldr     w17, [x5, #CS_SSTEP]
     and     w17, w17, #1                /* SSTEP_ENABLE */

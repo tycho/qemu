@@ -2818,6 +2818,7 @@ void leave_native(XtThread *t, vaddr target)
     CPUX86State *env = t->env;
 
     leave_native_prep(t);
+    x86_host_fp_depart(env);
     if (unlikely(xt_stub_inject.point)) {
         xt_ec_exit_native_env_inj(env, target, xt_ec_ymm(t));
     }
@@ -3301,14 +3302,16 @@ miss:
  */
 /*
  * x-ecfast: the host FP state is the guest's, in QEMU's own mode (MXCSR's
- * default control: guest_fpcr's HOST_FP_CONTROL_QEMU); the live FPCR is
+ * default control: guest_fpcr's HOST_FP_CONTROL_QEMU), which is the mode
+ * native code is given too (not with x-ncfpcr=native); the live FPCR is
  * that mode; the live FPSR.
  */
 static inline QEMU_ALWAYS_INLINE bool ec_fp_default(CPUState *cs,
                                                     CPUX86State *env)
 {
     return cs->host_fp_guest && !cs->host_fp_suspended &&
-           !(env->mxcsr & 0xe040);
+           !(env->mxcsr & 0xe040) &&
+           env->host_fpcr_native == HOST_FP_CONTROL_QEMU;
 }
 
 static inline QEMU_ALWAYS_INLINE bool ec_fpcr_default(void)
@@ -3468,6 +3471,7 @@ static TCGEcCallout ec_callout(uintptr_t sp, void *envp)
     ec_dispatch_end(t, cs, env);
     f->resume_sp = sp;
     leave_native_prep(t);
+    x86_host_fp_depart(env);
     return (TCGEcCallout){ target, xt_ec_ymm(t) };
 }
 
@@ -3840,6 +3844,8 @@ uintptr_t xt_ec_enter(XtEcFrame *f)
 {
     XtThread *t = ec_thread();
 
+    /* Native code's FP mode and flags first (x-ncfpcr), as it left them. */
+    x86_host_fp_return(t->env);
     if (unlikely(f->resume_sp)) {
         return ec_enter_kept(t, f);
     }
@@ -3900,6 +3906,13 @@ void xt_ec_begin(void)
          */
         ec_frame_normalize(t, f, f->dep_fpsr);
         ec_discard(t, f);
+    }
+    /*
+     * The continued context's MXCSR is the guest's (x-ncfpcr): FPCR here
+     * is the continuation's, not native code's own.
+     */
+    if (!t->cpu->host_fp_guest) {
+        t->env->host_fpcr_held = X86_HOST_FPCR_GUEST;
     }
     if (cross_process_work) {
         cross_process_work();
