@@ -4259,6 +4259,53 @@ static bool lower_adc_narrow(XtdUnit *u, XtdInsn *in)
     return write_reg(u, in, in->d.op[0].n, ot, XTD_T3);
 }
 
+/*
+ * ADC/SBB [m], b, 32 and 64 bits, not locked: the sum by ADC/SBC, which
+ * leave the flags, stored first (the store's record leaves with them as
+ * they were, the carry's polarity set before it), then the flags by
+ * ADCS/SBCS of the same operands into the zero register.
+ */
+static bool lower_adc_mem(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, adc = in->op == XTD_ADC;
+    uint8_t want = in->flive & in->fdef;
+    int a, b;
+    bool aimm, bimm;
+    uint64_t aval, bval;
+
+    if (ot < MO_32 || (in->ds.prefix & PREFIX_LOCK) || dt_off("cymem") ||
+        !operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
+        !operand(u, in, 2, XTD_T3, &b, &bimm, &bval)) {
+        return NO(u);
+    }
+    if (bimm) {
+        bval = sf ? bval : (uint32_t)bval;
+        b = bval ? const_reg(u, XTD_T3, bval) : A64_ZR;
+    }
+    if (u->c_normal != adc) {
+        cfinv(u, CF_ADC);
+        u->c_normal = adc;
+    }
+    emit(u, a64_adc(adc ? 0 : 2, sf, XTD_T2, a, b));
+    if (!store(u, in, ot, XTD_T2)) {
+        return false;
+    }
+    if (bimm && bval) {
+        b = const_reg(u, XTD_T3, bval);     /* the address may have used K */
+    }
+    if (want) {
+        emit(u, a64_adc(adc ? 1 : 3, sf, A64_ZR, a, b));
+    }
+    if (want & F_P) {
+        emit(u, a64_mov_r(sf, XTD_PF, XTD_T2));
+    }
+    if (want & F_A) {
+        emit(u, a64_logic_r(2, sf, XTD_AF, a, b));
+    }
+    return true;
+}
+
 static bool lower_adc(XtdUnit *u, XtdInsn *in)
 {
     MemOp ot = in->d.op[0].ot;
@@ -4269,7 +4316,7 @@ static bool lower_adc(XtdUnit *u, XtdInsn *in)
     uint64_t aval, bval;
 
     if (in->d.op[0].has_ea) {
-        return NO(u);
+        return lower_adc_mem(u, in);
     }
     if (ot < MO_32) {
         return lower_adc_narrow(u, in);
@@ -4563,7 +4610,7 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
         return NO(u);
     }
     u->k_valid = false;
-    if (ot == MO_8) {
+    if (ot == MO_8 && !dt_off("quot8")) {
         /* T2 = AX, T3 the divisor, in 32 bits. */
         emit(u, sgn ? a64_sxt(XTD_T3, b, MO_8)
                     : a64_bitfield(2, false, XTD_T3, b, 0, 7));
@@ -4588,6 +4635,9 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
         /* AL the quotient, AH the remainder (BFI into bits 8-15). */
         emit(u, a64_bitfield(1, false, XTD_K, XTD_T2, 24, 7));
         return write_reg(u, in, R_EAX, MO_16, XTD_K);
+    }
+    if (ot == MO_8) {
+        return NO(u);
     }
     if (ot == MO_16) {
         /* T2 = DX:AX, T3 the divisor, in 32 bits. */
@@ -4847,6 +4897,9 @@ static bool lower_shd_cl(XtdUnit *u, XtdInsn *in)
     uint32_t enc = 0;
     int skip;
 
+    if (dt_off("dblcl")) {
+        return NO(u);
+    }
     a64_limm(w - 1, false, &enc);
     u->a_valid = false;     /* T0 is a temporary from here */
     emit(u, a64_logic_i(0, false, XTD_T3, xtd_gpr[R_ECX], enc));
