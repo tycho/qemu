@@ -69,6 +69,7 @@ static uint32_t mxcsr_mode(uint64_t fpcr)
            (fpcr & NATIVE_FPCR_DAZ ? 0x0040 : 0);
 }
 
+/* As MXCSR shows them: an output flushed to zero is UE and PE. */
 static uint64_t fpsr_from_flags(int flags)
 {
     return (flags & float_flag_invalid ? HOST_FPSR_IOC : 0) |
@@ -76,12 +77,27 @@ static uint64_t fpsr_from_flags(int flags)
            (flags & float_flag_overflow ? HOST_FPSR_OFC : 0) |
            (flags & float_flag_underflow ? HOST_FPSR_UFC : 0) |
            (flags & float_flag_inexact ? HOST_FPSR_IXC : 0) |
+           (flags & float_flag_output_denormal_flushed ?
+            HOST_FPSR_UFC | HOST_FPSR_IXC : 0) |
            (flags & float_flag_input_denormal_used ? HOST_FPSR_IDC : 0);
 }
 
+/*
+ * The guest's flags, all of them: softfloat's and those env->mxcsr holds
+ * (update_mxcsr_from_sse_status leaves the union there).
+ */
 static uint64_t guest_fpsr(CPUX86State *env)
 {
-    return fpsr_from_flags(get_float_exception_flags(&env->sse_status));
+    /* MXCSR's IE, DE, ZE, OE, UE and PE: bits 0 to 5. */
+    uint32_t mx = env->mxcsr;
+
+    return fpsr_from_flags(get_float_exception_flags(&env->sse_status)) |
+           (mx & 0x01 ? HOST_FPSR_IOC : 0) |
+           (mx & 0x02 ? HOST_FPSR_IDC : 0) |
+           (mx & 0x04 ? HOST_FPSR_DZC : 0) |
+           (mx & 0x08 ? HOST_FPSR_OFC : 0) |
+           (mx & 0x10 ? HOST_FPSR_UFC : 0) |
+           (mx & 0x20 ? HOST_FPSR_IXC : 0);
 }
 
 static int flags_from_fpsr(uint64_t fpsr)
@@ -160,8 +176,8 @@ void x86_host_fp_exit_fpsr(CPUX86State *env, uint64_t fpsr)
 
 /*
  * x-ncfpcr=native.  A departure to native code with the state released:
- * native code's mode for MXCSR, and the guest's flags, as a departure
- * from the units leaves them (env->host_fpcr_held NATIVE).
+ * native code's mode for MXCSR, and the guest's flags, all of them, as a
+ * departure from the units leaves them (env->host_fpcr_held NATIVE).
  */
 void x86_host_fp_depart(CPUX86State *env)
 {
@@ -178,9 +194,11 @@ void x86_host_fp_depart(CPUX86State *env)
 /*
  * x-ncfpcr=native.  An entry from native code, before anything else
  * loads FPCR or FPSR: where native code was given its mode (by either
- * departure), the flags it raised and the mode it set go into MXCSR.
- * With the state still held (a departure from the units kept it), the
- * change loads the guest's new mode as LDMXCSR would.
+ * departure), the flags it leaves and the mode it set go into MXCSR.
+ * FPSR held every guest flag at the departure, so its flags now are the
+ * guest's, those native code cleared (_clearfp) included.  With the
+ * state still held (a departure from the units kept it), a mode change
+ * loads the guest's new mode as LDMXCSR would.
  */
 void x86_host_fp_return(CPUX86State *env)
 {
@@ -192,9 +210,8 @@ void x86_host_fp_return(CPUX86State *env)
         return;
     }
     flags = flags_from_fpsr(host_fp_status_read());
-    if (flags & ~get_float_exception_flags(&env->sse_status)) {
-        float_raise(flags, &env->sse_status);
-    }
+    set_float_exception_flags(flags, &env->sse_status);
+    env->mxcsr &= ~0x3f;
     fpcr = host_fp_control_read();
     if ((fpcr ^ env->host_fpcr_native) & NATIVE_FPCR_MODE) {
         update_mxcsr_from_sse_status(env);
