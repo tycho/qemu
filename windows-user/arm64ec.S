@@ -1225,11 +1225,12 @@ xt_ec_fast_depart:
  * code that it can make as x-ecfast's departure makes a TB's: the target
  * EC code (the PEB's bitmap), and not a return into native code (the word
  * before it a "blr x16", or the target at a page's start, where that word
- * isn't read); xtd_fast and xt_ec_fast_asm; no test injection; none of
- * ec_callout's declines (a frame kept, a fault continuation, a one-shot
- * cflags, a request); the host FP state held; no single step or
- * breakpoint; the segments as an entry loads them; the thread's RCU
- * reader registered; the ring's top a call's entry (a key).  Else
+ * isn't read); xtd_out_fast (xtd_fast and xt_ec_fast_asm, no test
+ * injection); none of ec_callout's declines (a frame kept, a fault
+ * continuation, a one-shot cflags, a request); the host FP state held;
+ * no single step or breakpoint; the segments as an entry loads them; the
+ * thread's RCU reader registered; the ring's top a call's entry (a key).
+ * Else
  * xtd_mod_exit, nothing changed: the checks leave NZCV, x9 and x24 alone,
  * using only what an exit leaves dead (x6, x7, x11-x16, x30).  Then
  * ec_callout's bookkeeping, the thread's ring top for a discard, the
@@ -1242,15 +1243,9 @@ xt_ec_fast_depart:
  */
     .globl xtd_mod_out
 xtd_mod_out:
-    adrp    x11, xtd_fast
-    ldrb    w11, [x11, :lo12:xtd_fast]
-    adrp    x12, xt_ec_fast_asm
-    ldrb    w12, [x12, :lo12:xt_ec_fast_asm]
-    and     w11, w11, w12
+    adrp    x11, xtd_out_fast
+    ldrb    w11, [x11, :lo12:xtd_out_fast]
     cbz     w11, 9f
-    adrp    x12, xt_inject_point
-    ldr     w12, [x12, :lo12:xt_inject_point]
-    cbnz    w12, 9f
     /*
      * The bitmap read as ntdll's RtlpIsEcCode reads it, only where
      * Windows keeps one: 64 KiB up to the top 64 KiB below 2^47; and only

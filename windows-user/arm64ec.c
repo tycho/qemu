@@ -668,6 +668,12 @@ static bool ec_fast_asm_ok(void);
  * at init; arm64ec.S reads it).
  */
 bool xt_ec_fast_asm;
+/*
+ * x-direct's departure in assembly can run (arm64ec.S's xtd_mod_out reads
+ * it): xtd_fast and xt_ec_fast_asm, and no test injection, all fixed at
+ * init.
+ */
+bool xtd_out_fast;
 uint64_t xt_ec_windows[XT_EC_WINDOWS];
 /* Their rare ways through C, for exitreport: XT_EC_TAIL_*, XT_EC_FAST_* */
 static unsigned ec_fast_tails[4], ec_fast_slows[3];
@@ -689,6 +695,7 @@ static int process_init(void)
     xt_direct_init();
     xt_engine_init(settings, &init_applied, &init_rejected);
     xt_ec_fast_asm = ec_fast_asm_ok();
+    xtd_out_fast = xtd_fast && xt_ec_fast_asm && !xt_inject_point;
     tcg_foreign_pc = ec_foreign_pc;
     tcg_foreign_goto = ec_foreign_goto;
     tcg_foreign_code = ec_foreign_code;
