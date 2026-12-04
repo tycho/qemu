@@ -1546,7 +1546,12 @@ static bool may_leave(const XtdInsn *in)
 static uint16_t implicit_writes(const XtdInsn *in)
 {
     switch (in->op) {
-    case XTD_MUL: case XTD_IMUL1: case XTD_DIV: case XTD_IDIV:
+    case XTD_DIV: case XTD_IDIV:
+        if (in->d.op[1].ot == MO_8) {
+            return 1u << R_EAX;     /* AL the quotient, AH the remainder */
+        }
+        return 1u << R_EAX | 1u << R_EDX;
+    case XTD_MUL: case XTD_IMUL1:
         return 1u << R_EAX | 1u << R_EDX;
     case XTD_INT:
         return 1u << R_EAX;
@@ -4536,8 +4541,9 @@ static void self_exit(XtdUnit *u, const XtdInsn *in, int fk, uint32_t w)
 }
 
 /*
- * DIV/IDIV, 16, 32 and 64 bits, on the fast path: DIV 16 and 32 when DX
- * or EDX is below the divisor, IDIV 16 and 32 when the quotient fits; DIV
+ * DIV/IDIV, 8, 16, 32 and 64 bits, on the fast path: DIV 8 when AH is
+ * below the divisor, DIV 16 and 32 when DX or EDX is; IDIV 8, 16 and 32
+ * when the quotient fits; DIV
  * 64 when RDX is 0, IDIV 64 when RDX is RAX's sign and not INT64_MIN / -1;
  * the divisor not zero.  Otherwise the unit leaves to the instruction's
  * own RIP (no flag touched, nothing written) for TCG to run it
@@ -4553,10 +4559,36 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
     uint64_t bval;
     uint32_t enc = 0;
 
-    if (ot < MO_16 || !operand(u, in, 1, XTD_T1, &b, &bimm, &bval) || bimm) {
+    if (!operand(u, in, 1, XTD_T1, &b, &bimm, &bval) || bimm) {
         return NO(u);
     }
     u->k_valid = false;
+    if (ot == MO_8) {
+        /* T2 = AX, T3 the divisor, in 32 bits. */
+        emit(u, sgn ? a64_sxt(XTD_T3, b, MO_8)
+                    : a64_bitfield(2, false, XTD_T3, b, 0, 7));
+        if (!sgn) {
+            /* AH - divisor, both zero-extended: not negative, the exit. */
+            emit(u, a64_bitfield(2, false, XTD_K, ax, 8, 15));
+            emit(u, a64_addsub_r(2, true, XTD_K, XTD_K, XTD_T3, A64_LSL, 0));
+            self_exit(u, in, 2, a64_tb(false, XTD_K, 63, 0));
+        } else {
+            self_exit(u, in, 1, a64_cb(false, false, XTD_T3, 0));
+        }
+        emit(u, sgn ? a64_sxt(XTD_T2, ax, MO_16)
+                    : a64_bitfield(2, false, XTD_T2, ax, 0, 15));
+        emit(u, a64_div(sgn, false, XTD_K, XTD_T2, XTD_T3));
+        if (sgn) {
+            /* The quotient not its low 8 bits sign-extended: the exit. */
+            emit(u, a64_sxt(XTD_T1, XTD_K, MO_8));
+            emit(u, a64_addsub_r(2, false, XTD_T1, XTD_T1, XTD_K, A64_LSL, 0));
+            self_exit(u, in, 1, a64_cb(true, false, XTD_T1, 0));
+        }
+        emit(u, a64_msub(false, XTD_T2, XTD_K, XTD_T3, XTD_T2));
+        /* AL the quotient, AH the remainder (BFI into bits 8-15). */
+        emit(u, a64_bitfield(1, false, XTD_K, XTD_T2, 24, 7));
+        return write_reg(u, in, R_EAX, MO_16, XTD_K);
+    }
     if (ot == MO_16) {
         /* T2 = DX:AX, T3 the divisor, in 32 bits. */
         emit(u, sgn ? a64_bitfield(0, false, XTD_T3, b, 0, 15)
@@ -11190,16 +11222,26 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
         return ea_of(env, in, &a) >= 0 &&
                ((ldl_le_p(g2h_untagged(a)) ^ env->mxcsr) & ~0x3fu);
     }
-    if ((in->op != XTD_DIV && in->op != XTD_IDIV) ||
-        in->d.op[1].ot < MO_16) {
+    if (in->op != XTD_DIV && in->op != XTD_IDIV) {
         return false;
     }
     if (ea_of(env, in, &a) == 1) {
         b = sf ? ldq_le_p(g2h_untagged(a))
+            : in->d.op[1].ot == MO_8 ? ldub_p(g2h_untagged(a))
             : in->d.op[1].ot == MO_16 ? lduw_le_p(g2h_untagged(a))
                                       : ldl_le_p(g2h_untagged(a));
+    } else if (hbyte(in, &in->d.op[1])) {
+        b = env->regs[in->d.op[1].n - 4] >> 8;      /* AH, CH, DH, BH */
     } else {
         b = env->regs[in->d.op[1].n];
+    }
+    if (in->d.op[1].ot == MO_8) {
+        int32_t n = (int16_t)ax;
+
+        if (in->op == XTD_DIV) {
+            return (uint8_t)(ax >> 8) >= (uint8_t)b;
+        }
+        return (int8_t)b == 0 || n / (int8_t)b != (int8_t)(n / (int8_t)b);
     }
     if (in->d.op[1].ot == MO_16) {
         int64_t n = (int32_t)((uint32_t)(uint16_t)dx << 16 | (uint16_t)ax);

@@ -1671,14 +1671,10 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
 }
 
 /*
- * Whether an exit to PC with XTD_RIP_TCG is a unit's (a DIV/IDIV at PC),
- * not a guest's jump to a non-canonical RIP.
- */
-/*
  * Whether the instruction at PC is one a unit leaves for TCG to run
- * (XTD_RIP_TCG): DIV or IDIV r/m (F7 /6, /7), LDMXCSR m32 (0F AE /2, or
- * VEX's), or a gather (VEX 0F38 90-93).  Not so, the RIP is the guest's
- * own, non-canonical.
+ * (XTD_RIP_TCG): DIV or IDIV r/m (F6 or F7 /6, /7), LDMXCSR m32 (0F AE /2,
+ * or VEX's), or a gather (VEX 0F38 90-93).  Not so, the RIP is the
+ * guest's own, non-canonical.
  */
 static bool once_exit(vaddr pc)
 {
@@ -1714,7 +1710,7 @@ static bool once_exit(vaddr pc)
         return b[i + 1] == 0xae && ((b[i + 2] >> 3) & 7) == 2 &&
                (b[i + 2] >> 6) != 3;
     }
-    return b[i] == 0xf7 && ((b[i + 1] >> 3) & 7) >= 6;
+    return (b[i] == 0xf6 || b[i] == 0xf7) && ((b[i + 1] >> 3) & 7) >= 6;
 }
 
 /*
