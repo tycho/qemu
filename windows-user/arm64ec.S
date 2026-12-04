@@ -1131,6 +1131,19 @@ xt_ec_fast_depart:
     mov     w30, #0x9f                  /* HOST_FPSR_FLAGS */
     and     x17, x17, x30
     str     x17, [x3, #F_DEP_FPSR]
+    /*
+     * x-ncfpcr=guest (native declines above): FPSR the only copy of the
+     * guest's flags while native code runs, as the units' departure
+     * leaves it (x86_host_fp_depart_held).
+     */
+    adrp    x17, tcg_ncfpcr
+    ldrb    w17, [x17, :lo12:tcg_ncfpcr]
+    cbz     w17, 1f                     /* TCG_NCFPCR_QEMU */
+    strh    wzr, [x19, #E_SSE_FLAGS]
+    ldr     w17, [x19, #E_MXCSR]
+    and     w17, w17, #~0x3f
+    str     w17, [x19, #E_MXCSR]
+1:
     mov     w17, #1                     /* XT_EC_KEPT_FAST */
     str     w17, [x3, #F_KIND]
     /* The return's, for the resume. */
@@ -1401,16 +1414,17 @@ xtd_mod_out:
     str     w6, [x28, #E_FPCR_HELD]
 5:
     /*
-     * x-ncfpcr=native: FPSR the only copy of the guest's flags while
-     * native code runs, as on Windows, where MXCSR's flags are FPSR's.
+     * x-ncfpcr=native or guest: FPSR the only copy of the guest's flags
+     * while native code runs, as on Windows, where MXCSR's flags are
+     * FPSR's.
      * Softfloat's and MXCSR's copies, which FPSR holds too while the
      * state is held, are cleared (softfloat's in float_status's first 16
      * bits, as the ABI lays out its first bitfield); the entry from native
      * code takes the flags back from FPSR (x86_host_fp_return).
      */
-    adrp    x6, tcg_ncfpcr_native
-    ldrb    w6, [x6, :lo12:tcg_ncfpcr_native]
-    cbz     w6, 6f
+    adrp    x6, tcg_ncfpcr
+    ldrb    w6, [x6, :lo12:tcg_ncfpcr]
+    cbz     w6, 6f                      /* TCG_NCFPCR_QEMU */
     strh    wzr, [x28, #E_SSE_FLAGS]
     ldr     w6, [x28, #E_MXCSR]
     and     w6, w6, #~0x3f

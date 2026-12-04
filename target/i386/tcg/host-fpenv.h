@@ -31,6 +31,8 @@ void x86_host_fp_exit_fpsr(CPUX86State *env, uint64_t fpsr);
 /* x-ncfpcr: a departure to native code from C, and an entry from it. */
 void x86_host_fp_depart(CPUX86State *env);
 void x86_host_fp_return(CPUX86State *env);
+/* x-ncfpcr: a departure with the state held, FPSR the flags' only copy. */
+void x86_host_fp_depart_held(CPUX86State *env);
 /* Windows' FPCR for MXCSR: native code's mode, an exception context's. */
 uint64_t x86_native_fpcr(uint32_t mxcsr);
 #else
@@ -40,6 +42,7 @@ static inline void x86_host_fp_fold(CPUX86State *env) {}
 static inline void x86_host_fp_sync(CPUX86State *env) {}
 static inline void x86_host_fp_depart(CPUX86State *env) {}
 static inline void x86_host_fp_return(CPUX86State *env) {}
+static inline void x86_host_fp_depart_held(CPUX86State *env) {}
 #endif
 
 #endif /* I386_TCG_HOST_FPENV_H */
