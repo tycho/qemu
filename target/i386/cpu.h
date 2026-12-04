@@ -2414,7 +2414,24 @@ typedef struct CPUArchState {
     uintptr_t retsp;
     /* tcg_retstack_env: the return stack's epoch (tcg_retstack_bump). */
     uint64_t retep;
+
+    /*
+     * x-ssefp=native, while the host FP state is held (host-fpenv.h): the
+     * host FP control for MXCSR, the one native code is given, and which
+     * of them the host holds (X86_HOST_FPCR_*).  A departure to native
+     * code that keeps the state held gives it its mode, and the return
+     * loads the guest's back.
+     */
+    uint32_t host_fpcr_guest;
+    uint32_t host_fpcr_native;
+    uint32_t host_fpcr_held;
 } CPUX86State;
+
+enum {
+    X86_HOST_FPCR_GUEST = 0,    /* the guest's mode, unlike native code's */
+    X86_HOST_FPCR_NATIVE = 1,   /* native code's, unlike the guest's */
+    X86_HOST_FPCR_SAME = 2,     /* the two modes are the same */
+};
 
 /**
  * X86CPU:

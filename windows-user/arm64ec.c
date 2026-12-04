@@ -79,7 +79,7 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) != 0x100);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_src) != 0x118);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_op) != 0x128);
 QEMU_BUILD_BUG_ON(offsetof(X86CPU, eflags_in_tcg) -
-                  offsetof(X86CPU, env) != 0x3c50);
+                  offsetof(X86CPU, env) != 0x3c60);
 QEMU_BUILD_BUG_ON(CC_OP_EFLAGS != 0);
 QEMU_BUILD_BUG_ON(CC_C != 0x1 || CC_Z != 0x40 || CC_S != 0x80 ||
                   CC_O != 0x800);
@@ -90,7 +90,6 @@ QEMU_BUILD_BUG_ON(offsetof(struct rcu_reader_data, depth) != 8);
 QEMU_BUILD_BUG_ON(offsetof(TBContext, tb_flush_count) != 0x28);
 QEMU_BUILD_BUG_ON(HOST_FP_CONTROL_QEMU != 6);
 /* ... and its departure (xt_ec_fast_depart) */
-QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, dep_fpcr) != 0x3d4);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, dep_fpsr) != 0x3d8);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, fr_lo) != 0x428);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, fr_hi) != 0x430);
@@ -120,6 +119,10 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, dr[6]) != 0x34d8);
 QEMU_BUILD_BUG_ON(sizeof(((CPUX86State *)0)->dr[6]) != 8);
 QEMU_BUILD_BUG_ON((DR6_BS | 0xf) != 0x400f);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, retsp) != 0x3c38);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_guest) != 0x3c48);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_native) != 0x3c4c);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_held) != 0x3c50);
+QEMU_BUILD_BUG_ON(X86_HOST_FPCR_NATIVE != 1);
 QEMU_BUILD_BUG_ON(offsetof(struct rcu_reader_data, waiting) != 4);
 QEMU_BUILD_BUG_ON(sizeof(((struct rcu_reader_data *)0)->waiting) != 1);
 QEMU_BUILD_BUG_ON(HOST_FPSR_FLAGS != 0x9f);

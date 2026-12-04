@@ -136,7 +136,6 @@ xt_check_call:
 #define F_FR_READER 0x418
 #define F_FR_FLUSH  0x420
 #define F_FR_LO     0x428       /* then fr_hi */
-#define F_DEP_FPCR  0x3d4
 #define F_DEP_FPSR  0x3d8
 #define C_X(n)      (0x08 + 8 * (n))
 #define C_SP        0x100
@@ -155,10 +154,13 @@ xt_check_call:
 #define E_EIP       0x100
 #define E_CC_SRC    0x118
 #define E_CC_OP     0x128
-#define E_EFLAGS_IN_TCG 0x3c50  /* X86CPU's, from env */
+#define E_EFLAGS_IN_TCG 0x3c60  /* X86CPU's, from env */
 #define E_MXCSR     0x3c0
 #define E_DR6       0x34d8
 #define E_RETSP     0x3c38
+#define E_FPCR_GUEST    0x3c48  /* host_fpcr_guest */
+#define E_FPCR_NATIVE   0x3c4c  /* host_fpcr_native */
+#define E_FPCR_HELD     0x3c50  /* host_fpcr_held */
 #define E_SEGS      0x138       /* ES-GS: selector, then base at 8 */
 #define E_SEG       0x18
 
@@ -871,8 +873,9 @@ xt_ec_fast_resume:
 /*
  * x-direct's resume (xtd_mod_out's frame, XT_EC_KEPT_DIRECT_FAST): as
  * x-ecfast's above, with the engine's generation as at the departure too,
- * the activation's state XT_ACT_DIRECT; native code's FPCR QEMU's, and
- * the guest's loaded back once the resume can't decline; then the import
+ * the activation's state XT_ACT_DIRECT; native code's FPCR the mode it was
+ * given (env->host_fpcr_native), and the guest's loaded back once the
+ * resume can't decline (env->host_fpcr_held); then the import
  * (EIP; the flags are undefined after a call: NZCV native code's, PF and
  * AF clear), and into the ring's landing for the return address on the
  * unit's frame: the x64 registers are where units keep them already, but
@@ -889,7 +892,9 @@ xt_ec_fast_resume:
     cbz     x13, .Lfr_decline
     tbnz    w24, #21, .Lfr_decline
     mrs     x10, fpcr
-    cmp     x10, #FPCR_QEMU
+    ldr     x11, [x16, #F_ENV]
+    ldr     w11, [x11, #E_FPCR_NATIVE]
+    cmp     x10, x11
     b.ne    .Lfr_decline
     adrp    x10, xt_inject_point
     ldr     w10, [x10, :lo12:xt_inject_point]
@@ -945,11 +950,13 @@ xt_ec_fast_resume:
     eor     w11, w11, w23
     orr     w10, w10, w11
     cbnz    w10, .Lfr_clear
-    /* The guest's FPCR back, where it isn't QEMU's. */
-    ldr     w10, [x16, #F_DEP_FPCR]
-    cmp     w10, #FPCR_QEMU
-    b.eq    2f
+    /* The guest's FP mode back, where native code's is held. */
+    ldr     x11, [x16, #F_ENV]
+    ldr     w10, [x11, #E_FPCR_HELD]
+    tbz     w10, #0, 2f                 /* X86_HOST_FPCR_NATIVE */
+    ldr     w10, [x11, #E_FPCR_GUEST]
     msr     fpcr, x10
+    str     wzr, [x11, #E_FPCR_HELD]    /* X86_HOST_FPCR_GUEST */
 2:
     /* The frame consumed. */
     ldr     x7, [x16, #F_RESUME]
@@ -1235,8 +1242,8 @@ xt_ec_fast_depart:
  * using only what an exit leaves dead (x6, x7, x11-x16, x30).  Then
  * ec_callout's bookkeeping, the thread's ring top for a discard, the
  * frame kept XT_EC_KEPT_DIRECT_FAST from the unit's sp with the resume's
- * checks and landing (the ring's top) and the guest's FPCR, QEMU's
- * loaded for native code as the C departure leaves it, the release as
+ * checks and landing (the ring's top), native code's FP mode in FPCR
+ * (env->host_fpcr_native: the C departure's), the release as
  * x-ecfast's (any tail owed in C, the registers through env), and out:
  * the x64 registers are in their ARM64EC places already, but RSP, x23
  * into sp; the target in x9; xt_ec_exit_dispatch.
@@ -1376,15 +1383,17 @@ xtd_mod_out:
     ldr     x6, [x14, #T_DIRECT]
     str     x17, [x6, #D_TOP]
     /*
-     * The frame, for the resume: the guest's FPCR, then QEMU's loaded for
-     * native code (tcg_host_fp_release's), a write only where they differ.
+     * Native code's FP mode into FPCR where the guest's is held
+     * (X86_HOST_FPCR_GUEST); else it is there already.  The host FP state
+     * stays held: the resume loads the guest's mode back.  Then the frame,
+     * for the resume.
      */
-    mrs     x6, fpcr
-    str     w6, [x13, #F_DEP_FPCR]
-    eor     x6, x6, #FPCR_QEMU
-    cbz     x6, 5f
-    mov     x6, #FPCR_QEMU
+    ldr     w6, [x28, #E_FPCR_HELD]
+    cbnz    w6, 5f
+    ldr     w6, [x28, #E_FPCR_NATIVE]
     msr     fpcr, x6
+    mov     w6, #1                      /* X86_HOST_FPCR_NATIVE */
+    str     w6, [x28, #E_FPCR_HELD]
 5:
     mrs     x6, fpsr
     mov     w30, #0x9f                  /* HOST_FPSR_FLAGS */

@@ -63,11 +63,27 @@ static int flags_from_fpsr(uint64_t fpsr)
            (fpsr & HOST_FPSR_IDC ? float_flag_input_denormal_used : 0);
 }
 
+/*
+ * The modes FPCR switches between while the state is held, the guest's
+ * loaded: env->host_fpcr_*.
+ */
+static uint64_t guest_modes(CPUX86State *env)
+{
+    uint64_t fpcr = guest_fpcr(env->mxcsr);
+
+    env->host_fpcr_guest = fpcr;
+    env->host_fpcr_native = HOST_FP_CONTROL_QEMU;
+    env->host_fpcr_held = fpcr == env->host_fpcr_native ? X86_HOST_FPCR_SAME
+                                                        : X86_HOST_FPCR_GUEST;
+    return fpcr;
+}
+
 void x86_host_fp_enter(CPUX86State *env)
 {
     if (tcg_ssefp_native) {
-        tcg_host_fp_acquire(env_cpu(env), guest_fpcr(env->mxcsr),
-                            guest_fpsr(env));
+        tcg_host_fp_acquire(env_cpu(env), guest_modes(env), guest_fpsr(env));
+    } else {
+        env->host_fpcr_held = X86_HOST_FPCR_SAME;
     }
 }
 
@@ -113,6 +129,6 @@ void x86_host_fp_sync(CPUX86State *env)
     CPUState *cs = env_cpu(env);
 
     if (cs->host_fp_guest) {
-        tcg_host_fp_load(cs, guest_fpcr(env->mxcsr), guest_fpsr(env));
+        tcg_host_fp_load(cs, guest_modes(env), guest_fpsr(env));
     }
 }
