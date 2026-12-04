@@ -3889,7 +3889,6 @@ static void ec_window_edits(const ARM64_NT_CONTEXT *kept, CONTEXT *c)
  * Windows fills from the packed form's places for them; their control,
  * status and tag words stay the engine's, as Windows carries none.
  */
-#define MXCSR_CARRIED 0xe03f
 void xt_ec_begin(void)
 {
     XtCpuArea *area = xt_cpu_area(NtCurrentTeb());
@@ -3954,19 +3953,27 @@ void xt_ec_begin(void)
     if ((w->ContextFlags & CONTEXT_FLOATING_POINT) ==
         CONTEXT_FLOATING_POINT) {
         /*
-         * MXCSR's rounding, flush-to-zero and flags travel (as FPCR and
-         * FPSR); changed there, they are an edit.  Its exception masks
-         * and DAZ don't, and stay the engine's.
+         * MXCSR travels as FPCR and FPSR (xt_ec_pack); changed there, it
+         * is an edit.  Its rounding, flush-to-zero and flags always: DAZ
+         * and the exception masks (FPCR's trap enables, where the host
+         * keeps them) only with x-ncfpcr=native.  Otherwise native code's
+         * FPCR is QEMU's mode, and a context captured in native code (an
+         * unwind's, a longjmp's) would take them from it.
          */
-        uint32_t edited = MXCSR_CARRIED & (w->MxCsr ^ c.MxCsr);
+        uint32_t carried = 0xe03f;
+        uint32_t edited;
+
+        if (tcg_ncfpcr_native) {
+            carried |= 0x0040 | (cpuinfo & CPUINFO_FPTRAP ? 0x1f80 : 0);
+        }
+        edited = carried & (w->MxCsr ^ c.MxCsr);
 
         memcpy(c.FltSave.FloatRegisters, w->FltSave.FloatRegisters,
                sizeof(c.FltSave.FloatRegisters));
         memcpy(c.FltSave.XmmRegisters, w->FltSave.XmmRegisters,
                sizeof(c.FltSave.XmmRegisters));
         if (edited) {
-            c.MxCsr = (c.MxCsr & ~MXCSR_CARRIED) |
-                      (w->MxCsr & MXCSR_CARRIED);
+            c.MxCsr = (c.MxCsr & ~carried) | (w->MxCsr & carried);
             c.FltSave.MxCsr = c.MxCsr;
         }
     }
