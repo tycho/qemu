@@ -156,6 +156,7 @@ xt_check_call:
 #define E_CC_OP     0x128
 #define E_EFLAGS_IN_TCG 0x3c60  /* X86CPU's, from env */
 #define E_MXCSR     0x3c0
+#define E_SSE_FLAGS 0x3b4       /* sse_status's exception flags */
 #define E_DR6       0x34d8
 #define E_RETSP     0x3c38
 #define E_FPCR_GUEST    0x3c48  /* host_fpcr_guest */
@@ -1399,6 +1400,22 @@ xtd_mod_out:
     mov     w6, #1                      /* X86_HOST_FPCR_NATIVE */
     str     w6, [x28, #E_FPCR_HELD]
 5:
+    /*
+     * x-ncfpcr=native: FPSR the only copy of the guest's flags while
+     * native code runs, as on Windows, where MXCSR's flags are FPSR's.
+     * Softfloat's and MXCSR's copies, which FPSR holds too while the
+     * state is held, are cleared (softfloat's in float_status's first 16
+     * bits, as the ABI lays out its first bitfield); the entry from native
+     * code takes the flags back from FPSR (x86_host_fp_return).
+     */
+    adrp    x6, tcg_ncfpcr_native
+    ldrb    w6, [x6, :lo12:tcg_ncfpcr_native]
+    cbz     w6, 6f
+    strh    wzr, [x28, #E_SSE_FLAGS]
+    ldr     w6, [x28, #E_MXCSR]
+    and     w6, w6, #~0x3f
+    str     w6, [x28, #E_MXCSR]
+6:
     mrs     x6, fpsr
     mov     w30, #0x9f                  /* HOST_FPSR_FLAGS */
     and     x6, x6, x30
