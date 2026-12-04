@@ -151,10 +151,12 @@ typedef struct XtEcFrame {
      * while resume_sp is set): XT_EC_KEPT_C, the flags materialized and
      * the host FP state released (ec_callout's way); XT_EC_KEPT_FAST, the
      * flags lazy and the host FP state held, with FPSR as it was at the
-     * departure in dep_fpsr.
+     * departure in dep_fpsr.  x-direct's departure in assembly
+     * (XT_EC_KEPT_DIRECT_FAST) also leaves the guest's FPCR in dep_fpcr,
+     * having loaded QEMU's for native code.
      */
     uint32_t resume_kind;
-    uint32_t resume_pad;
+    uint32_t dep_fpcr;
     uint64_t dep_fpsr;
     /*
      * x-ecfast's resume in assembly (arm64ec.S), from a departure that

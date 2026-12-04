@@ -90,6 +90,7 @@ QEMU_BUILD_BUG_ON(offsetof(struct rcu_reader_data, depth) != 8);
 QEMU_BUILD_BUG_ON(offsetof(TBContext, tb_flush_count) != 0x28);
 QEMU_BUILD_BUG_ON(HOST_FP_CONTROL_QEMU != 6);
 /* ... and its departure (xt_ec_fast_depart) */
+QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, dep_fpcr) != 0x3d4);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, dep_fpsr) != 0x3d8);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, fr_lo) != 0x428);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, fr_hi) != 0x430);

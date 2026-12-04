@@ -136,6 +136,7 @@ xt_check_call:
 #define F_FR_READER 0x418
 #define F_FR_FLUSH  0x420
 #define F_FR_LO     0x428       /* then fr_hi */
+#define F_DEP_FPCR  0x3d4
 #define F_DEP_FPSR  0x3d8
 #define C_X(n)      (0x08 + 8 * (n))
 #define C_SP        0x100
@@ -870,13 +871,15 @@ xt_ec_fast_resume:
 /*
  * x-direct's resume (xtd_mod_out's frame, XT_EC_KEPT_DIRECT_FAST): as
  * x-ecfast's above, with the engine's generation as at the departure too,
- * the activation's state XT_ACT_DIRECT; then the import (EIP; the flags
- * are undefined after a call: NZCV native code's, PF and AF clear), and
- * into the ring's landing for the return address on the unit's frame: the
- * x64 registers are where units keep them already, but RSP, from sp into
- * x23; env into x28, the ring's top past the landing's entry into x17,
- * x9 and x24 PF and AF's places.  The slow and failing ways are x-ecfast's
- * (xt_ec_fast_slow gives this frame back rather than resuming it).
+ * the activation's state XT_ACT_DIRECT; native code's FPCR QEMU's, and
+ * the guest's loaded back once the resume can't decline; then the import
+ * (EIP; the flags are undefined after a call: NZCV native code's, PF and
+ * AF clear), and into the ring's landing for the return address on the
+ * unit's frame: the x64 registers are where units keep them already, but
+ * RSP, from sp into x23; env into x28, the ring's top past the landing's
+ * entry into x17, x9 and x24 PF and AF's places.  The slow and failing
+ * ways are x-ecfast's (xt_ec_fast_slow gives this frame back rather than
+ * resuming it).
  */
 .Lfrd:
     cmp     x10, x9
@@ -942,6 +945,12 @@ xt_ec_fast_resume:
     eor     w11, w11, w23
     orr     w10, w10, w11
     cbnz    w10, .Lfr_clear
+    /* The guest's FPCR back, where it isn't QEMU's. */
+    ldr     w10, [x16, #F_DEP_FPCR]
+    cmp     w10, #FPCR_QEMU
+    b.eq    2f
+    msr     fpcr, x10
+2:
     /* The frame consumed. */
     ldr     x7, [x16, #F_RESUME]
     str     xzr, [x16, #F_RESUME]
@@ -1218,14 +1227,15 @@ xt_ec_fast_depart:
  * before it a "blr x16", or the target at a page's start, where that word
  * isn't read); xtd_fast and xt_ec_fast_asm; no test injection; none of
  * ec_callout's declines (a frame kept, a fault continuation, a one-shot
- * cflags, a request); the host FP state held with MXCSR's control the
- * default; no single step or breakpoint; the segments as an entry loads
- * them; the thread's RCU reader registered; the ring's top a call's entry
- * (a key).  Else xtd_mod_exit, nothing changed: the checks leave NZCV, x9
- * and x24 alone, using only what an exit leaves dead (x6, x7, x11-x16,
- * x30).  Then ec_callout's bookkeeping, the thread's ring top for a
- * discard, the frame kept XT_EC_KEPT_DIRECT_FAST from the unit's sp with
- * the resume's checks and landing (the ring's top), the release as
+ * cflags, a request); the host FP state held; no single step or
+ * breakpoint; the segments as an entry loads them; the thread's RCU
+ * reader registered; the ring's top a call's entry (a key).  Else
+ * xtd_mod_exit, nothing changed: the checks leave NZCV, x9 and x24 alone,
+ * using only what an exit leaves dead (x6, x7, x11-x16, x30).  Then
+ * ec_callout's bookkeeping, the thread's ring top for a discard, the
+ * frame kept XT_EC_KEPT_DIRECT_FAST from the unit's sp with the resume's
+ * checks and landing (the ring's top) and the guest's FPCR, QEMU's
+ * loaded for native code as the C departure leaves it, the release as
  * x-ecfast's (any tail owed in C, the registers through env), and out:
  * the x64 registers are in their ARM64EC places already, but RSP, x23
  * into sp; the target in x9; xt_ec_exit_dispatch.
@@ -1295,7 +1305,8 @@ xtd_mod_out:
     eor     w11, w11, #1                /* held, not suspended */
     orr     x16, x16, x11
     ldr     w11, [x28, #E_MXCSR]
-    mov     w12, #0xe040                /* RC, FTZ, DAZ */
+    adrp    x12, xtd_mx_off             /* XTCG_DT_OFF=mxfast */
+    ldr     w12, [x12, :lo12:xtd_mx_off]
     and     w11, w11, w12
     orr     x16, x16, x11
     ldr     w11, [x15, #CS_SSTEP]
@@ -1369,7 +1380,17 @@ xtd_mod_out:
     strb    w30, [x6, #(CS_CAN_DO_IO & 0xfff)]
     ldr     x6, [x14, #T_DIRECT]
     str     x17, [x6, #D_TOP]
-    /* The frame, for the resume. */
+    /*
+     * The frame, for the resume: the guest's FPCR, then QEMU's loaded for
+     * native code (tcg_host_fp_release's), a write only where they differ.
+     */
+    mrs     x6, fpcr
+    str     w6, [x13, #F_DEP_FPCR]
+    eor     x6, x6, #FPCR_QEMU
+    cbz     x6, 5f
+    mov     x6, #FPCR_QEMU
+    msr     fpcr, x6
+5:
     mrs     x6, fpsr
     mov     w30, #0x9f                  /* HOST_FPSR_FLAGS */
     and     x6, x6, x30
