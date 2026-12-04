@@ -3911,10 +3911,15 @@ void xt_ec_begin(void)
     }
     /*
      * The continued context's MXCSR is the guest's (x-ncfpcr): FPCR here
-     * is the continuation's, not native code's own.
+     * is the continuation's, not native code's own.  The engine's code
+     * runs in QEMU's own mode until the guest's is loaded: the
+     * continuation's can enable floating-point exception traps.
      */
     if (!t->cpu->host_fp_guest) {
         t->env->host_fpcr_held = X86_HOST_FPCR_GUEST;
+        if (host_fp_control_read() != HOST_FP_CONTROL_QEMU) {
+            host_fp_control_write(HOST_FP_CONTROL_QEMU);
+        }
     }
     if (cross_process_work) {
         cross_process_work();
@@ -4296,19 +4301,38 @@ static void ec_half_exit(XtGate *g, uint32_t level, int claimed,
 
 /*
  * Windows' calls into the module during a native call (the notifications,
- * the flush notices, termination): with x-ecfast's kept frame
- * (XT_EC_KEPT_FAST) the guest's host FP state is still held, and the
- * module's own exception flags mustn't join the guest's, so each gives
- * FPSR back as it found it.
+ * the flush notices, termination): each runs in QEMU's own FP mode and
+ * gives FPCR and FPSR back as it found them.  The caller's FPCR is native
+ * code's mode, which can enable floating-point exception traps; with
+ * x-ecfast's kept frame (XT_EC_KEPT_FAST) the guest's host FP state is
+ * still held, and the module's own exception flags mustn't join the
+ * guest's.
  */
-static inline void ec_fpsr_restore(uint64_t *fpsr)
+typedef struct EcFpSaved {
+    uint64_t fpcr, fpsr;
+} EcFpSaved;
+
+static inline EcFpSaved ec_fp_own(void)
 {
-    host_fp_status_write(*fpsr);
+    EcFpSaved s = { host_fp_control_read(), host_fp_status_read() };
+
+    if (s.fpcr != HOST_FP_CONTROL_QEMU) {
+        host_fp_control_write(HOST_FP_CONTROL_QEMU);
+    }
+    return s;
 }
 
-#define EC_FPSR_GUARD()                                                      \
-    uint64_t ec_fpsr_saved __attribute__((cleanup(ec_fpsr_restore))) =      \
-        host_fp_status_read()
+static inline void ec_fp_restore(EcFpSaved *s)
+{
+    if (host_fp_control_read() != s->fpcr) {
+        host_fp_control_write(s->fpcr);
+    }
+    host_fp_status_write(s->fpsr);
+}
+
+#define EC_FP_GUARD()                                                        \
+    EcFpSaved ec_fp_saved __attribute__((cleanup(ec_fp_restore))) =          \
+        ec_fp_own()
 
 /*
  * Windows' calls into the module: each runs inside a level of its own on
@@ -4376,7 +4400,7 @@ static void ec_term_answer(void)
 
 XTEXPORT NTSTATUS ThreadTerm(HANDLE thread, LONG code)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level = xt_adm_enter(g);
     bool popped = false, own_end = false;
@@ -4395,7 +4419,7 @@ XTEXPORT NTSTATUS ThreadTerm(HANDLE thread, LONG code)
 
 XTEXPORT void ProcessTerm(HANDLE h, BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
@@ -4406,7 +4430,7 @@ XTEXPORT void ProcessTerm(HANDLE h, BOOL after, NTSTATUS status)
 XTEXPORT void NotifyMemoryAlloc(void *addr, SIZE_T len, ULONG type, ULONG prot,
                                 BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4419,7 +4443,7 @@ XTEXPORT void NotifyMemoryAlloc(void *addr, SIZE_T len, ULONG type, ULONG prot,
 XTEXPORT void NotifyMemoryFree(void *addr, SIZE_T len, ULONG type, BOOL after,
                                NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4432,7 +4456,7 @@ XTEXPORT void NotifyMemoryFree(void *addr, SIZE_T len, ULONG type, BOOL after,
 XTEXPORT void NotifyMemoryProtect(void *addr, SIZE_T len, ULONG prot,
                                   BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4445,7 +4469,7 @@ XTEXPORT void NotifyMemoryProtect(void *addr, SIZE_T len, ULONG prot,
 XTEXPORT NTSTATUS NotifyMapViewOfSection(void *unk1, void *addr, void *unk2,
                                          SIZE_T len, ULONG type, ULONG prot)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     NTSTATUS r;
 
@@ -4457,7 +4481,7 @@ XTEXPORT NTSTATUS NotifyMapViewOfSection(void *unk1, void *addr, void *unk2,
 
 XTEXPORT void NotifyUnmapViewOfSection(void *addr, BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4469,7 +4493,7 @@ XTEXPORT void NotifyUnmapViewOfSection(void *addr, BOOL after, NTSTATUS status)
 
 XTEXPORT void FlushInstructionCacheHeavy(const void *addr, SIZE_T len)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
@@ -4479,7 +4503,7 @@ XTEXPORT void FlushInstructionCacheHeavy(const void *addr, SIZE_T len)
 
 XTEXPORT void BTCpu64FlushInstructionCache(const void *addr, SIZE_T len)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
@@ -4489,7 +4513,7 @@ XTEXPORT void BTCpu64FlushInstructionCache(const void *addr, SIZE_T len)
 
 XTEXPORT void BTCpu64NotifyMemoryDirty(void *addr, SIZE_T len)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
@@ -4500,7 +4524,7 @@ XTEXPORT void BTCpu64NotifyMemoryDirty(void *addr, SIZE_T len)
 XTEXPORT void BTCpu64NotifyReadFile(HANDLE h, void *addr, SIZE_T len,
                                     BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4512,7 +4536,7 @@ XTEXPORT void BTCpu64NotifyReadFile(HANDLE h, void *addr, SIZE_T len,
 
 XTEXPORT BOOLEAN BTCpu64IsProcessorFeaturePresent(UINT feature)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     BOOLEAN r;
 
@@ -4524,7 +4548,7 @@ XTEXPORT BOOLEAN BTCpu64IsProcessorFeaturePresent(UINT feature)
 
 XTEXPORT void UpdateProcessorInformation(void *info)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
