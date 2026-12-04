@@ -19,6 +19,7 @@
 #include "fpu/softfloat.h"
 #include "tcg/startup.h"
 #include "accel/tcg/host-fp.h"
+#include "host/cpuinfo.h"
 #include "host/fpenv.h"
 #include "host-fpenv.h"
 
@@ -41,12 +42,29 @@ static uint64_t guest_fpcr(uint32_t mxcsr)
 /*
  * The mode native code is given for MXCSR, as Windows gives it to native
  * code an x64 caller reaches: RMode from RC, FZ from FTZ, and FPCR bit 19
- * (FZ16) from DAZ; AH and NEP clear.  The mode bits it maps are those of
- * NATIVE_FPCR_MODE.
+ * (FZ16) from DAZ; AH and NEP clear.  Where the host keeps FPCR's trap
+ * enables (CPUINFO_FPTRAP), an unmasked exception's is set: DE's IDE, and
+ * ZE's, OE's, UE's and PE's DZE, OFE, UFE and IXE, which sit at their
+ * masks' bits; IE's IOE never.  The mode bits it maps are those of
+ * native_fpcr_mode().
  */
 #define NATIVE_FPCR_DAZ     (1u << 19)
+#define NATIVE_FPCR_IOE     (1u << 8)
+#define NATIVE_FPCR_IDE     (1u << 15)
+#define NATIVE_FPCR_TRAPS   (0x1e00u | NATIVE_FPCR_IDE)
 #define NATIVE_FPCR_MODE    ((3u << HOST_FPCR_RMODE_SHIFT) | HOST_FPCR_FZ | \
                              NATIVE_FPCR_DAZ)
+
+static bool native_traps(void)
+{
+    return cpuinfo & CPUINFO_FPTRAP;
+}
+
+static uint64_t native_fpcr_mode(void)
+{
+    return NATIVE_FPCR_MODE |
+           (native_traps() ? NATIVE_FPCR_TRAPS | NATIVE_FPCR_IOE : 0);
+}
 
 static uint64_t native_fpcr(uint32_t mxcsr)
 {
@@ -55,18 +73,34 @@ static uint64_t native_fpcr(uint32_t mxcsr)
     if (fpcr & HOST_FPCR_FIZ) {
         fpcr = (fpcr & ~(uint64_t)HOST_FPCR_FIZ) | NATIVE_FPCR_DAZ;
     }
+    if (native_traps()) {
+        fpcr |= (~mxcsr & 0x1e00) | (~mxcsr & 0x0100 ? NATIVE_FPCR_IDE : 0);
+    }
     return fpcr;
 }
 
-/* MXCSR's RC, FTZ and DAZ for native code's mode, native_fpcr's inverse. */
-static uint32_t mxcsr_mode(uint64_t fpcr)
+/*
+ * MXCSR as native code's mode FPCR leaves it, native_fpcr's inverse: RC,
+ * FTZ and DAZ, and where the host keeps the trap enables, the masks but
+ * IE's from them; IE's is cleared where IOE is set, and kept otherwise.
+ */
+static uint32_t mxcsr_from_native(uint32_t mxcsr, uint64_t fpcr)
 {
     /* FPCR.RMode: nearest, up, down, zero; x86 RC: nearest, down, up, zero. */
     static const uint8_t rc[4] = { 0, 2, 1, 3 };
 
-    return (rc[(fpcr >> HOST_FPCR_RMODE_SHIFT) & 3] << 13) |
-           (fpcr & HOST_FPCR_FZ ? 0x8000 : 0) |
-           (fpcr & NATIVE_FPCR_DAZ ? 0x0040 : 0);
+    mxcsr = (mxcsr & ~0xe040) |
+            (rc[(fpcr >> HOST_FPCR_RMODE_SHIFT) & 3] << 13) |
+            (fpcr & HOST_FPCR_FZ ? 0x8000 : 0) |
+            (fpcr & NATIVE_FPCR_DAZ ? 0x0040 : 0);
+    if (native_traps()) {
+        mxcsr = (mxcsr & ~0x1f00) | (~fpcr & 0x1e00) |
+                (fpcr & NATIVE_FPCR_IDE ? 0 : 0x0100);
+        if (fpcr & NATIVE_FPCR_IOE) {
+            mxcsr &= ~0x0080;
+        }
+    }
+    return mxcsr;
 }
 
 /* As MXCSR shows them: an output flushed to zero is UE and PE. */
@@ -198,7 +232,9 @@ void x86_host_fp_depart(CPUX86State *env)
  * FPSR held every guest flag at the departure, so its flags now are the
  * guest's, those native code cleared (_clearfp) included.  With the
  * state still held (a departure from the units kept it), a mode change
- * loads the guest's new mode as LDMXCSR would.
+ * loads the guest's new mode as LDMXCSR would.  Where native code's mode
+ * has trap enables, FPCR gets the guest's mode (held) or QEMU's
+ * (released) here.
  */
 void x86_host_fp_return(CPUX86State *env)
 {
@@ -213,11 +249,19 @@ void x86_host_fp_return(CPUX86State *env)
     set_float_exception_flags(flags, &env->sse_status);
     env->mxcsr &= ~0x3f;
     fpcr = host_fp_control_read();
-    if ((fpcr ^ env->host_fpcr_native) & NATIVE_FPCR_MODE) {
+    if ((fpcr ^ env->host_fpcr_native) & native_fpcr_mode()) {
         update_mxcsr_from_sse_status(env);
-        cpu_set_mxcsr(env, (env->mxcsr & ~0xe040) | mxcsr_mode(fpcr));
+        cpu_set_mxcsr(env, mxcsr_from_native(env->mxcsr, fpcr));
     }
+    /* The engine's code doesn't run with native code's trap enables. */
     if (!cs->host_fp_guest) {
+        env->host_fpcr_held = X86_HOST_FPCR_GUEST;
+        if (fpcr & (NATIVE_FPCR_TRAPS | NATIVE_FPCR_IOE)) {
+            host_fp_control_write(HOST_FP_CONTROL_QEMU);
+        }
+    } else if (env->host_fpcr_held == X86_HOST_FPCR_NATIVE &&
+               (fpcr & (NATIVE_FPCR_TRAPS | NATIVE_FPCR_IOE))) {
+        host_fp_control_write(env->host_fpcr_guest);
         env->host_fpcr_held = X86_HOST_FPCR_GUEST;
     }
 }
