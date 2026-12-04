@@ -837,6 +837,7 @@ extern char xtd_mod_out[];
 /* direct.c's, for xtd_mod_out and the resume: the engine's generation */
 extern uint32_t xtd_gen;
 extern bool xtd_fast;
+extern uint32_t xtd_mx_off;
 bool xt_direct_routes(XtThread *t, vaddr pc);
 int xt_direct_run(XtThread *t, bool entry);
 /*

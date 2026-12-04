@@ -317,6 +317,11 @@ static bool xtd_keep = true;
  * Development: XTCG_DIRECT_FAST=0 leaves them to C.
  */
 bool xtd_fast;
+/*
+ * Development: XTCG_DT_OFF=mxfast leaves calls under MXCSR's other modes
+ * (RC, FTZ, DAZ) to the C departure (xtd_mod_out's mask of MXCSR).
+ */
+uint32_t xtd_mx_off;
 
 /*
  * An activation's own costs, trimmed (development: XTCG_DIRECT_TRIM, a
@@ -479,6 +484,9 @@ static bool xtd_ok(void)
     xtd_build_counter = true;
     xtd_dt_nopnext = getenv("XTCG_DT_OFF") &&
                      strstr(getenv("XTCG_DT_OFF"), "nopnext");
+    if (getenv("XTCG_DT_OFF") && strstr(getenv("XTCG_DT_OFF"), "mxfast")) {
+        xtd_mx_off = 0xe040;
+    }
     if (getenv("XTCG_DIRECT_TRIM")) {
         xtd_trim = atoi(getenv("XTCG_DIRECT_TRIM"));
     }
