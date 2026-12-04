@@ -555,13 +555,20 @@ extern bool tcg_ecinline;
  */
 extern bool tcg_ecfast;
 /*
- * tcg_ncfpcr_native (x-ncfpcr=native, the x64 Windows module, with
- * x-ssefp=native): native code called from guest code runs in the host
- * FP mode the guest's MXCSR maps to, as Windows gives it, and the mode
- * and flags it leaves come back into MXCSR.  Otherwise it runs in QEMU's
- * own mode.
+ * tcg_ncfpcr (x-ncfpcr, the x64 Windows module, with x-ssefp=native): the
+ * host FP mode native code called from guest code runs in.
+ * TCG_NCFPCR_QEMU: QEMU's own.  TCG_NCFPCR_NATIVE: the one the guest's
+ * MXCSR maps to, as Windows gives it.  TCG_NCFPCR_GUEST: the guest's own,
+ * with DAZ also where Windows shows it, so that a call switches no mode.
+ * Under NATIVE and GUEST the mode and flags native code leaves come back
+ * into MXCSR.  A byte, which assembly reads.
  */
-extern bool tcg_ncfpcr_native;
+typedef enum TCGNcFpcr {
+    TCG_NCFPCR_QEMU,
+    TCG_NCFPCR_NATIVE,
+    TCG_NCFPCR_GUEST,
+} TCGNcFpcr;
+extern uint8_t tcg_ncfpcr;
 extern TCGEcCallout (*tcg_ec_callout_fn)(uintptr_t sp, void *env);
 extern const void *tcg_ec_leave_fn;
 extern const void *tcg_ec_callout_entry;

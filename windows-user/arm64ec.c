@@ -3458,6 +3458,7 @@ static TCGEcCallout ec_callout(uintptr_t sp, void *envp)
      */
     if (tcg_ecfast && ec_fp_default(cs, env) && xt_ec_segs_loaded(t)) {
         f->dep_fpsr = host_fp_status_read();
+        x86_host_fp_depart_held(env);
         f->resume_kind = XT_EC_KEPT_FAST;
         ec_fast_frame(t, cs, f, rsp);
         ec_dispatch_end_how(t, cs, env, true);
@@ -3955,16 +3956,20 @@ void xt_ec_begin(void)
         /*
          * MXCSR travels as FPCR and FPSR (xt_ec_pack); changed there, it
          * is an edit.  Its rounding, flush-to-zero and flags always: DAZ
-         * and the exception masks (FPCR's trap enables, where the host
-         * keeps them) only with x-ncfpcr=native.  Otherwise native code's
-         * FPCR is QEMU's mode, and a context captured in native code (an
-         * unwind's, a longjmp's) would take them from it.
+         * only where native code's mode has it (x-ncfpcr=native or
+         * guest), and the exception masks (FPCR's trap enables, where the
+         * host keeps them) only where it has those (native).  Otherwise a
+         * context captured in native code (an unwind's, a longjmp's) would
+         * take them from a mode without them.
          */
         uint32_t carried = 0xe03f;
         uint32_t edited;
 
-        if (tcg_ncfpcr_native) {
-            carried |= 0x0040 | (cpuinfo & CPUINFO_FPTRAP ? 0x1f80 : 0);
+        if (tcg_ncfpcr != TCG_NCFPCR_QEMU) {
+            carried |= 0x0040;
+        }
+        if (tcg_ncfpcr == TCG_NCFPCR_NATIVE && (cpuinfo & CPUINFO_FPTRAP)) {
+            carried |= 0x1f80;
         }
         edited = carried & (w->MxCsr ^ c.MxCsr);
 

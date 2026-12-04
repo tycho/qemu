@@ -1186,24 +1186,31 @@ static void tcg_set_ecfast(Object *obj, bool value, Error **errp)
     tcg_ecfast = value;
 }
 
+static const char *const ncfpcr_names[] = {
+    [TCG_NCFPCR_QEMU] = "qemu",
+    [TCG_NCFPCR_NATIVE] = "native",
+    [TCG_NCFPCR_GUEST] = "guest",
+};
+
 static char *tcg_get_ncfpcr(Object *obj, Error **errp)
 {
-    return g_strdup(tcg_ncfpcr_native ? "native" : "qemu");
+    return g_strdup(ncfpcr_names[tcg_ncfpcr]);
 }
 
 static void tcg_set_ncfpcr(Object *obj, const char *value, Error **errp)
 {
-    if (!strcmp(value, "qemu")) {
-        tcg_ncfpcr_native = false;
-    } else if (!strcmp(value, "native")) {
-        if (!tcg_ec_callout_fn) {
-            error_setg(errp, "x-ncfpcr=native: the x64 Windows module only");
+    for (int i = 0; i < ARRAY_SIZE(ncfpcr_names); i++) {
+        if (!strcmp(value, ncfpcr_names[i])) {
+            if (i != TCG_NCFPCR_QEMU && !tcg_ec_callout_fn) {
+                error_setg(errp, "x-ncfpcr=%s: the x64 Windows module only",
+                           value);
+                return;
+            }
+            tcg_ncfpcr = i;
             return;
         }
-        tcg_ncfpcr_native = true;
-    } else {
-        error_setg(errp, "Invalid 'x-ncfpcr' value: %s", value);
     }
+    error_setg(errp, "Invalid 'x-ncfpcr' value: %s", value);
 }
 
 static bool tcg_get_sysret(Object *obj, Error **errp)
@@ -1870,8 +1877,9 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-ncfpcr",
         "In the x64 Windows module, with x-ssefp=native: the FP mode "
         "native code called from guest code runs in: qemu (QEMU's own), "
-        "or native (MXCSR's, as Windows maps it; the mode and flags native "
-        "code leaves come back into MXCSR)");
+        "native (MXCSR's, as Windows maps it) or guest (the guest's own, "
+        "with no switch at a call); under native and guest the mode and "
+        "flags native code leaves come back into MXCSR");
 
     object_class_property_add_str(oc, "x-partrans", tcg_get_partrans,
                                   tcg_set_partrans);

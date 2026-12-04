@@ -369,7 +369,7 @@ intptr_t tcg_retep_off;
 bool tcg_retalign;
 bool tcg_ecinline;
 bool tcg_ecfast;
-bool tcg_ncfpcr_native;
+uint8_t tcg_ncfpcr;
 bool tcg_direct;
 bool (*tcg_direct_ok)(void);
 void (*tcg_direct_invalidate)(vaddr start, vaddr last);
