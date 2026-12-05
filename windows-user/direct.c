@@ -1828,12 +1828,22 @@ static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
 static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
                            struct rcu_reader_data *rr)
 {
+    XtCpuArea *area;
     XtEcFrame *f;
+    XtGate *g;
+    unsigned c;
 
     if (!(xtd_out_fast & XTD_OUT_LEAN)) {
         return 0;
     }
-    f = xt_cpu_area(NtCurrentTeb())->EmulatorData[1];
+    area = xt_cpu_area(NtCurrentTeb());
+    f = area->EmulatorData[1];
+    /* The entry's gate level: admitted, the innermost. */
+    g = qatomic_read((XtGate **)&area->EmulatorData[XT_EC_GATE]);
+    c = g ? XT_ADM_COUNT(qatomic_read(&g->adm)) : 0;
+    if (!c || c > XT_ADM_MAX_LEVELS || qatomic_read(&g->checking[c - 1])) {
+        return 0;
+    }
     /* DR6: BS and B0-B3, which the departure in C clears. */
     if (rr != t->rcu_reader || f->resume_sp || t->fault.busy ||
         cs->cflags_next_tb != -1 || cs->exception_index != -1 ||
@@ -1849,6 +1859,8 @@ static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
     f->fr_reader = t->rcu_reader;
     /* The ring's generation, which the resume compares with xtd_gen. */
     f->fr_slot = (uint64_t **)(uintptr_t)t->direct->gen;
+    f->fr_adm = &g->checking[c - 1];
+    f->fr_level = c;
     t->ec_seen = false;
     return XTD_LEAN_ON |
            (tcg_ncfpcr != TCG_NCFPCR_QEMU ? XTD_LEAN_FLAGS : 0);

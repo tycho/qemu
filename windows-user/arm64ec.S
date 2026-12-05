@@ -136,6 +136,7 @@ xt_check_call:
 #define F_FR_READER 0x418
 #define F_FR_FLUSH  0x420
 #define F_FR_LO     0x428       /* then fr_hi */
+#define F_FR_ADM    0x438       /* then fr_level */
 #define F_DEP_FPSR  0x3d8
 #define C_X(n)      (0x08 + 8 * (n))
 #define C_SP        0x100
@@ -1643,9 +1644,11 @@ xtd_mod_out:
  * engine's generation alone.  DR6 is idle at the entry: not cleared.  The
  * thread's innermost gate level stays across the call, marked XT_ADM_OUT
  * by a release store after the engine's last access, rather than popped
- * by a compare-and-swap: the next entry adopts it (adm_enter).  An
- * admitted level only; anything else is the dispatch's to report.
- * XtDirectThread stays in x6.
+ * by a compare-and-swap: the next entry adopts it (adm_enter).  It is the
+ * entry's level, whose byte the entry found (fr_adm): units run in
+ * simulation, where nothing enters, and a return into them leaves the
+ * level at the same index, adopted or pushed again.  XtDirectThread stays
+ * in x6.
  */
     .globl xtd_mod_out_lean
 xtd_mod_out_lean:
@@ -1726,18 +1729,9 @@ xtd_mod_out_lean:
     cbnz    w12, .Lmo_tail
     mov     sp, x23
     mov     x9, x10
-    ldr     x16, [x18, #TEB_CPU_AREA]
-    ldr     x16, [x16, #AREA_GATE]
-    cbz     x16, xt_ec_exit_dispatch
-    ldr     x17, [x16, #G_ADM]
-    ubfx    x14, x17, #32, #14
-    cbz     x14, xt_ec_exit_dispatch
-    add     x14, x16, x14
-    ldrb    w17, [x14, #(G_CHECKING - 1)]
-    cbnz    w17, xt_ec_exit_dispatch
-    add     x14, x14, #(G_CHECKING - 1)
+    ldr     x16, [x13, #F_FR_ADM]
     mov     w17, #XT_ADM_OUT
-    stlrb   w17, [x14]
+    stlrb   w17, [x16]
     b       xt_ec_exit_withdrawn
 9:
     b       xtd_mod_exit
