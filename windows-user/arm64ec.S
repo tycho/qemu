@@ -1416,12 +1416,28 @@ xt_ec_fast_depart:
     br      x0
 
 /*
- * xtd_mod_out's checks, as macros its lean form shares: the target's (in
- * x11-x13; to 9f, xtd_mod_exit, if one fails), and the rest, with the
- * frame in x13, the record in x14 and its CPU in x15 (in x7, x11, x12,
- * x16 and x30).
+ * Out of simulation, then, if the doorbell rang, a trap that
+ * ResetToConsistentState continues at xt_ec_exit_resume_point (the thread
+ * is consistent there, so the suspension completes).  In x17.
  */
-.macro mo_target
+.macro exit_withdraw
+    ldr     x17, [x18, #TEB_CPU_AREA]
+    strb    wzr, [x17]
+    ldr     x17, [x17, #AREA_DOORBELL]
+    cbz     x17, .Lew_out\@
+    ldr     w17, [x17]
+    cbnz    w17, xt_ec_exit_suspend_point
+.Lew_out\@:
+.endm
+
+/*
+ * xtd_mod_out's checks, as macros its lean form shares: the target's (in
+ * x11-x13; to 9f, xtd_mod_exit, if one fails; with KEEP, the word before
+ * the target sign-extended into x6 too), and the rest, with the frame in
+ * x13, the record in x14 and its CPU in x15 (in x7, x11, x12, x16 and
+ * x30).
+ */
+.macro mo_target keep=0
     /*
      * The bitmap read as ntdll's RtlpIsEcCode reads it, only where
      * Windows keeps one: 64 KiB up to the top 64 KiB below 2^47; and only
@@ -1450,10 +1466,17 @@ xt_ec_fast_depart:
     tbz     x11, #0, 9f
     and     x11, x10, #0xfff
     cbz     x11, 9f
+.if \keep
+    ldursw  x6, [x10, #-4]
+    mov     w12, #0x0200
+    movk    w12, #0xd63f, lsl #16       /* blr x16 */
+    eor     w11, w6, w12
+.else
     ldur    w11, [x10, #-4]
     mov     w12, #0x0200
     movk    w12, #0xd63f, lsl #16       /* blr x16 */
     eor     w11, w11, w12
+.endif
     cbz     w11, 9f
 .endm
 
@@ -1713,25 +1736,26 @@ xtd_mod_out:
  * by a compare-and-swap: the next entry adopts it (adm_enter).  It is the
  * entry's level, whose byte the entry found (fr_adm): units run in
  * simulation, where nothing enters, and a return into them leaves the
- * level at the same index, adopted or pushed again.  XtDirectThread stays
- * in x6.
+ * level at the same index, adopted or pushed again.  The word before the
+ * target, which says it isn't a return into native code, stays in x6 for
+ * the entry thunk's offset (xt_ec_exit_entry_thunk).
  */
     .globl xtd_mod_out_lean
 xtd_mod_out_lean:
-    mo_target
+    mo_target 1
     ldr     x12, [x18, #TEB_CPU_AREA]
     ldr     x13, [x12, #AREA_FRAME]
     ldr     x14, [x12, #AREA_RECORD]
     ldr     x15, [x14]                  /* the record's CPU */
-    ldr     x6, [x14, #T_DIRECT]
-    ldrb    w30, [x6, #D_LEAN]
+    ldr     x16, [x14, #T_DIRECT]
+    ldrb    w30, [x16, #D_LEAN]
     cbz     w30, .Lmo_full
     add     x11, x15, #(CS_ICOUNT_HIGH & ~0xfff)
     ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
     cbnz    w11, 9f
     ldr     x7, [x14, #T_READER]
     /* The ring's top read only inside the ring, as xtd_mod_out reads it. */
-    ldr     x16, [x6, #D_RING_BASE]
+    ldr     x16, [x16, #D_RING_BASE]
     sub     x16, x17, x16
     sub     x16, x16, #(D_RING_SIZE >> 12), lsl #12
     add     x16, x16, #16
@@ -1798,7 +1822,10 @@ xtd_mod_out_lean:
     ldr     x16, [x13, #F_FR_ADM]
     mov     w17, #XT_ADM_OUT
     stlrb   w17, [x16]
-    b       xt_ec_exit_withdrawn
+    exit_withdraw
+    and     x16, x6, #-4
+    add     x17, x9, x16
+    b       xt_ec_exit_entry_thunk
 9:
     b       xtd_mod_exit
 
@@ -1928,13 +1955,7 @@ xt_ec_inj_begin:
 xt_ec_exit_dispatch:
     adm_exit
 xt_ec_exit_withdrawn:
-    ldr     x17, [x18, #TEB_CPU_AREA]
-    strb    wzr, [x17]
-    ldr     x17, [x17, #AREA_DOORBELL]
-    cbz     x17, 4f
-    ldr     w17, [x17]
-    cbnz    w17, xt_ec_exit_suspend_point
-4:
+    exit_withdraw
     .globl xt_ec_exit_resume_point
 xt_ec_exit_resume_point:
     ldursw  x16, [x9, #-4]
@@ -1945,6 +1966,8 @@ xt_ec_exit_resume_point:
     b.eq    6f
     and     x16, x16, #-4
     add     x17, x9, x16
+    /* A call, through its entry thunk in x17 (the units' lean departure). */
+xt_ec_exit_entry_thunk:
     /* An entry thunk finds the stack arguments at x4 + 0x20. */
     mov     x4, sp
     tbz     x4, #3, 5f
