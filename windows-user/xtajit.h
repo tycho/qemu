@@ -838,6 +838,17 @@ extern char xtd_mod_out[];
 extern uint32_t xtd_gen;
 extern bool xtd_fast;
 extern uint32_t xtd_mx_off;
+extern uint8_t xtd_lean_level;
+/*
+ * arm64ec.c's, fixed at init: whether xtd_mod_out leaves in assembly
+ * (XTD_OUT_FAST), and in which parts its lean form runs (XTD_LEAN_*, by
+ * xtd_lean_level): the bookkeeping, and the checks.
+ */
+#define XTD_OUT_FAST        1
+#define XTD_LEAN_BOOK       2
+#define XTD_LEAN_CHECK      4
+#define XTD_LEAN_MASK       (XTD_LEAN_BOOK | XTD_LEAN_CHECK)
+extern uint8_t xtd_out_fast;
 bool xt_direct_routes(XtThread *t, vaddr pc);
 int xt_direct_run(XtThread *t, bool entry);
 /*

@@ -212,9 +212,12 @@ xt_check_call:
 #define XT_EC_TAIL_RCU  1
 #define XT_EC_TAIL_EXCL 2
 #define XT_EC_KEPT_DIRECT_FAST 3
+#define XT_EC_KEPT_DIRECT_LEAN 4
 #define XT_ACT_DIRECT   5
 #define T_DIRECT        0x6f0   /* XtDirectThread, its ring's top at 8 */
 #define D_TOP           0x08
+#define D_LEAN          0x14    /* XtDirectThread.lean: XTD_LEAN_* */
+#define XTD_LEAN_CHECK_BIT 2    /* xtajit.h's XTD_LEAN_CHECK */
 #define D_RING_BASE     0x00
 #define D_RING_SIZE     0x10000 /* XTD_RING_SIZE: guard, ring, guard */
 
@@ -771,6 +774,8 @@ xt_ec_fast_resume:
     mov     x14, sp
     cmp     w11, #XT_EC_KEPT_DIRECT_FAST
     b.eq    .Lfrd
+    cmp     w11, #XT_EC_KEPT_DIRECT_LEAN
+    b.eq    .Lfrl
     cmp     x10, x9
     ccmp    x12, x14, #0, eq
     ccmp    w11, #1, #0, eq             /* XT_EC_KEPT_FAST */
@@ -962,6 +967,90 @@ xt_ec_fast_resume:
     strb    wzr, [x12, #T_AFTER_SUSPEND]
     str     wzr, [x12, #T_GFAULT_CODE]
     /* Into the unit, at its landing. */
+    mov     x23, sp
+    mov     x28, x11
+    ldr     x17, [x16, #F_FR_NEXT]
+    ldr     x13, [x16, #F_FR_LAND]
+    mov     x10, x9
+    msr     nzcv, x24
+    mov     x9, #1
+    mov     x24, #1
+    mov     sp, x7
+    br      x13
+/*
+ * The lean resume (xtd_mod_out_lean's frame, XT_EC_KEPT_DIRECT_LEAN): as
+ * x-direct's above, but what the entry into units found (direct_lean) and
+ * native code can't change without an entry, which discards the frame,
+ * isn't checked again, and what a C path sets for itself isn't written:
+ * with XTD_LEAN_CHECK, the requests are the CPU's exit halfword alone,
+ * which every request in this module raises (cpu_exit) until cpu_exec
+ * takes it, and the code is the engine's generation's (units aren't in
+ * the code buffer); the activation isn't counted, and the record's
+ * suspension, breakpoint and fault marks are idle already.
+ */
+.Lfrl:
+    cmp     x10, x9
+    ccmp    x12, x14, #0, eq
+    b.ne    .Lfr_decline
+    cbz     x10, .Lfr_decline
+    cbz     x13, .Lfr_decline
+    tbnz    w24, #21, .Lfr_decline
+    mrs     x10, fpcr
+    ldr     x11, [x16, #F_ENV]
+    ldr     w11, [x11, #E_FPCR_NATIVE]
+    cmp     x10, x11
+    b.ne    .Lfr_decline
+    adrp    x10, xtd_gen
+    ldr     w10, [x10, :lo12:xtd_gen]
+    ldr     w11, [x16, #(F_FR_NEXT + 8)]
+    cmp     w10, w11
+    b.ne    .Lfr_decline
+    ldr     x12, [x16, #F_FR_T]         /* the record */
+    ldr     x13, [x16, #(F_FR_T + 8)]   /* the CPU */
+    ldr     x14, [x16, #F_FR_READER]
+    mov     w10, #XT_ACQUIRING
+    mov     w11, #XT_ACT_DIRECT
+    stp     w10, w11, [x12, #T_STATE]
+    mov     w10, #1
+    strb    w10, [x13, #CS_RUNNING]
+    adrp    x10, pending_cpus
+    ldr     w10, [x10, :lo12:pending_cpus]
+    cbnz    w10, .Lfr_start
+    ldr     w10, [x14, #R_DEPTH]
+    add     w11, w10, #1
+    str     w11, [x14, #R_DEPTH]
+    cbnz    w10, 1f
+    adrp    x10, rcu_gp_ctr
+    ldr     w10, [x10, :lo12:rcu_gp_ctr]
+    str     w10, [x14, #R_CTR]
+1:
+    adrp    x10, xtd_out_fast
+    ldrb    w10, [x10, :lo12:xtd_out_fast]
+    tbz     w10, #XTD_LEAN_CHECK_BIT, 2f
+    add     x11, x13, #(CS_ICOUNT_HIGH & ~0xfff)
+    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
+    cbnz    w11, .Lfr_clear
+    b       3f
+2:
+    fr_requests
+3:
+    /* The guest's FP mode back, where native code's is held. */
+    ldr     x11, [x16, #F_ENV]
+    ldr     w10, [x11, #E_FPCR_HELD]
+    tbz     w10, #0, 4f                 /* X86_HOST_FPCR_NATIVE */
+    ldr     w10, [x11, #E_FPCR_GUEST]
+    msr     fpcr, x10
+    str     wzr, [x11, #E_FPCR_HELD]    /* X86_HOST_FPCR_GUEST */
+4:
+    /* The frame consumed; EIP, the record's state. */
+    ldr     x7, [x16, #F_RESUME]
+    str     xzr, [x16, #F_RESUME]
+    str     wzr, [x16, #F_KIND]
+    str     xzr, [x16, #F_FR_KEY]
+    str     x9, [x11, #E_EIP]
+    mov     w10, #XT_ENGINE
+    str     w10, [x12, #T_STATE]
+    /* Into the unit, at its landing, as x-direct's resume. */
     mov     x23, sp
     mov     x28, x11
     ldr     x17, [x16, #F_FR_NEXT]
@@ -1232,7 +1321,7 @@ xt_ec_fast_depart:
     br      x0
 
 /*
- * xtd_mod_out's checks, as macros: the target's (in
+ * xtd_mod_out's checks, as macros its lean form shares: the target's (in
  * x11-x13; to 9f, xtd_mod_exit, if one fails), and the rest, with the
  * frame in x13, the record in x14 and its CPU in x15 (in x7, x11, x12,
  * x16 and x30).
@@ -1363,8 +1452,10 @@ xt_ec_fast_depart:
 xtd_mod_out:
     adrp    x11, xtd_out_fast
     ldrb    w11, [x11, :lo12:xtd_out_fast]
+    tbnz    w11, #1, xtd_mod_out_lean   /* XTD_LEAN_BOOK */
     cbz     w11, 9f
     mo_target
+.Lmo_full:
     ldr     x12, [x18, #TEB_CPU_AREA]
     ldr     x13, [x12, #AREA_FRAME]
     ldr     x14, [x12, #AREA_RECORD]
@@ -1509,6 +1600,115 @@ xtd_mod_out:
     ldr     x1, [x28, #E_EIP]
     mov     w2, #2                      /* no YMM, no MMX */
     b       "#xt_ec_exit_native_env"
+9:
+    b       xtd_mod_exit
+
+/*
+ * xtd_mod_out's lean form (xtd_out_fast's XTD_LEAN_* parts, under
+ * XTCG_DIRECT_LEAN): the same departure where the entry into units found
+ * what only C changes as the fast way needs it (XtDirectThread.lean,
+ * direct_lean; 0 sends it to xtd_mod_out's own checks).  With
+ * XTD_LEAN_BOOK, the frame's per-thread fields are the entry's, and none
+ * of ec_callout's bookkeeping is written: a C path that meets the frame
+ * (XT_EC_KEPT_DIRECT_LEAN) normalizes and discards it without them.  With
+ * XTD_LEAN_CHECK, the call's checks are the target's, the ring's and a
+ * request's (the CPU's exit halfword, which every request in this module
+ * raises), and the resume reads the engine's generation alone; without
+ * it, xtd_mod_out's checks, and the code buffer's flush count for the
+ * resume.  DR6 is idle at the entry: not cleared.  XtDirectThread stays in
+ * x6.
+ */
+xtd_mod_out_lean:
+    mo_target
+    ldr     x12, [x18, #TEB_CPU_AREA]
+    ldr     x13, [x12, #AREA_FRAME]
+    ldr     x14, [x12, #AREA_RECORD]
+    ldr     x15, [x14]                  /* the record's CPU */
+    ldr     x6, [x14, #T_DIRECT]
+    ldrb    w16, [x6, #D_LEAN]
+    cbz     w16, .Lmo_full
+    tbnz    w16, #XTD_LEAN_CHECK_BIT, 1f
+    mo_checks
+    b       2f
+1:
+    add     x11, x15, #(CS_ICOUNT_HIGH & ~0xfff)
+    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
+    cbnz    w11, 9f
+2:
+    ldr     x7, [x14, #T_READER]
+    /* The ring's top read only inside the ring, as xtd_mod_out reads it. */
+    ldr     x16, [x6, #D_RING_BASE]
+    sub     x16, x17, x16
+    sub     x16, x16, #(D_RING_SIZE >> 12), lsl #12
+    add     x16, x16, #16
+    lsr     x16, x16, #16
+    cbnz    x16, 9f
+    ldp     x11, x12, [x17]             /* the ring's top: key, landing */
+    cbz     x11, 9f
+    str     x17, [x6, #D_TOP]           /* for a discard */
+    /* Native code's FP mode and FPSR's flags, as xtd_mod_out leaves them. */
+    ldr     w16, [x28, #E_FPCR_HELD]
+    cbnz    w16, 5f
+    ldr     w16, [x28, #E_FPCR_NATIVE]
+    msr     fpcr, x16
+    mov     w16, #1                     /* X86_HOST_FPCR_NATIVE */
+    str     w16, [x28, #E_FPCR_HELD]
+5:
+    adrp    x16, tcg_ncfpcr
+    ldrb    w16, [x16, :lo12:tcg_ncfpcr]
+    cbz     w16, 6f                     /* TCG_NCFPCR_QEMU */
+    strh    wzr, [x28, #E_SSE_FLAGS]
+    ldr     w16, [x28, #E_MXCSR]
+    and     w16, w16, #~0x3f
+    str     w16, [x28, #E_MXCSR]
+6:
+    mrs     x16, fpsr
+    mov     w30, #0x9f                  /* HOST_FPSR_FLAGS */
+    and     x16, x16, x30
+    str     x16, [x13, #F_DEP_FPSR]
+    mov     w16, #XT_EC_KEPT_DIRECT_LEAN
+    str     w16, [x13, #F_KIND]
+    str     x11, [x13, #F_FR_KEY]
+    str     x12, [x13, #F_FR_LAND]
+    add     x16, x23, #8
+    str     x16, [x13, #F_FR_RSP]
+    add     x16, x17, #16
+    str     x16, [x13, #F_FR_NEXT]
+    adrp    x16, xtd_gen
+    ldr     w16, [x16, :lo12:xtd_gen]
+    str     x16, [x13, #(F_FR_NEXT + 8)] /* fr_slot: the generation */
+    ldrb    w30, [x6, #D_LEAN]
+    tbnz    w30, #XTD_LEAN_CHECK_BIT, 7f
+    adrp    x16, tb_ctx
+    add     x16, x16, :lo12:tb_ctx
+    ldr     w16, [x16, #TBC_FLUSH_COUNT]
+    str     w16, [x13, #F_FR_FLUSH]
+7:
+    /* The release, as xtd_mod_out's. */
+    mov     w12, #0
+    ldr     w16, [x7, #R_DEPTH]
+    sub     w16, w16, #1
+    str     w16, [x7, #R_DEPTH]
+    cbnz    w16, 1f
+    stlr    wzr, [x7]                   /* ctr */
+    ldrb    w16, [x7, #R_WAITING]
+    cbz     w16, 1f
+    orr     w12, w12, #XT_EC_TAIL_RCU
+1:
+    strb    wzr, [x15, #CS_RUNNING]
+    adrp    x16, pending_cpus
+    ldr     w16, [x16, :lo12:pending_cpus]
+    cbz     w16, 2f
+    orr     w12, w12, #XT_EC_TAIL_EXCL
+2:
+    str     wzr, [x14, #T_ACTIVE]       /* XT_ACT_NONE */
+    mov     x16, sp
+    str     x16, [x13, #F_RESUME]
+    str     wzr, [x14, #T_STATE]        /* XT_WINDOWS */
+    cbnz    w12, .Lmo_tail
+    mov     sp, x23
+    mov     x9, x10
+    b       xt_ec_exit_dispatch
 9:
     b       xtd_mod_exit
 

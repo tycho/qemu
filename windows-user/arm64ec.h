@@ -199,6 +199,18 @@ typedef struct XtEcFrame {
  * the engine's generation (in fr_slot's place).
  */
 #define XT_EC_KEPT_DIRECT_FAST 3
+/*
+ * Its lean form (xtd_mod_out_lean, XTD_LEAN_*): the same frame, with what
+ * C keeps per thread (fr_t, fr_cs, fr_reader) written at the entry into
+ * units (direct_lean), and ec_callout's bookkeeping not written: a C path
+ * that meets the frame normalizes and discards it without them.
+ */
+#define XT_EC_KEPT_DIRECT_LEAN 4
+
+static inline bool xt_ec_kept_direct_fast(uint32_t kind)
+{
+    return kind == XT_EC_KEPT_DIRECT_FAST || kind == XT_EC_KEPT_DIRECT_LEAN;
+}
 
 /*
  * The operation a notification's two halves surround (XtGateRoot.kind).
