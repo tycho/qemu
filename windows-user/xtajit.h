@@ -831,26 +831,25 @@ extern char xtd_mod_exit[];
 /*
  * arm64ec.S: the units' way out (the dispatcher's miss path): a call to
  * native code leaves from there when it can (xtd_fast), else
- * xtd_mod_exit.
+ * xtd_mod_exit; xtd_mod_out_lean is its lean form, the way out instead
+ * when xtd_out_fast has XTD_OUT_LEAN (xt_direct_exit_lean).
  */
 extern char xtd_mod_out[];
+extern char xtd_mod_out_lean[];
 /* direct.c's, for xtd_mod_out and the resume: the engine's generation */
 extern uint32_t xtd_gen;
 extern bool xtd_fast;
 extern uint32_t xtd_mx_off;
-extern uint8_t xtd_lean_level;
+extern bool xtd_lean;
 /*
  * arm64ec.c's, fixed at init: whether xtd_mod_out leaves in assembly
- * (XTD_OUT_FAST), and in which parts its lean form runs (XTD_LEAN_*, by
- * xtd_lean_level): the bookkeeping, the checks, and the gate's level kept
- * across the call.
+ * (XTD_OUT_FAST), and whether the units leave by its lean form instead
+ * (XTD_OUT_LEAN, by xtd_lean).
  */
 #define XTD_OUT_FAST        1
-#define XTD_LEAN_BOOK       2
-#define XTD_LEAN_CHECK      4
-#define XTD_LEAN_GATE       8
-#define XTD_LEAN_MASK       (XTD_LEAN_BOOK | XTD_LEAN_CHECK | XTD_LEAN_GATE)
+#define XTD_OUT_LEAN        2
 extern uint8_t xtd_out_fast;
+void xt_direct_exit_lean(void);
 bool xt_direct_routes(XtThread *t, vaddr pc);
 int xt_direct_run(XtThread *t, bool entry);
 /*
