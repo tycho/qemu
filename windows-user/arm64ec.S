@@ -218,6 +218,7 @@ xt_check_call:
 #define D_TOP           0x08
 #define D_LEAN          0x14    /* XtDirectThread.lean: XTD_LEAN_* */
 #define XTD_LEAN_CHECK_BIT 2    /* xtajit.h's XTD_LEAN_CHECK */
+#define XTD_LEAN_GATE_BIT 3     /* XTD_LEAN_GATE */
 #define D_RING_BASE     0x00
 #define D_RING_SIZE     0x10000 /* XTD_RING_SIZE: guard, ring, guard */
 
@@ -230,6 +231,7 @@ xt_check_call:
 #define G_CLOSED        0x08
 #define G_INTERNAL      0x0c
 #define G_CHECKING      0x18
+#define XT_ADM_OUT      2       /* a checking byte: kept, out */
 
 #define TEB_TID         0x48
 #define TEB_PEB         0x60
@@ -439,14 +441,22 @@ xt_check_call:
  * CHECKING clear) it inherits, else its own byte is set before the push,
  * the gate read after it, the word re-read (parked or poisoned meanwhile,
  * or a level leaked above, it parks), and the byte cleared last: the store
- * that admits it.  Before the entry writes anything of the engine's, in
- * x10-x12, x16 and x17, with no instruction that sets flags, so NZCV is
- * still the guest's when entry_tail reads it.  The
- * push is relaxed: the owner's flush of every processor's writes is the
- * pair's other half.  A refusal, a parked or poisoned word, 32 levels, or a
- * SEQ that would wrap, goes to C, which never returns; x11 then holds the
- * COUNT the level was pushed over.  With TP (the inject copies), the
- * harness's test points TP + 1 to TP + 6 in its windows.
+ * that admits it.  Over a level a departure kept (XT_ADM_OUT) it adopts
+ * that level instead, without a push, and otherwise as a push: its byte
+ * claimed by a compare-and-swap from XT_ADM_OUT (failing if an
+ * interruption adopted the level first: from the start), to 0 over a
+ * level already admitted, which it inherits with no gate read, else to 1,
+ * the gate read, the word re-read and the byte cleared as after a push.
+ * Before the
+ * entry writes anything of the engine's, in x10-x12, x16 and x17, with no
+ * instruction that sets flags, so NZCV is still the guest's when
+ * entry_tail reads it.  The push and the adoption are relaxed: the
+ * owner's flush of every processor's writes is the pair's other half.  A
+ * refusal, a parked or poisoned word, 32 levels, or a SEQ that would
+ * wrap, goes to C, which never returns; x11 then holds the COUNT below
+ * the entry's level.  With TP (the inject copies), the harness's test
+ * points TP + 1 to TP + 6 in its windows, and an adoption's TP + 7 before
+ * its byte's claim, TP + 8 after it and TP + 9 before its admission.
  */
 .macro adm_enter tp=0
     ldr     x16, [x18, #TEB_CPU_AREA]
@@ -473,6 +483,7 @@ xt_check_call:
     cbz     x11, .Ladm_mark\@
     ldrb    w10, [x12, #(G_CHECKING - 1)]
     cbz     w10, .Ladm_push\@
+    tbnz    w10, #1, .Ladm_adopt\@      /* XT_ADM_OUT */
 .Ladm_mark\@:
     strb    w10, [x12, #G_CHECKING]
 .Ladm_push\@:
@@ -514,6 +525,48 @@ xt_check_call:
     cbnz    x12, xt_ec_adm_poison_entry
 .if \tp
     tp_point (\tp + 5)
+.endif
+    b       .Ladm_admit\@
+.Ladm_adopt\@:
+    /* w10 as for a push: 0 over an admitted level, which it inherits. */
+    sub     x11, x11, #1
+    mov     w10, #1
+    cbz     x11, .Ladm_aclaim\@
+    ldrb    w10, [x12, #(G_CHECKING - 2)]
+    cbz     w10, .Ladm_aclaim\@
+    mov     w10, #1
+.Ladm_aclaim\@:
+.if \tp
+    tp_point (\tp + 7)
+.endif
+    add     x17, x12, #(G_CHECKING - 1)
+    mov     w12, #2                     /* XT_ADM_OUT */
+    casb    w12, w10, [x17]
+    sub     w12, w12, #2
+    cbnz    w12, .Ladm_try\@
+.if \tp
+    tp_point (\tp + 8)
+.endif
+    cbz     w10, .Ladm_admit\@
+    ldr     w17, [x16, #G_CLOSED]
+    cbnz    w17, xt_ec_adm_reject_entry
+    adrp    x17, xt_gate_closed_by
+    ldr     x17, [x17, :lo12:xt_gate_closed_by]
+    cbz     x17, .Ladm_aread\@
+    sub     x17, x17, x16
+    cbz     x17, .Ladm_aread\@
+    ldr     w17, [x16, #G_INTERNAL]
+    cbz     w17, xt_ec_adm_reject_entry
+.Ladm_aread\@:
+    ldr     x17, [x16, #G_ADM]
+    tbnz    x17, #60, xt_ec_adm_park_entry
+    tbnz    x17, #61, xt_ec_adm_park_entry
+    ubfx    x12, x17, #32, #14
+    sub     x12, x12, x11
+    sub     x12, x12, #1
+    cbnz    x12, xt_ec_adm_poison_entry
+.if \tp
+    tp_point (\tp + 9)
 .endif
 .Ladm_admit\@:
     add     x12, x16, x11
@@ -986,7 +1039,8 @@ xt_ec_fast_resume:
  * which every request in this module raises (cpu_exit) until cpu_exec
  * takes it, and the code is the engine's generation's (units aren't in
  * the code buffer); the activation isn't counted, and the record's
- * suspension, breakpoint and fault marks are idle already.
+ * suspension, breakpoint and fault marks are idle already.  The gate's
+ * level is the entry's, pushed or adopted.
  */
 .Lfrl:
     cmp     x10, x9
@@ -1615,8 +1669,12 @@ xtd_mod_out:
  * request's (the CPU's exit halfword, which every request in this module
  * raises), and the resume reads the engine's generation alone; without
  * it, xtd_mod_out's checks, and the code buffer's flush count for the
- * resume.  DR6 is idle at the entry: not cleared.  XtDirectThread stays in
- * x6.
+ * resume.  DR6 is idle at the entry: not cleared.  With XTD_LEAN_GATE,
+ * the thread's innermost gate level stays across the call, marked
+ * XT_ADM_OUT by a release store after the engine's last access, rather
+ * than popped by a compare-and-swap: the next entry adopts it (adm_enter).
+ * An admitted level only; anything else is the dispatch's to report.
+ * XtDirectThread stays in x6.
  */
 xtd_mod_out_lean:
     mo_target
@@ -1708,7 +1766,20 @@ xtd_mod_out_lean:
     cbnz    w12, .Lmo_tail
     mov     sp, x23
     mov     x9, x10
-    b       xt_ec_exit_dispatch
+    tbz     w30, #XTD_LEAN_GATE_BIT, xt_ec_exit_dispatch
+    ldr     x16, [x18, #TEB_CPU_AREA]
+    ldr     x16, [x16, #AREA_GATE]
+    cbz     x16, xt_ec_exit_dispatch
+    ldr     x17, [x16, #G_ADM]
+    ubfx    x14, x17, #32, #14
+    cbz     x14, xt_ec_exit_dispatch
+    add     x14, x16, x14
+    ldrb    w17, [x14, #(G_CHECKING - 1)]
+    cbnz    w17, xt_ec_exit_dispatch
+    add     x14, x14, #(G_CHECKING - 1)
+    mov     w17, #XT_ADM_OUT
+    stlrb   w17, [x14]
+    b       xt_ec_exit_withdrawn
 9:
     b       xtd_mod_exit
 

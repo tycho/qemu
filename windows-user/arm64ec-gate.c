@@ -357,6 +357,18 @@ XtGate *xt_gate_for(HANDLE h, bool create_closed, NTSTATUS *st)
  * finds the mark, so it reads the gate itself and never inherits, and the
  * interrupted entry's level stays until it goes on or parks: a thread
  * ending the process never sees the thread idle in between.
+ *
+ * One way out keeps its level instead (the units' call to native code,
+ * arm64ec.S's xtd_mod_out_lean): it marks it XT_ADM_OUT with a release
+ * store, after the engine's last access, and the next entry adopts it
+ * rather than pushing, with no compare-and-swap of the word, and otherwise
+ * as a push: it claims the byte from XT_ADM_OUT (a compare-and-swap of the
+ * byte), then over a level already admitted inherits; else its window
+ * marked, the gate read, the word re-read, the mark cleared.  The claim
+ * and the gate's read pair with the closer's closure, flush and read of
+ * the byte (ec_certify), as a push's do with its snapshot: a closer that
+ * reads XT_ADM_OUT as the thread's only level takes the thread as out of
+ * the module, and the thread's next entry then finds the gate closed.
  */
 XtGate *xt_gate_closed_by;
 
@@ -513,8 +525,10 @@ static int root_newest(XtGate *g)
  * case it goes ahead whatever the gate says: it finishes an operation its
  * first half began), re-reads the word (parked or poisoned meanwhile, or a
  * level leaked above, it parks), and clears its byte: the one store that
- * admits it.  Refused at the gate, it parks.  CHECKING is the thread's own,
- * each byte written by a single store.  The level, with
+ * admits it.  Refused at the gate, it parks.  A level kept across a
+ * native call (XT_ADM_OUT) is adopted instead of pushed, by the same rules
+ * (above).  CHECKING is the thread's own: each byte written by a single
+ * store, or claimed from XT_ADM_OUT by a compare-and-swap.  The level, with
  * XT_ADM_ATTEMPT if the gate was read; *CLAIMED the root claimed, or -1.
  */
 static uint32_t adm_enter(XtGate *g, uint32_t kind, uint64_t addr,
@@ -522,7 +536,7 @@ static uint32_t adm_enter(XtGate *g, uint32_t kind, uint64_t addr,
 {
     uint32_t c;
     uint64_t w, n;
-    bool fresh;
+    bool fresh, adopt;
 
     *claimed = -1;
     for (;;) {
@@ -532,6 +546,30 @@ static uint32_t adm_enter(XtGate *g, uint32_t kind, uint64_t addr,
             xt_adm_park(g);
         }
         c = XT_ADM_COUNT(w);
+        /*
+         * The innermost level a departure kept (XT_ADM_OUT) is adopted:
+         * the entry's own, with no push.  As a push would, it inherits
+         * over a level already admitted (its byte cleared, no gate read),
+         * and otherwise sets its byte as a fresh entry's is (an
+         * interruption then pushes over it, as over any window).  The
+         * byte is claimed by a compare-and-swap from XT_ADM_OUT: an
+         * interruption that adopted the level first (and popped it, or
+         * left it admitted) makes the claim fail, and the entry starts
+         * from the word again.  Once claimed, no entry adopts the level,
+         * so the word is checked as after a push.
+         */
+        adopt = c && c <= XT_ADM_MAX_LEVELS &&
+                qatomic_read(&g->checking[c - 1]) == XT_ADM_OUT;
+        if (adopt) {
+            c--;
+            fresh = !c || qatomic_read(&g->checking[c - 1]);
+            if (qatomic_cmpxchg(&g->checking[c], XT_ADM_OUT, fresh) !=
+                XT_ADM_OUT) {
+                continue;
+            }
+            barrier();
+            break;
+        }
         if (c >= XT_ADM_MAX_LEVELS) {
             adm_poison_why(g, POISON_FULL);
             xt_adm_park(g);
@@ -553,8 +591,10 @@ static uint32_t adm_enter(XtGate *g, uint32_t kind, uint64_t addr,
         }
     }
     if (!fresh) {
-        barrier();
-        qatomic_set(&g->checking[c], 0);
+        if (!adopt) {
+            barrier();
+            qatomic_set(&g->checking[c], 0);
+        }
         return c + 1;
     }
     /* The level published before the gate is read (part of a pair). */
@@ -793,7 +833,7 @@ static XtGate *gate_scan_at(uint32_t i)
 void xt_gate_report(char *line, size_t size)
 {
     uint32_t n = gate_scan_end(), gates = 0, poisoned = 0, parked = 0;
-    uint32_t levels = 0, deepest = 0, roots = 0;
+    uint32_t levels = 0, deepest = 0, roots = 0, out = 0;
 
     for (uint32_t i = 0; i <= n; i++) {
         XtGate *g = gate_scan_at(i);
@@ -808,13 +848,17 @@ void xt_gate_report(char *line, size_t size)
         parked += !!(w & XT_ADM_PARKED);
         levels += XT_ADM_COUNT(w);
         deepest = MAX(deepest, (uint32_t)XT_ADM_COUNT(w));
+        out += XT_ADM_COUNT(w) && XT_ADM_COUNT(w) <= XT_ADM_MAX_LEVELS &&
+               qatomic_read(&g->checking[XT_ADM_COUNT(w) - 1]) ==
+               XT_ADM_OUT;
         for (int k = 0; k < XT_GATE_ROOTS; k++) {
             roots += qatomic_read(&g->roots[k].state) != XT_ROOT_FREE;
         }
     }
     snprintf(line, size, "gatecheck: %u gates, %u poisoned (full %u wrap %u "
              "pairing %u leak %u reject %u roots %u stub %u), %u parked, "
-             "%u levels outstanding (deepest %u), %u roots live; second "
+             "%u levels outstanding (deepest %u, %u kept out), %u roots "
+             "live; second "
              "halves %u claimed, %u unclaimed, %u with other arguments; %u "
              "roots pushed; %u reads taken from threads ended mid-read\n",
              gates, poisoned, gate_poisons[POISON_FULL],
@@ -822,7 +866,7 @@ void xt_gate_report(char *line, size_t size)
              gate_poisons[POISON_LEAK],
              gate_poisons[POISON_REJECT],
              gate_poisons[POISON_ROOTS], gate_poisons[POISON_STUB], parked,
-             levels, deepest, roots, gate_claimed, gate_unclaimed,
+             levels, deepest, out, roots, gate_claimed, gate_unclaimed,
              gate_args_differ, gate_pushed, qatomic_read(&xt_gate_read_open));
 }
 
@@ -865,7 +909,8 @@ bool xt_gate_quarantine(XtGate *g)
  * from another process; a self end inside a notification, which Windows
  * doesn't notify), and may have held anything the engine has.  A level
  * still in its window holds nothing: the admission takes nothing before
- * its byte's clear.  This is conservative: a death right after the clear,
+ * its byte's clear, and a level kept across a call (XT_ADM_OUT) holds
+ * nothing either.  This is conservative: a death right after the clear,
  * or just before an exit's pop, counts as OWNED too.  UNFINISHED: no such
  * level, but a protection's or an allocation's root still PENDING or
  * CLAIMED: its second half's page-flag work never ran (a read's only
