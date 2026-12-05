@@ -408,7 +408,9 @@ XTEXPORT uint64_t xt_tp_leak(uint64_t flags);
  * ADM is the admission word (XT_ADM_*): the levels of the module's code
  * the thread is in, a sequence number every change moves, and two sticky
  * states.  CHECKING, the thread's own, has a byte a level, set from the
- * level's push until its entry has read the gate (adm_enter).
+ * level's push until its entry has read the gate (adm_enter), or
+ * XT_ADM_OUT on the innermost level while a units' call to native code
+ * keeps it, until the next entry adopts it.
  * ROOTS are the operations a notification's first half left for its
  * second.  CLOSED is the thread's own closure, set by a thread ending it;
  * INTERNAL marks one of the engine's internal threads until it parks or
@@ -431,7 +433,7 @@ typedef struct XtGate {
     uint32_t internal;
     uint32_t ret;
     uint32_t published;         /* registered: readable by a scan */
-    uint8_t checking[32];       /* [I]: level I + 1 not yet admitted */
+    uint8_t checking[32];       /* [I]: level I + 1's state (XT_ADM_OUT) */
     uint64_t root_gen;
     XtGateRoot roots[XT_GATE_ROOTS];
     uint32_t tid;
@@ -454,6 +456,11 @@ typedef struct XtGate {
 #define XT_ADM_PARKED       (1ull << 60)
 #define XT_ADM_POISONED     (1ull << 61)
 #define XT_ADM_COUNT(w)     (((w) >> XT_ADM_COUNT_SHIFT) & XT_ADM_FIELD_MASK)
+/*
+ * XtGate.checking's values: 0, admitted; 1, its entry's window; OUT, kept
+ * across a call to native code, holding nothing (arm64ec-gate.c).
+ */
+#define XT_ADM_OUT          2
 
 /*
  * The gate every thread's fresh entry checks: NULL while open, the exit

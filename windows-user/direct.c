@@ -332,10 +332,10 @@ uint32_t xtd_mx_off;
 /*
  * Development: XTCG_DIRECT_LEAN=N, the native round trip's lean form in
  * assembly (xtd_out_fast's XTD_LEAN_* bits), by parts: 0 none, 1 the
- * bookkeeping once per entry, 2 (the default) also the checks once per
- * entry.
+ * bookkeeping once per entry, 2 also the checks once per entry, 3 (the
+ * default) also the gate's level kept across the call.
  */
-uint8_t xtd_lean_level = 2;
+uint8_t xtd_lean_level = 3;
 
 /*
  * An activation's own costs, trimmed (development: XTCG_DIRECT_TRIM, a
@@ -502,7 +502,7 @@ static bool xtd_ok(void)
         xtd_mx_off = 0xe040;
     }
     if (getenv("XTCG_DIRECT_LEAN")) {
-        xtd_lean_level = MIN(atoi(getenv("XTCG_DIRECT_LEAN")), 2);
+        xtd_lean_level = MIN(atoi(getenv("XTCG_DIRECT_LEAN")), 3);
     }
     if (getenv("XTCG_DIRECT_TRIM")) {
         xtd_trim = atoi(getenv("XTCG_DIRECT_TRIM"));

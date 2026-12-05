@@ -702,7 +702,7 @@ static int process_init(void)
     xt_ec_fast_asm = ec_fast_asm_ok();
     if (xtd_fast && xt_ec_fast_asm && !xt_inject_point) {
         static const uint8_t lean[] = {
-            0, XTD_LEAN_BOOK, XTD_LEAN_MASK
+            0, XTD_LEAN_BOOK, XTD_LEAN_BOOK | XTD_LEAN_CHECK, XTD_LEAN_MASK
         };
 
         xtd_out_fast = XTD_OUT_FAST | lean[xtd_lean_level];
@@ -1381,9 +1381,18 @@ static EcCert ec_certify(XtGate *g, GArray *reads)
         uint32_t state[XT_GATE_ROOTS];
         bool taken = false;
 
+        bool out;
+
         for (int i = 0; i < XT_GATE_ROOTS; i++) {
             state[i] = qatomic_load_acquire(&g->roots[i].state);
         }
+        /*
+         * One level, kept across a call to native code: out of the
+         * module, its next entry meeting the gate (arm64ec-gate.c).  A
+         * level below a kept one is the engine's own work, waiting.
+         */
+        out = XT_ADM_COUNT(w1) == 1 &&
+              qatomic_load_acquire(&g->checking[0]) == XT_ADM_OUT;
         XT_TP(XT_TP_FREEZE_CERT, g, tries);
         w2 = qatomic_load_acquire(&g->adm);
         if (w1 != w2) {
@@ -1392,7 +1401,7 @@ static EcCert ec_certify(XtGate *g, GArray *reads)
         if (w1 & XT_ADM_POISONED) {
             return EC_CERT_FAILED;
         }
-        if (XT_ADM_COUNT(w1) && !(w1 & XT_ADM_PARKED)) {
+        if (XT_ADM_COUNT(w1) && !out && !(w1 & XT_ADM_PARKED)) {
             return EC_CERT_ACTIVE;
         }
         for (int i = 0; i < XT_GATE_ROOTS; i++) {
@@ -2421,8 +2430,8 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
     /*
      * The exit stub's trap at a rung doorbell (arm64ec.S), redirected to
      * its resume point, where the suspension completes: the stub has
-     * popped its level already, and this touches only the thread's own
-     * frame and doorbell.
+     * popped its level already (or kept it, XT_ADM_OUT), and this touches
+     * only the thread's own frame and doorbell.
      */
     if (native->Pc == (uintptr_t)xt_ec_exit_suspend_point) {
         ((XtEcFrame *)area->EmulatorData[1])->inj_armed = 1;
