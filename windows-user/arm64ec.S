@@ -705,6 +705,37 @@ xt_ec_entry_tail:
     entry_tail 0
 
 /*
+ * The resumes' request checks (ec_resume_clear's), the record in x12 and
+ * the CPU in x13: any request, a one-shot cflags, an exception pending, the
+ * CPU's exit halfword, or the code buffer flushed since the departure.
+ */
+.macro fr_requests
+    ldr     w10, [x12, #T_SUSPEND_REQ]
+    ldr     w11, [x12, #T_TERMINATING]
+    orr     w10, w10, w11
+    ldrb    w11, [x13, #CS_EXIT_REQUEST]
+    orr     w10, w10, w11
+    ldr     w11, [x13, #CS_INTERRUPT_REQUEST]
+    orr     w10, w10, w11
+    ldr     w11, [x13, #CS_CFLAGS_NEXT]
+    add     w11, w11, #1                /* -1: none */
+    orr     w10, w10, w11
+    ldr     w11, [x13, #CS_EXCEPTION_INDEX]
+    mvn     w11, w11
+    orr     w10, w10, w11, lsr #31      /* none: below 0 */
+    add     x11, x13, #(CS_ICOUNT_HIGH & ~0xfff)
+    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
+    orr     w10, w10, w11
+    adrp    x11, tb_ctx
+    add     x11, x11, :lo12:tb_ctx
+    ldr     w11, [x11, #TBC_FLUSH_COUNT]
+    ldr     w23, [x16, #F_FR_FLUSH]
+    eor     w11, w11, w23
+    orr     w10, w10, w11
+    cbnz    w10, .Lfr_clear
+.endm
+
+/*
  * x-ecfast's resume (ec_fast_asm_ok, ec_fast_frame): the return of a call
  * a TB left for native code (x-ecinline) with its frame kept
  * XT_EC_KEPT_FAST, and nothing for the engine to do, goes back into the
@@ -776,29 +807,7 @@ xt_ec_fast_resume:
     ldr     w10, [x10, :lo12:rcu_gp_ctr]
     str     w10, [x14, #R_CTR]
 1:
-    ldr     w10, [x12, #T_SUSPEND_REQ]
-    ldr     w11, [x12, #T_TERMINATING]
-    orr     w10, w10, w11
-    ldrb    w11, [x13, #CS_EXIT_REQUEST]
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_INTERRUPT_REQUEST]
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_CFLAGS_NEXT]
-    add     w11, w11, #1                /* -1: none */
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_EXCEPTION_INDEX]
-    mvn     w11, w11
-    orr     w10, w10, w11, lsr #31      /* none: below 0 */
-    add     x11, x13, #(CS_ICOUNT_HIGH & ~0xfff)
-    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
-    orr     w10, w10, w11
-    adrp    x11, tb_ctx
-    add     x11, x11, :lo12:tb_ctx
-    ldr     w11, [x11, #TBC_FLUSH_COUNT]
-    ldr     w23, [x16, #F_FR_FLUSH]
-    eor     w11, w11, w23
-    orr     w10, w10, w11
-    cbnz    w10, .Lfr_clear
+    fr_requests
     /* The frame consumed, its landing taken. */
     ldr     x10, [x16, #F_RESUME]
     str     xzr, [x16, #F_RESUME]
@@ -928,29 +937,7 @@ xt_ec_fast_resume:
     ldr     w10, [x10, :lo12:rcu_gp_ctr]
     str     w10, [x14, #R_CTR]
 1:
-    ldr     w10, [x12, #T_SUSPEND_REQ]
-    ldr     w11, [x12, #T_TERMINATING]
-    orr     w10, w10, w11
-    ldrb    w11, [x13, #CS_EXIT_REQUEST]
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_INTERRUPT_REQUEST]
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_CFLAGS_NEXT]
-    add     w11, w11, #1                /* -1: none */
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_EXCEPTION_INDEX]
-    mvn     w11, w11
-    orr     w10, w10, w11, lsr #31      /* none: below 0 */
-    add     x11, x13, #(CS_ICOUNT_HIGH & ~0xfff)
-    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
-    orr     w10, w10, w11
-    adrp    x11, tb_ctx
-    add     x11, x11, :lo12:tb_ctx
-    ldr     w11, [x11, #TBC_FLUSH_COUNT]
-    ldr     w23, [x16, #F_FR_FLUSH]
-    eor     w11, w11, w23
-    orr     w10, w10, w11
-    cbnz    w10, .Lfr_clear
+    fr_requests
     /* The guest's FP mode back, where native code's is held. */
     ldr     x11, [x16, #F_ENV]
     ldr     w10, [x11, #E_FPCR_HELD]
@@ -1245,32 +1232,12 @@ xt_ec_fast_depart:
     br      x0
 
 /*
- * x-direct's departure in assembly: the units' way out (the dispatcher's
- * miss path, x10 the next RIP; direct.c builds it), for a call to native
- * code that it can make as x-ecfast's departure makes a TB's: the target
- * EC code (the PEB's bitmap), and not a return into native code (the word
- * before it a "blr x16", or the target at a page's start, where that word
- * isn't read); xtd_out_fast (xtd_fast and xt_ec_fast_asm, no test
- * injection); none of ec_callout's declines (a frame kept, a fault
- * continuation, a one-shot cflags, a request); the host FP state held;
- * no single step or breakpoint; the segments as an entry loads them; the
- * thread's RCU reader registered; the ring's top a call's entry (a key).
- * Else
- * xtd_mod_exit, nothing changed: the checks leave NZCV, x9 and x24 alone,
- * using only what an exit leaves dead (x6, x7, x11-x16, x30).  Then
- * ec_callout's bookkeeping, the thread's ring top for a discard, the
- * frame kept XT_EC_KEPT_DIRECT_FAST from the unit's sp with the resume's
- * checks and landing (the ring's top), native code's FP mode in FPCR
- * (env->host_fpcr_native: the C departure's), the release as
- * x-ecfast's (any tail owed in C, the registers through env), and out:
- * the x64 registers are in their ARM64EC places already, but RSP, x23
- * into sp; the target in x9; xt_ec_exit_dispatch.
+ * xtd_mod_out's checks, as macros: the target's (in
+ * x11-x13; to 9f, xtd_mod_exit, if one fails), and the rest, with the
+ * frame in x13, the record in x14 and its CPU in x15 (in x7, x11, x12,
+ * x16 and x30).
  */
-    .globl xtd_mod_out
-xtd_mod_out:
-    adrp    x11, xtd_out_fast
-    ldrb    w11, [x11, :lo12:xtd_out_fast]
-    cbz     w11, 9f
+.macro mo_target
     /*
      * The bitmap read as ntdll's RtlpIsEcCode reads it, only where
      * Windows keeps one: 64 KiB up to the top 64 KiB below 2^47; and only
@@ -1304,10 +1271,9 @@ xtd_mod_out:
     movk    w12, #0xd63f, lsl #16       /* blr x16 */
     eor     w11, w11, w12
     cbz     w11, 9f
-    ldr     x12, [x18, #TEB_CPU_AREA]
-    ldr     x13, [x12, #AREA_FRAME]
-    ldr     x14, [x12, #AREA_RECORD]
-    ldr     x15, [x14]                  /* the record's CPU */
+.endm
+
+.macro mo_checks
     ldr     x16, [x13, #F_RESUME]
     ldr     w11, [x14, #T_FAULT_BUSY]
     orr     x16, x16, x11
@@ -1369,6 +1335,41 @@ xtd_mod_out:
     orr     x11, x11, x7
     orr     x16, x16, x11
     cbnz    x16, 9f
+.endm
+
+/*
+ * x-direct's departure in assembly: the units' way out (the dispatcher's
+ * miss path, x10 the next RIP; direct.c builds it), for a call to native
+ * code that it can make as x-ecfast's departure makes a TB's: the target
+ * EC code (the PEB's bitmap), and not a return into native code (the word
+ * before it a "blr x16", or the target at a page's start, where that word
+ * isn't read); xtd_out_fast (xtd_fast and xt_ec_fast_asm, no test
+ * injection); none of ec_callout's declines (a frame kept, a fault
+ * continuation, a one-shot cflags, a request); the host FP state held;
+ * no single step or breakpoint; the segments as an entry loads them; the
+ * thread's RCU reader registered; the ring's top a call's entry (a key).
+ * Else
+ * xtd_mod_exit, nothing changed: the checks leave NZCV, x9 and x24 alone,
+ * using only what an exit leaves dead (x6, x7, x11-x16, x30).  Then
+ * ec_callout's bookkeeping, the thread's ring top for a discard, the
+ * frame kept XT_EC_KEPT_DIRECT_FAST from the unit's sp with the resume's
+ * checks and landing (the ring's top), native code's FP mode in FPCR
+ * (env->host_fpcr_native: the C departure's), the release as
+ * x-ecfast's (any tail owed in C, the registers through env), and out:
+ * the x64 registers are in their ARM64EC places already, but RSP, x23
+ * into sp; the target in x9; xt_ec_exit_dispatch.
+ */
+    .globl xtd_mod_out
+xtd_mod_out:
+    adrp    x11, xtd_out_fast
+    ldrb    w11, [x11, :lo12:xtd_out_fast]
+    cbz     w11, 9f
+    mo_target
+    ldr     x12, [x18, #TEB_CPU_AREA]
+    ldr     x13, [x12, #AREA_FRAME]
+    ldr     x14, [x12, #AREA_RECORD]
+    ldr     x15, [x14]                  /* the record's CPU */
+    mo_checks
     ldr     x7, [x14, #T_READER]
     cbz     x7, 9f
     /*
@@ -1477,11 +1478,11 @@ xtd_mod_out:
     b.eq    3f
     str     xzr, [x16, #(E_DR6 & 0xfff)]
 3:
-    cbnz    w12, 4f
+    cbnz    w12, .Lmo_tail
     mov     sp, x23
     mov     x9, x10
     b       xt_ec_exit_dispatch
-4:
+.Lmo_tail:
     /*
      * A tail owed: the registers into env, the tail in C (FPSR, the
      * guest's, kept in x20 across it once R13 is in env), then out from
