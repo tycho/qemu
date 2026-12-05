@@ -80,6 +80,8 @@ QEMU_BUILD_BUG_ON(offsetof(XtDirectState, x) != 176);
 static uint8_t *xtd_code;
 static size_t xtd_code_used;
 static uintptr_t xtd_disp, xtd_out;
+/* The dispatcher's literal of the units' exit (xt_direct_exit_lean) */
+static uint32_t *xtd_exit_lit;
 
 /* The lookup table units and the dispatcher index (CH-105-design §7). */
 static uint64_t *xtd_lut;
@@ -212,7 +214,7 @@ typedef struct XtDirectThread {
     uint32_t gen;
     /*
      * The native round trip's lean form for this entry into units
-     * (direct_lean): xtd_out_fast's XTD_LEAN_* bits, or 0.
+     * (direct_lean): 1, or 0.
      */
     uint8_t lean;
     struct {
@@ -330,12 +332,10 @@ bool xtd_fast;
 uint32_t xtd_mx_off;
 
 /*
- * Development: XTCG_DIRECT_LEAN=N, the native round trip's lean form in
- * assembly (xtd_out_fast's XTD_LEAN_* bits), by parts: 0 none, 1 the
- * bookkeeping once per entry, 2 also the checks once per entry, 3 (the
- * default) also the gate's level kept across the call.
+ * Development: XTCG_DIRECT_LEAN=0 turns off the native round trip's lean
+ * form in assembly (xtd_out_fast's XTD_OUT_LEAN).
  */
-uint8_t xtd_lean_level = 3;
+bool xtd_lean = true;
 
 /*
  * An activation's own costs, trimmed (development: XTCG_DIRECT_TRIM, a
@@ -501,8 +501,8 @@ static bool xtd_ok(void)
     if (getenv("XTCG_DT_OFF") && strstr(getenv("XTCG_DT_OFF"), "mxfast")) {
         xtd_mx_off = 0xe040;
     }
-    if (getenv("XTCG_DIRECT_LEAN")) {
-        xtd_lean_level = MIN(atoi(getenv("XTCG_DIRECT_LEAN")), 3);
+    if (getenv("XTCG_DIRECT_LEAN") && !atoi(getenv("XTCG_DIRECT_LEAN"))) {
+        xtd_lean = false;
     }
     if (getenv("XTCG_DIRECT_TRIM")) {
         xtd_trim = atoi(getenv("XTCG_DIRECT_TRIM"));
@@ -581,6 +581,7 @@ static bool xtd_ok(void)
     }
     xtd_disp = (uintptr_t)w;
     xtd_out = (uintptr_t)(w + 8);
+    xtd_exit_lit = w + 12;
     xtd_code_used = 96;
     FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     for (unsigned i = 0; i < 2u << XTD_LUT_BITS; i += 2) {
@@ -589,6 +590,21 @@ static bool xtd_ok(void)
     }
     state = 1;
     return true;
+}
+
+/*
+ * The units leave by xtd_mod_out's lean form (arm64ec.c, once it has
+ * found the lean form can run): the dispatcher's exit address, before any
+ * unit runs.
+ */
+void xt_direct_exit_lean(void)
+{
+    uint64_t exit_addr = (uintptr_t)xtd_mod_out_lean;
+
+    if (xtd_exit_lit) {
+        memcpy(xtd_exit_lit, &exit_addr, 8);
+        FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
+    }
 }
 
 static XtdRoute *route_find(vaddr pc, bool insert)
@@ -1805,16 +1821,15 @@ static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
  * What a departure in C sets for itself is as it leaves it already: no
  * pending exception, I/O allowed, the classification cleared.  The
  * resume finds the record's suspension, breakpoint and fault marks idle,
- * as it would leave them.  xtd_out_fast's XTD_LEAN_* bits, or 0 (the
- * departure in assembly then checks everything itself).
+ * as it would leave them.  1, or 0 (the departure in assembly then
+ * checks everything itself).
  */
 static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
                            struct rcu_reader_data *rr)
 {
-    uint8_t lean = xtd_out_fast & XTD_LEAN_MASK;
     XtEcFrame *f;
 
-    if (!lean) {
+    if (!(xtd_out_fast & XTD_OUT_LEAN)) {
         return 0;
     }
     f = xt_cpu_area(NtCurrentTeb())->EmulatorData[1];
@@ -1832,7 +1847,7 @@ static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
     f->fr_cs = cs;
     f->fr_reader = t->rcu_reader;
     t->ec_seen = false;
-    return lean;
+    return 1;
 }
 
 /*

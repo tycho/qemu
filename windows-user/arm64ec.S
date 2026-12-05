@@ -216,9 +216,7 @@ xt_check_call:
 #define XT_ACT_DIRECT   5
 #define T_DIRECT        0x6f0   /* XtDirectThread, its ring's top at 8 */
 #define D_TOP           0x08
-#define D_LEAN          0x14    /* XtDirectThread.lean: XTD_LEAN_* */
-#define XTD_LEAN_CHECK_BIT 2    /* xtajit.h's XTD_LEAN_CHECK */
-#define XTD_LEAN_GATE_BIT 3     /* XTD_LEAN_GATE */
+#define D_LEAN          0x14    /* XtDirectThread.lean */
 #define D_RING_BASE     0x00
 #define D_RING_SIZE     0x10000 /* XTD_RING_SIZE: guard, ring, guard */
 
@@ -1018,12 +1016,12 @@ xt_ec_fast_resume:
  * x-direct's above, but what the entry into units found (direct_lean) and
  * native code can't change without an entry, which discards the frame,
  * isn't checked again, and what a C path sets for itself isn't written:
- * with XTD_LEAN_CHECK, the requests are the CPU's exit halfword alone,
- * which every request in this module raises (cpu_exit) until cpu_exec
- * takes it, and the code is the engine's generation's (units aren't in
- * the code buffer); the activation isn't counted, and the record's
- * suspension, breakpoint and fault marks are idle already.  The gate's
- * level is the entry's, pushed or adopted.
+ * the requests are the CPU's exit halfword alone, which every request in
+ * this module raises (cpu_exit) until cpu_exec takes it, and the code is
+ * the engine's generation's (units aren't in the code buffer); the
+ * activation isn't counted, and the record's suspension, breakpoint and
+ * fault marks are idle already.  The gate's level is the entry's, pushed
+ * or adopted.
  */
 .Lfrl:
     cmp     x10, x9
@@ -1061,16 +1059,9 @@ xt_ec_fast_resume:
     ldr     w10, [x10, :lo12:rcu_gp_ctr]
     str     w10, [x14, #R_CTR]
 1:
-    adrp    x10, xtd_out_fast
-    ldrb    w10, [x10, :lo12:xtd_out_fast]
-    tbz     w10, #XTD_LEAN_CHECK_BIT, 2f
     add     x11, x13, #(CS_ICOUNT_HIGH & ~0xfff)
     ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
     cbnz    w11, .Lfr_clear
-    b       3f
-2:
-    fr_requests
-3:
     /* The guest's FP mode back, where native code's is held. */
     ldr     x11, [x16, #F_ENV]
     ldr     w10, [x11, #E_FPCR_HELD]
@@ -1489,7 +1480,6 @@ xt_ec_fast_depart:
 xtd_mod_out:
     adrp    x11, xtd_out_fast
     ldrb    w11, [x11, :lo12:xtd_out_fast]
-    tbnz    w11, #1, xtd_mod_out_lean   /* XTD_LEAN_BOOK */
     cbz     w11, 9f
     mo_target
 .Lmo_full:
@@ -1641,24 +1631,23 @@ xtd_mod_out:
     b       xtd_mod_exit
 
 /*
- * xtd_mod_out's lean form (xtd_out_fast's XTD_LEAN_* parts, under
- * XTCG_DIRECT_LEAN): the same departure where the entry into units found
- * what only C changes as the fast way needs it (XtDirectThread.lean,
- * direct_lean; 0 sends it to xtd_mod_out's own checks).  With
- * XTD_LEAN_BOOK, the frame's per-thread fields are the entry's, and none
- * of ec_callout's bookkeeping is written: a C path that meets the frame
- * (XT_EC_KEPT_DIRECT_LEAN) normalizes and discards it without them.  With
- * XTD_LEAN_CHECK, the call's checks are the target's, the ring's and a
- * request's (the CPU's exit halfword, which every request in this module
- * raises), and the resume reads the engine's generation alone; without
- * it, xtd_mod_out's checks, and the code buffer's flush count for the
- * resume.  DR6 is idle at the entry: not cleared.  With XTD_LEAN_GATE,
- * the thread's innermost gate level stays across the call, marked
- * XT_ADM_OUT by a release store after the engine's last access, rather
- * than popped by a compare-and-swap: the next entry adopts it (adm_enter).
- * An admitted level only; anything else is the dispatch's to report.
+ * xtd_mod_out's lean form, the units' way out instead under XTD_OUT_LEAN
+ * (xt_direct_exit_lean): the same departure where the entry into units
+ * found what only C changes as the fast way needs it (XtDirectThread.lean,
+ * direct_lean; 0 sends it to xtd_mod_out's own checks).  The frame's
+ * per-thread fields are the entry's, and none of ec_callout's bookkeeping
+ * is written: a C path that meets the frame (XT_EC_KEPT_DIRECT_LEAN)
+ * normalizes and discards it without them.  The call's checks are the
+ * target's, the ring's and a request's (the CPU's exit halfword, which
+ * every request in this module raises), and the resume reads the
+ * engine's generation alone.  DR6 is idle at the entry: not cleared.  The
+ * thread's innermost gate level stays across the call, marked XT_ADM_OUT
+ * by a release store after the engine's last access, rather than popped
+ * by a compare-and-swap: the next entry adopts it (adm_enter).  An
+ * admitted level only; anything else is the dispatch's to report.
  * XtDirectThread stays in x6.
  */
+    .globl xtd_mod_out_lean
 xtd_mod_out_lean:
     mo_target
     ldr     x12, [x18, #TEB_CPU_AREA]
@@ -1668,14 +1657,9 @@ xtd_mod_out_lean:
     ldr     x6, [x14, #T_DIRECT]
     ldrb    w16, [x6, #D_LEAN]
     cbz     w16, .Lmo_full
-    tbnz    w16, #XTD_LEAN_CHECK_BIT, 1f
-    mo_checks
-    b       2f
-1:
     add     x11, x15, #(CS_ICOUNT_HIGH & ~0xfff)
     ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
     cbnz    w11, 9f
-2:
     ldr     x7, [x14, #T_READER]
     /* The ring's top read only inside the ring, as xtd_mod_out reads it. */
     ldr     x16, [x6, #D_RING_BASE]
@@ -1718,13 +1702,6 @@ xtd_mod_out_lean:
     adrp    x16, xtd_gen
     ldr     w16, [x16, :lo12:xtd_gen]
     str     x16, [x13, #(F_FR_NEXT + 8)] /* fr_slot: the generation */
-    ldrb    w30, [x6, #D_LEAN]
-    tbnz    w30, #XTD_LEAN_CHECK_BIT, 7f
-    adrp    x16, tb_ctx
-    add     x16, x16, :lo12:tb_ctx
-    ldr     w16, [x16, #TBC_FLUSH_COUNT]
-    str     w16, [x13, #F_FR_FLUSH]
-7:
     /* The release, as xtd_mod_out's. */
     mov     w12, #0
     ldr     w16, [x7, #R_DEPTH]
@@ -1749,7 +1726,6 @@ xtd_mod_out_lean:
     cbnz    w12, .Lmo_tail
     mov     sp, x23
     mov     x9, x10
-    tbz     w30, #XTD_LEAN_GATE_BIT, xt_ec_exit_dispatch
     ldr     x16, [x18, #TEB_CPU_AREA]
     ldr     x16, [x16, #AREA_GATE]
     cbz     x16, xt_ec_exit_dispatch

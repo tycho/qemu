@@ -676,7 +676,8 @@ bool xt_ec_fast_asm;
 /*
  * x-direct's departure in assembly can run (arm64ec.S's xtd_mod_out reads
  * it, XTD_OUT_FAST): xtd_fast and xt_ec_fast_asm, and no test injection,
- * all fixed at init; with its lean form's parts (XTD_LEAN_*).
+ * all fixed at init; and whether the units leave by its lean form
+ * (XTD_OUT_LEAN).
  */
 uint8_t xtd_out_fast;
 uint64_t xt_ec_windows[XT_EC_WINDOWS];
@@ -701,11 +702,10 @@ static int process_init(void)
     xt_engine_init(settings, &init_applied, &init_rejected);
     xt_ec_fast_asm = ec_fast_asm_ok();
     if (xtd_fast && xt_ec_fast_asm && !xt_inject_point) {
-        static const uint8_t lean[] = {
-            0, XTD_LEAN_BOOK, XTD_LEAN_BOOK | XTD_LEAN_CHECK, XTD_LEAN_MASK
-        };
-
-        xtd_out_fast = XTD_OUT_FAST | lean[xtd_lean_level];
+        xtd_out_fast = XTD_OUT_FAST | (xtd_lean ? XTD_OUT_LEAN : 0);
+        if (xtd_lean) {
+            xt_direct_exit_lean();
+        }
     }
     tcg_foreign_pc = ec_foreign_pc;
     tcg_foreign_goto = ec_foreign_goto;
