@@ -7,6 +7,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/atomic.h"
+#include "qemu/rcu.h"
 #include "hw/core/cpu.h"
 #include "cpu.h"
 #include "tcg/tcg.h"
@@ -109,16 +110,26 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
      * the instruction's start for the engine to raise the fault from.
      */
     if (f->kind == XT_FK_DIRECT) {
-        uintptr_t stub;
+        uintptr_t stub = 0;
+        bool unprotected;
 
-        if (f->is_write && f->code == STATUS_ACCESS_VIOLATION &&
-            !xt_mem_stale_write(f->addr) &&
-            page_unprotect(NULL, f->addr, 0)) {      /* not in a TB */
+        /*
+         * Units may run outside RCU's read section (xt_direct_run's lean
+         * form): the invalidation and the page flags' lookup read under it.
+         */
+        rcu_read_lock();
+        unprotected = f->is_write && f->code == STATUS_ACCESS_VIOLATION &&
+                      !xt_mem_stale_write(f->addr) &&
+                      page_unprotect(NULL, f->addr, 0);  /* not in a TB */
+        if (!unprotected) {
+            stub = xt_direct_fault(t, f);
+        }
+        rcu_read_unlock();
+        if (unprotected) {
             t->active = prev;
             f->busy = 0;
             xt_continue_native(&f->ctx);
         }
-        stub = xt_direct_fault(t, f);
         if (!stub) {
             fprintf(stderr, "xtajit: a fault in direct code at %" PRIx64
                     " with no record (address %" VADDR_PRIx ")\n",
