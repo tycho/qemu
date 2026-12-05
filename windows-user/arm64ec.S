@@ -136,7 +136,7 @@ xt_check_call:
 #define F_FR_READER 0x418
 #define F_FR_FLUSH  0x420
 #define F_FR_LO     0x428       /* then fr_hi */
-#define F_FR_ADM    0x438       /* then fr_level */
+#define F_FR_ADM    0x438
 #define F_DEP_FPSR  0x3d8
 #define C_X(n)      (0x08 + 8 * (n))
 #define C_SP        0x100
@@ -732,9 +732,93 @@ DispatchJump:
     mov     w15, #1             /* XT_EC_ENTRY_CALL */
     b       2f
 
+/*
+ * A units' lean call's own return (the frame kept XT_EC_KEPT_DIRECT_LEAN,
+ * its key lr, its RSP sp: the x64 return address the units pushed, not EC
+ * code) adopts the gate level the departure kept by the address the entry
+ * into units recorded (fr_adm, whose place in XtGate.checking gives the
+ * level's COUNT), as adm_enter adopts: its byte claimed from XT_ADM_OUT,
+ * to 0 over a level already admitted (inherited: no gate read), else to
+ * 1; the word re-read; the gate read if not inherited; the byte cleared.
+ * A failed claim (an entry during the call, an interruption or a
+ * callback, adopted the level) takes the entry from the start, through
+ * adm_enter.  The word must then hold that level innermost: a lower
+ * COUNT (the departure popped it, a tail in C, leaving the byte above
+ * COUNT for the next push to write) or a parked or poisoned word also
+ * goes to adm_enter; a higher COUNT, a level leaked during the call,
+ * poisons the word, as after a push.  The word is checked before the
+ * gate, so that a refusal pops the level the return holds.  Once
+ * claimed, an entry interrupting pushes above it, so COUNT no longer
+ * moves under it.
+ * Then into simulation and the lean resume (.Lfrl), which finds the frame
+ * still kept.  As adm_enter: x10-x12, x16, x17 (outside simulation, an
+ * x64 context applied here keeps them), and nothing that sets flags
+ * before NZCV is read.
+ */
     .globl RetToEntryThunk
 RetToEntryThunk:
     cap_check 2
+    ldr     x17, [x18, #TEB_CPU_AREA]
+    ldr     x16, [x17, #AREA_FRAME]
+    ldr     w10, [x16, #F_KIND]
+    ldr     x11, [x16, #F_FR_KEY]
+    ldr     x12, [x16, #F_FR_RSP]
+    eor     x10, x10, #XT_EC_KEPT_DIRECT_LEAN
+    eor     x11, x11, lr
+    sub     x12, sp, x12
+    orr     x10, x10, x11
+    orr     x10, x10, x12
+    cbnz    x10, .Lret_entry
+    ldr     x12, [x16, #F_FR_ADM]
+    ldr     x16, [x17, #AREA_GATE]
+    /* w10 as for a push: 0 over an admitted level, which it inherits. */
+    sub     x11, x12, x16
+    sub     x11, x11, #G_CHECKING
+    mov     w10, #1
+    cbz     x11, .Lret_claim
+    ldurb   w10, [x12, #-1]
+    cbz     w10, .Lret_claim
+    mov     w10, #1
+.Lret_claim:
+    mov     w11, #2                     /* XT_ADM_OUT */
+    casb    w11, w10, [x12]
+    sub     w11, w11, #2
+    cbnz    w11, .Lret_entry
+    /* The level's COUNT: its byte's index in checking, plus 1. */
+    sub     x11, x12, x16
+    sub     x11, x11, #(G_CHECKING - 1)
+    ldr     x10, [x16, #G_ADM]
+    tbnz    x10, #60, .Lret_entry
+    tbnz    x10, #61, .Lret_entry
+    ubfx    x10, x10, #32, #14
+    sub     x10, x10, x11
+    tbnz    x10, #63, .Lret_entry
+    cbnz    x10, xt_ec_adm_poison_entry
+    ldrb    w10, [x12]
+    cbz     w10, .Lret_admit
+    ldr     w10, [x16, #G_CLOSED]
+    cbnz    w10, .Lret_closed
+    adrp    x10, xt_gate_closed_by
+    ldr     x10, [x10, :lo12:xt_gate_closed_by]
+    cbnz    x10, .Lret_closed_by
+.Lret_admit:
+    strb    wzr, [x12]
+    mov     w16, #1
+    strb    w16, [x17]
+    mrs     x24, nzcv
+    mov     x9, lr
+    mov     w15, #2             /* XT_EC_ENTRY_RETURN */
+    ldr     x16, [x17, #AREA_FRAME]
+    b       .Lfrl
+.Lret_closed_by:
+    sub     x10, x10, x16
+    cbz     x10, .Lret_admit
+    ldr     w10, [x16, #G_INTERNAL]
+    cbnz    w10, .Lret_admit
+.Lret_closed:
+    sub     x11, x11, #1
+    b       xt_ec_adm_reject_entry
+.Lret_entry:
     adm_enter
     mov     x9, lr
     mov     w15, #2             /* XT_EC_ENTRY_RETURN */
@@ -828,7 +912,7 @@ xt_ec_fast_resume:
     cmp     w11, #XT_EC_KEPT_DIRECT_FAST
     b.eq    .Lfrd
     cmp     w11, #XT_EC_KEPT_DIRECT_LEAN
-    b.eq    .Lfrl
+    b.eq    .Lfrl_entry
     cmp     x10, x9
     ccmp    x12, x14, #0, eq
     ccmp    w11, #1, #0, eq             /* XT_EC_KEPT_FAST */
@@ -1042,47 +1126,66 @@ xt_ec_fast_resume:
  * fault marks are idle already.  The gate's level is the entry's, pushed
  * or adopted.
  */
-.Lfrl:
+.Lfrl_entry:
+    /*
+     * After a full entry (not RetToEntryThunk's own admission): the
+     * entry's level must be the one the frame's departure kept (fr_adm,
+     * the next departure's to mark), the word's innermost; else declined.
+     */
+    ldr     x6, [x16, #F_FR_ADM]
+    ldr     x23, [x17, #AREA_GATE]
+    sub     x6, x6, x23
+    sub     x6, x6, #(G_CHECKING - 1)
+    ldr     x23, [x23, #G_ADM]
+    eor     x6, x6, x23, lsr #32
+    cbnz    x6, .Lfr_decline
+.Lfrl_match:
     cmp     x10, x9
     ccmp    x12, x14, #0, eq
     b.ne    .Lfr_decline
-    cbz     x10, .Lfr_decline
-    cbz     x13, .Lfr_decline
+.Lfrl:
+    /*
+     * Matched (its key and RSP), in simulation: still kept (an entry
+     * before InSimulation's store gives it up), and no single step coming
+     * in; then from the CPU state in x11.
+     */
+    ldr     w10, [x16, #F_KIND]
+    cmp     w10, #XT_EC_KEPT_DIRECT_LEAN
+    b.ne    .Lfr_decline
     tbnz    w24, #21, .Lfr_decline
-    mrs     x10, fpcr
     ldr     x11, [x16, #F_ENV]
-    ldr     w11, [x11, #E_FPCR_NATIVE]
-    cmp     x10, x11
+    mrs     x10, fpcr
+    ldr     w12, [x11, #E_FPCR_NATIVE]
+    cmp     x10, x12
     b.ne    .Lfr_decline
     adrp    x10, xtd_gen
     ldr     w10, [x10, :lo12:xtd_gen]
-    ldr     w11, [x16, #(F_FR_NEXT + 8)]
-    cmp     w10, w11
+    ldr     w12, [x16, #(F_FR_NEXT + 8)]
+    cmp     w10, w12
     b.ne    .Lfr_decline
     ldr     x12, [x16, #F_FR_T]         /* the record */
     ldr     x13, [x16, #(F_FR_T + 8)]   /* the CPU */
     ldr     x14, [x16, #F_FR_READER]
     mov     w10, #XT_ACQUIRING
-    mov     w11, #XT_ACT_DIRECT
-    stp     w10, w11, [x12, #T_STATE]
+    mov     w7, #XT_ACT_DIRECT
+    stp     w10, w7, [x12, #T_STATE]
     mov     w10, #1
     strb    w10, [x13, #CS_RUNNING]
     adrp    x10, pending_cpus
     ldr     w10, [x10, :lo12:pending_cpus]
     cbnz    w10, .Lfr_start
     ldr     w10, [x14, #R_DEPTH]
-    add     w11, w10, #1
-    str     w11, [x14, #R_DEPTH]
+    add     w7, w10, #1
+    str     w7, [x14, #R_DEPTH]
     cbnz    w10, 1f
     adrp    x10, rcu_gp_ctr
     ldr     w10, [x10, :lo12:rcu_gp_ctr]
     str     w10, [x14, #R_CTR]
 1:
-    add     x11, x13, #(CS_ICOUNT_HIGH & ~0xfff)
-    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
-    cbnz    w11, .Lfr_clear
+    add     x10, x13, #(CS_ICOUNT_HIGH & ~0xfff)
+    ldrh    w10, [x10, #(CS_ICOUNT_HIGH & 0xfff)]
+    cbnz    w10, .Lfr_clear
     /* The guest's FP mode back, where native code's is held. */
-    ldr     x11, [x16, #F_ENV]
     ldr     w10, [x11, #E_FPCR_HELD]
     tbz     w10, #0, 4f                 /* X86_HOST_FPCR_NATIVE */
     ldr     w10, [x11, #E_FPCR_GUEST]
