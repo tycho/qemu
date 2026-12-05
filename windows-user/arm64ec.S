@@ -1111,7 +1111,7 @@ xt_ec_fast_resume:
     b.ne    .Lfr_decline
     ldr     x12, [x16, #F_FR_T]         /* the record */
     ldr     x13, [x16, #(F_FR_T + 8)]   /* the CPU */
-    ldr     x14, [x16, #F_FR_READER]
+    /* cpu_exec_start; no RCU read section (xt_direct_run). */
     mov     w10, #XT_ACQUIRING
     mov     w7, #XT_ACT_DIRECT
     stp     w10, w7, [x12, #T_STATE]
@@ -1120,14 +1120,6 @@ xt_ec_fast_resume:
     adrp    x10, pending_cpus
     ldr     w10, [x10, :lo12:pending_cpus]
     cbnz    w10, .Lfr_start
-    ldr     w10, [x14, #R_DEPTH]
-    add     w7, w10, #1
-    str     w7, [x14, #R_DEPTH]
-    cbnz    w10, 1f
-    adrp    x10, rcu_gp_ctr
-    ldr     w10, [x10, :lo12:rcu_gp_ctr]
-    str     w10, [x14, #R_CTR]
-1:
     add     x10, x13, #(CS_ICOUNT_HIGH & ~0xfff)
     ldrh    w10, [x10, #(CS_ICOUNT_HIGH & 0xfff)]
     cbnz    w10, .Lfr_clear
@@ -1753,7 +1745,6 @@ xtd_mod_out_lean:
     add     x11, x15, #(CS_ICOUNT_HIGH & ~0xfff)
     ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
     cbnz    w11, 9f
-    ldr     x7, [x14, #T_READER]
     /* The ring's top read only inside the ring, as xtd_mod_out reads it. */
     ldr     x16, [x16, #D_RING_BASE]
     sub     x16, x17, x16
@@ -1796,27 +1787,17 @@ xtd_mod_out_lean:
     str     x16, [x13, #F_FR_RSP]
     add     x16, x17, #16
     str     x16, [x13, #F_FR_NEXT]
-    /* The release, as xtd_mod_out's. */
-    mov     w12, #0
-    ldr     w16, [x7, #R_DEPTH]
-    sub     w16, w16, #1
-    str     w16, [x7, #R_DEPTH]
-    cbnz    w16, 1f
-    stlr    wzr, [x7]                   /* ctr */
-    ldrb    w16, [x7, #R_WAITING]
-    cbz     w16, 1f
-    orr     w12, w12, #XT_EC_TAIL_RCU
-1:
+    /*
+     * The release: cpu_exec_end as xtd_mod_out's (the lean form's units
+     * run outside RCU's read section: xt_direct_run).
+     */
     strb    wzr, [x15, #CS_RUNNING]
     adrp    x16, pending_cpus
-    ldr     w16, [x16, :lo12:pending_cpus]
-    cbz     w16, 2f
-    orr     w12, w12, #XT_EC_TAIL_EXCL
-2:
+    ldr     w12, [x16, :lo12:pending_cpus]
     mov     x16, sp
     str     x16, [x13, #F_RESUME]
     str     xzr, [x14, #T_STATE]        /* XT_WINDOWS, XT_ACT_NONE */
-    cbnz    w12, .Lmo_tail
+    cbnz    w12, .Lmol_tail
     mov     sp, x23
     mov     x9, x10
     ldr     x16, [x13, #F_FR_ADM]
@@ -1826,6 +1807,9 @@ xtd_mod_out_lean:
     and     x16, x6, #-4
     add     x17, x9, x16
     b       xt_ec_exit_entry_thunk
+.Lmol_tail:
+    mov     w12, #XT_EC_TAIL_EXCL
+    b       .Lmo_tail
 9:
     b       xtd_mod_exit
 

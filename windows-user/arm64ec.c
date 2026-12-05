@@ -3649,6 +3649,11 @@ uintptr_t xt_ec_fast_slow(XtEcFrame *f, int why)
     uintptr_t code;
 
     qatomic_inc(&ec_fast_slows[why]);
+    if (why == XT_EC_FAST_CLEAR &&
+        f->resume_kind == XT_EC_KEPT_DIRECT_LEAN) {
+        /* The lean resume takes no RCU read section; the decline drops one. */
+        rcu_read_lock_reader(t->rcu_reader);
+    }
     if (why == XT_EC_FAST_START) {
         cpu_exec_start_finish(t->cpu);
         rcu_read_lock_reader(t->rcu_reader);

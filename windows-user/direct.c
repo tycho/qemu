@@ -1812,8 +1812,8 @@ static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
 /*
  * The lean form of the native round trip in assembly (arm64ec.S's
  * xtd_mod_out_lean and the lean resume), for an entry into units: the
- * thread's own fields of the kept frame (its record, CPU and RCU reader)
- * are written here rather than at each departure, and what only C or
+ * thread's own fields of the kept frame (its record and CPU) are written
+ * here rather than at each departure, and what only C or
  * TCG's code on the thread changes is checked here rather than at each
  * departure and resume.  Units change none of it: a segment load, a debug
  * register's write and a raising helper each end the activation; native
@@ -1856,7 +1856,6 @@ static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
     }
     f->fr_t = t;
     f->fr_cs = cs;
-    f->fr_reader = t->rcu_reader;
     /* The ring's generation, which the resume compares with xtd_gen. */
     f->fr_slot = (uint64_t **)(uintptr_t)t->direct->gen;
     f->fr_adm = &g->checking[c - 1];
@@ -1982,6 +1981,7 @@ int xt_direct_run(XtThread *t, bool entry)
     for (;;) {
         uintptr_t host;
         uint64_t tu = 0;
+        uint8_t lean;
 
         if (unlikely(xt_susp_native) && xt_is_ec_code(env->eip)) {
             qatomic_set(&t->suspend_req, 1);
@@ -2015,11 +2015,26 @@ int xt_direct_run(XtThread *t, bool entry)
         nent++;
         state_in(env, d, &st);
         d->f.pending = false;
-        d->lean = direct_lean(t, cs, env, rr);
+        lean = d->lean = direct_lean(t, cs, env, rr);
         if (xtd_prof) {
             tu = ticks_now();
         }
+        /*
+         * The lean form's units run outside RCU's read section, so that
+         * its round trip to native code needn't leave it and come back:
+         * units read nothing RCU protects (their code, tables and rings
+         * are never freed; a retired unit's code stays), and what they
+         * reach C for takes the section itself (their faults, the
+         * resume's slow ways).  An entry that discards the activation
+         * meanwhile finds it holding nothing.
+         */
+        if (lean) {
+            rcu_read_unlock_reader(rr);
+        }
         xtd_mod_enter(&st, host, env);
+        if (lean) {
+            rcu_read_lock_reader(rr);
+        }
         if (xtd_prof) {
             ut += ticks_now() - tu;
         }
