@@ -200,10 +200,13 @@ typedef struct XtEcFrame {
  */
 #define XT_EC_KEPT_DIRECT_FAST 3
 /*
- * Its lean form (xtd_mod_out_lean, XTD_LEAN_*): the same frame, with what
- * C keeps per thread (fr_t, fr_cs, fr_reader) written at the entry into
- * units (direct_lean), and ec_callout's bookkeeping not written: a C path
- * that meets the frame normalizes and discards it without them.
+ * Its lean form (xtd_mod_out_lean): the same frame, with what C keeps per
+ * thread (fr_t, fr_cs, fr_reader) and the ring's generation (fr_slot's
+ * place) written at the entry into units (direct_lean), and ec_callout's
+ * bookkeeping not written: a C path that meets the frame normalizes and
+ * discards it without them.  The ring's top isn't copied: fr_next is past
+ * it, the landing read there, and the thread's ring top set from it when
+ * the frame is given up (ec_frame_normalize).
  */
 #define XT_EC_KEPT_DIRECT_LEAN 4
 
