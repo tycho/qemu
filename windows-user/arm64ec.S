@@ -1071,11 +1071,10 @@ xt_ec_fast_resume:
     msr     fpcr, x10
     str     wzr, [x11, #E_FPCR_HELD]    /* X86_HOST_FPCR_GUEST */
 4:
-    /* The frame consumed; EIP, the record's state. */
+    /* The frame consumed (its kind and resume: the key is then dead). */
     ldr     x7, [x16, #F_RESUME]
     str     xzr, [x16, #F_RESUME]
     str     wzr, [x16, #F_KIND]
-    str     xzr, [x16, #F_FR_KEY]
     str     x9, [x11, #E_EIP]
     mov     w10, #XT_ENGINE
     str     w10, [x12, #T_STATE]
@@ -1083,7 +1082,7 @@ xt_ec_fast_resume:
     mov     x23, sp
     mov     x28, x11
     ldr     x17, [x16, #F_FR_NEXT]
-    ldr     x13, [x16, #F_FR_LAND]
+    ldur    x13, [x17, #-8]
     mov     x10, x9
     msr     nzcv, x24
     mov     x9, #1
@@ -1669,9 +1668,8 @@ xtd_mod_out_lean:
     add     x16, x16, #16
     lsr     x16, x16, #16
     cbnz    x16, 9f
-    ldp     x11, x12, [x17]             /* the ring's top: key, landing */
+    ldr     x11, [x17]                  /* the ring's top's key */
     cbz     x11, 9f
-    str     x17, [x6, #D_TOP]           /* for a discard */
     /*
      * Native code's FP mode and FPSR's flags, as xtd_mod_out leaves them,
      * x-ncfpcr's part decided at the entry (XTD_LEAN_FLAGS: units' STMXCSR
@@ -1693,17 +1691,18 @@ xtd_mod_out_lean:
 6:
     mrs     x16, fpsr
     str     x16, [x13, #F_DEP_FPSR]
+    /*
+     * The frame: its key, RSP past it, and the ring's top past the
+     * landing's entry (the landing read there, the thread's ring top for
+     * a discard); the generation is the entry's.
+     */
     mov     w16, #XT_EC_KEPT_DIRECT_LEAN
     str     w16, [x13, #F_KIND]
     str     x11, [x13, #F_FR_KEY]
-    str     x12, [x13, #F_FR_LAND]
     add     x16, x23, #8
     str     x16, [x13, #F_FR_RSP]
     add     x16, x17, #16
     str     x16, [x13, #F_FR_NEXT]
-    adrp    x16, xtd_gen
-    ldr     w16, [x16, :lo12:xtd_gen]
-    str     x16, [x13, #(F_FR_NEXT + 8)] /* fr_slot: the generation */
     /* The release, as xtd_mod_out's. */
     mov     w12, #0
     ldr     w16, [x7, #R_DEPTH]
@@ -1721,10 +1720,9 @@ xtd_mod_out_lean:
     cbz     w16, 2f
     orr     w12, w12, #XT_EC_TAIL_EXCL
 2:
-    str     wzr, [x14, #T_ACTIVE]       /* XT_ACT_NONE */
     mov     x16, sp
     str     x16, [x13, #F_RESUME]
-    str     wzr, [x14, #T_STATE]        /* XT_WINDOWS */
+    str     xzr, [x14, #T_STATE]        /* XT_WINDOWS, XT_ACT_NONE */
     cbnz    w12, .Lmo_tail
     mov     sp, x23
     mov     x9, x10

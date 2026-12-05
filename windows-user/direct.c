@@ -1847,6 +1847,8 @@ static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
     f->fr_t = t;
     f->fr_cs = cs;
     f->fr_reader = t->rcu_reader;
+    /* The ring's generation, which the resume compares with xtd_gen. */
+    f->fr_slot = (uint64_t **)(uintptr_t)t->direct->gen;
     t->ec_seen = false;
     return XTD_LEAN_ON |
            (tcg_ncfpcr != TCG_NCFPCR_QEMU ? XTD_LEAN_FLAGS : 0);
@@ -1898,6 +1900,13 @@ bool xt_direct_resumable(XtThread *t)
     XtDirectThread *d = t->direct;
 
     return d && d->kept && d->keep_gen == qatomic_read(&xtd_gen);
+}
+
+void xt_direct_kept_top(XtThread *t, uint64_t top)
+{
+    if (t->direct) {
+        t->direct->top = top;
+    }
 }
 
 void xt_direct_resume(XtThread *t)

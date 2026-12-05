@@ -3505,6 +3505,9 @@ static void ec_frame_normalize(XtThread *t, XtEcFrame *f, uint64_t fpsr)
 {
     if (f->resume_kind == XT_EC_KEPT_FAST ||
         xt_ec_kept_direct_fast(f->resume_kind)) {
+        if (f->resume_kind == XT_EC_KEPT_DIRECT_LEAN) {
+            xt_direct_kept_top(t, (uintptr_t)(f->fr_next - 2));
+        }
         x86_host_fp_exit_fpsr(t->env, fpsr);
         f->resume_kind = XT_EC_KEPT_C;
         f->fr_key = 0;

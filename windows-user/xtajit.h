@@ -867,6 +867,11 @@ int xt_direct_run(XtThread *t, bool entry);
  */
 bool xt_direct_resumable(XtThread *t);
 G_NORETURN void xt_direct_resume(XtThread *t);
+/*
+ * A lean frame (XT_EC_KEPT_DIRECT_LEAN) given up: the thread's ring top as
+ * its departure left it, TOP, for the next activation.
+ */
+void xt_direct_kept_top(XtThread *t, uint64_t top);
 G_NORETURN void xt_ec_direct_depart(XtThread *t, uintptr_t sp);
 bool xt_direct_pc(uintptr_t pc);
 uintptr_t xt_direct_fault(XtThread *t, const XtFault *f);
