@@ -210,6 +210,11 @@ typedef struct XtDirectThread {
     uint8_t *ring_base;     /* guard, ring, guard: 64 KiB each */
     uint64_t top;
     uint32_t gen;
+    /*
+     * The native round trip's lean form for this entry into units
+     * (direct_lean): xtd_out_fast's XTD_LEAN_* bits, or 0.
+     */
+    uint8_t lean;
     struct {
         bool pending, cross, maperr, replay;
         uint32_t code;
@@ -235,6 +240,7 @@ typedef struct XtDirectThread {
 /* The assembly departure's (arm64ec.S's xtd_mod_out) */
 QEMU_BUILD_BUG_ON(offsetof(XtDirectThread, top) != 8);
 QEMU_BUILD_BUG_ON(offsetof(XtDirectThread, ring_base) != 0);
+QEMU_BUILD_BUG_ON(offsetof(XtDirectThread, lean) != 0x14);
 QEMU_BUILD_BUG_ON(XTD_RING_SIZE != 0x10000);
 
 /*
@@ -322,6 +328,14 @@ bool xtd_fast;
  * (RC, FTZ, DAZ) to the C departure (xtd_mod_out's mask of MXCSR).
  */
 uint32_t xtd_mx_off;
+
+/*
+ * Development: XTCG_DIRECT_LEAN=N, the native round trip's lean form in
+ * assembly (xtd_out_fast's XTD_LEAN_* bits), by parts: 0 none, 1 the
+ * bookkeeping once per entry, 2 (the default) also the checks once per
+ * entry.
+ */
+uint8_t xtd_lean_level = 2;
 
 /*
  * An activation's own costs, trimmed (development: XTCG_DIRECT_TRIM, a
@@ -486,6 +500,9 @@ static bool xtd_ok(void)
                      strstr(getenv("XTCG_DT_OFF"), "nopnext");
     if (getenv("XTCG_DT_OFF") && strstr(getenv("XTCG_DT_OFF"), "mxfast")) {
         xtd_mx_off = 0xe040;
+    }
+    if (getenv("XTCG_DIRECT_LEAN")) {
+        xtd_lean_level = MIN(atoi(getenv("XTCG_DIRECT_LEAN")), 2);
     }
     if (getenv("XTCG_DIRECT_TRIM")) {
         xtd_trim = atoi(getenv("XTCG_DIRECT_TRIM"));
@@ -1777,6 +1794,48 @@ static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
 
 
 /*
+ * The lean form of the native round trip in assembly (arm64ec.S's
+ * xtd_mod_out_lean and the lean resume), for an entry into units: the
+ * thread's own fields of the kept frame (its record, CPU and RCU reader)
+ * are written here rather than at each departure, and what only C or
+ * TCG's code on the thread changes is checked here rather than at each
+ * departure and resume.  Units change none of it: a segment load, a debug
+ * register's write and a raising helper each end the activation; native
+ * code reaches it only through an entry, which discards a kept frame.
+ * What a departure in C sets for itself is as it leaves it already: no
+ * pending exception, I/O allowed, the classification cleared.  The
+ * resume finds the record's suspension, breakpoint and fault marks idle,
+ * as it would leave them.  xtd_out_fast's XTD_LEAN_* bits, or 0 (the
+ * departure in assembly then checks everything itself).
+ */
+static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
+                           struct rcu_reader_data *rr)
+{
+    uint8_t lean = xtd_out_fast & XTD_LEAN_MASK;
+    XtEcFrame *f;
+
+    if (!lean) {
+        return 0;
+    }
+    f = xt_cpu_area(NtCurrentTeb())->EmulatorData[1];
+    /* DR6: BS and B0-B3, which the departure in C clears. */
+    if (rr != t->rcu_reader || f->resume_sp || t->fault.busy ||
+        cs->cflags_next_tb != -1 || cs->exception_index != -1 ||
+        !cs->neg.can_do_io || !cs->host_fp_guest || cs->host_fp_suspended ||
+        xtd_mx_off || cpu_single_stepping(cs) ||
+        !QTAILQ_EMPTY(&cs->breakpoints) || (env->dr[6] & 0x400f) ||
+        !xt_ec_segs_loaded(t) || t->ec_suspended || t->after_suspend ||
+        t->bp_skip || t->bp_hit || t->gfault.code) {
+        return 0;
+    }
+    f->fr_t = t;
+    f->fr_cs = cs;
+    f->fr_reader = t->rcu_reader;
+    t->ec_seen = false;
+    return lean;
+}
+
+/*
  * The activation kept across a call to native code at env->eip, as
  * x-ecinline keeps a TB's frame (ec_callout): ownership given back and the
  * host FP state released, as the activation's end gives them, then out to
@@ -1918,6 +1977,7 @@ int xt_direct_run(XtThread *t, bool entry)
         nent++;
         state_in(env, d, &st);
         d->f.pending = false;
+        d->lean = direct_lean(t, cs, env, rr);
         if (xtd_prof) {
             tu = ticks_now();
         }

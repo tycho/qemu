@@ -675,10 +675,10 @@ static bool ec_fast_asm_ok(void);
 bool xt_ec_fast_asm;
 /*
  * x-direct's departure in assembly can run (arm64ec.S's xtd_mod_out reads
- * it): xtd_fast and xt_ec_fast_asm, and no test injection, all fixed at
- * init.
+ * it, XTD_OUT_FAST): xtd_fast and xt_ec_fast_asm, and no test injection,
+ * all fixed at init; with its lean form's parts (XTD_LEAN_*).
  */
-bool xtd_out_fast;
+uint8_t xtd_out_fast;
 uint64_t xt_ec_windows[XT_EC_WINDOWS];
 /* Their rare ways through C, for exitreport: XT_EC_TAIL_*, XT_EC_FAST_* */
 static unsigned ec_fast_tails[4], ec_fast_slows[3];
@@ -700,7 +700,13 @@ static int process_init(void)
     xt_direct_init();
     xt_engine_init(settings, &init_applied, &init_rejected);
     xt_ec_fast_asm = ec_fast_asm_ok();
-    xtd_out_fast = xtd_fast && xt_ec_fast_asm && !xt_inject_point;
+    if (xtd_fast && xt_ec_fast_asm && !xt_inject_point) {
+        static const uint8_t lean[] = {
+            0, XTD_LEAN_BOOK, XTD_LEAN_MASK
+        };
+
+        xtd_out_fast = XTD_OUT_FAST | lean[xtd_lean_level];
+    }
     tcg_foreign_pc = ec_foreign_pc;
     tcg_foreign_goto = ec_foreign_goto;
     tcg_foreign_code = ec_foreign_code;
@@ -3489,7 +3495,7 @@ static TCGEcCallout ec_callout(uintptr_t sp, void *envp)
 static void ec_frame_normalize(XtThread *t, XtEcFrame *f, uint64_t fpsr)
 {
     if (f->resume_kind == XT_EC_KEPT_FAST ||
-        f->resume_kind == XT_EC_KEPT_DIRECT_FAST) {
+        xt_ec_kept_direct_fast(f->resume_kind)) {
         x86_host_fp_exit_fpsr(t->env, fpsr);
         f->resume_kind = XT_EC_KEPT_C;
         f->fr_key = 0;
@@ -3633,7 +3639,7 @@ uintptr_t xt_ec_fast_slow(XtEcFrame *f, int why)
         cpu_exec_start_finish(t->cpu);
         rcu_read_lock_reader(t->rcu_reader);
         /* x-direct's frame resumes only in assembly: given back instead. */
-        if (f->resume_kind != XT_EC_KEPT_DIRECT_FAST &&
+        if (!xt_ec_kept_direct_fast(f->resume_kind) &&
             likely(ec_resume_clear(t, t->cpu))) {
             code = ec_resume_owned(t, f);
             host_fp_status_write(fpsr);
@@ -3774,7 +3780,7 @@ static __attribute__((noinline)) uintptr_t ec_enter_kept(XtThread *t,
         ec_rebase(t, f);
     }
     /* Its assembly form resumes only there (xt_ec_fast_resume). */
-    if (f->resume_kind == XT_EC_KEPT_DIRECT_FAST) {
+    if (xt_ec_kept_direct_fast(f->resume_kind)) {
         ec_frame_normalize(t, f, host_fp_status_read());
         ec_rebase(t, f);
     }
