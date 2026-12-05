@@ -217,6 +217,7 @@ xt_check_call:
 #define T_DIRECT        0x6f0   /* XtDirectThread, its ring's top at 8 */
 #define D_TOP           0x08
 #define D_LEAN          0x14    /* XtDirectThread.lean */
+#define XTD_LEAN_FLAGS_BIT 1    /* xtajit.h's XTD_LEAN_FLAGS */
 #define D_RING_BASE     0x00
 #define D_RING_SIZE     0x10000 /* XTD_RING_SIZE: guard, ring, guard */
 
@@ -1655,8 +1656,8 @@ xtd_mod_out_lean:
     ldr     x14, [x12, #AREA_RECORD]
     ldr     x15, [x14]                  /* the record's CPU */
     ldr     x6, [x14, #T_DIRECT]
-    ldrb    w16, [x6, #D_LEAN]
-    cbz     w16, .Lmo_full
+    ldrb    w30, [x6, #D_LEAN]
+    cbz     w30, .Lmo_full
     add     x11, x15, #(CS_ICOUNT_HIGH & ~0xfff)
     ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
     cbnz    w11, 9f
@@ -1671,7 +1672,12 @@ xtd_mod_out_lean:
     ldp     x11, x12, [x17]             /* the ring's top: key, landing */
     cbz     x11, 9f
     str     x17, [x6, #D_TOP]           /* for a discard */
-    /* Native code's FP mode and FPSR's flags, as xtd_mod_out leaves them. */
+    /*
+     * Native code's FP mode and FPSR's flags, as xtd_mod_out leaves them,
+     * x-ncfpcr's part decided at the entry (XTD_LEAN_FLAGS: units' STMXCSR
+     * and LDMXCSR write the copies).  FPSR is kept whole: its reader takes
+     * the flags alone (x86_host_fp_exit_fpsr).
+     */
     ldr     w16, [x28, #E_FPCR_HELD]
     cbnz    w16, 5f
     ldr     w16, [x28, #E_FPCR_NATIVE]
@@ -1679,17 +1685,13 @@ xtd_mod_out_lean:
     mov     w16, #1                     /* X86_HOST_FPCR_NATIVE */
     str     w16, [x28, #E_FPCR_HELD]
 5:
-    adrp    x16, tcg_ncfpcr
-    ldrb    w16, [x16, :lo12:tcg_ncfpcr]
-    cbz     w16, 6f                     /* TCG_NCFPCR_QEMU */
+    tbz     w30, #XTD_LEAN_FLAGS_BIT, 6f
     strh    wzr, [x28, #E_SSE_FLAGS]
     ldr     w16, [x28, #E_MXCSR]
     and     w16, w16, #~0x3f
     str     w16, [x28, #E_MXCSR]
 6:
     mrs     x16, fpsr
-    mov     w30, #0x9f                  /* HOST_FPSR_FLAGS */
-    and     x16, x16, x30
     str     x16, [x13, #F_DEP_FPSR]
     mov     w16, #XT_EC_KEPT_DIRECT_LEAN
     str     w16, [x13, #F_KIND]

@@ -849,6 +849,13 @@ extern bool xtd_lean;
 #define XTD_OUT_FAST        1
 #define XTD_OUT_LEAN        2
 extern uint8_t xtd_out_fast;
+/*
+ * An entry into units' lean form (direct.c's XtDirectThread.lean): on, and
+ * whether the departure clears softfloat's and MXCSR's copies of the
+ * guest's FP flags (x-ncfpcr not qemu).
+ */
+#define XTD_LEAN_ON         1
+#define XTD_LEAN_FLAGS      2
 void xt_direct_exit_lean(void);
 bool xt_direct_routes(XtThread *t, vaddr pc);
 int xt_direct_run(XtThread *t, bool entry);

@@ -214,7 +214,7 @@ typedef struct XtDirectThread {
     uint32_t gen;
     /*
      * The native round trip's lean form for this entry into units
-     * (direct_lean): 1, or 0.
+     * (direct_lean): XTD_LEAN_*, or 0.
      */
     uint8_t lean;
     struct {
@@ -1821,8 +1821,9 @@ static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
  * What a departure in C sets for itself is as it leaves it already: no
  * pending exception, I/O allowed, the classification cleared.  The
  * resume finds the record's suspension, breakpoint and fault marks idle,
- * as it would leave them.  1, or 0 (the departure in assembly then
- * checks everything itself).
+ * as it would leave them.  XTD_LEAN_ON, with XTD_LEAN_FLAGS where the
+ * departure leaves FPSR the guest's flags' only copy (x-ncfpcr), or 0
+ * (the departure in assembly then checks everything itself).
  */
 static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
                            struct rcu_reader_data *rr)
@@ -1847,7 +1848,8 @@ static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
     f->fr_cs = cs;
     f->fr_reader = t->rcu_reader;
     t->ec_seen = false;
-    return 1;
+    return XTD_LEAN_ON |
+           (tcg_ncfpcr != TCG_NCFPCR_QEMU ? XTD_LEAN_FLAGS : 0);
 }
 
 /*
