@@ -238,6 +238,11 @@ typedef struct XtDirectThread {
     sigjmp_buf keep;
     uint32_t keep_gen;
     bool kept;
+    /*
+     * RSP where native code called in, for an activation that began at
+     * that entry (xt_run_exec), or 0.
+     */
+    uint64_t entry_sp;
 } XtDirectThread;
 /* The assembly departure's (arm64ec.S's xtd_mod_out) */
 QEMU_BUILD_BUG_ON(offsetof(XtDirectThread, top) != 8);
@@ -292,7 +297,7 @@ static struct {
     uint64_t natives, first_entries;
     uint64_t links_built, links_published, unlinks, links_dropped;
     uint64_t ring_pops;
-    uint64_t kept_departs, kept_resumes;
+    uint64_t kept_departs, kept_resumes, native_returns;
 } xtd_stats;
 
 /*
@@ -1961,6 +1966,7 @@ int xt_direct_run(XtThread *t, bool entry)
         }
         act_inc(&xtd_stats.first_entries);
     }
+    d->entry_sp = entry ? env->regs[R_ESP] : 0;
     act_inc(&xtd_stats.activations);
     if (sigsetjmp(cs->jmp_env, 0) != 0) {
         /* The guest's fault, raised below (cpu_loop_exit_sigsegv). */
@@ -1995,7 +2001,15 @@ int xt_direct_run(XtThread *t, bool entry)
         pre = 0;
         if (!host) {
             if (end == XTD_END_PAGE && direct_native(t, cs, env->eip)) {
-                if (direct_callout(t, cs, d, rr)) {
+                /*
+                 * Leaving one slot above where native code called in is
+                 * the return to it (or a jump with that slot popped):
+                 * nothing will return into this activation, so it isn't
+                 * kept.  The rest of the stack above is native code's.
+                 */
+                if (d->entry_sp && env->regs[R_ESP] == d->entry_sp + 8) {
+                    act_inc(&xtd_stats.native_returns);
+                } else if (direct_callout(t, cs, d, rr)) {
                     /* Resumed at the call's return, its landing popped. */
                     pre = ring_pop(d, env->eip);
                     continue;
@@ -2311,7 +2325,7 @@ void xt_direct_print_stats(void)
             PRIu64 ", linked at publication %" PRIu64 ", unlinked %" PRIu64
             ", dropped %" PRIu64 "); ring entries popped at entry %" PRIu64
             "; activations kept across native calls %" PRIu64 " (resumed %"
-            PRIu64 ")\n", xtd_njoins,
+            PRIu64 "); returns to native code %" PRIu64 "\n", xtd_njoins,
             xtd_stats.joins_full, xtd_stats.join_entries,
             xtd_stats.stops_unit, xtd_stats.kept,
             qatomic_read(&xtd_disp_hits),
@@ -2320,7 +2334,8 @@ void xt_direct_print_stats(void)
             xtd_stats.first_entries, xtd_nlinks, xtd_stats.links_built,
             xtd_stats.links_published, xtd_stats.unlinks,
             xtd_stats.links_dropped, xtd_stats.ring_pops,
-            xtd_stats.kept_departs, xtd_stats.kept_resumes);
+            xtd_stats.kept_departs, xtd_stats.kept_resumes,
+            xtd_stats.native_returns);
     fprintf(stderr, "direct: building (declines included) %" PRIu64 " ms\n",
             xtd_cntfrq ? xtd_stats.build_ticks * 1000 / xtd_cntfrq : 0);
     fprintf(stderr, "direct: declined entries by opcode:");
