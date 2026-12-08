@@ -120,6 +120,7 @@ typedef struct XtdUnitInfo {
     uint32_t in;            /* 1 + the first link into it (xtd_links), or 0 */
     uint32_t acts;          /* activations it began (entered from TCG) */
     uint64_t ticks;         /* their time, in counter ticks */
+    uint32_t bounces;       /* of its last acts % 1024, those that bounced */
 } XtdUnitInfo;
 #define XTD_UNITS       (128 * 1024)
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
@@ -178,11 +179,19 @@ static vaddr xtd_declined[XTD_DECLINED];
 static unsigned xtd_ndeclined;
 
 /*
- * TCG residency (CH-105-design §12): a unit whose activations average less
- * than this long (counter ticks: 4 µs) over 1024 of them is entered from
- * TCG for little work each time, as a loop with an instruction the unit
- * doesn't lower is; its routes go to TCG, which then runs the loop alone.
+ * TCG residency: a unit whose routes go to TCG, which then runs its code
+ * alone, for a unit whose activations cost more in their switches than
+ * they gain.  Checked every 1024 activations the unit began:
+ *   - the bounce test: an activation bounces when, entered once, it
+ *     leaves for guest code TCG runs for good (end_tcg: a page units
+ *     don't take, such as JIT code on a writable page, a TCG-resident
+ *     unit's, a declined instruction or build), not native code: the
+ *     unit is a stop between two runs of TCG's code, two switches for one
+ *     entry's work.  At xtd_bounce_min bounces of the 1024, it goes;
+ *   - the duration test (xtd_resident_ticks, counter ticks; 0, never): it
+ *     goes when the 1024 average under that long.
  */
+static unsigned xtd_bounce_min = 512;
 static uint64_t xtd_resident_ticks;
 static uint64_t xtd_cntfrq;
 
@@ -289,7 +298,7 @@ static struct {
     uint64_t declined_build, declined_page, full;
     uint64_t activations, entries, faults, crosses, pairs, retired, recentred;
     uint64_t tcg_once;
-    uint64_t threads, threads_freed, resident;
+    uint64_t threads, threads_freed, resident, resident_bounce;
     uint64_t build_ticks;
     uint64_t why[4];
     uint64_t join_entries, stops_unit, joins_full;
@@ -381,13 +390,14 @@ enum {
     XTD_END_POLL, XTD_END_MODE, XTD_END_PAGE, XTD_END_TABLE,
     XTD_END_UNREADABLE, XTD_END_ENTRY, XTD_END_SIZE, XTD_END_OTHER,
     XTD_END_FULL, XTD_END_RESIDENT, XTD_END_DECLINED, XTD_END_CROSS,
-    XTD_END_FAULT, XTD_END_ONCE, XTD_END_N
+    XTD_END_FAULT, XTD_END_ONCE, XTD_END_ROUTED, XTD_END_N
 };
 static const char *const xtd_end_name[XTD_END_N] = {
     "poll", "mode", "page", "route table", "unreadable",
     "build declined (entry)", "build declined (size)",
     "build declined (other)", "full", "TCG-resident unit",
     "declined instruction", "crossing", "fault", "TCG once (DIV)",
+    "a route to TCG",
 };
 static bool xtd_prof;
 static uint8_t *xtd_route_why;
@@ -550,6 +560,13 @@ static bool xtd_ok(void)
             xtd_resident_ticks =
                 frq * atoi(getenv("XTCG_DIRECT_RESIDENT_US")) / 1000000;
         }
+    }
+    /*
+     * Development: XTCG_DIRECT_BOUNCE=N, the bounces of 1024 activations
+     * that make a unit TCG-resident; 0, never.
+     */
+    if (getenv("XTCG_DIRECT_BOUNCE")) {
+        xtd_bounce_min = atoi(getenv("XTCG_DIRECT_BOUNCE"));
     }
 
     /*
@@ -1331,6 +1348,9 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
         *why = !r ? XTD_END_TABLE :
                !qatomic_read(&r->host) ? XTD_END_UNREADABLE :
                xtd_route_why[r - xtd_routes];
+    } else {
+        /* Why it is one is kept only for the profile. */
+        *why = host == XTD_TCG ? XTD_END_ROUTED : XTD_END_TABLE;
     }
     return 0;
 }
@@ -1624,24 +1644,55 @@ static void make_resident(XtdUnitInfo *ui)
     }
 }
 
-/* An activation that began at UI and took DT ticks. */
-static void resident_check(XtdUnitInfo *ui, uint64_t dt)
+/* Whether an activation's END is guest code that TCG runs for good. */
+static bool end_tcg(int end)
 {
-    uint32_t n;
+    switch (end) {
+    case XTD_END_PAGE:
+    case XTD_END_ENTRY:
+    case XTD_END_SIZE:
+    case XTD_END_OTHER:
+    case XTD_END_RESIDENT:
+    case XTD_END_DECLINED:
+    case XTD_END_ROUTED:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/*
+ * An activation that began at UI and took DT ticks (0 when the duration
+ * test is off), BOUNCE whether it bounced.
+ */
+static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
+{
+    uint32_t n, b;
     uint64_t sum;
 
     if (xtd_trim & XTD_TRIM_RESID) {
         n = qatomic_read(&ui->acts) + 1;
         sum = qatomic_read(&ui->ticks) + dt;
+        b = qatomic_read(&ui->bounces) + bounce;
         qatomic_set(&ui->acts, n);
         qatomic_set(&ui->ticks, sum);
+        qatomic_set(&ui->bounces, n & 1023 ? b : 0);
     } else {
         n = qatomic_fetch_inc(&ui->acts) + 1;
         sum = qatomic_fetch_add(&ui->ticks, dt) + dt;
+        b = qatomic_fetch_add(&ui->bounces, bounce) + bounce;
+        if (!(n & 1023)) {
+            qatomic_set(&ui->bounces, 0);
+        }
     }
 
-    if (!(n & 1023) && sum / n < xtd_resident_ticks) {
-        make_resident(ui);
+    if (!(n & 1023)) {
+        if (xtd_bounce_min && b >= xtd_bounce_min) {
+            qatomic_inc(&xtd_stats.resident_bounce);
+            make_resident(ui);
+        } else if (sum / n < xtd_resident_ticks) {
+            make_resident(ui);
+        }
     }
 }
 
@@ -2104,13 +2155,14 @@ int xt_direct_run(XtThread *t, bool entry)
         }
         cpu_loop_exit_sigsegv(cs, d->f.addr, d->f.access, d->f.maperr, 0);
     }
-    if (first && timed) {
-        uint64_t dt = (fast ? ticks_fast() : ticks_now()) - t0;
+    if (first && (timed || xtd_bounce_min)) {
+        uint64_t dt = !timed ? 0 : (fast ? ticks_fast() : ticks_now()) - t0;
 
         if (xtd_prof) {
             prof_end(d, pstart, env->eip, end, nent, dt, ut);
         }
-        resident_check(first, dt);
+        resident_check(first, dt, nent == 1 && ret != XT_EXCP_NATIVE &&
+                                  end_tcg(end));
     }
 out:
     x86_host_fp_exit(env);
@@ -2304,7 +2356,8 @@ void xt_direct_print_stats(void)
             PRIu64 "; faults %" PRIu64 " (crossings %" PRIu64 ", pairs %" PRIu64
             "); to TCG once %"
             PRIu64 "; retired %"
-            PRIu64 "; TCG-resident %" PRIu64 "; rings recentred %" PRIu64
+            PRIu64 "; TCG-resident %" PRIu64 " (bounced %" PRIu64
+            "); rings recentred %" PRIu64
             "; threads %" PRIu64
             " (freed %" PRIu64 "); code %zu KiB\n",
             xtd_stats.builds, xtd_stats.insns, xtd_stats.words,
@@ -2313,7 +2366,7 @@ void xt_direct_print_stats(void)
             xtd_stats.declined_page, xtd_stats.full, xtd_stats.activations,
             xtd_stats.entries, xtd_stats.faults, xtd_stats.crosses,
             xtd_stats.pairs, xtd_stats.tcg_once, xtd_stats.retired,
-            xtd_stats.resident,
+            xtd_stats.resident, xtd_stats.resident_bounce,
             xtd_stats.recentred,
             xtd_stats.threads,
             xtd_stats.threads_freed, xtd_code_used / KiB);
