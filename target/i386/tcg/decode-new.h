@@ -19,6 +19,17 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/* The prefixes, as the decoder records them in X86DecodeState.prefix. */
+#define PREFIX_REPZ   0x01
+#define PREFIX_REPNZ  0x02
+#define PREFIX_LOCK   0x04
+#define PREFIX_DATA   0x08
+#define PREFIX_ADR    0x10
+#define PREFIX_VEX    0x20
+#define PREFIX_REX    0x40
+#define PREFIX_REX2   0x80
+#define PREFIX_EVEX   0x100
+
 /*
  * The decode state of the current instruction: the prefixes, the operand
  * and address sizes, and the ModRM, REX, VEX and EVEX fields, as decoding
@@ -446,7 +457,6 @@ struct X86DecodedInsn {
     bool cr0_check; /* CR0.EM and TS apply (gen_check_cr0_fp) */
 };
 
-static void gen_lea_modrm(struct DisasContext *s, X86DecodedInsn *decode);
 
 /*
  * Decode the instruction at PC outside any translation block, as the

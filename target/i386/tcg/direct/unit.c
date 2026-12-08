@@ -1,0 +1,9334 @@
+/*
+ * x86 direct translator: units (discovery, flag liveness, lowering,
+ * emission), first form, for CH-105's feasibility emitter
+ *
+ * A unit is decoded with QEMU's decoder (x86_decode_insn) from its entry,
+ * following both edges of conditional branches and direct jumps within the
+ * entry's page and the next (CH-105-design §3), and laid out in address
+ * order; an edge to an instruction outside it is an exit, and a branch to
+ * an instruction at or before its own is a back edge, which polls.  Guest
+ * registers live in ARM64EC's x64 places for the whole unit, the
+ * arithmetic flags in NZCV (the carry inverted at boundaries) and x9/x24
+ * (PF's and AF's sources), env in x28.  XMM registers are in their places
+ * at boundaries; inside a unit, and across a loop's back edge, one may
+ * move, be held in Arm's SHA-1 lane order, or be deferred.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/cutils.h"
+#include "qemu/units.h"
+#include "cpu.h"
+#include "tcg/tcg-op.h"
+#include "tcg/startup.h"
+#include "exec/translator.h"
+#include "../decode-new.h"
+#include "direct.h"
+#include "a64.h"
+#include "host/cpuinfo.h"
+#include "disas/disas.h"
+
+/* The direct ABI's register map (CH-105-design §1). */
+static const int8_t xtd_gpr[16] = {
+    [R_EAX] = 8, [R_ECX] = 0, [R_EDX] = 1, [R_EBX] = 27,
+    [R_ESP] = 23, [R_EBP] = 29, [R_ESI] = 25, [R_EDI] = 26,
+    [8] = 2, [9] = 3, [10] = 4, [11] = 5,
+    [12] = 19, [13] = 20, [14] = 21, [15] = 22,
+};
+
+enum {
+    XTD_ENV = 28,
+    XTD_PF = 9,
+    XTD_AF = 24,
+    XTD_T0 = 10,            /* the emitter's temporaries x10-x13 */
+    XTD_T1 = 11,
+    XTD_T2 = 12,
+    XTD_T3 = 13,
+    XTD_K = 14,             /* a wide constant (the constant cache) */
+    XTD_CFBIT = 15,         /* a deferred shift's carry-out bit */
+    XTD_DOP = 16,           /* a memory operand a deferred recipe reads */
+};
+
+/* The arithmetic flags, as bits. */
+enum {
+    F_C = 1, F_P = 2, F_A = 4, F_Z = 8, F_S = 16, F_O = 32,
+    F_NZCV = F_C | F_Z | F_S | F_O,
+    F_PA = F_P | F_A,
+    F_ALL = F_NZCV | F_PA,
+};
+
+#define XTD_MAX_INSNS   256
+#define XTD_WIN         0x2000  /* discovery's window: two pages */
+#define XTD_MAX_CODE    4096
+#define XTD_MAX_LIT     512
+#define XTD_MAX_STUBS   1024
+#define XTD_MAX_REC     512
+
+/*
+ * The vector state (XMM n's place is vn, CH-105-design §1).  Inside a unit
+ * XMM n's value may sit in another v-register (LOC), its dwords in x86
+ * order (VF_X) or reversed (VF_R: Arm's SHA-1 lane order, x86's dword 3 in
+ * lane 0); be a deferred SHA1NEXTE (VK_NEXTE: LOC's value, VF_R, plus E in
+ * lane 0, E being lane 0 of v-register E, whose other lanes are zero); or
+ * be dead but for the E a later SHA1NEXTE reads (VK_E; E -1: dead).
+ */
+enum { VF_X, VF_R };
+enum { VK_PLAIN, VK_NEXTE, VK_E };
+enum { VC_NONE, VC_LIT, VC_MASK };
+
+typedef struct XtdVec {
+    int8_t loc, form, kind, e;
+} XtdVec;
+
+/*
+ * A value kept in a v-register: a constant (VC_LIT), or PSHUFB's index
+ * vector made from XMM SRC's mask for data in form SIN, giving form SOUT
+ * (VC_MASK, valid while SRC keeps version VER).
+ */
+typedef struct XtdVCache {
+    int8_t what, reg, src, sin, sout;
+    uint16_t ver;
+    uint32_t used;          /* the instruction that last used it */
+    uint64_t lo, hi;
+} XtdVCache;
+
+#define XTD_VCACHE 8
+
+typedef struct XtdVState {
+    XtdVec x[16];
+    XtdVCache c[XTD_VCACHE];
+} XtdVState;
+
+enum {
+    XTD_VT0 = 16,           /* vector scratch */
+    XTD_VT1 = 17,
+    XTD_VFIRST = 18,        /* moved values, E, caches: v18-v31 */
+    XTD_VLAST = 31,
+};
+
+typedef struct XtdInsn {
+    vaddr pc;
+    int len;
+    XtdOp op;
+    XtdExt ext;
+    X86DecodeState ds;
+    X86DecodedInsn d;
+    uint8_t fdef;           /* flags it writes (undefined ones included) */
+    uint8_t fuse;           /* flags it reads */
+    uint8_t flive;          /* flags live after it, exports included */
+    uint8_t freal;          /* flags live after it for guest readers */
+    int target;             /* JCC/JMP: the target's index, or -1 (an exit) */
+    vaddr target_pc;
+    int ft;                 /* the fall-through's index, -1 an exit, -2 none */
+    bool join;              /* reached other than by falling through */
+    bool ft_done;           /* its lowering took the fall-through edge */
+    bool landing;           /* a call's return landing: an entry, polls */
+    bool past;              /* reached past another unit's join */
+    uint8_t lin;            /* flags live into it, exports included */
+    int code_start, code_end;       /* its host code, in words */
+    uint16_t vfull_out;     /* XMM registers live after it */
+    uint16_t ve_out;        /* ... live after it only for SHA1NEXTE's E */
+    int8_t vpref[16];       /* the form each XMM's next reader wants, or -1 */
+    bool vfused;            /* a PXOR folded into the SHA1MSG1 before it */
+    int enter_at;           /* a join: the word an entry at it starts at */
+} XtdInsn;
+
+typedef struct XtdFix {
+    int at;                 /* the branch's word */
+    int kind;               /* 0 b, 1 imm19 (b.cond, cbz, ldr), 2 imm14 */
+    int to_insn;            /* the target's insn index, or -1 */
+    int to_stub;            /* or an exit stub's index */
+    int to_lit;             /* or a literal's index */
+    int to_word;            /* or a word of the unit's code (-1: none) */
+} XtdFix;
+
+typedef struct XtdUnit {
+    CPUX86State *env;
+    uint32_t hflags;
+    const uint8_t *bytes;
+    vaddr base;
+    size_t size;
+
+    XtdInsn insn[XTD_MAX_INSNS];
+    /* By byte of the window: 1 + the index of the instruction there, or 0 */
+    uint16_t at[XTD_WIN];
+    int n;
+    vaddr entry;
+    int entry_idx;
+    vaddr win_lo, win_hi;   /* the discovery window */
+    vaddr excl[64];         /* instructions not lowered: exits */
+    int nexcl;
+    bool redo;              /* one more was excluded: compile again */
+    int n_decoded_end;      /* why the unit ended, for the report */
+    const char *end_why;
+    vaddr end_pc;
+
+    uint32_t code[XTD_MAX_CODE];
+    int nc;
+    XtdFix fix[XTD_MAX_CODE];
+    int nfix;
+    uint64_t lit[XTD_MAX_LIT];
+    int nlit;
+    int records;
+
+    /* The flags' representation while emitting. */
+    bool c_normal;          /* NZCV's carry is CF, not !CF */
+    /*
+     * Flags an export needs but no guest reader does, not computed: the
+     * recipe of their producer (CH-105-design §8), materialized only when
+     * a source is about to change, or by an exit's or a poll's slow path.
+     */
+    uint8_t dfr;            /* the deferred flags (0: none) */
+    int dfr_kind;           /* 0 sub/cmp, 1 add, 2 logic, 3 shift */
+    bool dfr_sf;
+    int dfr_a, dfr_b, dfr_res;      /* host registers (-1 none) */
+    bool dfr_bimm;
+    uint64_t dfr_imm;
+    int dfr_nsh;            /* 8/16-bit: the operands' shift to bit 31 */
+    /* x14 holds a wide constant while k_valid. */
+    bool k_valid;
+    uint64_t k_val;
+    /* A MOV elided into the next instruction: read FUSE_SRC for FUSE_REG. */
+    int fuse_reg, fuse_src;
+    int fused;              /* how many MOVs were elided */
+    int deferred_mat;       /* materializations on the main line */
+    /*
+     * Two address caches: XTD_T0 holds base + (index << scale) while
+     * a_valid (computed by an access); guest register L_DST (host L_REG)
+     * holds l_base + (l_index << l_scale) while l_valid (a LEA's result).
+     */
+    bool a_valid;
+    int a_base, a_index, a_scale;
+    int a_reg, a_dst;
+    bool l_valid;
+    int l_base, l_index, l_scale, l_reg, l_dst;
+    bool a_new;             /* the LEA just lowered set the second */
+    /* XTD_PF holds 0 (PF set) or 1, as a floating point compare sets it. */
+    bool pf_bool;
+    /* The XMMs whose upper halves the unit has zeroed in env since a join. */
+    uint16_t yz;
+    /* A host register known to hold a zero-extended ZX_W-bit value. */
+    int zx_reg, zx_w;
+    bool zx_set;            /* set by the instruction just lowered */
+    /* A TEST fused into the next Jcc: 1 TBZ/TBNZ on TF_BIT, 2 CBZ/CBNZ. */
+    int tf_kind, tf_reg, tf_bit;
+    bool tf_nz, tf_sf;
+    bool skip_next;         /* the next instruction is folded into this one */
+    int body_end;           /* words of main-line code, before the stubs */
+    /* Link points: stubs' branches to the dispatcher, back edges' fast paths */
+    int disp_at[2 * XTD_MAX_STUBS + XTD_MAX_INSNS * 2];
+    int ndisp;
+    /* Static exits' branches that may link (xtd_build_linkable) */
+    int link_at[XTD_MAX_STUBS];
+    vaddr link_rip[XTD_MAX_STUBS];
+    int nlink;
+    int back_fast_at[XTD_MAX_INSNS * 2], back_slow_at[XTD_MAX_INSNS * 2];
+    int back_to[XTD_MAX_INSNS * 2];         /* the target's insn index */
+    bool back_tbz[XTD_MAX_INSNS * 2];       /* the fast path is a TBZ */
+    int nback;
+    const char *decline;    /* why lowering stopped early */
+    int decline_at;
+    int no_line;            /* the first decline's source line (NO) */
+    int excl_line[64];      /* by exclusion: the line that declined it */
+    /* Where discovery stopped other than at a branch: XTD_STOP_* by PC. */
+    int nstop;
+    vaddr stop_pc[64];
+    uint8_t stop_kind[64];
+    int nkept, nkept_insns; /* paths kept past another unit's join */
+
+    /* Vectors: the state while emitting, and each join's. */
+    XtdVState vs;
+    uint16_t xver[16];      /* each XMM's version: bumped when written */
+    uint32_t vstamp;        /* the instruction being lowered */
+    bool vfail;             /* no register, or a dropped value: not lowered */
+    XtdVState jv[XTD_MAX_INSNS];    /* by insn: a join's state */
+    XtdVState bst[XTD_MAX_INSNS];   /* by insn: the state a back edge brings */
+    bool bst_set[XTD_MAX_INSNS];
+    /* Loop heads' states, kept across recompilations, by guest PC. */
+    vaddr jst_pc[32];
+    XtdVState jst[32];
+    int njst, jiter;
+    int vrecords;           /* records with XMM not in place in x86 order */
+    int vmat;               /* deferred SHA1NEXTEs materialized */
+
+    /*
+     * Records (CH-105-design §8): each guest access's word, and its
+     * recovery stub, which leaves through the fault exit with the state at
+     * the instruction's start, as an exit would leave it.
+     */
+    const XtdInsn *cur;     /* the instruction being lowered */
+    int fuse_w;             /* the elided MOV's operand size */
+    int rec_at[XTD_MAX_REC], rec_stub[XTD_MAX_REC];
+    int rec_word[XTD_MAX_REC];      /* the stub's word, after emission */
+    uint8_t rec_live[XTD_MAX_REC];  /* flags live into the instruction */
+    int flt_at[XTD_MAX_REC];        /* recovery stubs' fault-exit branches */
+    int nflt;
+    bool overflow;          /* code, stubs, fixes or records past a limit */
+} XtdUnit;
+
+/* Stubs: one per exit (a target RIP, the flags' conversion). */
+typedef struct XtdStub {
+    vaddr rip;
+    bool c_normal;
+    bool poll;
+    bool x10;               /* RIP already in x10 (a lookup's miss or poll) */
+    uint8_t dfr;            /* the deferred flags it materializes */
+    int dfr_kind, dfr_a, dfr_b, dfr_res;
+    bool dfr_sf, dfr_bimm;
+    uint64_t dfr_imm;
+    int dfr_nsh;
+    int to_insn;            /* an edge into a join, converting the vectors */
+    XtdVState vs;           /* the vector state at the branch */
+    uint16_t xver[16];
+    bool rec;               /* a record's recovery: RIP the instruction's */
+    int fuse_reg, fuse_src, fuse_w;     /* an elided MOV to complete */
+} XtdStub;
+
+static XtdStub xtd_stub[XTD_MAX_STUBS];
+static int xtd_nstub;
+
+static void emit(XtdUnit *u, uint32_t w)
+{
+    if (u->nc < XTD_MAX_CODE) {
+        u->code[u->nc++] = w;
+    } else {
+        u->overflow = true;
+    }
+}
+
+static int add_lit(XtdUnit *u, uint64_t v)
+{
+    for (int i = 0; i < u->nlit; i++) {
+        if (u->lit[i] == v) {
+            return i;
+        }
+    }
+    if (u->nlit == XTD_MAX_LIT) {
+        u->overflow = true;
+        return 0;
+    }
+    u->lit[u->nlit] = v;
+    return u->nlit++;
+}
+
+static void add_fix(XtdUnit *u, int kind, int to_insn, int to_stub,
+                    int to_lit)
+{
+    if (u->nfix == XTD_MAX_CODE) {
+        u->overflow = true;
+        return;
+    }
+    u->fix[u->nfix++] = (XtdFix) {
+        .at = u->nc, .kind = kind, .to_insn = to_insn, .to_stub = to_stub,
+        .to_lit = to_lit, .to_word = -1,
+    };
+}
+
+static XtdUnit *xtd_cur;
+bool xtd_build_linkable;
+
+static int add_stub(vaddr rip, bool c_normal, bool poll)
+{
+    XtdUnit *u = xtd_cur;
+
+    if (xtd_nstub == XTD_MAX_STUBS) {
+        if (u) {
+            u->overflow = true;
+        }
+        return 0;
+    }
+    xtd_stub[xtd_nstub] = (XtdStub) {
+        .rip = rip, .c_normal = c_normal, .poll = poll,
+        .dfr = u ? u->dfr : 0, .dfr_kind = u ? u->dfr_kind : 0,
+        .dfr_a = u ? u->dfr_a : -1, .dfr_b = u ? u->dfr_b : -1,
+        .dfr_res = u ? u->dfr_res : -1, .dfr_sf = u ? u->dfr_sf : false,
+        .dfr_bimm = u ? u->dfr_bimm : false, .dfr_imm = u ? u->dfr_imm : 0,
+        .dfr_nsh = u ? u->dfr_nsh : 0, .to_insn = -1,
+        .fuse_reg = -1,
+    };
+    if (u) {
+        xtd_stub[xtd_nstub].vs = u->vs;
+        memcpy(xtd_stub[xtd_nstub].xver, u->xver, sizeof(u->xver));
+    }
+    return xtd_nstub++;
+}
+
+/* A pair of literals (a 128-bit constant): the first one's index. */
+static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
+{
+    for (int i = 0; i + 1 < u->nlit; i++) {
+        if (u->lit[i] == lo && u->lit[i + 1] == hi) {
+            return i;
+        }
+    }
+    if (u->nlit + 2 > XTD_MAX_LIT) {
+        u->vfail = true;
+        return 0;
+    }
+    u->lit[u->nlit] = lo;
+    u->lit[u->nlit + 1] = hi;
+    u->nlit += 2;
+    return u->nlit - 2;
+}
+
+/* Every XMM in its place, in x86 order, nothing cached: what exits see. */
+static void vcanon(XtdVState *s)
+{
+    memset(s, 0, sizeof(*s));
+    for (int n = 0; n < 16; n++) {
+        s->x[n] = (XtdVec) { .loc = n, .form = VF_X, .kind = VK_PLAIN,
+                             .e = -1 };
+    }
+}
+
+static bool vcache_same(const XtdVCache *a, const XtdVCache *b)
+{
+    return a->what == b->what && a->reg == b->reg &&
+           (a->what == VC_LIT ? a->lo == b->lo && a->hi == b->hi
+            : a->src == b->src && a->sin == b->sin && a->sout == b->sout);
+}
+
+/* Whether cache K is held, valid, in its register. */
+static bool vcache_present(XtdUnit *u, const XtdVCache *k)
+{
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        const XtdVCache *h = &u->vs.c[c];
+
+        if (h->what && vcache_same(h, k) &&
+            (h->what != VC_MASK || h->ver == u->xver[h->src])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether the current state is join state T (extra caches allowed). */
+static bool vstate_is(XtdUnit *u, const XtdVState *t)
+{
+    for (int n = 0; n < 16; n++) {
+        const XtdVec *x = &u->vs.x[n];
+
+        if (x->kind != VK_PLAIN || x->loc != n || x->form != t->x[n].form) {
+            return false;
+        }
+    }
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        if (t->c[c].what && !vcache_present(u, &t->c[c])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool vstate_canon(XtdUnit *u)
+{
+    for (int n = 0; n < 16; n++) {
+        const XtdVec *x = &u->vs.x[n];
+
+        if (x->kind != VK_PLAIN || x->loc != n || x->form != VF_X) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Two join states alike: the same forms, the same caches in each register. */
+static bool vjoin_eq(const XtdVState *a, const XtdVState *b)
+{
+    for (int n = 0; n < 16; n++) {
+        if (a->x[n].form != b->x[n].form) {
+            return false;
+        }
+    }
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        const XtdVCache *k = &a->c[c];
+        bool found = !k->what;
+
+        for (int d = 0; d < XTD_VCACHE && !found; d++) {
+            found = b->c[d].what && vcache_same(k, &b->c[d]);
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        const XtdVCache *k = &b->c[c];
+        bool found = !k->what;
+
+        for (int d = 0; d < XTD_VCACHE && !found; d++) {
+            found = a->c[d].what && vcache_same(k, &a->c[d]);
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The current state as a join state: values in place, valid caches kept. */
+static void vjoin_of(XtdUnit *u, XtdVState *t)
+{
+    int k = 0;
+
+    vcanon(t);
+    for (int n = 0; n < 16; n++) {
+        const XtdVec *x = &u->vs.x[n];
+
+        t->x[n].form = x->kind == VK_NEXTE ? VF_R
+                       : x->kind == VK_PLAIN ? x->form : VF_X;
+    }
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        const XtdVCache *h = &u->vs.c[c];
+
+        if (h->what && (h->what != VC_MASK || h->ver == u->xver[h->src])) {
+            t->c[k++] = *h;
+        }
+    }
+}
+
+/* Whether v-register R holds a value of an XMM but EXCEPT, or a cache. */
+static bool vreg_used(XtdUnit *u, int r, int except)
+{
+    for (int n = 0; n < 16; n++) {
+        const XtdVec *x = &u->vs.x[n];
+
+        if (n != except && ((x->kind != VK_E && x->loc == r) ||
+                            (x->kind != VK_PLAIN && x->e == r))) {
+            return true;
+        }
+    }
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        if (u->vs.c[c].what && u->vs.c[c].reg == r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A free v-register of v18-v31, dropping the least recently used cache. */
+static int vreg_alloc(XtdUnit *u)
+{
+    int victim = -1;
+
+    for (int r = XTD_VFIRST; r <= XTD_VLAST; r++) {
+        if (!vreg_used(u, r, -1)) {
+            return r;
+        }
+    }
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        const XtdVCache *h = &u->vs.c[c];
+
+        if (h->what && h->used != u->vstamp &&
+            (victim < 0 || h->used < u->vs.c[victim].used)) {
+            victim = c;
+        }
+    }
+    if (victim < 0) {
+        u->vfail = true;
+        return XTD_VT1;
+    }
+    u->vs.c[victim].what = VC_NONE;
+    return u->vs.c[victim].reg;
+}
+
+/* Where a new value of XMM N goes: its place, unless another holds it. */
+static int vdest(XtdUnit *u, int n)
+{
+    return vreg_used(u, n, n) ? vreg_alloc(u) : n;
+}
+
+static void vwrite(XtdUnit *u, int n, int r, int form)
+{
+    u->vs.x[n] = (XtdVec) { .loc = r, .form = form, .kind = VK_PLAIN,
+                            .e = -1 };
+    u->xver[n]++;
+}
+
+/* Reverse the dwords: x86 order to Arm's SHA-1 order, and back. */
+static void vrev(XtdUnit *u, int rd, int rn)
+{
+    emit(u, a64_rev64_4s(rd, rn));
+    emit(u, a64_ext(rd, rd, rd, 8));
+}
+
+/* XMM N as a value in a register (a deferred SHA1NEXTE computed). */
+static void vplain(XtdUnit *u, int n)
+{
+    XtdVec *x = &u->vs.x[n];
+
+    if (x->kind == VK_E) {
+        u->vfail = true;        /* dropped as dead: a liveness error */
+        return;
+    }
+    if (x->kind == VK_NEXTE) {
+        int r = vdest(u, n);
+
+        emit(u, a64_v3(3, r, x->loc, x->e));
+        *x = (XtdVec) { .loc = r, .form = VF_R, .kind = VK_PLAIN, .e = -1 };
+        u->vmat++;
+    }
+}
+
+/* XMM N as a value in FORM. */
+static void vconv(XtdUnit *u, int n, int form)
+{
+    XtdVec *x = &u->vs.x[n];
+    int r;
+
+    vplain(u, n);
+    if (u->vfail || x->form == form) {
+        return;
+    }
+    r = vreg_used(u, x->loc, n) ? vdest(u, n) : x->loc;
+    vrev(u, r, x->loc);
+    x->loc = r;
+    x->form = form;
+}
+
+/* XMM N's register, its own (copied if another value shares it). */
+static int vown(XtdUnit *u, int n)
+{
+    XtdVec *x = &u->vs.x[n];
+
+    if (vreg_used(u, x->loc, n)) {
+        int r = vdest(u, n);
+
+        emit(u, a64_vmov(r, x->loc));
+        x->loc = r;
+    }
+    return x->loc;
+}
+
+/* A 128-bit constant into R: MOVI for a byte splat, else from the pool. */
+static void vlit(XtdUnit *u, int r, uint64_t lo, uint64_t hi)
+{
+    if (lo == hi && lo == 0x0101010101010101ull * (uint8_t)lo) {
+        emit(u, a64_movi16b(r, lo & 0xff));
+    } else {
+        add_fix(u, 3, -1, -1, add_lit2(u, lo, hi));
+        emit(u, a64_vldr_lit_q(r, 0));
+    }
+}
+
+/*
+ * PSHUFB's index vector into R, from the mask in MLOC (form MFORM): the
+ * mask's bytes & 0x8f (an index, or >= 128 for a zero, as TBL takes it);
+ * for data in VF_R each index ^ 12 (the byte's place reversed); for a
+ * result in VF_R the indices' dwords reversed.
+ */
+static void vmask(XtdUnit *u, int r, int mloc, int mform, int sin, int sout)
+{
+    emit(u, a64_movi16b(XTD_VT0, 0x8f));
+    if (mform == VF_R) {
+        vrev(u, r, mloc);
+        emit(u, a64_v3(0, r, r, XTD_VT0));
+    } else {
+        emit(u, a64_v3(0, r, mloc, XTD_VT0));
+    }
+    if (sin == VF_R) {
+        emit(u, a64_movi16b(XTD_VT0, 0x0c));
+        emit(u, a64_v3(2, r, r, XTD_VT0));
+    }
+    if (sout == VF_R) {
+        vrev(u, r, r);
+    }
+}
+
+/* A free cache slot (dropping the least recently used one). */
+static XtdVCache *vcache_slot(XtdUnit *u)
+{
+    XtdVCache *v = NULL;
+
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        XtdVCache *h = &u->vs.c[c];
+
+        if (!h->what) {
+            return h;
+        }
+        if (h->used != u->vstamp && (!v || h->used < v->used)) {
+            v = h;
+        }
+    }
+    if (!v) {
+        u->vfail = true;
+        return &u->vs.c[0];
+    }
+    v->what = VC_NONE;
+    return v;
+}
+
+/* A register holding the 128-bit constant {LO, HI}. */
+static int vcache_lit(XtdUnit *u, uint64_t lo, uint64_t hi)
+{
+    XtdVCache *h;
+    int r;
+
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        h = &u->vs.c[c];
+        if (h->what == VC_LIT && h->lo == lo && h->hi == hi) {
+            h->used = u->vstamp;
+            return h->reg;
+        }
+    }
+    r = vreg_alloc(u);
+    h = vcache_slot(u);
+    vlit(u, r, lo, hi);
+    *h = (XtdVCache) { .what = VC_LIT, .reg = r, .lo = lo, .hi = hi,
+                       .used = u->vstamp };
+    return r;
+}
+
+/* A register holding PSHUFB's index vector from XMM M (plain). */
+static int vcache_mask(XtdUnit *u, int m, int sin, int sout)
+{
+    XtdVCache *h;
+    int r;
+
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        h = &u->vs.c[c];
+        if (h->what == VC_MASK && h->src == m && h->sin == sin &&
+            h->sout == sout && h->ver == u->xver[m]) {
+            h->used = u->vstamp;
+            return h->reg;
+        }
+    }
+    r = vreg_alloc(u);
+    h = vcache_slot(u);
+    vmask(u, r, u->vs.x[m].loc, u->vs.x[m].form, sin, sout);
+    *h = (XtdVCache) { .what = VC_MASK, .reg = r, .src = m, .sin = sin,
+                       .sout = sout, .ver = u->xver[m], .used = u->vstamp };
+    return r;
+}
+
+/*
+ * Into join state T: every XMM computed and moved to its place in T's form
+ * (a parallel move), then T's caches made in their registers.
+ */
+static void vnorm(XtdUnit *u, const XtdVState *t)
+{
+    int pending[16], np = 0;
+
+    for (int n = 0; n < 16; n++) {
+        vplain(u, n);
+    }
+    for (int n = 0; n < 16; n++) {
+        if (u->vs.x[n].loc != n || u->vs.x[n].form != t->x[n].form) {
+            pending[np++] = n;
+        }
+    }
+    while (np > 0 && !u->vfail) {
+        bool moved = false;
+
+        for (int i = 0; i < np && !moved; i++) {
+            int n = pending[i];
+            XtdVec *x = &u->vs.x[n];
+            bool blocked = false;
+
+            for (int j = 0; j < np; j++) {
+                blocked |= j != i && u->vs.x[pending[j]].loc == n;
+            }
+            if (blocked) {
+                continue;
+            }
+            if (x->form != t->x[n].form) {
+                vrev(u, n, x->loc);
+            } else {
+                emit(u, a64_vmov(n, x->loc));
+            }
+            x->loc = n;
+            x->form = t->x[n].form;
+            pending[i] = pending[--np];
+            moved = true;
+        }
+        if (!moved) {
+            /* A cycle: one source out of the way. */
+            int from = u->vs.x[pending[0]].loc, r = vreg_alloc(u);
+
+            emit(u, a64_vmov(r, from));
+            for (int j = 0; j < np; j++) {
+                if (u->vs.x[pending[j]].loc == from) {
+                    u->vs.x[pending[j]].loc = r;
+                }
+            }
+        }
+    }
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        const XtdVCache *k = &t->c[c];
+
+        if (!k->what || vcache_present(u, k)) {
+            continue;
+        }
+        for (int d = 0; d < XTD_VCACHE; d++) {
+            if (u->vs.c[d].what && u->vs.c[d].reg == k->reg) {
+                u->vs.c[d].what = VC_NONE;
+            }
+        }
+        if (k->what == VC_LIT) {
+            vlit(u, k->reg, k->lo, k->hi);
+        } else {
+            vmask(u, k->reg, k->src, t->x[k->src].form, k->sin, k->sout);
+        }
+    }
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        u->vs.c[c] = t->c[c];
+        if (t->c[c].what == VC_MASK) {
+            u->vs.c[c].ver = u->xver[t->c[c].src];
+        }
+        u->vs.c[c].used = u->vstamp;
+    }
+}
+
+/* Enter a join: its state, its caches valid. */
+static void vjoin_enter(XtdUnit *u, const XtdVState *t)
+{
+    u->vs = *t;
+    for (int c = 0; c < XTD_VCACHE; c++) {
+        if (t->c[c].what == VC_MASK) {
+            u->vs.c[c].ver = u->xver[t->c[c].src];
+        }
+    }
+}
+
+/* Fetch from the region's bytes. */
+static bool xtd_load(void *opaque, CPUX86State *env, vaddr pc, int len,
+                     uint64_t *val)
+{
+    XtdUnit *u = opaque;
+    uint64_t v = 0;
+
+    if (pc < u->base || pc + len > u->base + u->size) {
+        return false;
+    }
+    for (int i = 0; i < len; i++) {
+        v |= (uint64_t)u->bytes[pc - u->base + i] << (8 * i);
+    }
+    *val = v;
+    return true;
+}
+
+static const X86FetchOps xtd_fetch = { .load = xtd_load };
+
+/* What each covered operation does to the flags. */
+static void flag_effects(XtdInsn *in)
+{
+    static const uint8_t cc_use[8] = {
+        F_O, F_C, F_Z, F_C | F_Z, F_S, F_P, F_S | F_O, F_Z | F_S | F_O,
+    };
+
+    switch (in->op) {
+    case XTD_ADD: case XTD_SUB: case XTD_CMP: case XTD_NEG:
+    case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST:
+    case XTD_IMUL3:
+        in->fdef = F_ALL;
+        break;
+    case XTD_ADC: case XTD_SBB:
+        in->fdef = F_ALL;
+        in->fuse = F_C;
+        break;
+    case XTD_INC: case XTD_DEC:
+        in->fdef = F_ALL & ~F_C;
+        break;
+    case XTD_BT: case XTD_BTC: case XTD_BTS: case XTD_BTR:
+        in->fdef = F_ALL & ~F_Z;        /* ZF kept; all but CF undefined */
+        break;
+    case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
+    case XTD_MUL: case XTD_IMUL1:
+    case XTD_UCOMI: case XTD_COMI:
+        in->fdef = F_ALL;
+        break;
+    case XTD_ROL: case XTD_ROR:
+        if (in->d.op[2].unit == X86_OP_INT) {
+            /* By CL: a zero count changes nothing, so both are read too. */
+            in->fdef = in->fuse = F_C | F_O;
+        } else if (in->d.op[2].unit == X86_OP_SKIP) {
+            in->fdef = F_C | F_O;
+        } else {
+            in->fdef = (in->d.immediate &
+                        (in->d.op[0].ot == MO_64 ? 63 : 31)) ? F_C | F_O : 0;
+        }
+        break;
+    case XTD_SHLD: case XTD_SHRD:
+        if (in->d.e.op3 != X86_TYPE_I) {
+            in->fdef = in->fuse = F_ALL;        /* by CL */
+        } else {
+            in->fdef = (in->d.immediate &
+                        (in->d.op[0].ot == MO_64 ? 63 : 31)) ? F_ALL : 0;
+        }
+        break;
+    case XTD_SHL: case XTD_SHR: case XTD_SAR:
+        if (in->d.op[2].unit == X86_OP_INT) {
+            /* By CL: a zero count changes nothing, so all are read too. */
+            in->fdef = in->fuse = F_ALL;
+        } else if (in->d.op[2].unit == X86_OP_SKIP) {
+            in->fdef = F_ALL;           /* by one */
+        } else {
+            /* By an immediate: a zero count changes nothing. */
+            in->fdef = (in->d.immediate &
+                        (in->d.op[0].ot == MO_64 ? 63 : 31)) ? F_ALL : 0;
+        }
+        break;
+    case XTD_JCC:
+    case XTD_CMOV:
+    case XTD_SETCC:
+        in->fuse = cc_use[(in->d.b & 0xf) >> 1];
+        break;
+    default:
+        break;
+    }
+}
+
+/* U's instruction I in the window's map. */
+static void map_insn(XtdUnit *u, int i)
+{
+    vaddr off = u->insn[i].pc - u->win_lo;
+
+    for (int b = 0; b < u->insn[i].len; b++) {
+        u->at[off + b] = i + 1;
+    }
+}
+
+/* The map again, after the instructions moved. */
+static void map_insns(XtdUnit *u)
+{
+    memset(u->at, 0, sizeof(u->at));
+    for (int i = 0; i < u->n; i++) {
+        map_insn(u, i);
+    }
+}
+
+static int find_insn(XtdUnit *u, vaddr pc)
+{
+    int k;
+
+    if (pc < u->win_lo || pc >= u->win_hi) {
+        return -1;
+    }
+    k = u->at[pc - u->win_lo] - 1;
+    return k >= 0 && u->insn[k].pc == pc ? k : -1;
+}
+
+/*
+ * Whether [PC, PC + LEN) overlaps an instruction that doesn't start at PC
+ * (instructions never overlap each other, so the map has each byte's).
+ */
+static bool overlaps(XtdUnit *u, vaddr pc, int len)
+{
+    for (vaddr a = MAX(pc, u->win_lo); a < MIN(pc + len, u->win_hi); a++) {
+        int k = u->at[a - u->win_lo] - 1;
+
+        if (k >= 0 && u->insn[k].pc != pc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool excluded(XtdUnit *u, vaddr pc)
+{
+    for (int i = 0; i < u->nexcl; i++) {
+        if (u->excl[i] == pc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Where discovery stopped other than at a branch (the corpus tool's). */
+enum {
+    XTD_STOP_OP,            /* an operation with no lowering */
+    XTD_STOP_EXCL,          /* an instruction the lowering declined */
+    XTD_STOP_WINDOW,        /* outside the two pages */
+    XTD_STOP_SIZE,          /* XTD_MAX_INSNS */
+    XTD_STOP_DECODE,        /* not decoded, or overlapping another */
+    XTD_STOP_UNIT,          /* a join of another unit (xtd_unit_join) */
+    XTD_STOP__MAX
+};
+
+/*
+ * When set, discovery ends a path at a RIP other than the entry for which
+ * this is true: another unit's join, entered there instead; *HOLDS
+ * whether that unit has an instruction at ENTRY.
+ */
+static bool (*xtd_unit_join)(vaddr pc, vaddr entry, bool *holds);
+
+static bool dt_off(const char *name);
+
+/*
+ * The floating point operations as lowered: UNPCKLPx and UNPCKHPx as the
+ * integer unpacks of their element size; none of the arithmetic without
+ * the guest's FP mode on the host (x-ssefp=native).
+ */
+static XtdOp fp_op(const XtdInsn *in, XtdOp op)
+{
+    bool pd = in->ds.prefix & PREFIX_DATA;
+
+    if (op >= XTD_FPMOV_FIRST && dt_off("fpmov")) {
+        return XTD_NONE;
+    }
+    if (op >= XTD_FP_FIRST && (!tcg_ssefp_native || dt_off("fp"))) {
+        return XTD_NONE;
+    }
+    if (op == XTD_UNPCKLP) {
+        return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
+    }
+    if (op == XTD_UNPCKHP) {
+        return pd ? XTD_PUNPCKHQDQ : XTD_PUNPCKHDQ;
+    }
+    return op;
+}
+
+static void stop(XtdUnit *u, vaddr pc, int kind)
+{
+    for (int i = 0; i < u->nstop; i++) {
+        if (u->stop_pc[i] == pc) {
+            return;
+        }
+    }
+    if (u->nstop < ARRAY_SIZE(u->stop_pc)) {
+        u->stop_pc[u->nstop] = pc;
+        u->stop_kind[u->nstop++] = kind;
+    }
+}
+
+#define XTD_WORK        (XTD_MAX_INSNS * 2 + 1)
+
+/*
+ * Follow the paths from WORK[0 .. NW), WORK holding XTD_WORK, decoding
+ * into U; each ends at a branch out, an instruction already decoded or a
+ * stop, and if JOINS, at another unit's join, with at most MAX
+ * instructions in U.  Such a join is added to HEAD (holding XTD_WORK,
+ * *NHEAD in it) unless its unit holds the entry (a unit entered inside
+ * another's block): there that unit holds the code leading back, and the
+ * path ends at the join (keep_past).
+ */
+static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
+                 vaddr *head, int *nhead, int max)
+{
+    bool holds;
+
+    while (nw > 0) {
+        vaddr pc = work[--nw];
+
+        for (;;) {
+            XtdInsn *in = &u->insn[u->n];
+            X86DecodeResult r;
+
+            if (find_insn(u, pc) >= 0) {
+                break;
+            }
+            if (joins && pc != entry && xtd_unit_join &&
+                xtd_unit_join(pc, entry, &holds)) {
+                stop(u, pc, XTD_STOP_UNIT);
+                if (nhead && *nhead < XTD_WORK &&
+                    (!holds || dt_off("holds"))) {
+                    int k = 0;
+
+                    while (k < *nhead && head[k] != pc) {
+                        k++;
+                    }
+                    if (k == *nhead) {
+                        head[(*nhead)++] = pc;
+                    }
+                }
+                break;
+            }
+            if (pc < u->win_lo || pc >= u->win_hi) {
+                stop(u, pc, XTD_STOP_WINDOW);
+                break;
+            }
+            if (excluded(u, pc)) {
+                stop(u, pc, XTD_STOP_EXCL);
+                break;
+            }
+            if (overlaps(u, pc, 1)) {
+                stop(u, pc, XTD_STOP_DECODE);
+                break;
+            }
+            if (u->n == max) {
+                stop(u, pc, XTD_STOP_SIZE);
+                break;
+            }
+            memset(in, 0, sizeof(*in));
+            in->pc = pc;
+            r = x86_decode_insn(u->env, pc, u->hflags, &xtd_fetch, u, &in->ds,
+                                &in->d, &in->len);
+            if (r != X86_DECODE_OK || pc + in->len > u->win_hi ||
+                overlaps(u, pc, in->len)) {
+                stop(u, pc, XTD_STOP_DECODE);
+                break;
+            }
+            in->op = fp_op(in, x86_direct_op(&in->d, &in->ext));
+            if (in->op == XTD_NONE) {
+                stop(u, pc, XTD_STOP_OP);
+                break;
+            }
+            in->target = -1;
+            flag_effects(in);
+            map_insn(u, u->n++);
+            pc += in->len;
+            if (in->op == XTD_JCC || in->op == XTD_JMP) {
+                in->target_pc = pc + (target_long)in->d.immediate;
+                if (nw < XTD_WORK) {
+                    work[nw++] = in->target_pc;
+                }
+                if (in->op == XTD_JMP) {
+                    break;
+                }
+            }
+            if (in->op == XTD_CALL) {
+                /* The callee is an exit; the fall-through, its landing. */
+                in->target_pc = pc + (target_long)in->d.immediate;
+            }
+            if (in->op == XTD_RET || in->op == XTD_JMPM) {
+                break;
+            }
+        }
+    }
+}
+
+/*
+ * U's instructions sorted by address: an insertion sort of their indices
+ * (discovery leaves them mostly in order), then each moved once, along
+ * the permutation's cycles.  The records are large, and a generic sort
+ * may swap them a byte at a time.
+ */
+static void sort_insns(XtdUnit *u)
+{
+    uint16_t ord[XTD_MAX_INSNS];
+    bool done[XTD_MAX_INSNS];
+    XtdInsn tmp;
+
+    for (int i = 0; i < u->n; i++) {
+        int j = i;
+
+        while (j > 0 && u->insn[ord[j - 1]].pc > u->insn[i].pc) {
+            ord[j] = ord[j - 1];
+            j--;
+        }
+        ord[j] = i;
+        done[i] = false;
+    }
+    /* Position i takes insn[ord[i]]. */
+    for (int i = 0; i < u->n; i++) {
+        int j = i;
+
+        if (done[i] || ord[i] == i) {
+            continue;
+        }
+        tmp = u->insn[i];
+        while (ord[j] != i) {
+            u->insn[j] = u->insn[ord[j]];
+            done[j] = true;
+            j = ord[j];
+        }
+        u->insn[j] = tmp;
+        done[j] = true;
+    }
+}
+
+/* Sort the instructions by address and link each to its successors. */
+static void link_insns(XtdUnit *u)
+{
+    sort_insns(u);
+    map_insns(u);
+    for (int i = 0; i < u->n; i++) {
+        XtdInsn *in = &u->insn[i];
+
+        in->ft = in->op == XTD_JMP || in->op == XTD_RET || in->op == XTD_JMPM
+                 ? -2 : find_insn(u, in->pc + in->len);
+        if (in->op == XTD_JCC || in->op == XTD_JMP) {
+            in->target = find_insn(u, in->target_pc);
+        }
+    }
+}
+
+/* Whether an edge of U's leaves for PC. */
+static bool leaves_for(XtdUnit *u, vaddr pc)
+{
+    for (int i = 0; i < u->n; i++) {
+        XtdInsn *in = &u->insn[i];
+
+        if ((in->ft == -1 && in->pc + in->len == pc) ||
+            ((in->op == XTD_JCC || in->op == XTD_JMP) && in->target == -1 &&
+             in->target_pc == pc)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Instructions walked past one join of another unit's, at most. */
+#define XTD_PAST_MAX    128
+
+/*
+ * Past another unit's join HEAD, walk on (not ending at joins) and keep
+ * what leads back into the unit's code, by reachability to a fixed point:
+ * a loop isn't split between two units, which would cross between them
+ * on every iteration.  Drop the rest, the path ending at HEAD.
+ */
+static void keep_past(XtdUnit *u, vaddr head)
+{
+    bool keep[XTD_MAX_INSNS];
+    vaddr spc[ARRAY_SIZE(u->stop_pc)];
+    uint8_t skind[ARRAY_SIZE(u->stop_pc)];
+    vaddr work[XTD_WORK];
+    int n0 = u->n, s0 = u->nstop, ns, m = 0;
+    bool changed;
+
+    work[0] = head;
+    walk(u, work, 1, u->entry, false, NULL, NULL,
+         MIN(XTD_MAX_INSNS, n0 + XTD_PAST_MAX));
+    for (int i = 0; i < u->n; i++) {
+        u->insn[i].past = i >= n0;
+    }
+    ns = u->nstop - s0;
+    memcpy(spc, u->stop_pc + s0, ns * sizeof(vaddr));
+    memcpy(skind, u->stop_kind + s0, ns);
+    u->nstop = s0;
+    link_insns(u);
+    for (int i = 0; i < u->n; i++) {
+        keep[i] = !u->insn[i].past;
+    }
+    do {
+        changed = false;
+        for (int i = u->n - 1; i >= 0; i--) {
+            XtdInsn *in = &u->insn[i];
+
+            if (!keep[i] && ((in->ft >= 0 && keep[in->ft]) ||
+                             (in->target >= 0 && keep[in->target]))) {
+                keep[i] = changed = true;
+            }
+        }
+    } while (changed);
+    for (int i = 0; i < u->n; i++) {
+        if (keep[i]) {
+            u->nkept_insns += u->insn[i].past;
+            u->insn[i].past = false;
+            u->insn[m++] = u->insn[i];
+        }
+    }
+    u->n = m;
+    link_insns(u);
+    if (find_insn(u, head) >= 0) {
+        u->nkept++;
+    } else {
+        stop(u, head, XTD_STOP_UNIT);
+    }
+    for (int k = 0; k < ns; k++) {
+        if (leaves_for(u, spc[k])) {
+            stop(u, spc[k], skind[k]);
+        }
+    }
+}
+
+#ifdef CONFIG_USER_ONLY
+static int count_stops(XtdUnit *u, int kind)
+{
+    int n = 0;
+
+    for (int i = 0; i < u->nstop; i++) {
+        n += u->stop_kind[i] == kind;
+    }
+    return n;
+}
+#endif
+
+static void discover(XtdUnit *u, vaddr entry)
+{
+    vaddr work[XTD_WORK], head[XTD_WORK];
+    int nhead = 0, nstop = 0;
+
+    u->n = 0;
+    u->nstop = 0;
+    u->nkept = u->nkept_insns = 0;
+    u->end_why = "cfg";
+    u->end_pc = 0;
+    u->entry = entry;
+    u->win_lo = entry & ~(vaddr)0xfff;
+    u->win_hi = u->win_lo + XTD_WIN;
+    memset(u->at, 0, sizeof(u->at));
+    work[0] = entry;
+    walk(u, work, 1, entry, true, head, &nhead, XTD_MAX_INSNS);
+    if (dt_off("loops")) {
+        nhead = 0;
+    }
+    if (nhead > 0) {
+        /* Each head's stop is made again if nothing past it is kept. */
+        for (int i = 0; i < u->nstop; i++) {
+            bool h = false;
+
+            for (int k = 0; k < nhead; k++) {
+                h |= u->stop_pc[i] == head[k];
+            }
+            if (!h) {
+                u->stop_pc[nstop] = u->stop_pc[i];
+                u->stop_kind[nstop++] = u->stop_kind[i];
+            }
+        }
+        u->nstop = nstop;
+    }
+    link_insns(u);
+    for (int k = 0; k < nhead; k++) {
+        if (find_insn(u, head[k]) < 0) {
+            keep_past(u, head[k]);
+        }
+    }
+    u->entry_idx = find_insn(u, entry);
+    for (int i = 0; i < u->n; i++) {
+        u->insn[i].join = i == u->entry_idx ||
+                          !(i > 0 && u->insn[i - 1].ft == i);
+    }
+    for (int i = 0; i < u->n; i++) {
+        XtdInsn *in = &u->insn[i];
+
+        if (in->target >= 0) {
+            u->insn[in->target].join = true;
+        }
+        if (in->ft >= 0 && in->ft != i + 1) {
+            u->insn[in->ft].join = true;
+        }
+        if ((in->op == XTD_CALL || in->op == XTD_CALLM) && in->ft >= 0) {
+            u->insn[in->ft].join = u->insn[in->ft].landing = true;
+        }
+    }
+}
+
+/*
+ * Per-flag liveness, backward to a fixed point (CH-105-design §2), twice:
+ * EXPORTS true, with exits and polls needing all six flags (the back
+ * edges into the entry poll; a guest access adds nothing, the user's
+ * ruling on continuing at a changed RIP), giving flive; false, guest
+ * readers only, giving freal.
+ */
+/*
+ * Whether IN may leave the unit before it executes, to its own RIP, with
+ * the state before it: DIV/IDIV off their fast path.
+ */
+static bool may_leave(const XtdInsn *in)
+{
+    return in->op == XTD_DIV || in->op == XTD_IDIV;
+}
+
+/* The guest registers IN writes other than its destination operand. */
+static uint16_t implicit_writes(const XtdInsn *in)
+{
+    switch (in->op) {
+    case XTD_MUL: case XTD_IMUL1: case XTD_DIV: case XTD_IDIV:
+        return 1u << R_EAX | 1u << R_EDX;
+    default:
+        return 0;
+    }
+}
+
+static void liveness_pass(XtdUnit *u, bool exports)
+{
+    uint8_t live_in[XTD_MAX_INSNS];
+    uint8_t root = exports ? F_ALL : 0;
+    bool changed = true;
+    int rounds = 0;
+
+    memset(live_in, exports ? F_ALL : 0, sizeof(live_in));
+    while (changed && rounds++ < 4) {
+        changed = false;
+        for (int i = u->n - 1; i >= 0; i--) {
+            XtdInsn *in = &u->insn[i];
+            uint8_t out = 0, li;
+
+            if (in->op == XTD_CALL || in->op == XTD_CALLM ||
+                in->op == XTD_RET || in->op == XTD_JMPM) {
+                out |= root;    /* leaves the unit (a landing is an entry) */
+            } else if (in->ft != -2) {
+                out |= in->ft >= 0 ? live_in[in->ft] : root;
+            }
+            if (in->op == XTD_JCC || in->op == XTD_JMP) {
+                if (in->target < 0) {
+                    out |= root;
+                } else if (in->target <= i) {
+                    /* A back edge: its own poll, then the target. */
+                    out |= root | live_in[in->target];
+                } else {
+                    out |= live_in[in->target];
+                }
+            }
+            if (exports) {
+                in->flive = out;
+            } else {
+                in->freal = out;
+            }
+            li = (out & ~in->fdef) | in->fuse;
+            if (in->landing || may_leave(in)) {
+                li |= root;     /* its poll, or its exit, may leave before it */
+            }
+            if (li != live_in[i]) {
+                live_in[i] = li;
+                changed = true;
+            }
+        }
+    }
+    for (int i = 0; exports && i < u->n; i++) {
+        u->insn[i].lin = changed ? F_ALL : live_in[i];
+    }
+    if (changed) {
+        /* Not converged: no deletion in this unit. */
+        for (int i = 0; i < u->n; i++) {
+            u->insn[i].flive = u->insn[i].freal = F_ALL;
+        }
+    }
+}
+
+static void liveness(XtdUnit *u)
+{
+    liveness_pass(u, true);
+    liveness_pass(u, false);
+}
+
+static bool is_vec(const XtdInsn *in)
+{
+    return in->op >= XTD_VEC_FIRST;
+}
+
+/* An XMM register operand's number, or -1. */
+static int xreg(const X86DecodedOp *o)
+{
+    return o->unit == X86_OP_SSE && !o->has_ea ? o->n : -1;
+}
+
+static uint16_t xbit(int n)
+{
+    return n >= 0 ? 1u << n : 0;
+}
+
+/* Whether register operand O of IN is a high byte (AH, CH, DH, BH). */
+static bool hbyte(const XtdInsn *in, const X86DecodedOp *o)
+{
+    return o->unit == X86_OP_INT && !o->has_ea && o->ot == MO_8 &&
+           o->n >= 4 && o->n < 8 &&
+           !(in->ds.prefix & (PREFIX_REX | PREFIX_REX2));
+}
+
+/* The guest register register operand O of IN is part of. */
+static int gnum(const XtdInsn *in, const X86DecodedOp *o)
+{
+    return hbyte(in, o) ? o->n - 4 : o->n;
+}
+
+/* Whether IN accesses guest memory (a record) or leaves the unit. */
+static bool vroot(const XtdInsn *in)
+{
+    if (in->op == XTD_LEA || in->op == XTD_NOP) {
+        return false;
+    }
+    for (int k = 0; k < 3; k++) {
+        if (in->d.op[k].has_ea) {
+            return true;
+        }
+    }
+    switch (in->op) {
+    case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
+    case XTD_RET: case XTD_JMPM: case XTD_DIV: case XTD_IDIV:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* An SSE floating point instruction's scalar size in bytes (0: packed). */
+static int fp_scalar(const XtdInsn *in)
+{
+    return in->ds.prefix & PREFIX_REPZ ? 4 : in->ds.prefix & PREFIX_REPNZ ? 8
+                                                                        : 0;
+}
+
+/* IN's XMM operands: read fully, written, read for SHA1NEXTE's E only. */
+static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
+                     uint16_t *usee)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]);
+
+    *use = *def = *usee = 0;
+    if (in->ds.prefix & PREFIX_VEX) {
+        /* Three operands: operand 0 written, 1 and 2 read. */
+        *def = in->op == XTD_VZEROUPPER ? 0 : xbit(d);
+        *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
+        if (in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB) {
+            *use |= xbit((in->d.immediate & 0xff) >> 4);
+        }
+        return;
+    }
+    switch (in->op) {
+    case XTD_MOVDQ:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_PSHUFD: case XTD_PSLLDQ:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[1]));
+        break;
+    case XTD_MOVD_TO:
+        *def = xbit(d);
+        break;
+    case XTD_PXOR:
+        *def = xbit(d);
+        if (xreg(&o[2]) != d) {
+            *use = xbit(d) | xbit(xreg(&o[2]));
+        }
+        break;
+    case XTD_PSHUFB: case XTD_PADDD: case XTD_SHA1MSG1: case XTD_SHA1MSG2:
+        *def = xbit(d);
+        *use = xbit(d) | xbit(xreg(&o[2]));
+        break;
+    case XTD_EXTRACTPS:
+        *use = xbit(xreg(&o[1]));
+        break;
+    case XTD_SHA1RNDS4:
+        *def = xbit(d);
+        *use = xbit(d) | xbit(xreg(&o[1]));
+        break;
+    case XTD_SHA1NEXTE:
+        *def = xbit(d);
+        *usee = xbit(d);
+        *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_PUNPCKLBW ... XTD_SHUF:
+        *def = xbit(d);
+        *use = xbit(d) | xbit(xreg(&o[2]));
+        break;
+    case XTD_PSHUFLW: case XTD_PSHUFHW:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[1]));
+        break;
+    case XTD_MOVQ:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_MOVD_FROM: case XTD_PMOVMSKB: case XTD_MOVMSK:
+        *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_PEXTRW:
+        *use = xbit(xreg(&o[1]));
+        break;
+    case XTD_PSRLW_I ... XTD_PSRLDQ:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[1]));
+        break;
+    case XTD_PMULLW ... XTD_PBLENDVB:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2])) |
+               (in->op >= XTD_BLENDVPS ? xbit(0) : 0);
+        break;
+    case XTD_PMOVSXBW ... XTD_PMOVZXDQ:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_PINSRW ... XTD_PINSR:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[1]));
+        break;
+    case XTD_RSQRT: case XTD_RCP:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
+        break;
+    case XTD_CVTDQ2PS ... XTD_CVTPS2DQ:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_MOVSS_LD: case XTD_MOVSD_LD:
+        *def = xbit(d);
+        break;
+    case XTD_MOVSS_ST: case XTD_MOVLP_ST: case XTD_MOVHP_ST:
+    case XTD_CVTTSX2SI: case XTD_CVTSX2SI:
+        *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_UCOMI: case XTD_COMI:
+        *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
+        break;
+    case XTD_FSQRT:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
+        break;
+    case XTD_MOVSS_RR ... XTD_MOVHLPS:
+    case XTD_FADD ... XTD_FMAX:
+    case XTD_CVTSI2SX: case XTD_CVTSS2SD: case XTD_CVTSD2SS:
+        /* d's other elements are kept (packed: d an operand). */
+        *def = xbit(d);
+        *use = xbit(d) | xbit(xreg(&o[2]));
+        break;
+    default:
+        break;
+    }
+    *usee &= ~*use;
+}
+
+/*
+ * XMM liveness, backward: every XMM is live into a guest access (its
+ * record describes them all) and out of a join, an exit, a call or a
+ * poll; a SHA1NEXTE's destination is read only for E.  Joins and
+ * non-adjacent fall-throughs end blocks, so one pass suffices.
+ */
+static void vliveness(XtdUnit *u)
+{
+    uint16_t fin = 0xffff, ein = 0;
+
+    for (int i = u->n - 1; i >= 0; i--) {
+        XtdInsn *in = &u->insn[i];
+        uint16_t fo = 0, eo = 0, use, def, usee;
+        bool leaves = in->op == XTD_CALL || in->op == XTD_CALLM ||
+                      in->op == XTD_RET || in->op == XTD_JMPM;
+
+        if (leaves || in->ft == -1 ||
+            ((in->op == XTD_JCC || in->op == XTD_JMP) && in->target <= i)) {
+            fo = 0xffff;
+        }
+        if (in->target > i) {
+            fo = 0xffff;            /* into a join */
+        }
+        if (in->ft >= 0) {
+            if (in->ft != i + 1 || u->insn[in->ft].join) {
+                fo = 0xffff;
+            } else {
+                fo |= fin;
+                eo |= ein;
+            }
+        }
+        eo &= ~fo;
+        in->vfull_out = fo;
+        in->ve_out = eo;
+        vec_uses(in, &use, &def, &usee);
+        if (vroot(in)) {
+            fin = 0xffff;
+            ein = 0;
+        } else {
+            fin = (fo & ~def) | use;
+            ein = ((eo & ~def) | usee) & ~fin;
+        }
+    }
+}
+
+/*
+ * Each instruction's vpref: per XMM, the form its value's next reader in
+ * the block wants (SHA-1's operands VF_R, a store VF_X), through moves and
+ * lane-wise operations, or -1.
+ */
+static void vprefs(XtdUnit *u)
+{
+    int8_t cur[16];
+
+    memset(cur, -1, sizeof(cur));
+    for (int i = u->n - 1; i >= 0; i--) {
+        XtdInsn *in = &u->insn[i];
+        const X86DecodedOp *o = in->d.op;
+        int d = xreg(&o[0]), s, w;
+
+        if (i + 1 >= u->n || u->insn[i + 1].join || in->ft != i + 1) {
+            memset(cur, -1, sizeof(cur));
+        }
+        memcpy(in->vpref, cur, sizeof(cur));
+        if (!is_vec(in)) {
+            continue;
+        }
+        switch (in->ds.prefix & PREFIX_VEX ? XTD_MOVQ : in->op) {
+        case XTD_MOVDQ:
+            s = xreg(&o[2]);
+            if (d >= 0 && s >= 0) {
+                w = cur[d];
+                cur[d] = -1;
+                if (cur[s] < 0) {
+                    cur[s] = w;
+                }
+            } else if (d >= 0) {
+                cur[d] = -1;
+            } else if (s >= 0) {
+                cur[s] = VF_X;
+            }
+            break;
+        case XTD_PSHUFD:
+            s = xreg(&o[1]);
+            w = cur[d];
+            cur[d] = -1;
+            if (s >= 0 && w >= 0 && cur[s] < 0 &&
+                (in->d.immediate & 0xff) == 0x1b) {
+                cur[s] = w ^ 1;
+            }
+            break;
+        case XTD_PSHUFB: case XTD_PSLLDQ: case XTD_MOVD_TO:
+            if (d >= 0) {
+                cur[d] = -1;
+            }
+            break;
+        case XTD_PADDD: case XTD_PXOR:
+            s = xreg(&o[2]);
+            if (d < 0) {
+                break;
+            }
+            w = cur[d];
+            if (s == d) {
+                cur[d] = in->op == XTD_PXOR ? -1 : w;
+            } else if (s >= 0 && w >= 0) {
+                cur[s] = w;
+            }
+            break;
+        case XTD_SHA1RNDS4:
+            if (d >= 0) {
+                cur[d] = VF_R;
+            }
+            if (xreg(&o[1]) >= 0) {
+                cur[xreg(&o[1])] = VF_R;
+            }
+            break;
+        case XTD_MOVQ ... XTD_COMI:
+            /* In x86 order: what they read is wanted so. */
+            if (d >= 0) {
+                uint16_t use, def, usee;
+
+                vec_uses(in, &use, &def, &usee);
+                cur[d] = use & xbit(d) ? VF_X : -1;
+            }
+            for (int k = 1; k <= 2; k++) {
+                if (xreg(&o[k]) >= 0 && xreg(&o[k]) != d) {
+                    cur[xreg(&o[k])] = VF_X;
+                }
+            }
+            break;
+        case XTD_SHA1NEXTE: case XTD_SHA1MSG1: case XTD_SHA1MSG2:
+            if (d >= 0) {
+                cur[d] = VF_R;
+            }
+            if (xreg(&o[2]) >= 0) {
+                cur[xreg(&o[2])] = VF_R;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* A guest register's host register, or -1 (a high byte register). */
+static int greg(XtdUnit *u, const XtdInsn *in, int n, MemOp ot)
+{
+    if (ot == MO_8 && n >= 4 && n < 8 &&
+        !(in->ds.prefix & (PREFIX_REX | PREFIX_REX2))) {
+        return -1;
+    }
+    return xtd_gpr[n];
+}
+
+static void movi(XtdUnit *u, int t, uint64_t v);
+static bool a64_cond(XtdUnit *u, int cc, int *out);
+
+/*
+ * A decline: the lowering doesn't take this form.  The first (innermost)
+ * one's source line is kept, for the corpus tool's histogram.
+ */
+#define NO(u) xtd_no(u, __LINE__)
+
+static bool xtd_no(XtdUnit *u, int line)
+{
+    if (!u->no_line) {
+        u->no_line = line;
+    }
+    return false;
+}
+
+static bool sf_of(MemOp ot)
+{
+    return ot == MO_64;
+}
+
+/*
+ * The address of a memory operand into a register plus an imm9 offset:
+ * returns the base register and sets *OFF, emitting at most a few
+ * instructions into XTD_T0.  false: not lowered (RIP-relative beyond the
+ * literal pool, 32-bit addressing, a segment other than FS/GS 0).
+ */
+static bool address(XtdUnit *u, const XtdInsn *in, int *base_out,
+                    int *off_out, bool *ordered)
+{
+    const AddressParts *m = &in->d.mem;
+    target_long disp = m->disp;
+    int base;
+
+    if (in->ds.aflag != MO_64 || (in->ds.override >= 0 &&
+        in->ds.override != R_FS && in->ds.override != R_GS)) {
+        return NO(u);
+    }
+    *ordered = !(m->base == R_ESP && m->index < 0);
+    if (m->base == -2) {
+        /* RIP-relative: a constant (the decoder has added the RIP). */
+        int k = add_lit(u, disp);
+
+        u->a_valid = false;
+        add_fix(u, 3, -1, -1, k);
+        emit(u, a64_ldr_lit(XTD_T0, 0));
+        *base_out = XTD_T0;
+        *off_out = 0;
+        *ordered = true;
+        return true;
+    }
+    base = m->base >= 0 ? xtd_gpr[m->base] : -1;
+    if (m->index >= 0 && u->a_valid && u->a_base == m->base &&
+        u->a_index == m->index && u->a_scale == m->scale) {
+        base = XTD_T0;      /* computed by an earlier access */
+    } else if (m->index >= 0 && u->l_valid && u->l_base == m->base &&
+               u->l_index == m->index && u->l_scale == m->scale) {
+        base = u->l_reg;    /* a LEA's result */
+    } else if (m->index >= 0) {
+        int idx = xtd_gpr[m->index];
+
+        u->a_valid = false;
+        if (base < 0) {
+            emit(u, a64_lsl_i(true, XTD_T0, idx, m->scale));
+        } else {
+            emit(u, a64_addsub_r(0, true, XTD_T0, base, idx, A64_LSL,
+                                 m->scale));
+        }
+        base = XTD_T0;
+        if (in->ds.override < 0) {
+            u->a_valid = true;
+            u->a_base = m->base;
+            u->a_index = m->index;
+            u->a_scale = m->scale;
+            u->a_reg = XTD_T0;
+            u->a_dst = -1;
+        }
+    } else if (base < 0) {
+        int k = add_lit(u, disp);
+
+        u->a_valid = false;
+
+        add_fix(u, 3, -1, -1, k);
+        emit(u, a64_ldr_lit(XTD_T0, 0));
+        base = XTD_T0;
+        disp = 0;
+    }
+    if (in->ds.override == R_GS) {
+        u->a_valid = false;
+        emit(u, a64_addsub_r(0, true, XTD_T0, base, 18, A64_LSL, 0));
+        base = XTD_T0;
+    }
+    if (disp < -256 || disp > 255) {
+        u->a_valid = false;     /* T0 is base + disp, not the cache's */
+        if (disp >= 0 && disp < 4096) {
+            emit(u, a64_addsub_i(0, true, XTD_T0, base, disp, false));
+        } else if (disp < 0 && -disp < 4096) {
+            emit(u, a64_addsub_i(2, true, XTD_T0, base, -disp, false));
+        } else {
+            /* Through the constant register (x14). */
+            if (!u->k_valid || u->k_val != (uint64_t)disp) {
+                movi(u, XTD_K, disp);
+                u->k_valid = true;
+                u->k_val = disp;
+            }
+            emit(u, a64_addsub_r(0, true, XTD_T0, base, XTD_K, A64_LSL, 0));
+        }
+        base = XTD_T0;
+        disp = 0;
+    }
+    *base_out = base;
+    *off_out = disp;
+    return true;
+}
+
+/*
+ * A guest access about to be emitted: its record, whose recovery stub
+ * leaves with the state at the start of the instruction being lowered
+ * (the access hasn't happened; an elided MOV before it has).
+ */
+static void record(XtdUnit *u)
+{
+    int s;
+
+    u->vrecords += !vstate_canon(u);
+    if (u->records == XTD_MAX_REC || !u->cur) {
+        u->overflow = true;
+        return;
+    }
+    s = add_stub(u->cur->pc, u->c_normal, false);
+    xtd_stub[s].rec = true;
+    if (u->fuse_reg >= 0) {
+        xtd_stub[s].fuse_reg = u->fuse_reg;
+        xtd_stub[s].fuse_src = u->fuse_src;
+        xtd_stub[s].fuse_w = u->fuse_w;
+    }
+    u->rec_at[u->records] = u->nc;
+    u->rec_stub[u->records] = s;
+    u->rec_live[u->records] = u->cur->lin;
+    u->records++;
+}
+
+/* A guest load of SIZE (log2) into RT, zero-extended. */
+static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
+{
+    int base, off;
+    bool ordered;
+
+    if (!address(u, in, &base, &off, &ordered)) {
+        return NO(u);
+    }
+    record(u);
+    if (!ordered) {
+        emit(u, a64_ldur(size, true, rt, base, off));
+    } else if (off) {
+        emit(u, a64_ldapur(size, true, rt, base, off));
+    } else {
+        emit(u, a64_ldapr(size, rt, base));
+    }
+    return true;
+}
+
+/* A guest load of SIZE (log2) into RT, sign-extended to 64 bits (SF) or 32. */
+static bool load_sx(XtdUnit *u, const XtdInsn *in, int size, int rt, bool sf)
+{
+    uint32_t opc = sf ? 2 : 3;
+    int base, off;
+    bool ordered;
+
+    if (!address(u, in, &base, &off, &ordered)) {
+        return NO(u);
+    }
+    record(u);
+    /* LDURS* / LDAPURS* (FEAT_LRCPC2; LDAPR has no signed form) */
+    emit(u, (ordered ? 0x19000000 : 0x38000000) | ((uint32_t)size << 30) |
+            (opc << 22) | ((off & 0x1ff) << 12) | (base << 5) | rt);
+    return true;
+}
+
+static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
+{
+    int base, off;
+    bool ordered;
+
+    if (!address(u, in, &base, &off, &ordered)) {
+        return NO(u);
+    }
+    record(u);
+    if (!ordered) {
+        emit(u, a64_ldur(size, false, rt, base, off));
+    } else if (off) {
+        emit(u, a64_ldapur(size, false, rt, base, off));
+    } else {
+        emit(u, a64_stlr(size, rt, base));
+    }
+    return true;
+}
+
+/* Write VAL (a host register holding the result) to guest reg N of OT. */
+static bool write_reg(XtdUnit *u, const XtdInsn *in, int n, MemOp ot,
+                      int val)
+{
+    int r = greg(u, in, n, ot);
+
+    if (r < 0) {
+        if (dt_off("hbyte")) {
+            return NO(u);
+        }
+        /* A high byte: BFI into bits 8-15. */
+        emit(u, a64_bitfield(1, true, xtd_gpr[n - 4], val, 56, 7));
+        return true;
+    }
+    switch (ot) {
+    case MO_64:
+        if (r != val) {
+            emit(u, a64_mov_r(true, r, val));
+        }
+        break;
+    case MO_32:
+        /* A W-form write zero-extends, as x86's 32-bit writes do. */
+        emit(u, a64_mov_r(false, r, val));
+        break;
+    default:
+        /* BFXIL: the low 8 or 16 bits, the rest kept. */
+        emit(u, a64_bitfield(1, true, r, val, 0, ot == MO_8 ? 7 : 15));
+        break;
+    }
+    return true;
+}
+
+/*
+ * Operand OP's value into a register: its own host register when it is a
+ * full-width guest register (*REG), else loaded or computed into T.
+ * Immediates: *IMM set and true returned with *ISIMM.
+ */
+static bool operand(XtdUnit *u, const XtdInsn *in, int i, int t, int *reg,
+                    bool *isimm, uint64_t *imm)
+{
+    const X86DecodedOp *op = &in->d.op[i];
+
+    *isimm = false;
+    if (op->unit == X86_OP_IMM) {
+        *isimm = true;
+        *imm = op->imm;
+        return true;
+    }
+    if (op->unit != X86_OP_INT) {
+        return NO(u);
+    }
+    if (op->has_ea) {
+        if (!load(u, in, op->ot, t)) {
+            return NO(u);
+        }
+        *reg = t;
+        return true;
+    }
+    *reg = greg(u, in, op->n, op->ot);
+    if (*reg < 0) {
+        if (dt_off("hbyte")) {
+            return NO(u);
+        }
+        /* A high byte: UBFX into T. */
+        emit(u, a64_bitfield(2, true, t, xtd_gpr[op->n - 4], 8, 15));
+        *reg = t;
+        return true;
+    }
+    if (*reg == u->fuse_reg) {
+        *reg = u->fuse_src;     /* the elided MOV's source */
+    }
+    return true;
+}
+
+/* An immediate into T (sign-extended to 64 bits). */
+static void movi(XtdUnit *u, int t, uint64_t v)
+{
+    bool first = true;
+
+    for (int hw = 0; hw < 4; hw++) {
+        uint16_t part = v >> (16 * hw);
+
+        if (part || (hw == 3 && first)) {
+            emit(u, a64_movw(first ? 2 : 3, true, t, part, hw));
+            first = false;
+        }
+    }
+    if (first) {
+        emit(u, a64_movw(2, true, t, 0, 0));
+    }
+}
+
+/*
+ * Compute deferred flags MASK into NZCV, x9 and x24 from a recipe: KIND 0
+ * sub/cmp, 1 add, 2 logic (RES the result), 3 shift (RES the result, B the
+ * carry-out bit), 4 test with the immediate IMM, 5 add and 6 sub whose
+ * destination was their first source (A holds the result; PF and AF only,
+ * AF's source recovered as res -/+ b); NSH nonzero for 8/16-bit
+ * operands, shifted up by NSH (through x13) so that NZCV comes out exact.
+ */
+static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
+                             int a, int b, int res, bool bimm, uint64_t imm,
+                             int nsh)
+{
+    uint32_t enc = 0;
+
+    if (mask & F_NZCV) {
+        switch (kind) {
+        case 0:
+        case 1:
+            if (nsh) {
+                emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
+                emit(u, a64_addsub_r(kind == 0 ? 3 : 1, false, A64_ZR, XTD_T3,
+                                     b, A64_LSL, nsh));
+            } else if (bimm) {
+                emit(u, a64_addsub_i(kind == 0 ? 3 : 1, sf, A64_ZR, a,
+                                     imm & 0xfff, false));
+            } else {
+                emit(u, a64_addsub_r(kind == 0 ? 3 : 1, sf, A64_ZR, a, b,
+                                     A64_LSL, 0));
+            }
+            if (kind == 1) {
+                emit(u, a64_cfinv());
+            }
+            break;
+        case 2:
+            if (res < 0 && nsh) {
+                /* TEST r, r: no result register */
+                emit(u, a64_logic_r(0, false, XTD_T3, a, b));
+                emit(u, a64_lsl_i(false, XTD_T3, XTD_T3, nsh));
+                emit(u, a64_logic_r(3, false, A64_ZR, XTD_T3, XTD_T3));
+            } else if (res < 0) {
+                emit(u, a64_logic_r(3, sf, A64_ZR, a, b));
+            } else if (nsh) {
+                emit(u, a64_lsl_i(false, XTD_T3, res, nsh));
+                emit(u, a64_logic_r(3, false, A64_ZR, XTD_T3, XTD_T3));
+            } else {
+                emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
+            }
+            emit(u, a64_cfinv());       /* CF = 0: C = 1 in the convention */
+            break;
+        case 3:
+            emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
+            emit(u, a64_rmif(b, 63, 2));
+            emit(u, a64_cfinv());
+            break;
+        case 4:
+            if (nsh) {
+                emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
+            }
+            a64_limm(imm << nsh, sf, &enc);
+            emit(u, a64_logic_i(3, sf, A64_ZR, nsh ? XTD_T3 : a, enc));
+            emit(u, a64_cfinv());
+            break;
+        }
+    }
+    if (kind >= 5) {
+        g_assert(!(mask & F_NZCV));
+        if (mask & F_P) {
+            emit(u, a64_mov_r(sf, XTD_PF, a));
+        }
+        if (mask & F_A) {
+            int o = kind == 5 ? 2 : 0;
+
+            if (bimm) {
+                emit(u, a64_addsub_i(o, sf, XTD_AF, a, imm & 0xfff, false));
+                if (a64_limm(imm, sf, &enc)) {
+                    emit(u, a64_logic_i(2, sf, XTD_AF, XTD_AF, enc));
+                } else {
+                    movi(u, XTD_T3, imm);
+                    emit(u, a64_logic_r(2, sf, XTD_AF, XTD_AF, XTD_T3));
+                }
+            } else {
+                emit(u, a64_addsub_r(o, sf, XTD_AF, a, b, A64_LSL, 0));
+                emit(u, a64_logic_r(2, sf, XTD_AF, XTD_AF, b));
+            }
+        }
+        return;
+    }
+    if (mask & F_P) {
+        if (kind == 4) {
+            a64_limm(imm, sf, &enc);
+            emit(u, a64_logic_i(0, sf, XTD_PF, a, enc));
+        } else if (res >= 0) {
+            emit(u, a64_mov_r(sf, XTD_PF, res));
+        } else if (kind == 2) {
+            /* TEST: no result register; a & b again. */
+            if (bimm) {
+                a64_limm(imm, sf, &enc);
+                emit(u, a64_logic_i(0, sf, XTD_PF, a, enc));
+            } else {
+                emit(u, a64_logic_r(0, sf, XTD_PF, a, b));
+            }
+        } else if (bimm) {
+            emit(u, a64_addsub_i(kind == 0 ? 2 : 0, sf, XTD_PF, a,
+                                 imm & 0xfff, false));
+        } else {
+            emit(u, a64_addsub_r(kind == 0 ? 2 : 0, sf, XTD_PF, a, b,
+                                 A64_LSL, 0));
+        }
+    }
+    if ((mask & F_A) && kind <= 1) {
+        if (bimm && imm == 0) {
+            emit(u, a64_mov_r(sf, XTD_AF, a));
+        } else if (bimm && a64_limm(imm, sf, &enc)) {
+            emit(u, a64_logic_i(2, sf, XTD_AF, a, enc));
+        } else if (bimm) {
+            movi(u, XTD_T3, imm);
+            emit(u, a64_logic_r(2, sf, XTD_AF, a, XTD_T3));
+        } else {
+            emit(u, a64_logic_r(2, sf, XTD_AF, a, b));
+        }
+    }
+}
+
+static void materialize(XtdUnit *u)
+{
+    if (u->dfr) {
+        materialize_from(u, u->dfr, u->dfr_kind, u->dfr_sf, u->dfr_a,
+                         u->dfr_b, u->dfr_res, u->dfr_bimm, u->dfr_imm,
+                         u->dfr_nsh);
+        u->deferred_mat++;
+        if (u->dfr & F_NZCV) {
+            u->c_normal = false;        /* materialized in the convention */
+        }
+        u->dfr = 0;
+    }
+}
+
+/* Defer flags MASK of a producer as a recipe (after any older ones). */
+static void defer(XtdUnit *u, uint8_t mask, int kind, bool sf, int a, int b,
+                  int res, bool bimm, uint64_t imm, int nsh)
+{
+    u->dfr_nsh = nsh;
+    u->dfr = mask;
+    u->dfr_kind = kind;
+    u->dfr_sf = sf;
+    u->dfr_a = a;
+    u->dfr_b = b;
+    u->dfr_res = res;
+    u->dfr_bimm = bimm;
+    u->dfr_imm = imm;
+}
+
+#define XTD_RSP 23
+
+/* Whether IN changes RSP other than as its destination operand. */
+static bool writes_rsp(const XtdInsn *in)
+{
+    switch (in->op) {
+    case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM: case XTD_RET:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Before IN: keep the deferred recipe valid, or materialize it. */
+static void deferred_before(XtdUnit *u, const XtdInsn *in)
+{
+    const X86DecodedOp *d = &in->d.op[0];
+    int w = d->unit == X86_OP_INT && !d->has_ea ? xtd_gpr[gnum(in, d)] : -1;
+    uint16_t imp = implicit_writes(in);
+
+    /* Flags no longer live (exports included) need no recipe. */
+    u->dfr &= in->lin;
+    if ((u->dfr & in->fuse) && !u->tf_kind) {
+        /*
+         * A reader of a deferred flag (a shift by CL, which may keep them
+         * all); not a Jcc a TEST is fused into, which tests the register.
+         */
+        materialize(u);
+        return;
+    }
+    if (u->dfr && writes_rsp(in) &&
+        (u->dfr_a == XTD_RSP || u->dfr_b == XTD_RSP ||
+         u->dfr_res == XTD_RSP)) {
+        materialize(u);
+        return;
+    }
+    if (!u->dfr) {
+        return;
+    }
+    /* A producer that redefines all of them: the recipe is dead. */
+    if ((in->fdef & u->dfr) == u->dfr) {
+        u->dfr = 0;
+        return;
+    }
+    /*
+     * A recipe writes all of NZCV when materialized: before a producer of
+     * some of them (BT, INC, DEC keep others), it is materialized first.
+     */
+    if ((in->fdef & u->dfr) ||
+        ((u->dfr & F_NZCV) && (in->fdef & F_NZCV))) {
+        materialize(u);
+        return;
+    }
+    if (w >= 0 && (w == u->dfr_a || w == u->dfr_b || w == u->dfr_res)) {
+        materialize(u);
+        return;
+    }
+    for (int n = 0; imp && n < 16; n++) {
+        int h = xtd_gpr[n];
+
+        if ((imp & (1u << n)) &&
+            (h == u->dfr_a || h == u->dfr_b || h == u->dfr_res)) {
+            materialize(u);
+            return;
+        }
+    }
+}
+
+/* A register holding V: T for a one-instruction constant, else x14. */
+static int const_reg(XtdUnit *u, int t, uint64_t v)
+{
+    int parts = 0;
+
+    for (int hw = 0; hw < 4; hw++) {
+        parts += ((v >> (16 * hw)) & 0xffff) != 0;
+    }
+    if (parts <= 1) {
+        movi(u, t, v);
+        return t;
+    }
+    if (!u->k_valid || u->k_val != v) {
+        movi(u, XTD_K, v);
+        u->k_valid = true;
+        u->k_val = v;
+    }
+    return XTD_K;
+}
+
+/* Make PF's and AF's sources for a producer whose P/A are live. */
+/* AF's source, a ^ b. */
+static void af_source(XtdUnit *u, int a, int b, bool bimm, uint64_t imm,
+                      bool sf)
+{
+    if (bimm) {
+        uint32_t enc;
+
+        if (imm == 0) {
+            emit(u, a64_mov_r(sf, XTD_AF, a));
+        } else if (a64_limm(imm, sf, &enc)) {
+            emit(u, a64_logic_i(2, sf, XTD_AF, a, enc));
+        } else {
+            emit(u, a64_logic_r(2, sf, XTD_AF, a, const_reg(u, XTD_T3, imm)));
+        }
+    } else {
+        emit(u, a64_logic_r(2, sf, XTD_AF, a, b));
+    }
+}
+
+static void pa_sources(XtdUnit *u, int res, int a, int b, bool bimm,
+                       uint64_t imm, MemOp ot, bool af)
+{
+    if (res != XTD_PF) {
+        emit(u, a64_mov_r(sf_of(ot), XTD_PF, res));
+    }
+    if (af) {
+        af_source(u, a, b, bimm, imm, sf_of(ot));
+    }
+}
+
+/* A temporary of T0-T2 that is neither A nor B (T0 ends the address cache). */
+static int free_temp(XtdUnit *u, int a, int b)
+{
+    for (int t = XTD_T2; t >= XTD_T0; t--) {
+        if (t != a && t != b) {
+            if (t == XTD_T0) {
+                u->a_valid = false;
+            }
+            return t;
+        }
+    }
+    g_assert_not_reached();
+}
+
+/* Whether a recipe may name host register R until an export. */
+static bool stable_reg(int r)
+{
+    return (r < XTD_T0 || r > XTD_T3) && r != XTD_K;
+}
+
+/*
+ * The 8/16-bit forms with live flags: NZCV from the operands shifted up by
+ * NSH (24 or 16) to bit 31, so N, Z, C and V are the narrow operation's;
+ * PF from the low byte of the unshifted result, AF from bit 4 of a ^ b.
+ * The result into x13, then merged into the destination.
+ */
+static bool lower_alu_narrow(XtdUnit *u, XtdInsn *in, bool cmp, MemOp ot,
+                             uint8_t want, uint8_t real)
+{
+    unsigned nsh = ot == MO_8 ? 24 : 16;
+    uint64_t mask = ot == MO_8 ? 0xff : 0xffff;
+    bool nzcv = want & F_NZCV, pa = real & F_PA;
+    uint8_t later = want & ~real & F_PA;
+    bool sub = in->op == XTD_SUB || in->op == XTD_CMP;
+    int a, b, rd = XTD_T3;
+    bool aimm, bimm;
+    uint64_t aval, bval;
+    uint32_t enc, enc2;
+
+    bool may_defer = later || (want & (F_S | F_O));
+    bool a_zx, b_zx;
+
+    if (may_defer && hbyte(in, &in->d.op[1]) && hbyte(in, &in->d.op[2]) &&
+        in->d.op[1].n != in->d.op[2].n) {
+        return NO(u);       /* two high bytes: one DOP */
+    }
+    if (!operand(u, in, 1, may_defer ? XTD_DOP : XTD_T1, &a, &aimm, &aval) ||
+        aimm ||
+        !operand(u, in, 2, may_defer ? XTD_DOP : XTD_T2, &b, &bimm, &bval)) {
+        return NO(u);
+    }
+    bval &= mask;
+    /* Zero-extended operands: a MOVZX's result, a load, an immediate. */
+    a_zx = (a == u->zx_reg && u->zx_w <= (8 << ot)) ||
+           (in->d.op[1].has_ea && (a == XTD_DOP || a == XTD_T1));
+    b_zx = bimm || (in->d.op[2].has_ea && (b == XTD_DOP || b == XTD_T2)) ||
+           (b == u->zx_reg && u->zx_w <= (8 << ot));
+    if (in->op != XTD_TEST && in->op != XTD_AND && in->op != XTD_OR &&
+        in->op != XTD_XOR && cmp && nzcv && a_zx && b_zx &&
+        !(real & (F_S | F_O | F_PA)) && (!bimm || (bval & 0xfff) == bval) &&
+        (!((want & (F_S | F_O)) || later) ||
+         (stable_reg(a) && (bimm || stable_reg(b))))) {
+        /*
+         * CMP of zero-extended values whose readers need only ZF/CF: a
+         * 32-bit compare gives them; SF/OF (and PF/AF) for the exports are
+         * a narrow recipe.
+         */
+        if (bimm) {
+            emit(u, a64_addsub_i(3, false, A64_ZR, a, bval, false));
+        } else {
+            emit(u, a64_addsub_r(3, false, A64_ZR, a, b, A64_LSL, 0));
+        }
+        u->c_normal = false;
+        if ((want & (F_S | F_O)) || later) {
+            if (bimm) {
+                b = bval ? const_reg(u, XTD_T2, bval) : A64_ZR;
+                if (!stable_reg(b)) {
+                    materialize_from(u, (want & F_NZCV) | later, 0, false, a,
+                                     b, -1, false, 0, nsh);
+                    return true;
+                }
+            }
+            defer(u, (want & (F_S | F_O)) | later, 0, false, a, b, -1, false,
+                  0, nsh);
+        }
+        return true;
+    }
+    if (in->op == XTD_TEST && bimm && bval &&
+        a64_limm(bval << nsh, false, &enc) && a64_limm(bval, false, &enc2)) {
+        /* TEST r/m, imm: from the operand alone. */
+        if (nzcv) {
+            emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
+            emit(u, a64_logic_i(3, false, A64_ZR, XTD_T3, enc));
+            u->c_normal = true;
+        }
+        if (pa || (later && !stable_reg(a))) {
+            emit(u, a64_logic_i(0, false, XTD_PF, a, enc2));
+        } else if (later) {
+            defer(u, later & F_P, 4, false, a, -1, -1, true, bval, nsh);
+        }
+        return true;
+    }
+    if (bimm) {
+        b = bval ? const_reg(u, XTD_T2, bval) : A64_ZR;
+        bimm = false;
+    }
+    switch (in->op) {
+    case XTD_ADD: case XTD_SUB: case XTD_CMP:
+        if (nzcv) {
+            emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
+            emit(u, a64_addsub_r(sub ? 3 : 1, false, A64_ZR, XTD_T3, b,
+                                 A64_LSL, nsh));
+            u->c_normal = !sub;
+        }
+        if (!cmp) {
+            emit(u, a64_addsub_r(sub ? 2 : 0, false, rd, a, b, A64_LSL, 0));
+        }
+        if (pa) {
+            if (cmp) {
+                emit(u, a64_addsub_r(2, false, XTD_PF, a, b, A64_LSL, 0));
+            }
+            pa_sources(u, cmp ? XTD_PF : rd, a, b, false, 0, MO_32, true);
+        }
+        if (later) {
+            /* Not over a source the result is about to be written to. */
+            int dst = cmp ? -1 : greg(u, in, in->d.op[0].n, ot);
+
+            if (stable_reg(a) && stable_reg(b) && a != dst && b != dst) {
+                defer(u, later, sub ? 0 : 1, false, a, b, -1, false, 0, nsh);
+            } else {
+                materialize_from(u, later, sub ? 0 : 1, false, a, b, -1,
+                                 false, 0, 0);
+            }
+        }
+        break;
+    default: {
+        int o = in->op == XTD_AND || in->op == XTD_TEST ? 0
+                : in->op == XTD_OR ? 1 : 2;
+
+        emit(u, a64_logic_r(o, false, rd, a, b));
+        if (nzcv) {
+            int ts = free_temp(u, a, b);
+
+            emit(u, a64_lsl_i(false, ts, rd, nsh));
+            emit(u, a64_logic_r(3, false, A64_ZR, ts, ts));
+            u->c_normal = true;
+        }
+        if (pa || (later & F_P)) {
+            emit(u, a64_mov_r(false, XTD_PF, rd));
+        }
+        break;
+    }
+    }
+    if (cmp) {
+        return true;
+    }
+    return write_reg(u, in, in->d.op[0].n, ot, rd);
+}
+
+/*
+ * TEST followed by JE/JNE/JS/JNS reading nothing else of its flags: the
+ * branch tests the bit (TBZ/TBNZ: a one-bit immediate, or the sign of
+ * test r, r) or the register (CBZ/CBNZ: test r, r), and every flag the
+ * exports need is a recipe.
+ */
+static bool lower_test_branch(XtdUnit *u, XtdInsn *in, int i, MemOp ot)
+{
+    XtdInsn *nx = i + 1 < u->n ? &u->insn[i + 1] : NULL;
+    const X86DecodedOp *o1 = &in->d.op[1], *o2 = &in->d.op[2];
+    unsigned w = 8 << ot;
+    uint64_t mask = w == 64 ? ~0ull : (1ull << w) - 1, bval = 0;
+    uint8_t want = in->flive & in->fdef & ~F_A;
+    int cc, a, bit;
+    bool aimm, same, imm = o2->unit == X86_OP_IMM;
+    uint64_t aval;
+
+    if (in->op != XTD_TEST || !nx || nx->op != XTD_JCC || in->ft != i + 1 ||
+        nx->join || (in->freal & in->fdef & ~nx->fuse)) {
+        return false;
+    }
+    cc = nx->d.b & 0xf;
+    if (cc != 4 && cc != 5 && cc != 8 && cc != 9) {
+        return false;
+    }
+    same = !imm && o1->unit == X86_OP_INT && o2->unit == X86_OP_INT &&
+           !o1->has_ea && !o2->has_ea && o1->n == o2->n;
+    if (imm) {
+        bval = o2->imm & mask;
+        if (!bval || (bval & (bval - 1))) {
+            return false;
+        }
+        bit = __builtin_ctzll(bval);
+        if (cc >= 8 && bit != w - 1) {
+            return false;
+        }
+    } else if (!same || (ot < MO_32 && cc < 8)) {
+        return false;
+    } else {
+        bit = w - 1;
+    }
+    if (!operand(u, in, 1, XTD_DOP, &a, &aimm, &aval) || aimm) {
+        return false;
+    }
+    u->tf_reg = a;
+    u->tf_bit = bit;
+    u->tf_sf = ot == MO_64;
+    u->tf_nz = cc == 5 || cc == 8;
+    u->tf_kind = !imm && cc < 8 ? 2 : 1;
+    if (want) {
+        int nsh = ot < MO_32 ? 32 - w : 0;
+
+        if (imm) {
+            defer(u, want, 4, ot == MO_64, a, -1, -1, true, bval, nsh);
+        } else {
+            defer(u, want, 2, ot == MO_64, a, a, -1, false, 0, nsh);
+        }
+    }
+    return true;
+}
+
+/*
+ * Whether the flags IN defines are surely exported: its fall-through chain
+ * leaves the unit (a call, a return, an indirect jump, an exit) before any
+ * instruction defines a flag or branches.  Then a recipe would only be
+ * materialized at the exit, which costs more than computing them now.
+ */
+static bool exported_soon(XtdUnit *u, int i)
+{
+    for (int k = 0, j = u->insn[i].ft; k < 32; k++) {
+        const XtdInsn *in;
+
+        if (j == -1) {
+            return true;
+        }
+        if (j < 0) {
+            return false;
+        }
+        in = &u->insn[j];
+        if (in->op == XTD_CALL || in->op == XTD_CALLM ||
+            in->op == XTD_RET || in->op == XTD_JMPM) {
+            return true;
+        }
+        if (in->fdef || in->fuse || in->op == XTD_JCC || in->op == XTD_JMP) {
+            return false;
+        }
+        j = in->ft;
+    }
+    return false;
+}
+
+/*
+ * OP [m], b with flags live: the result is stored before any flag is
+ * written (the store's record leaves with the flags as they were), then
+ * the flags from the loaded value and B.
+ */
+static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, MemOp ot, uint8_t want)
+{
+    bool sf = ot == MO_64, narrow = ot < MO_32;
+    int nsh = narrow ? (ot == MO_8 ? 24 : 16) : 0;
+    bool arith = in->op == XTD_ADD || in->op == XTD_SUB;
+    int as = in->op == XTD_SUB ? 2 : 0;
+    int lo = in->op == XTD_AND ? 0 : in->op == XTD_OR ? 1 : 2;
+    uint64_t mask = ot == MO_8 ? 0xff : ot == MO_16 ? 0xffff
+                    : sf ? ~0ull : 0xffffffffull;
+    int a, b, res = XTD_T2;
+    bool aimm, bimm;
+    uint64_t aval, bval = 0;
+    uint32_t enc;
+
+    if (!operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
+        !operand(u, in, 2, XTD_T3, &b, &bimm, &bval)) {
+        return false;
+    }
+    bval &= mask;
+    if (arith && bimm && bval < 4096) {
+        emit(u, a64_addsub_i(as, sf, res, a, bval, false));
+    } else if (!arith && bimm && a64_limm(bval, sf, &enc)) {
+        emit(u, a64_logic_i(lo, sf, res, a, enc));
+    } else {
+        int bb = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
+
+        emit(u, arith ? a64_addsub_r(as, sf, res, a, bb, A64_LSL, 0)
+                      : a64_logic_r(lo, sf, res, a, bb));
+    }
+    if (!store(u, in, ot, res)) {
+        return false;
+    }
+    if (want & F_NZCV) {
+        if (arith && (narrow || !bimm || bval >= 4096)) {
+            int bb = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
+
+            if (narrow) {
+                u->a_valid = false;
+                emit(u, a64_lsl_i(false, XTD_T0, a, nsh));
+                emit(u, a64_addsub_r(as | 1, false, A64_ZR, XTD_T0, bb,
+                                     A64_LSL, nsh));
+            } else {
+                emit(u, a64_addsub_r(as | 1, sf, A64_ZR, a, bb, A64_LSL, 0));
+            }
+        } else if (arith) {
+            emit(u, a64_addsub_i(as | 1, sf, A64_ZR, a, bval, false));
+        } else if (narrow) {
+            u->a_valid = false;
+            emit(u, a64_lsl_i(false, XTD_T0, res, nsh));
+            emit(u, a64_logic_r(3, false, A64_ZR, XTD_T0, XTD_T0));
+        } else {
+            emit(u, a64_logic_r(3, sf, A64_ZR, res, res));
+        }
+        /* ADDS: C is CF; SUBS: !CF; ANDS: 0, CF's 0. */
+        u->c_normal = in->op != XTD_SUB;
+    }
+    if (want & F_P) {
+        emit(u, a64_mov_r(sf, XTD_PF, res));
+    }
+    if (arith && (want & F_A)) {
+        af_source(u, a, b, bimm, bval, sf);
+    }
+    return true;
+}
+
+/* ADD/SUB/CMP and the logic group. */
+static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
+{
+    bool is_cmp = in->op == XTD_CMP || in->op == XTD_TEST;
+    MemOp ot = is_cmp ? in->d.op[1].ot : in->d.op[0].ot;
+    bool sf = sf_of(ot);
+    uint8_t want = in->flive & in->fdef, real = in->freal & in->fdef;
+    bool nzcv, pa;
+
+    if ((want & ~real & F_PA) && exported_soon(u, i)) {
+        real |= want & F_PA;
+    }
+    nzcv = want & F_NZCV;
+    pa = real & F_PA;
+    uint8_t later = want & ~real & F_PA;     /* PF/AF for exports only */
+    bool narrow = ot < MO_32;
+    int a, b = A64_ZR, rd;
+    bool aimm, bimm;
+    uint64_t aval, bval;
+    bool cmp = is_cmp;
+    bool mem_dst = in->d.op[0].has_ea && !cmp;
+    bool af_done = false;
+
+    if (lower_test_branch(u, in, i, ot)) {
+        return true;
+    }
+    if (mem_dst && want) {
+        return lower_alu_rmw(u, in, ot, want);
+    }
+    if (narrow && (nzcv || pa || later)) {
+        return lower_alu_narrow(u, in, is_cmp, ot, want, real);
+    }
+    if (cmp && !nzcv && !pa && !later) {
+        return true;        /* nothing it computes is read */
+    }
+    if (!operand(u, in, 1, later ? XTD_DOP : XTD_T1, &a, &aimm, &aval) ||
+        aimm ||
+        !operand(u, in, 2, later ? XTD_DOP : XTD_T2, &b, &bimm, &bval)) {
+        return NO(u);
+    }
+    if (bimm && !sf) {
+        bval = (uint32_t)bval;      /* a W-form operation's immediate */
+    }
+    rd = cmp ? (pa ? XTD_PF : A64_ZR)
+             : (in->d.op[0].has_ea || narrow ? (b == XTD_T2 ? XTD_T3 : XTD_T2)
+                : greg(u, in, in->d.op[0].n, ot));
+    if (rd < 0) {
+        return NO(u);
+    }
+    /*
+     * A destination that is a source (add r, x): AF's source a ^ b before
+     * the operation when it is read, or if B is the destination (add r, r);
+     * else a deferred AF recovers a from the result (kinds 5 and 6).
+     */
+    if ((in->op == XTD_ADD || in->op == XTD_SUB) &&
+        ((rd == a && (real & F_A)) ||
+         (!bimm && rd == b && ((real | later) & F_A)))) {
+        af_source(u, a, b, bimm, bval & (sf ? ~0ull : 0xffffffffull), sf);
+        af_done = true;
+        later &= ~F_A;
+    }
+    switch (in->op) {
+    case XTD_ADD:
+    case XTD_SUB:
+    case XTD_CMP: {
+        int o = (in->op == XTD_ADD ? 0 : 2) | (nzcv ? 1 : 0);
+        uint64_t neg = -bval & (sf ? ~0ull : 0xffffffffull);
+
+        if (bimm && (bval & 0xfff) == bval) {
+            emit(u, a64_addsub_i(o, sf, rd, a, bval, false));
+        } else if (bimm && (neg & 0xfff) == neg) {
+            /*
+             * The other operation with the immediate negated (CMN for CMP):
+             * the same result and flags for an immediate other than 0 and
+             * the most negative value, which don't get here.
+             */
+            emit(u, a64_addsub_i(o ^ 2, sf, rd, a, neg, false));
+        } else if (bimm) {
+            b = const_reg(u, XTD_T3, bval);
+            emit(u, a64_addsub_r(o, sf, rd, a, b, A64_LSL, 0));
+            bimm = false;
+        } else {
+            emit(u, a64_addsub_r(o, sf, rd, a, b, A64_LSL, 0));
+        }
+        if (nzcv) {
+            u->c_normal = in->op == XTD_ADD;
+        }
+        break;
+    }
+    default: {
+        int o = in->op == XTD_AND || in->op == XTD_TEST ? 0
+                : in->op == XTD_OR ? 1 : 2;
+        int rr = rd == A64_ZR && in->op != XTD_TEST ? XTD_T2 : rd;
+        uint32_t enc;
+
+        if (o == 0 && nzcv) {
+            o = 3;          /* ANDS */
+        }
+        if (bimm && a64_limm(bval, sf, &enc)) {
+            emit(u, a64_logic_i(o, sf, rr, a, enc));
+        } else {
+            if (bimm) {
+                b = const_reg(u, XTD_T3, bval);
+                bimm = false;
+            }
+            emit(u, a64_logic_r(o, sf, rr, a, b));
+        }
+        if (nzcv && o != 3) {
+            emit(u, a64_logic_r(3, sf, A64_ZR, rr, rr));    /* TST */
+        }
+        if (nzcv) {
+            u->c_normal = true;     /* CF = 0 = C */
+        }
+        rd = rr;
+        break;
+    }
+    }
+    if (pa) {
+        pa_sources(u, rd == A64_ZR ? XTD_T2 : rd, a, b, bimm, bval, ot,
+                   !af_done);
+    }
+    if (later) {
+        /* Its sources must hold until the export: no temporaries. */
+        bool stable = (a < XTD_T0 || a > XTD_T3) && a != XTD_K &&
+                      (bimm || ((b < XTD_T0 || b > XTD_T3) && b != XTD_K)) &&
+                      (rd == A64_ZR || rd < XTD_T0 || rd > XTD_T3);
+        int kind = in->op == XTD_ADD ? 1
+                   : in->op == XTD_SUB || in->op == XTD_CMP ? 0 : 2;
+
+        if (rd == a && kind <= 1 && !cmp) {
+            kind = kind == 1 ? 5 : 6;       /* a is now the result */
+        }
+        if (!later) {
+            /* AF done above; nothing deferred. */
+        } else if (stable) {
+            defer(u, later, kind, sf, a, b, rd == A64_ZR ? -1 : rd, bimm,
+                  bval, 0);
+        } else {
+            materialize_from(u, later, kind, sf, a, b,
+                             rd == A64_ZR ? -1 : rd, bimm, bval, 0);
+        }
+    }
+    if (cmp) {
+        return true;
+    }
+    if (mem_dst) {
+        return store(u, in, ot, rd);
+    }
+    if (narrow || ot == MO_32) {
+        return narrow ? write_reg(u, in, in->d.op[0].n, ot, rd) : true;
+    }
+    return true;
+}
+
+static bool lower_mov(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *d = &in->d.op[0], *s = &in->d.op[1];
+    int r, src;
+    bool isimm;
+    uint64_t imm;
+
+    if (d->has_ea) {
+        /* A store: the source is a register or an immediate. */
+        if (!operand(u, in, 1, XTD_T1, &src, &isimm, &imm)) {
+            return NO(u);
+        }
+        if (isimm) {
+            if (imm == 0) {
+                src = A64_ZR;
+            } else {
+                movi(u, XTD_T1, imm);
+                src = XTD_T1;
+            }
+        }
+        return store(u, in, d->ot, src);
+    }
+    r = greg(u, in, d->n, d->ot);
+    if (r < 0) {
+        /* A high-byte destination: the source into T1, then BFI. */
+        if (!operand(u, in, 1, XTD_T1, &src, &isimm, &imm)) {
+            return NO(u);
+        }
+        if (isimm) {
+            movi(u, XTD_T1, imm);
+            src = XTD_T1;
+        }
+        return write_reg(u, in, d->n, d->ot, src);
+    }
+    if (s->unit == X86_OP_IMM) {
+        if (d->ot == MO_64 || d->ot == MO_32) {
+            movi(u, r, d->ot == MO_32 ? (uint32_t)s->imm : s->imm);
+            return true;
+        }
+        movi(u, XTD_T1, s->imm);
+        return write_reg(u, in, d->n, d->ot, XTD_T1);
+    }
+    if (s->has_ea && in->ext == XTD_EXT_SIGN && s->ot < d->ot &&
+        d->ot >= MO_32) {
+        return load_sx(u, in, s->ot, r, d->ot == MO_64);
+    }
+    if (s->has_ea) {
+        /* Loads zero-extend; a full or zero-extended destination takes it. */
+        bool direct = (d->ot == MO_64 || d->ot == MO_32) &&
+                      (s->ot == d->ot || in->ext != XTD_EXT_SIGN);
+        int t = direct ? r : XTD_T1;
+
+        if (!load(u, in, s->ot, t)) {
+            return NO(u);
+        }
+        if (in->ext == XTD_EXT_SIGN && s->ot < d->ot) {
+            emit(u, a64_bitfield(0, d->ot == MO_64, r, t, 0,
+                                 (8 << s->ot) - 1));
+            return true;
+        }
+        if (direct && s->ot < MO_32) {
+            u->zx_reg = r;      /* MOVZX r32/r64, m8/m16 */
+            u->zx_w = 8 << s->ot;
+            u->zx_set = true;
+        }
+        return direct ? true : write_reg(u, in, d->n, d->ot, t);
+    }
+    src = greg(u, in, s->n, s->ot);
+    if (src < 0) {
+        if (dt_off("hbyte")) {
+            return NO(u);
+        }
+        /* A high-byte source (MOVZX/MOVSX r, AH; MOV r8, AH): into T2. */
+        emit(u, a64_bitfield(2, true, XTD_T2, xtd_gpr[s->n - 4], 8, 15));
+        src = XTD_T2;
+    }
+    if (s->ot < d->ot && in->ext != XTD_EXT_NONE) {
+        emit(u, a64_bitfield(in->ext == XTD_EXT_SIGN ? 0 : 2,
+                             d->ot == MO_64, d->ot >= MO_32 ? r : XTD_T1,
+                             src, 0, (8 << s->ot) - 1));
+        return d->ot >= MO_32 ? true
+                              : write_reg(u, in, d->n, d->ot, XTD_T1);
+    }
+    return write_reg(u, in, d->n, d->ot, src);
+}
+
+static bool lower_lea(XtdUnit *u, XtdInsn *in)
+{
+    const AddressParts *m = &in->d.mem;
+    MemOp ot = in->d.op[0].ot;
+    int r = greg(u, in, in->d.op[0].n, ot);
+    int base, off;
+    bool ordered;
+
+    if (r < 0 || ot < MO_32) {
+        return NO(u);
+    }
+    if (m->base >= 0 && m->index >= 0 && m->disp == 0) {
+        emit(u, a64_addsub_r(0, ot == MO_64, r, xtd_gpr[m->base],
+                             xtd_gpr[m->index], A64_LSL, m->scale));
+        if (ot == MO_64 && in->d.op[0].n != m->base &&
+            in->d.op[0].n != m->index && m->base != m->index) {
+            /*
+             * Later accesses at [base + index] use the result (not x + x:
+             * arithmetic, not an address).
+             */
+            u->l_valid = u->a_new = true;
+            u->l_base = m->base;
+            u->l_index = m->index;
+            u->l_scale = m->scale;
+            u->l_reg = r;
+            u->l_dst = in->d.op[0].n;
+        }
+        return true;
+    }
+    if (m->base >= 0 && m->index < 0 && in->ds.aflag == MO_64 &&
+        m->disp > -4096 && m->disp < 4096) {
+        /* base + disp: one ADD or SUB (a LEA ignores segments). */
+        emit(u, a64_addsub_i(m->disp < 0 ? 2 : 0, ot == MO_64, r,
+                             xtd_gpr[m->base],
+                             m->disp < 0 ? -m->disp : m->disp, false));
+        return true;
+    }
+    if (m->base == -2 && ot == MO_64) {
+        /* RIP-relative: the constant, from the pool, straight into r. */
+        add_fix(u, 3, -1, -1, add_lit(u, m->disp));
+        emit(u, a64_ldr_lit(r, 0));
+        return true;
+    }
+    if (!address(u, in, &base, &off, &ordered)) {
+        return NO(u);
+    }
+    if (off >= 0) {
+        emit(u, a64_addsub_i(0, ot == MO_64, r, base, off, false));
+    } else {
+        emit(u, a64_addsub_i(2, ot == MO_64, r, base, -off, false));
+    }
+    return true;
+}
+
+static bool lower_imul(XtdUnit *u, XtdInsn *in, int i)
+{
+    MemOp ot = in->d.op[0].ot;
+    int a, b, r = greg(u, in, in->d.op[0].n, ot), ra = A64_ZR;
+    bool aimm, bimm;
+    uint64_t av, bv;
+    XtdInsn *nx = i + 1 < u->n ? &u->insn[i + 1] : NULL;
+
+    if (r < 0 || ot < MO_32 ||
+        !operand(u, in, 1, XTD_T1, &a, &aimm, &av) || aimm ||
+        !operand(u, in, 2, XTD_T2, &b, &bimm, &bv)) {
+        return NO(u);
+    }
+    if (bimm) {
+        b = const_reg(u, XTD_T2, ot == MO_32 ? (uint32_t)bv : bv);
+    }
+    if (in->flive & in->fdef & (F_C | F_O)) {
+        /*
+         * CF = OF = the product doesn't fit: the high half isn't the low
+         * half's sign (64), or the 64-bit product isn't its low 32 bits
+         * sign-extended (32); then CCMP sets C and V to that (C is CF).
+         * SF, ZF, PF and AF are undefined and left.
+         */
+        if (ot == MO_64) {
+            emit(u, a64_smulh(XTD_T3, a, b));
+            emit(u, a64_madd(true, r, a, b, A64_ZR));
+            emit(u, a64_addsub_r(3, true, A64_ZR, XTD_T3, r, A64_ASR, 63));
+        } else {
+            emit(u, a64_smull(XTD_T3, a, b));
+            emit(u, a64_addsub_x(3, true, A64_ZR, XTD_T3, XTD_T3, 6));
+            emit(u, a64_mov_r(false, r, XTD_T3));
+        }
+        emit(u, a64_ccmp_i(true, A64_ZR, 1, 3, A64_EQ));
+        u->c_normal = true;
+        return true;
+    }
+    /*
+     * IMUL r, x; ADD r, y with the ADD's flags dead: one MADD (the
+     * product alone is never observable: no access between).
+     */
+    if (nx && in->ft == i + 1 && nx->op == XTD_ADD && !nx->join &&
+        !(nx->flive & nx->fdef) && !nx->d.op[0].has_ea &&
+        nx->d.op[0].n == in->d.op[0].n && nx->d.op[0].ot == ot &&
+        nx->d.op[1].unit == X86_OP_INT && !nx->d.op[1].has_ea &&
+        nx->d.op[1].n == in->d.op[0].n &&
+        nx->d.op[2].unit == X86_OP_INT && !nx->d.op[2].has_ea &&
+        nx->d.op[2].n != in->d.op[0].n &&
+        greg(u, nx, nx->d.op[2].n, ot) >= 0) {
+        ra = greg(u, nx, nx->d.op[2].n, ot);
+        u->skip_next = true;
+    }
+    emit(u, a64_madd(ot == MO_64, r, a, b, ra));
+    return true;
+}
+
+/* Sign-extend the low 8 or 16 bits of RN into RD (W). */
+static uint32_t a64_sxt(int rd, int rn, MemOp ot)
+{
+    return a64_bitfield(0, false, rd, rn, 0, ot == MO_8 ? 7 : 15);
+}
+
+/*
+ * The source of a one-operand read-modify-write (INC, DEC, NEG, NOT, a
+ * shift): loaded into T1 (zero-extended) from memory, or the register.
+ */
+static bool rmw_src(XtdUnit *u, XtdInsn *in, MemOp ot, int *a)
+{
+    if (in->d.op[0].has_ea) {
+        if (!load(u, in, ot, XTD_T1)) {
+            return NO(u);
+        }
+        *a = XTD_T1;
+        return true;
+    }
+    *a = greg(u, in, in->d.op[0].n, ot);
+    return *a >= 0 ? true : NO(u);
+}
+
+/* The result of a one-operand read-modify-write, from RES. */
+static bool rmw_out(XtdUnit *u, XtdInsn *in, MemOp ot, int res)
+{
+    if (in->d.op[0].has_ea) {
+        return store(u, in, ot, res);
+    }
+    return write_reg(u, in, in->d.op[0].n, ot, res);
+}
+
+/*
+ * INC/DEC: CF kept.  8/16 bits: SETF8/SETF16 on the sign-extended operand
+ * plus or minus one give N, Z and V and leave C.  32/64: ADDS/SUBS, C saved
+ * around them (CSET, RMIF) while CF is live.  A memory operand's result is
+ * stored before any flag is written, so that the store's record leaves
+ * with the flags as they were.
+ */
+static bool lower_incdec(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, narrow = ot < MO_32, mem = in->d.op[0].has_ea;
+    uint8_t want = in->flive & in->fdef;
+    bool nzv = want & (F_Z | F_S | F_O), keep_c = in->flive & F_C;
+    int op = in->op == XTD_INC ? 0 : 2;
+    uint32_t one = 0;
+    int a, r;
+
+    a64_limm(1, sf, &one);
+    if (!mem && !narrow && !want) {
+        r = greg(u, in, in->d.op[0].n, ot);
+        emit(u, a64_addsub_i(op, sf, r, r, 1, false));
+        return true;
+    }
+    if (!rmw_src(u, in, ot, &a)) {
+        return false;
+    }
+    if (narrow) {
+        /* T3 = the sign-extended operand +/- 1: its low bits the result. */
+        emit(u, a64_sxt(XTD_T3, a, ot));
+        emit(u, a64_addsub_i(op, false, XTD_T3, XTD_T3, 1, false));
+        if (mem && !store(u, in, ot, XTD_T3)) {
+            return false;
+        }
+        if (want & F_A) {
+            emit(u, a64_logic_i(2, false, XTD_AF, a, one));
+        }
+        if (nzv) {
+            emit(u, a64_setf(ot == MO_16, XTD_T3));
+        }
+        if (want & F_P) {
+            emit(u, a64_mov_r(false, XTD_PF, XTD_T3));
+        }
+        return mem || write_reg(u, in, in->d.op[0].n, ot, XTD_T3);
+    }
+    r = mem ? XTD_T2 : greg(u, in, in->d.op[0].n, ot);
+    if (mem) {
+        emit(u, a64_addsub_i(op, sf, r, a, 1, false));
+        if (!store(u, in, ot, r)) {
+            return false;
+        }
+    } else if (want & F_A) {
+        emit(u, a64_logic_i(2, sf, XTD_AF, a, one));
+    }
+    if (nzv) {
+        if (keep_c) {
+            emit(u, a64_csinc(false, XTD_T3, A64_ZR, A64_ZR, A64_LO));
+        }
+        emit(u, a64_addsub_i(op | 1, sf, mem ? A64_ZR : r, a, 1, false));
+        if (keep_c) {
+            emit(u, a64_rmif(XTD_T3, 63, 2));
+        }
+    } else if (!mem) {
+        emit(u, a64_addsub_i(op, sf, r, a, 1, false));
+    }
+    if (mem && (want & F_A)) {
+        emit(u, a64_logic_i(2, sf, XTD_AF, a, one));
+    }
+    if (want & F_P) {
+        emit(u, a64_mov_r(sf, XTD_PF, r));
+    }
+    return true;
+}
+
+/*
+ * NEG: the flags of 0 - a (NEGS: C is !CF, the convention's).  NOT: no
+ * flags.  Memory operands: stored first, as INC's.
+ */
+static bool lower_neg(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, narrow = ot < MO_32, mem = in->d.op[0].has_ea;
+    uint8_t want = in->flive & in->fdef;
+    int nsh = narrow ? (ot == MO_8 ? 24 : 16) : 0;
+    int a, r;
+
+    if (!rmw_src(u, in, ot, &a)) {
+        return false;
+    }
+    r = mem || narrow ? XTD_T2 : a;
+    if (!mem && (want & F_A)) {
+        emit(u, a64_mov_r(sf, XTD_AF, a));      /* AF's source: 0 ^ a */
+    }
+    if (want & F_NZCV) {
+        if (mem) {
+            emit(u, a64_addsub_r(2, sf, r, A64_ZR, a, A64_LSL, 0));
+            if (!store(u, in, ot, r)) {
+                return false;
+            }
+        }
+        if (narrow) {
+            emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
+            emit(u, a64_addsub_r(3, false, A64_ZR, A64_ZR, XTD_T3, A64_LSL,
+                                 0));
+            if (!mem) {
+                emit(u, a64_addsub_r(2, false, r, A64_ZR, a, A64_LSL, 0));
+            }
+        } else {
+            emit(u, a64_addsub_r(3, sf, mem ? A64_ZR : r, A64_ZR, a, A64_LSL,
+                                 0));
+        }
+        u->c_normal = false;
+    } else {
+        emit(u, a64_addsub_r(2, sf, r, A64_ZR, a, A64_LSL, 0));
+        if (mem && !store(u, in, ot, r)) {
+            return false;
+        }
+    }
+    if (mem && (want & F_A)) {
+        emit(u, a64_mov_r(sf, XTD_AF, a));
+    }
+    if (want & F_P) {
+        emit(u, a64_mov_r(sf, XTD_PF, r));
+    }
+    return mem || !narrow || write_reg(u, in, in->d.op[0].n, ot, r);
+}
+
+static bool lower_not(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    int a, r;
+
+    if (!rmw_src(u, in, ot, &a)) {
+        return false;
+    }
+    r = in->d.op[0].has_ea || ot < MO_32 ? XTD_T2 : a;
+    emit(u, a64_orn(ot == MO_64, r, A64_ZR, a));
+    return r == a || rmw_out(u, in, ot, r);
+}
+
+/* SETcc r/m8. */
+/*
+ * PF without NZCV, which holds the other flags: into T, the low byte's odd
+ * parity in bit 0 (PF's complement), by three EORs; after a floating point
+ * compare XTD_PF itself, 0 or 1, is that bit.  The register holding it.
+ */
+static int pf_odd(XtdUnit *u, int t)
+{
+    if (u->pf_bool) {
+        return XTD_PF;
+    }
+    emit(u, a64_logic_rs(2, false, t, XTD_PF, XTD_PF, 1, 4));
+    emit(u, a64_logic_rs(2, false, t, t, t, 1, 2));
+    emit(u, a64_logic_rs(2, false, t, t, t, 1, 1));
+    return t;
+}
+
+static bool lower_setcc(XtdUnit *u, XtdInsn *in)
+{
+    int cond, cc = in->d.b & 0xf;
+
+    if (cc == 10 || cc == 11) {
+        /* SETP, SETNP: bit 0 of the odd parity, inverted for SETP. */
+        uint32_t enc = 0;
+        int p = pf_odd(u, XTD_T2);
+
+        a64_limm(1, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T2, p, enc));
+        if (cc == 10) {
+            emit(u, a64_logic_i(2, false, XTD_T2, XTD_T2, enc));
+        }
+        return rmw_out(u, in, MO_8, XTD_T2);
+    }
+    if (!a64_cond(u, cc, &cond)) {
+        return false;
+    }
+    emit(u, a64_csinc(false, XTD_T2, A64_ZR, A64_ZR, cond ^ 1));
+    return rmw_out(u, in, MO_8, XTD_T2);
+}
+
+/*
+ * BT r/m, imm and BT r, r: CF the bit (RMIF: C itself, the carry normal),
+ * ZF kept, the rest undefined and left.  A memory operand with a register
+ * offset addresses beyond the operand: not lowered.
+ */
+static bool lower_bt(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o1 = &in->d.op[1], *o2 = &in->d.op[2];
+    MemOp ot = o1->ot;
+    bool sf = ot == MO_64;
+    int a, b;
+    bool aimm, bimm;
+    uint64_t aval, bval;
+
+    if ((o1->has_ea && o2->unit != X86_OP_IMM) || ot < MO_32) {
+        return NO(u);
+    }
+    if (!operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
+        !operand(u, in, 2, XTD_T2, &b, &bimm, &bval)) {
+        return false;
+    }
+    if (!(in->flive & F_C)) {
+        return true;
+    }
+    if (bimm) {
+        unsigned bit = bval & (sf ? 63 : 31);
+
+        emit(u, a64_bitfield(2, sf, XTD_T3, a, bit, bit));
+    } else {
+        emit(u, a64_shiftv(1, sf, XTD_T3, a, b));
+    }
+    emit(u, a64_rmif(XTD_T3, 63, 2));
+    u->c_normal = true;
+    return true;
+}
+
+/* CBW/CWDE/CDQE: rAX sign-extended; CWD/CDQ/CQO: rDX its sign. */
+static bool lower_cbw(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    int ax = xtd_gpr[R_EAX], dx = xtd_gpr[R_EDX];
+
+    if (in->op == XTD_CBW) {
+        unsigned bits = (8 << ot) / 2;
+
+        if (ot == MO_16) {
+            emit(u, a64_sxt(XTD_T1, ax, MO_8));
+            return write_reg(u, in, R_EAX, MO_16, XTD_T1);
+        }
+        emit(u, a64_bitfield(0, ot == MO_64, ax, ax, 0, bits - 1));
+        return true;
+    }
+    if (ot == MO_16) {
+        emit(u, a64_bitfield(0, false, XTD_T1, ax, 15, 15));
+        return write_reg(u, in, R_EDX, MO_16, XTD_T1);
+    }
+    emit(u, a64_asr_i(ot == MO_64, dx, ax, ot == MO_64 ? 63 : 31));
+    return true;
+}
+
+/*
+ * ADC/SBB, 32 and 64 bits: ADCS takes the carry as CF, SBCS as !CF (the
+ * convention's), so the carry's polarity is set for each first.
+ */
+/*
+ * ADC/SBB of an 8- or 16-bit register: the operands shifted to the top of
+ * 32 bits, ADC's second one with ones below, so that the low bits add to
+ * all ones plus the carry and pass it into the operation's lowest bit.
+ * ADCS/SBCS give x86's N, C and V; Z is set again from the result (the
+ * low bits are left nonzero without a carry): RMIF of (result - 1)'s sign.
+ */
+static bool lower_adc_narrow(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool adc = in->op == XTD_ADC;
+    unsigned sh = ot == MO_8 ? 24 : 16;
+    uint32_t low = (1u << sh) - 1, enc = 0;
+    uint8_t want = in->flive & in->fdef;
+    int a, b, r = greg(u, in, in->d.op[0].n, ot);
+    bool aimm, bimm;
+    uint64_t aval, bval;
+
+    if (r < 0 || !operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
+        !operand(u, in, 2, XTD_T2, &b, &bimm, &bval) ||
+        (in->d.op[2].unit == X86_OP_INT && hbyte(in, &in->d.op[2]))) {
+        return NO(u);
+    }
+    emit(u, a64_lsl_i(false, XTD_T1, a, sh));
+    if (bimm) {
+        movi(u, XTD_T2, (uint32_t)(bval << sh) | (adc ? low : 0));
+    } else {
+        emit(u, a64_lsl_i(false, XTD_T2, b, sh));
+        if (adc) {
+            a64_limm(low, false, &enc);
+            emit(u, a64_logic_i(1, false, XTD_T2, XTD_T2, enc));
+        }
+    }
+    if (u->c_normal != adc) {
+        emit(u, a64_cfinv());
+    }
+    if (want & F_A) {
+        emit(u, a64_logic_r(2, false, XTD_AF, XTD_T1, XTD_T2));
+        emit(u, a64_lsr_i(false, XTD_AF, XTD_AF, sh));
+    }
+    emit(u, a64_adc((adc ? 0 : 2) | (want ? 1 : 0), false, XTD_T3, XTD_T1,
+                    XTD_T2));
+    u->c_normal = adc;
+    emit(u, a64_lsr_i(false, XTD_T3, XTD_T3, sh));
+    if (want & F_Z) {
+        emit(u, a64_addsub_i(2, true, XTD_T1, XTD_T3, 1, false));
+        emit(u, a64_rmif(XTD_T1, 61, 4));
+    }
+    if (want & F_P) {
+        emit(u, a64_mov_r(false, XTD_PF, XTD_T3));
+    }
+    return write_reg(u, in, in->d.op[0].n, ot, XTD_T3);
+}
+
+static bool lower_adc(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, adc = in->op == XTD_ADC;
+    uint8_t want = in->flive & in->fdef;
+    int a, b, r;
+    bool aimm, bimm;
+    uint64_t aval, bval;
+
+    if (in->d.op[0].has_ea) {
+        return NO(u);
+    }
+    if (ot < MO_32) {
+        return lower_adc_narrow(u, in);
+    }
+    r = greg(u, in, in->d.op[0].n, ot);
+    if (!operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
+        !operand(u, in, 2, XTD_T2, &b, &bimm, &bval)) {
+        return false;
+    }
+    if (bimm) {
+        bval = sf ? bval : (uint32_t)bval;
+        b = bval ? const_reg(u, XTD_T2, bval) : A64_ZR;
+    }
+    if (u->c_normal != adc) {
+        emit(u, a64_cfinv());
+    }
+    if (want & F_A) {
+        emit(u, a64_logic_r(2, sf, XTD_AF, a, b));
+    }
+    emit(u, a64_adc((adc ? 0 : 2) | (want ? 1 : 0), sf, r, a, b));
+    u->c_normal = adc;
+    if (want & F_P) {
+        emit(u, a64_mov_r(sf, XTD_PF, r));
+    }
+    return true;
+}
+
+/*
+ * ROL/ROR of an 8- or 16-bit register by an immediate, as TCG does it: the
+ * value replicated to 32 bits and rotated there; CF and OF as lower_rot's.
+ */
+static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    unsigned w = 8 << ot;
+    unsigned cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
+                   : in->d.immediate & 31;
+    bool rol = in->op == XTD_ROL;
+    uint8_t live = in->flive & in->fdef;
+    int r = greg(u, in, in->d.op[0].n, ot);
+    uint32_t enc = 0;
+
+    if (cnt == 0) {
+        return true;
+    }
+    a64_limm(w == 8 ? 0xff : 0xffff, false, &enc);
+    emit(u, a64_logic_i(0, false, XTD_T1, r, enc));
+    emit(u, a64_logic_rs(1, false, XTD_T1, XTD_T1, XTD_T1, A64_LSL, w));
+    if (w == 8) {
+        emit(u, a64_logic_rs(1, false, XTD_T1, XTD_T1, XTD_T1, A64_LSL, 16));
+    }
+    emit(u, a64_ror_i(false, XTD_T2, XTD_T1, rol ? (32 - cnt) & 31 : cnt));
+    if (live & F_C) {
+        emit(u, a64_rmif(XTD_T2, rol ? 63 : 30, 2));
+        u->c_normal = true;
+    }
+    if (live & F_O) {
+        emit(u, a64_logic_r(2, false, XTD_T3, XTD_T1, XTD_T2));
+        emit(u, a64_rmif(XTD_T3, w - 1, 1));
+    }
+    return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
+}
+
+/*
+ * ROL/ROR, 32 and 64 bits, of a register: the result into T2, then CF and
+ * OF by RMIF as TCG computes them for any nonzero count (CF ROL's bit 0 or
+ * ROR's MSB, OF the MSB of the source XOR the result); SF, ZF, PF and AF
+ * kept.  By CL, a zero count changes no flag: they are computed past a CBZ
+ * on the masked count, in the carry's polarity there.
+ */
+static bool lower_rot(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, rol = in->op == XTD_ROL;
+    unsigned w = sf ? 64 : 32;
+    bool var = in->d.op[2].unit == X86_OP_INT;
+    unsigned cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
+                   : in->d.immediate & (w - 1);
+    uint8_t live = in->flive & in->fdef;
+    bool pol = u->c_normal;
+    int r, cx = xtd_gpr[R_ECX], skip = -1;
+
+    if (ot < MO_32 && !var && !in->d.op[0].has_ea &&
+        greg(u, in, in->d.op[0].n, ot) >= 0) {
+        return lower_rot_narrow(u, in);
+    }
+    if (in->d.op[0].has_ea || ot < MO_32 ||
+        (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8))) {
+        return NO(u);
+    }
+    r = greg(u, in, in->d.op[0].n, ot);
+    if (var && rol) {
+        emit(u, a64_addsub_r(2, false, XTD_T1, A64_ZR, cx, A64_LSL, 0));
+        emit(u, a64_rorv(sf, XTD_T2, r, XTD_T1));
+    } else if (var) {
+        emit(u, a64_rorv(sf, XTD_T2, r, cx));
+    } else if (cnt == 0) {
+        if (!sf) {
+            emit(u, a64_mov_r(false, r, r));
+        }
+        return true;
+    } else {
+        emit(u, a64_ror_i(sf, XTD_T2, r, rol ? w - cnt : cnt));
+    }
+    if (live & (F_C | F_O)) {
+        if (var) {
+            uint32_t enc = 0;
+
+            a64_limm(w - 1, false, &enc);
+            emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
+            skip = u->nc;
+            emit(u, a64_cb(false, false, XTD_T3, 0));
+        }
+        if (live & F_C) {
+            emit(u, a64_rmif(XTD_T2, rol ? 63 : w - 2, 2));
+        }
+        if (live & F_O) {
+            emit(u, a64_logic_r(2, sf, XTD_T3, r, XTD_T2));
+            emit(u, a64_rmif(XTD_T3, w - 1, 1));
+        }
+        if (live & F_C) {
+            if (var && !pol) {
+                emit(u, a64_cfinv());
+            }
+            u->c_normal = var ? pol : true;
+        }
+        if (skip >= 0) {
+            u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
+        }
+    }
+    emit(u, a64_mov_r(sf, r, XTD_T2));
+    return true;
+}
+
+/*
+ * BSF/BSR, TZCNT/LZCNT, 32 and 64 bits.  BSF/BSR keep the destination on a
+ * zero source (a 32-bit one zero-extended, as TCG writes it), their flags
+ * TCG's logic flags of the source (ZF, SF, PF; CF = OF = 0).  TZCNT/LZCNT
+ * give the width on a zero source: CF = (source == 0), ZF = (result ==
+ * 0), SF = OF = 0, PF from the result.  AF is left (undefined).
+ */
+static bool lower_bitscan(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    bool cnt = in->op == XTD_TZCNT || in->op == XTD_LZCNT;
+    bool fwd = in->op == XTD_BSF || in->op == XTD_TZCNT;
+    uint8_t live = in->flive & in->fdef;
+    int r = greg(u, in, in->d.op[0].n, ot), s;
+    bool simm;
+    uint64_t sval;
+
+    if (ot < MO_32 || r < 0 || in->d.op[0].has_ea ||
+        !operand(u, in, cnt ? 1 : 2, XTD_T1, &s, &simm, &sval) || simm) {
+        return NO(u);
+    }
+    if (fwd) {
+        emit(u, a64_dp1(0, sf, XTD_T2, s));         /* RBIT */
+        emit(u, a64_dp1(4, sf, XTD_T2, XTD_T2));    /* CLZ */
+    } else {
+        emit(u, a64_dp1(4, sf, XTD_T2, s));
+    }
+    if (!cnt) {
+        if (!fwd) {
+            uint32_t enc = 0;
+
+            a64_limm(sf ? 63 : 31, sf, &enc);
+            emit(u, a64_logic_i(2, sf, XTD_T2, XTD_T2, enc));
+        }
+        emit(u, a64_logic_r(3, sf, A64_ZR, s, s));  /* TST: Z for the CSEL */
+        u->c_normal = true;
+        if (live & F_P) {
+            emit(u, a64_mov_r(false, XTD_PF, s));
+        }
+        emit(u, a64_csel(sf, r, XTD_T2, r, A64_NE));
+        return true;
+    }
+    if (live & F_C) {
+        emit(u, a64_addsub_i(3, sf, A64_ZR, s, 0, false));
+        emit(u, a64_csinc(false, XTD_T3, A64_ZR, A64_ZR, A64_NE));
+    }
+    if (live & F_NZCV) {
+        emit(u, a64_logic_r(3, false, A64_ZR, XTD_T2, XTD_T2));
+        u->c_normal = true;
+    }
+    if (live & F_C) {
+        emit(u, a64_rmif(XTD_T3, 63, 2));
+    }
+    if (live & F_P) {
+        emit(u, a64_mov_r(false, XTD_PF, XTD_T2));
+    }
+    emit(u, a64_mov_r(sf, r, XTD_T2));
+    return true;
+}
+
+/* BSWAP r32/r64 (MOVBE, gen_MOVBE's other forms, declined). */
+static bool lower_bswap(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    int r;
+
+    if (ot < MO_32 || in->d.op[0].has_ea || in->d.op[1].has_ea ||
+        in->d.op[1].unit != X86_OP_INT || in->d.op[1].n != in->d.op[0].n) {
+        return NO(u);
+    }
+    r = greg(u, in, in->d.op[0].n, ot);
+    emit(u, a64_dp1(ot == MO_64 ? 3 : 2, ot == MO_64, r, r));
+    return true;
+}
+
+/*
+ * MUL and one-operand IMUL, 32 and 64 bits: rDX:rAX = rAX * r/m.  CF = OF
+ * = the high half isn't zero (MUL) or the low half's sign (IMUL), set by
+ * a compare and a CCMP as IMUL3's; SF, ZF, PF and AF undefined and left.
+ */
+static bool lower_mul(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[1].ot;
+    bool sf = ot == MO_64, sgn = in->op == XTD_IMUL1;
+    bool want = in->flive & in->fdef & (F_C | F_O);
+    int ax = xtd_gpr[R_EAX], dx = xtd_gpr[R_EDX], b;
+    bool bimm;
+    uint64_t bval;
+
+    if (ot < MO_32 || !operand(u, in, 1, XTD_T1, &b, &bimm, &bval) || bimm) {
+        return NO(u);
+    }
+    if (sf) {
+        emit(u, sgn ? a64_smulh(XTD_T2, ax, b) : a64_umulh(XTD_T2, ax, b));
+        emit(u, a64_madd(true, ax, ax, b, A64_ZR));
+        if (want) {
+            emit(u, sgn ? a64_addsub_r(3, true, A64_ZR, XTD_T2, ax, A64_ASR, 63)
+                        : a64_addsub_i(3, true, A64_ZR, XTD_T2, 0, false));
+        }
+        emit(u, a64_mov_r(true, dx, XTD_T2));
+    } else {
+        emit(u, sgn ? a64_smull(XTD_T2, ax, b) : a64_umull(XTD_T2, ax, b));
+        if (want) {
+            emit(u, sgn ? a64_addsub_x(3, true, A64_ZR, XTD_T2, XTD_T2, 6)
+                        : a64_addsub_r(3, true, A64_ZR, A64_ZR, XTD_T2,
+                                       A64_LSR, 32));
+        }
+        emit(u, a64_mov_r(false, ax, XTD_T2));
+        emit(u, a64_lsr_i(true, dx, XTD_T2, 32));
+    }
+    if (want) {
+        emit(u, a64_ccmp_i(true, A64_ZR, 1, 3, A64_EQ));
+        u->c_normal = true;
+    }
+    return true;
+}
+
+/*
+ * An exit to IN's own RIP, its state the one before it, for TCG to run
+ * the instruction (XTD_RIP_TCG): branch W (FK).
+ */
+static void self_exit(XtdUnit *u, const XtdInsn *in, int fk, uint32_t w)
+{
+    int st = add_stub(in->pc | XTD_RIP_TCG, u->c_normal, false);
+
+    add_fix(u, fk, -1, st, -1);
+    emit(u, w);
+}
+
+/*
+ * DIV/IDIV, 16, 32 and 64 bits, on the fast path: DIV 16 and 32 when DX
+ * or EDX is below the divisor, IDIV 16 and 32 when the quotient fits; DIV
+ * 64 when RDX is 0, IDIV 64 when RDX is RAX's sign and not INT64_MIN / -1;
+ * the divisor not zero.  Otherwise the unit leaves to the instruction's
+ * own RIP (no flag touched, nothing written) for TCG to run it
+ * (XTD_RIP_TCG): the 128-bit divide or the #DE.  The flags are all
+ * undefined after it and left.
+ */
+static bool lower_div(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[1].ot;
+    bool sf = ot == MO_64, sgn = in->op == XTD_IDIV;
+    int ax = xtd_gpr[R_EAX], dx = xtd_gpr[R_EDX], b;
+    bool bimm;
+    uint64_t bval;
+    uint32_t enc = 0;
+
+    if (ot < MO_16 || !operand(u, in, 1, XTD_T1, &b, &bimm, &bval) || bimm) {
+        return NO(u);
+    }
+    u->k_valid = false;
+    if (ot == MO_16) {
+        /* T2 = DX:AX, T3 the divisor, in 32 bits. */
+        emit(u, sgn ? a64_bitfield(0, false, XTD_T3, b, 0, 15)
+                    : a64_bitfield(2, false, XTD_T3, b, 0, 15));
+        if (!sgn) {
+            /* DX - divisor, both zero-extended: not negative, the exit. */
+            emit(u, a64_bitfield(2, false, XTD_K, dx, 0, 15));
+            emit(u, a64_addsub_r(2, true, XTD_K, XTD_K, XTD_T3, A64_LSL, 0));
+            self_exit(u, in, 2, a64_tb(false, XTD_K, 63, 0));
+        } else {
+            self_exit(u, in, 1, a64_cb(false, false, XTD_T3, 0));
+        }
+        emit(u, a64_bitfield(2, false, XTD_T2, ax, 0, 15));
+        emit(u, a64_bitfield(1, false, XTD_T2, dx, 16, 15));
+        emit(u, a64_div(sgn, false, XTD_K, XTD_T2, XTD_T3));
+        if (sgn) {
+            /* The quotient not its low 16 bits sign-extended: the exit. */
+            emit(u, a64_bitfield(0, false, XTD_T1, XTD_K, 0, 15));
+            emit(u, a64_addsub_r(2, false, XTD_T1, XTD_T1, XTD_K, A64_LSL, 0));
+            self_exit(u, in, 1, a64_cb(true, false, XTD_T1, 0));
+        }
+        emit(u, a64_msub(false, XTD_T2, XTD_K, XTD_T3, XTD_T2));
+        return write_reg(u, in, R_EAX, MO_16, XTD_K) &&
+               write_reg(u, in, R_EDX, MO_16, XTD_T2);
+    }
+    if (!sf) {
+        /* T2 = EDX:EAX; T3 the divisor, zero- or sign-extended. */
+        emit(u, sgn ? a64_bitfield(0, true, XTD_T3, b, 0, 31)
+                    : a64_mov_r(false, XTD_T3, b));
+        if (!sgn) {
+            /* EDX - divisor, both zero-extended: not negative, the exit. */
+            emit(u, a64_mov_r(false, XTD_K, dx));
+            emit(u, a64_addsub_r(2, true, XTD_K, XTD_K, XTD_T3, A64_LSL, 0));
+            self_exit(u, in, 2, a64_tb(false, XTD_K, 63, 0));
+        } else {
+            self_exit(u, in, 1, a64_cb(false, true, XTD_T3, 0));
+        }
+        emit(u, a64_mov_r(false, XTD_T2, ax));
+        emit(u, a64_logic_rs(1, true, XTD_T2, XTD_T2, dx, A64_LSL, 32));
+        emit(u, a64_div(sgn, true, XTD_K, XTD_T2, XTD_T3));
+        if (sgn) {
+            /* The quotient not its low half sign-extended: the exit. */
+            emit(u, a64_bitfield(0, true, XTD_T1, XTD_K, 0, 31));
+            emit(u, a64_addsub_r(2, true, XTD_T1, XTD_T1, XTD_K, A64_LSL, 0));
+            self_exit(u, in, 1, a64_cb(true, true, XTD_T1, 0));
+        }
+        emit(u, a64_msub(true, XTD_T2, XTD_K, XTD_T3, XTD_T2));
+        emit(u, a64_mov_r(false, ax, XTD_K));
+        emit(u, a64_mov_r(false, dx, XTD_T2));
+        return true;
+    }
+    if (sgn) {
+        emit(u, a64_logic_rs(2, true, XTD_T2, dx, ax, A64_ASR, 63));
+        self_exit(u, in, 1, a64_cb(true, true, XTD_T2, 0));
+    } else {
+        self_exit(u, in, 1, a64_cb(true, true, dx, 0));
+    }
+    self_exit(u, in, 1, a64_cb(false, true, b, 0));
+    if (sgn) {
+        /* INT64_MIN / -1: (b + 1) | (RAX ^ INT64_MIN) is zero. */
+        a64_limm(1ull << 63, true, &enc);
+        emit(u, a64_addsub_i(0, true, XTD_T2, b, 1, false));
+        emit(u, a64_logic_i(2, true, XTD_T3, ax, enc));
+        emit(u, a64_logic_r(1, true, XTD_T2, XTD_T2, XTD_T3));
+        self_exit(u, in, 1, a64_cb(false, true, XTD_T2, 0));
+    }
+    emit(u, a64_div(sgn, true, XTD_T2, ax, b));
+    emit(u, a64_msub(true, dx, XTD_T2, b, ax));
+    emit(u, a64_mov_r(true, ax, XTD_T2));
+    return true;
+}
+
+/*
+ * BTC/BTS/BTR of a register, the bit a register or an immediate: BT's
+ * flags (CF the old bit by RMIF, ZF kept, the rest undefined and left),
+ * then the bit complemented, set or cleared.
+ */
+static bool lower_btx(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o2 = &in->d.op[2];
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    unsigned w = sf ? 64 : 32;
+    int r, b, lop = in->op == XTD_BTC ? 2 : in->op == XTD_BTS ? 1 : 0;
+    bool bimm;
+    uint64_t bval;
+    uint32_t enc = 0;
+
+    if (in->d.op[0].has_ea || ot < MO_32 ||
+        !operand(u, in, 2, XTD_T1, &b, &bimm, &bval)) {
+        return NO(u);
+    }
+    r = greg(u, in, in->d.op[0].n, ot);
+    if (o2->unit == X86_OP_IMM) {
+        unsigned bit = bval & (w - 1);
+        uint64_t m = 1ull << bit;
+
+        if (in->flive & F_C) {
+            emit(u, a64_bitfield(2, sf, XTD_T3, r, bit, bit));
+            emit(u, a64_rmif(XTD_T3, 63, 2));
+            u->c_normal = true;
+        }
+        a64_limm(lop ? m : ~m & (sf ? ~0ull : 0xffffffffull), sf, &enc);
+        emit(u, a64_logic_i(lop ? lop : 0, sf, r, r, enc));
+        return true;
+    }
+    if (in->flive & F_C) {
+        emit(u, a64_shiftv(1, sf, XTD_T3, r, b));
+        emit(u, a64_rmif(XTD_T3, 63, 2));
+        u->c_normal = true;
+    }
+    emit(u, a64_movw(2, false, XTD_T2, 1, 0));
+    emit(u, a64_shiftv(0, sf, XTD_T2, XTD_T2, b));
+    emit(u, lop == 0 ? a64_bic(sf, r, r, XTD_T2)
+                     : a64_logic_r(lop, sf, r, r, XTD_T2));
+    return true;
+}
+
+/*
+ * The shifts the fast path below doesn't take: by one, by CL, 8 and 16
+ * bits, memory operands.  The result into T2 (the operation's width at
+ * least 32 bits: 8/16-bit sources zero- or sign-extended as the shift
+ * needs), written back, then the flags: CF the last bit out (x15), ZF and
+ * SF from the result, OF as a one-bit shift's (undefined otherwise), PF's
+ * source the result, AF left (undefined).  By CL, a zero count changes no
+ * flag: they are computed only past a CBZ, in the carry's polarity here.
+ */
+/*
+ * SHLD/SHRD of a 32- or 64-bit register by an immediate: EXTR.  The flags
+ * as SHL's and SHR's (CF the last bit out, OF the sign's change against
+ * the operand shifted one less), AF left; a count of 0 changes nothing.
+ */
+static bool lower_shd(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, shl = in->op == XTD_SHLD;
+    unsigned w = sf ? 64 : 32, cnt = in->d.immediate & (w - 1);
+    uint8_t live = in->flive & in->fdef;
+    int r, s, bit;
+
+    if (ot < MO_32 || in->d.op[0].has_ea || in->d.e.op3 != X86_TYPE_I ||
+        in->d.op[2].unit != X86_OP_INT || dt_off("shd")) {
+        return NO(u);
+    }
+    r = xtd_gpr[in->d.op[0].n];
+    s = xtd_gpr[in->d.op[2].n];
+    if (cnt == 0) {
+        if (!sf) {
+            emit(u, a64_mov_r(false, r, r));
+        }
+        return true;
+    }
+    emit(u, shl ? a64_extr(sf, XTD_T2, r, s, w - cnt)
+                : a64_extr(sf, XTD_T2, s, r, cnt));
+    if (live) {
+        u->a_valid = false;     /* T0 is a temporary from here */
+        bit = shl ? w - cnt : cnt - 1;
+        emit(u, a64_bitfield(2, sf, XTD_CFBIT, r, bit, bit));
+        emit(u, a64_logic_r(3, sf, A64_ZR, XTD_T2, XTD_T2));
+        emit(u, a64_rmif(XTD_CFBIT, 63, 2));
+        if (live & F_O) {
+            if (shl) {
+                emit(u, a64_logic_rs(2, sf, XTD_T0, XTD_CFBIT, XTD_T2,
+                                     A64_LSR, w - 1));
+            } else {
+                emit(u, cnt > 1 ? a64_extr(sf, XTD_T0, s, r, cnt - 1)
+                                : a64_mov_r(sf, XTD_T0, r));
+                emit(u, a64_logic_r(2, sf, XTD_T0, XTD_T0, XTD_T2));
+                emit(u, a64_lsr_i(sf, XTD_T0, XTD_T0, w - 1));
+            }
+            emit(u, a64_rmif(XTD_T0, 0, 1));
+        }
+        if (live & F_P) {
+            emit(u, a64_mov_r(sf, XTD_PF, XTD_T2));
+        }
+        u->c_normal = true;
+    }
+    emit(u, a64_mov_r(sf, r, XTD_T2));
+    return true;
+}
+
+static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, narrow = ot < MO_32, mem = in->d.op[0].has_ea;
+    unsigned w = 8 << ot, nsh = narrow ? 32 - w : 0;
+    bool var = in->d.op[2].unit == X86_OP_INT;
+    unsigned cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
+                   : in->d.immediate & (sf ? 63 : 31);
+    int kind = in->op == XTD_SHL ? 0 : in->op == XTD_SHR ? 1 : 2;
+    uint8_t live = in->flive & in->fdef;
+    bool pol = u->c_normal;
+    int a, src, cx = -1, skip = -1;
+
+    if (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8)) {
+        return NO(u);
+    }
+    if (!rmw_src(u, in, ot, &a)) {
+        return false;
+    }
+    src = a;
+    if (narrow && kind == 2) {
+        emit(u, a64_sxt(XTD_T1, a, ot));
+        src = XTD_T1;
+    } else if (narrow && kind == 1 && !mem) {
+        emit(u, a64_bitfield(2, false, XTD_T1, a, 0, w - 1));   /* UXT */
+        src = XTD_T1;
+    }
+    if (var) {
+        cx = xtd_gpr[R_ECX];
+        emit(u, a64_shiftv(kind, sf, XTD_T2, src, cx));
+    } else if (cnt == 0) {
+        /* Nothing changes (but a 32-bit register is zero-extended). */
+        if (!mem && ot == MO_32) {
+            emit(u, a64_mov_r(false, a, a));
+        }
+        return true;
+    } else {
+        emit(u, kind == 0 ? a64_lsl_i(sf, XTD_T2, src, cnt)
+             : kind == 1 ? a64_lsr_i(sf, XTD_T2, src, cnt)
+             : a64_asr_i(sf, XTD_T2, src, cnt));
+    }
+    if (mem && !store(u, in, ot, XTD_T2)) {
+        return false;
+    }
+    if (live) {
+        u->a_valid = false;     /* T0 is a temporary from here */
+        if (var) {
+            uint32_t enc;
+
+            a64_limm(sf ? 63 : 31, false, &enc);
+            emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
+            skip = u->nc;
+            emit(u, a64_cb(false, false, XTD_T3, 0));
+            /* CF: bit w - c (SHL) or c - 1 of the source. */
+            if (kind == 0 && narrow) {
+                emit(u, a64_movw(2, false, XTD_CFBIT, w, 0));
+                emit(u, a64_addsub_r(2, false, XTD_CFBIT, XTD_CFBIT, XTD_T3,
+                                     A64_LSL, 0));
+            } else if (kind == 0) {
+                emit(u, a64_addsub_r(2, sf, XTD_CFBIT, A64_ZR, XTD_T3,
+                                     A64_LSL, 0));
+            } else {
+                emit(u, a64_addsub_i(2, false, XTD_CFBIT, XTD_T3, 1, false));
+            }
+            emit(u, a64_shiftv(1, sf, XTD_CFBIT, src, XTD_CFBIT));
+        } else {
+            int bit = kind == 0 ? (int)w - (int)cnt : (int)cnt - 1;
+
+            if (bit < 0 || bit >= (sf ? 64 : 32)) {
+                emit(u, a64_movw(2, false, XTD_CFBIT, 0, 0));
+            } else {
+                emit(u, a64_bitfield(2, sf, XTD_CFBIT, src, bit, bit));
+            }
+        }
+        if (narrow) {
+            emit(u, a64_lsl_i(false, XTD_T0, XTD_T2, nsh));
+            emit(u, a64_logic_r(3, false, A64_ZR, XTD_T0, XTD_T0));
+        } else {
+            emit(u, a64_logic_r(3, sf, A64_ZR, XTD_T2, XTD_T2));
+        }
+        emit(u, a64_rmif(XTD_CFBIT, 63, 2));
+        if ((live & F_O) && kind != 2) {
+            /* SHL: MSB(result) ^ CF; SHR: MSB(source).  SAR's is 0. */
+            if (kind == 0) {
+                emit(u, a64_logic_rs(2, sf, XTD_T0, XTD_CFBIT, XTD_T2,
+                                     A64_LSR, w - 1));
+            } else {
+                emit(u, a64_lsr_i(sf, XTD_T0, src, w - 1));
+            }
+            emit(u, a64_rmif(XTD_T0, 0, 1));
+        }
+        if (live & F_P) {
+            emit(u, a64_mov_r(sf, XTD_PF, XTD_T2));
+        }
+        if (var && !pol) {
+            emit(u, a64_cfinv());
+        }
+        u->c_normal = var ? pol : true;
+        if (skip >= 0) {
+            u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
+        }
+    }
+    if (mem) {
+        return true;
+    }
+    if (ot == MO_64 || ot == MO_32) {
+        emit(u, a64_mov_r(sf, a, XTD_T2));
+        return true;
+    }
+    return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
+}
+
+static bool lower_shift(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    unsigned w = sf ? 64 : 32;
+    unsigned cnt = in->d.immediate & (w - 1);
+    uint8_t live = in->flive & in->fdef;
+    int r, src;
+
+    if (in->d.op[0].has_ea || ot < MO_32 || in->d.op[2].unit != X86_OP_IMM ||
+        (cnt == 1 && (live & F_O))) {
+        return lower_shift_gen(u, in);
+    }
+    r = greg(u, in, in->d.op[0].n, ot);
+    src = r == u->fuse_reg ? u->fuse_src : r;   /* a MOV fused into it */
+    if (cnt == 0) {
+        if (ot == MO_32) {
+            emit(u, a64_mov_r(false, r, src));
+        }
+        return true;
+    }
+    if (live & (F_C | F_Z | F_S | F_O | F_P)) {
+        /* CF: the last bit shifted out, taken before the shift. */
+        unsigned bit = in->op == XTD_SHL ? w - cnt : cnt - 1;
+
+        emit(u, a64_bitfield(2, sf, XTD_CFBIT, src, bit, bit));
+    }
+    if (live && !(in->freal & in->fdef)) {
+        /* For exports only: a recipe of the result and the carry-out. */
+        emit(u, in->op == XTD_SHL ? a64_lsl_i(sf, r, src, cnt)
+             : in->op == XTD_SHR ? a64_lsr_i(sf, r, src, cnt)
+             : a64_asr_i(sf, r, src, cnt));
+        defer(u, live & ~F_A, 3, sf, -1, XTD_CFBIT, r, false, 0, 0);
+        return true;
+    }
+    emit(u, in->op == XTD_SHL ? a64_lsl_i(sf, r, src, cnt)
+         : in->op == XTD_SHR ? a64_lsr_i(sf, r, src, cnt)
+         : a64_asr_i(sf, r, src, cnt));
+    if (live & (F_C | F_Z | F_S | F_O)) {
+        /* ZF, SF from the result (OF undefined past one bit), CF in C. */
+        emit(u, a64_logic_r(3, sf, A64_ZR, r, r));
+        emit(u, a64_rmif(XTD_CFBIT, 63, 2));
+        u->c_normal = true;
+    }
+    if (live & F_P) {
+        emit(u, a64_mov_r(sf, XTD_PF, r));
+    }
+    /* AF is undefined after a shift: its source is left as it was. */
+    return true;
+}
+
+/* x86 condition (0-15) to AArch64, for the carry's current polarity. */
+static bool a64_cond(XtdUnit *u, int cc, int *out)
+{
+    static const int8_t inv_c[16] = {
+        A64_VS, A64_VC, A64_LO, A64_HS, A64_EQ, A64_NE, A64_LS, A64_HI,
+        A64_MI, A64_PL, -1, -1, A64_LT, A64_GE, A64_LE, A64_GT,
+    };
+
+    if (cc == 10 || cc == 11) {
+        return NO(u);       /* PF: not yet */
+    }
+    if (u->c_normal && (cc >= 2 && cc <= 7)) {
+        if (cc == 2 || cc == 3) {
+            *out = cc == 2 ? A64_HS : A64_LO;
+            return true;
+        }
+        if (cc == 6 || cc == 7) {
+            emit(u, a64_cfinv());
+            u->c_normal = false;
+        }
+    }
+    *out = inv_c[cc];
+    return true;
+}
+
+/*
+ * Before an edge into join T: the flags T needs in the convention, nothing
+ * deferred (a join's state is the same on every edge).
+ */
+static void normalize(XtdUnit *u, int t)
+{
+    uint8_t m = u->insn[t].lin;
+
+    if (u->dfr & m) {
+        materialize(u);
+    }
+    u->dfr = 0;
+    if (u->c_normal && (m & F_C)) {
+        emit(u, a64_cfinv());
+    }
+    u->c_normal = false;
+    vnorm(u, &u->jv[t]);
+}
+
+/* Canonical vectors: every XMM in its place, in x86 order. */
+static void vout(XtdUnit *u)
+{
+    XtdVState c;
+
+    vcanon(&c);
+    vnorm(u, &c);
+}
+
+/* An exit to RIP: a branch to its stub. */
+static void branch_exit(XtdUnit *u, int kind, int cond, vaddr rip)
+{
+    int s = add_stub(rip, u->c_normal, false);
+
+    add_fix(u, kind, -1, s, -1);
+    emit(u, kind == 1 ? a64_bcond(cond, 0) : a64_b(0));
+}
+
+/*
+ * A back edge's poll, inline on its taken path, then the poll's exit:
+ *   [the flags T needs, in the convention]
+ *   ldur w11, [x28, #icount]; tbz w11, #31, T
+ *   <the deferred flags; the carry to the convention; RIP = T; dispatcher>
+ */
+static void poll_back(XtdUnit *u, int t)
+{
+    int k = add_lit(u, u->insn[t].pc);
+
+    if (!u->bst_set[t]) {
+        vjoin_of(u, &u->bst[t]);    /* what this loop head could expect */
+        u->bst_set[t] = true;
+    }
+    vnorm(u, &u->jv[t]);
+    if (u->dfr & u->insn[t].lin) {
+        materialize(u);
+    }
+    if (u->c_normal && (u->insn[t].lin & F_C)) {
+        emit(u, a64_cfinv());
+        u->c_normal = false;
+    }
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                     (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                           sizeof(CPUState))));
+    u->back_fast_at[u->nback] = u->nc;
+    u->back_to[u->nback] = t;
+    u->back_tbz[u->nback] = true;
+    add_fix(u, 2, t, -1, -1);
+    emit(u, a64_tb(false, XTD_T1, 31, 0));
+    u->back_slow_at[u->nback++] = u->nc;
+    vout(u);
+    if (u->dfr) {
+        materialize_from(u, u->dfr, u->dfr_kind, u->dfr_sf, u->dfr_a,
+                         u->dfr_b, u->dfr_res, u->dfr_bimm, u->dfr_imm,
+                         u->dfr_nsh);
+    }
+    if (u->c_normal && !(u->dfr & F_NZCV)) {
+        emit(u, a64_cfinv());
+    }
+    add_fix(u, 3, -1, -1, k);
+    emit(u, a64_ldr_lit(XTD_T0, 0));
+    u->disp_at[u->ndisp++] = u->nc;
+    emit(u, a64_b(0));          /* the dispatcher: linked at run time */
+}
+
+/*
+ * A Jcc.  Its branch is a B.cond, or the fused TEST's TBZ/TBNZ/CBZ/CBNZ.
+ * A back edge is inverted, its poll inline on the taken path:
+ *   b.!cond L; <poll_back>; L: <the fall-through edge>
+ * (the fall-through costs the same one branch; the taken path saves the
+ * branch to an out-of-line poll).
+ */
+static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
+{
+    int cond = 0, cc = in->d.b & 0xf, t = in->target, fk;
+    int tf = u->tf_kind;
+    uint32_t w_taken, w_inv;
+
+    u->tf_kind = 0;
+    if (t > i && (u->dfr & u->insn[t].lin)) {
+        /* Into a join: the flags it needs computed on both paths. */
+        materialize(u);
+    }
+    if (t > i && u->c_normal && (u->insn[t].lin & F_C)) {
+        emit(u, a64_cfinv());
+        u->c_normal = false;
+    }
+    if (cc == 10 || cc == 11) {
+        /* JP, JNP: a test of the parity's bit, NZCV left as it is. */
+        int p = pf_odd(u, XTD_T3);
+
+        if (u->pf_bool) {
+            w_taken = a64_cb(cc == 11, false, p, 0);
+            w_inv = a64_cb(cc == 10, false, p, 0);
+            fk = 1;
+        } else {
+            w_taken = a64_tb(cc == 11, p, 0, 0);
+            w_inv = a64_tb(cc == 10, p, 0, 0);
+            fk = 2;
+        }
+    } else if (!tf && !a64_cond(u, cc, &cond)) {
+        return NO(u);
+    } else if (tf == 1) {
+        w_taken = a64_tb(u->tf_nz, u->tf_reg, u->tf_bit, 0);
+        w_inv = a64_tb(!u->tf_nz, u->tf_reg, u->tf_bit, 0);
+        fk = 2;
+    } else if (tf == 2) {
+        w_taken = a64_cb(u->tf_nz, u->tf_sf, u->tf_reg, 0);
+        w_inv = a64_cb(!u->tf_nz, u->tf_sf, u->tf_reg, 0);
+        fk = 1;
+    } else {
+        w_taken = a64_bcond(cond, 0);
+        w_inv = a64_bcond(cond ^ 1, 0);
+        fk = 1;
+    }
+    if (t >= 0 && t <= i) {
+        /* The fall-through state is the state here: saved across. */
+        bool c_normal = u->c_normal, k_valid = u->k_valid;
+        uint8_t dfr = u->dfr;
+        XtdVState vs = u->vs;
+        int fix;
+
+        if (in->ft == -1) {
+            int st = add_stub(in->pc + in->len, u->c_normal, false);
+
+            add_fix(u, fk, -1, st, -1);
+            emit(u, w_inv);
+            in->ft_done = true;
+            fix = -1;
+        } else {
+            fix = u->nfix;
+            add_fix(u, fk, -1, -1, -1);
+            emit(u, w_inv);
+        }
+        poll_back(u, t);
+        if (fix >= 0) {
+            u->fix[fix].to_word = u->nc;    /* L: the fall-through edge */
+        }
+        u->c_normal = c_normal;
+        u->dfr = dfr;
+        u->k_valid = k_valid;
+        u->vs = vs;
+        u->a_valid = false;     /* the poll's exit used x10 */
+        return true;
+    }
+    if (t >= 0 && !vstate_is(u, &u->jv[t])) {
+        /* The vectors convert on the taken edge only: out of line. */
+        int st = add_stub(u->insn[t].pc, false, false);
+
+        xtd_stub[st].to_insn = t;
+        add_fix(u, fk, -1, st, -1);
+        emit(u, w_taken);
+        return true;
+    }
+    if (t >= 0) {
+        add_fix(u, fk, t, -1, -1);
+        emit(u, w_taken);
+        return true;
+    }
+    {
+        int st = add_stub(in->target_pc, u->c_normal, false);
+
+        add_fix(u, fk, -1, st, -1);
+        emit(u, w_taken);
+    }
+    return true;
+}
+
+/* Whether the cached address survives IN (run after lowering it). */
+static void address_after(XtdUnit *u, const XtdInsn *in, int words_before)
+{
+    const X86DecodedOp *d = &in->d.op[0];
+
+    if (writes_rsp(in)) {
+        if (u->a_base == R_ESP || u->a_index == R_ESP) {
+            u->a_valid = false;
+        }
+        if (u->l_base == R_ESP || u->l_index == R_ESP) {
+            u->l_valid = false;
+        }
+    }
+    uint16_t wr = implicit_writes(in);
+
+    if (d->unit == X86_OP_INT && !d->has_ea) {
+        wr |= 1u << gnum(in, d);
+    }
+    if (u->a_new) {
+        u->a_new = false;   /* its own LEA */
+    } else if (u->l_valid &&
+               ((u->l_base >= 0 && (wr >> u->l_base & 1)) ||
+                (u->l_index >= 0 && (wr >> u->l_index & 1)) ||
+                (u->l_dst >= 0 && (wr >> u->l_dst & 1)))) {
+        u->l_valid = false;
+    }
+    if (!u->a_valid) {
+        return;
+    }
+    if ((u->a_base >= 0 && (wr >> u->a_base & 1)) ||
+        (u->a_index >= 0 && (wr >> u->a_index & 1))) {
+        u->a_valid = false;
+        return;
+    }
+    /* T0 written as data by this instruction's code (not as the address). */
+    for (int w = words_before; w < u->nc; w++) {
+        uint32_t x = u->code[w];
+        bool is_ldst = (x & 0x0a000000) == 0x08000000;
+
+        if (!is_ldst && (x & 31) == XTD_T0 &&
+            !((x & 0xff200000) == 0x8b000000 && w == words_before)) {
+            u->a_valid = false;
+            return;
+        }
+    }
+}
+
+/*
+ * The lookup table: 2^XTD_LUT_BITS entries of {guest RIP, host entry}, its
+ * base (xtd_lut_base, a pool literal in each unit) aligned to its size,
+ * indexed by the RIP's low bits.
+ */
+uint64_t xtd_lut_base;
+
+/*
+ * Every flag computed and in the convention, every XMM in its place in x86
+ * order: what any entry expects.
+ */
+static void flags_out(XtdUnit *u)
+{
+    materialize(u);
+    if (u->c_normal) {
+        emit(u, a64_cfinv());
+        u->c_normal = false;
+    }
+    vout(u);
+}
+
+/*
+ * The lookup (CH-105-design §7, in Prism's form: the RIP's low bits
+ * inserted into the aligned base), target RIP in x10; a miss or a poll
+ * leaves with x10 as the continuation RIP.
+ *   ldr x12, =lut; bfi x12, x10, #4, #bits; ldp x12, x13, [x12]
+ *   sub x12, x12, x10; cbnz x12, out; ldur w11, [x28, #icount]
+ *   tbnz w11, #31, out; br x13
+ */
+static void lookup(XtdUnit *u)
+{
+    int st = add_stub(0, false, false);
+
+    xtd_stub[st].x10 = true;
+    add_fix(u, 3, -1, -1, add_lit(u, xtd_lut_base));
+    emit(u, a64_ldr_lit(XTD_T2, 0));
+    emit(u, a64_bitfield(1, true, XTD_T2, XTD_T0, 60, XTD_LUT_BITS - 1));
+    emit(u, a64_ldp(XTD_T2, XTD_T3, XTD_T2));
+    emit(u, a64_addsub_r(2, true, XTD_T2, XTD_T2, XTD_T0, A64_LSL, 0));
+    add_fix(u, 1, -1, st, -1);
+    emit(u, a64_cb(true, true, XTD_T2, 0));
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                     (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                           sizeof(CPUState))));
+    add_fix(u, 2, -1, st, -1);
+    emit(u, a64_tb(true, XTD_T1, 31, 0));
+    emit(u, a64_br(XTD_T3));
+    u->a_valid = false;     /* x10 */
+}
+
+/* The target of CALL/JMP r/m into x10. */
+static bool target_x10(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = &in->d.op[1];
+
+    if (o->unit != X86_OP_INT || o->ot != MO_64) {
+        return NO(u);
+    }
+    if (o->has_ea) {
+        if (!load(u, in, MO_64, XTD_T0)) {
+            return NO(u);
+        }
+    } else {
+        emit(u, a64_mov_r(true, XTD_T0, xtd_gpr[o->n]));
+    }
+    u->a_valid = false;
+    return true;
+}
+
+/*
+ * A call's pushes: the guest return address onto the guest stack, then
+ * {return RIP, host landing} onto the direct ring at x17 (design §7).
+ */
+static void call_push(XtdUnit *u, XtdInsn *in, int i)
+{
+    vaddr ret = in->pc + in->len;
+    int k = add_lit(u, ret);
+
+    add_fix(u, 3, -1, -1, k);
+    emit(u, a64_ldr_lit(XTD_T1, 0));
+    record(u);
+    emit(u, a64_str_pre(XTD_T1, XTD_RSP, -8));
+    if (in->ft >= 0) {
+        add_fix(u, 4, in->ft, -1, -1);
+    } else {
+        /* No landing in the unit: an exit to the return RIP. */
+        add_fix(u, 4, -1, add_stub(ret, false, false), -1);
+    }
+    emit(u, a64_adr(XTD_T2, 0));
+    emit(u, a64_stp_pre(XTD_T1, XTD_T2, 17, -16));
+    in->ft_done = true;
+}
+
+static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
+{
+    const X86DecodedOp *o;
+    int r;
+    bool isimm;
+    uint64_t imm;
+
+    if (in->ds.prefix & PREFIX_DATA) {
+        return NO(u);       /* 16-bit forms */
+    }
+    switch (in->op) {
+    case XTD_PUSH:
+        o = &in->d.op[1];
+        if (o->unit == X86_OP_IMM) {
+            imm = (int64_t)(int32_t)o->imm;
+            r = A64_ZR;
+            if (imm) {
+                movi(u, XTD_T1, imm);
+                r = XTD_T1;
+            }
+        } else if (o->unit != X86_OP_INT) {
+            return NO(u);
+        } else if (o->has_ea) {
+            if (!operand(u, in, 1, XTD_T1, &r, &isimm, &imm)) {
+                return NO(u);
+            }
+        } else {
+            r = xtd_gpr[o->n];
+        }
+        record(u);
+        if (r == XTD_RSP) {
+            /* STR with writeback to its own base is unpredictable. */
+            emit(u, a64_ldur(3, false, XTD_RSP, XTD_RSP, -8));
+            emit(u, a64_addsub_i(2, true, XTD_RSP, XTD_RSP, 8, false));
+        } else {
+            emit(u, a64_str_pre(r, XTD_RSP, -8));
+        }
+        return true;
+    case XTD_POP:
+        o = &in->d.op[0];
+        if (o->unit != X86_OP_INT || o->has_ea) {
+            return NO(u);
+        }
+        record(u);
+        r = xtd_gpr[o->n];
+        emit(u, r == XTD_RSP ? a64_ldur(3, true, XTD_RSP, XTD_RSP, 0)
+                             : a64_ldr_post(r, XTD_RSP, 8));
+        return true;
+    case XTD_CALL: {
+        int st;
+
+        flags_out(u);
+        call_push(u, in, i);
+        st = add_stub(in->target_pc, false, false);
+        add_fix(u, 0, -1, st, -1);
+        emit(u, a64_b(0));          /* the callee: linked, or the stub */
+        return true;
+    }
+    case XTD_CALLM:
+        flags_out(u);
+        if (!target_x10(u, in)) {
+            return NO(u);
+        }
+        call_push(u, in, i);
+        lookup(u);
+        return true;
+    case XTD_JMPM:
+        flags_out(u);
+        if (!target_x10(u, in)) {
+            return NO(u);
+        }
+        lookup(u);
+        return true;
+    case XTD_RET: {
+        uint64_t adjust = in->d.e.op1 == X86_TYPE_I ? in->d.immediate : 0;
+        int fix;
+
+        if (adjust > 4095) {
+            return NO(u);
+        }
+        flags_out(u);
+        record(u);
+        emit(u, a64_ldr_post(XTD_T0, XTD_RSP, 8));
+        if (adjust) {
+            emit(u, a64_addsub_i(0, true, XTD_RSP, XTD_RSP, adjust, false));
+        }
+        /* The ring's top: a hit goes to its landing, else the lookup. */
+        emit(u, a64_ldp_post(XTD_T2, XTD_T3, 17, 16));
+        emit(u, a64_addsub_r(2, true, XTD_T2, XTD_T2, XTD_T0, A64_LSL, 0));
+        fix = u->nfix;
+        add_fix(u, 1, -1, -1, -1);
+        emit(u, a64_cb(true, true, XTD_T2, 0));
+        emit(u, a64_br(XTD_T3));
+        u->fix[fix].to_word = u->nc;
+        lookup(u);
+        return true;
+    }
+    default:
+        return NO(u);
+    }
+}
+
+static bool lower_cmov(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    int r = greg(u, in, in->d.op[0].n, ot), b, cond;
+    bool bimm;
+    uint64_t bv;
+
+    if (r < 0 || ot < MO_32 || in->d.op[0].has_ea ||
+        !operand(u, in, 2, XTD_T2, &b, &bimm, &bv) || bimm ||
+        !a64_cond(u, in->d.b & 0xf, &cond)) {
+        return NO(u);
+    }
+    /* A 32-bit CMOV zero-extends whether or not it moves, as CSEL W does. */
+    emit(u, a64_csel(ot == MO_64, r, b, r, cond));
+    return true;
+}
+
+/*
+ * A SHA1MSG1 into D followed in its block by PXOR D, X, with no access,
+ * exit or branch between, D neither read nor written, X not written: the
+ * PXOR's index (folded into SHA1SU0's third operand), X in *XR; else -1.
+ */
+static int vfuse_xor(XtdUnit *u, int i, int d, int *xr)
+{
+    uint16_t written = 0;
+
+    for (int j = i + 1; j < u->n; j++) {
+        XtdInsn *nx = &u->insn[j];
+        uint16_t use, def, usee;
+
+        if (nx->join || u->insn[j - 1].ft != j || vroot(nx) ||
+            nx->op == XTD_JCC || nx->op == XTD_JMP) {
+            return -1;
+        }
+        if (nx->op == XTD_PXOR && xreg(&nx->d.op[0]) == d &&
+            xreg(&nx->d.op[1]) == d) {
+            int x = xreg(&nx->d.op[2]);
+
+            if (x < 0 || x == d || (written & xbit(x)) ||
+                (nx->ds.prefix & PREFIX_VEX)) {
+                return -1;
+            }
+            *xr = x;
+            return j;
+        }
+        vec_uses(nx, &use, &def, &usee);
+        if ((use | def | usee) & xbit(d)) {
+            return -1;
+        }
+        written |= def;
+    }
+    return -1;
+}
+
+/* A vector memory operand's address; false if not lowered. */
+static bool vaddress(XtdUnit *u, const XtdInsn *in, int *base, int *off)
+{
+    bool ordered;
+
+    return address(u, in, base, off, &ordered);
+}
+
+/* SHA1RNDS4's round constants and functions (SHA1C, SHA1P, SHA1M, SHA1P). */
+static const uint32_t xtd_sha1k[4] = {
+    0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6,
+};
+
+static void lower_sha1rnds4(XtdUnit *u, XtdInsn *in, int d, int w)
+{
+    int f = in->d.immediate & 3, wl, e, kr, l;
+    uint64_t k = xtd_sha1k[f] * 0x100000001ull;
+
+    if (w == d) {
+        vplain(u, w);
+    }
+    vconv(u, d, VF_R);
+    if (u->vs.x[w].kind == VK_NEXTE) {
+        wl = u->vs.x[w].loc;
+        e = u->vs.x[w].e;
+    } else {
+        vconv(u, w, VF_R);
+        wl = u->vs.x[w].loc;
+        e = vcache_lit(u, 0, 0);
+    }
+    kr = vcache_lit(u, k, k);
+    emit(u, a64_v3(3, XTD_VT0, wl, kr));
+    l = u->vs.x[d].loc;
+    if (vreg_used(u, l, d)) {
+        bool copy = false;
+
+        /*
+         * Another XMM shares D's register: copy it, unless each sharer is
+         * dead or read only for a later SHA1NEXTE's E, which SHA1H takes
+         * from its A lane now.
+         */
+        for (int m = 0; m < 16; m++) {
+            const XtdVec *x = &u->vs.x[m];
+
+            if (m != d && x->kind != VK_E && x->loc == l &&
+                (x->kind != VK_PLAIN || (in->vfull_out & xbit(m)))) {
+                copy = true;
+            }
+        }
+        for (int c = 0; c < XTD_VCACHE; c++) {
+            copy |= u->vs.c[c].what && u->vs.c[c].reg == l;
+        }
+        if (copy) {
+            l = vown(u, d);
+        } else {
+            for (int m = 0; m < 16; m++) {
+                XtdVec *x = &u->vs.x[m];
+                int er = -1;
+
+                if (m == d || x->kind != VK_PLAIN || x->loc != l) {
+                    continue;
+                }
+                if (in->ve_out & xbit(m)) {
+                    er = vreg_alloc(u);
+                    if (x->form == VF_R) {
+                        emit(u, a64_sha1h(er, l));
+                    } else {
+                        emit(u, a64_dup_s(XTD_VT1, l, 3));
+                        emit(u, a64_sha1h(er, XTD_VT1));
+                    }
+                }
+                *x = (XtdVec) { .loc = -1, .kind = VK_E, .e = er };
+            }
+        }
+    }
+    emit(u, a64_sha1_3(f == 3 ? 1 : f, l, e, XTD_VT0));
+    vwrite(u, d, l, VF_R);
+}
+
+static void lower_sha1nexte(XtdUnit *u, int d, int s)
+{
+    XtdVec *x = &u->vs.x[d];
+    int e;
+
+    if (x->kind != VK_E) {
+        vplain(u, d);
+    }
+    vconv(u, s, VF_R);
+    if (x->kind == VK_E) {
+        e = x->e;
+        if (e < 0) {
+            u->vfail = true;
+            return;
+        }
+    } else {
+        e = vreg_alloc(u);
+        if (x->form == VF_R) {
+            emit(u, a64_sha1h(e, x->loc));
+        } else {
+            emit(u, a64_dup_s(XTD_VT1, x->loc, 3));
+            emit(u, a64_sha1h(e, XTD_VT1));
+        }
+    }
+    *x = (XtdVec) { .loc = u->vs.x[s].loc, .form = VF_R, .kind = VK_NEXTE,
+                    .e = e };
+    u->xver[d]++;
+}
+
+/*
+ * Operand K of IN in x86 order: an XMM's register, or its m128 (SIZE 4) or
+ * m64 (3) loaded into VT0 under its record; -1 if not lowered.
+ */
+static int vsrc(XtdUnit *u, const XtdInsn *in, int k, int size)
+{
+    const X86DecodedOp *o = &in->d.op[k];
+    int s = xreg(o), base, off;
+
+    if (s >= 0) {
+        vconv(u, s, VF_X);
+        return u->vs.x[s].loc;
+    }
+    if (!o->has_ea || !vaddress(u, in, &base, &off)) {
+        return -1;
+    }
+    record(u);
+    emit(u, a64_vldur(size, true, XTD_VT0, base, off));
+    return XTD_VT0;
+}
+
+/* PSHUFLW/PSHUFHW's TBL index: HI the words 4-7 shuffled by IMM. */
+static void pshufw_idx(unsigned imm, bool hi, uint64_t *lo64, uint64_t *hi64)
+{
+    uint8_t idx[16];
+
+    for (int j = 0; j < 8; j++) {
+        int wsrc = j;
+
+        if ((j >= 4) == hi) {
+            wsrc = (j & 4) + ((imm >> (2 * (j & 3))) & 3);
+        }
+        idx[2 * j] = 2 * wsrc;
+        idx[2 * j + 1] = 2 * wsrc + 1;
+    }
+    memcpy(lo64, idx, 8);
+    memcpy(hi64, idx + 8, 8);
+}
+
+/*
+ * CVTTSS2SI/CVTTSD2SI's result in T3, the source element in register L
+ * (C: L, or for CVTSS2SI/CVTSD2SI L rounded by FRINTX): FCVTZS of C, and
+ * x86's integer indefinite (the minimum) for a source whose
+ * magnitude reaches 2^31 or 2^63 (NaN included), as TCG's native form
+ * finds it, without NZCV: SBFX of the bits' magnitude less that limit
+ * gives an all-ones mask for a source in range.
+ */
+static void cvtt_si(XtdUnit *u, bool dbl, bool sf, int l, int c)
+{
+    uint32_t enc = 0;
+    unsigned w = dbl ? 64 : 32;
+
+    emit(u, a64_fmov_gv(false, dbl, XTD_T1, l));
+    a64_limm(dbl ? INT64_MAX : INT32_MAX, dbl, &enc);
+    emit(u, a64_logic_i(0, dbl, XTD_T1, XTD_T1, enc));
+    if (dbl) {
+        emit(u, a64_movw(2, true, XTD_T2, sf ? 0x43e0 : 0x41e0, 3));
+    } else {
+        emit(u, a64_movw(2, false, XTD_T2, sf ? 0x5f00 : 0x4f00, 1));
+    }
+    emit(u, a64_addsub_r(2, dbl, XTD_T1, XTD_T1, XTD_T2, 0, 0));
+    emit(u, a64_bitfield(0, true, XTD_T1, XTD_T1, w - 1, w - 1));
+    emit(u, a64_fcvtzs(sf, dbl, XTD_T3, c));
+    emit(u, a64_logic_r(0, sf, XTD_T3, XTD_T3, XTD_T1));
+    emit(u, a64_orn(true, XTD_T1, A64_ZR, XTD_T1));
+    emit(u, a64_logic_rs(1, sf, XTD_T3, XTD_T3, XTD_T1, 0, sf ? 63 : 31));
+}
+
+/*
+ * A register for d holding a's value, d's own when a is d: what a
+ * one-source scalar form (or an INS) writes element 0 of.  Never L, the
+ * other source's register (d's, when that source is d).
+ */
+static int vtemp(XtdUnit *u, int r);
+
+static int vbase(XtdUnit *u, int d, int a, int l)
+{
+    int r;
+
+    if (a == d) {
+        return vown(u, d);
+    }
+    r = vdest(u, d);
+    if (r == l) {
+        r = vtemp(u, l);
+    }
+    emit(u, a64_vmov(r, u->vs.x[a].loc));
+    return r;
+}
+
+/*
+ * The SSE floating point moves and operations (legacy encodings).  The
+ * arithmetic runs under the guest's FP mode (the engine holds it while
+ * units run), as TCG's native forms do: one host instruction each, whose
+ * scalar forms keep the other elements by FPCR.NEP.  Memory operands are
+ * loaded before anything is computed, so a record's recovery has raised no
+ * FP flag of its instruction.
+ */
+static bool lower_fp(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), s = xreg(&o[2]), sz = fp_scalar(in);
+    int a = xreg(&o[1]);        /* VEX: the first source; legacy: d */
+    bool dbl = sz ? sz == 8 : (in->ds.prefix & PREFIX_DATA);
+    int lg = sz == 8 ? 3 : sz == 4 ? 2 : 4;
+    int base, off, r, l, dl;
+
+    switch (in->op) {
+    case XTD_MOVSS_LD: case XTD_MOVSD_LD:
+        if (d < 0 || !o[2].has_ea || !vaddress(u, in, &base, &off)) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        record(u);
+        emit(u, a64_vldur(in->op == XTD_MOVSS_LD ? 2 : 3, true, r, base,
+                          off));
+        vwrite(u, d, r, VF_X);
+        return true;
+    case XTD_MOVSS_ST: case XTD_MOVLP_ST: case XTD_MOVHP_ST:
+        if (s < 0 || !o[0].has_ea) {
+            return NO(u);
+        }
+        vconv(u, s, VF_X);
+        l = u->vs.x[s].loc;
+        if (u->vfail || !vaddress(u, in, &base, &off)) {
+            return NO(u);
+        }
+        if (in->op == XTD_MOVHP_ST) {
+            emit(u, a64_ext(XTD_VT0, l, l, 8));
+            l = XTD_VT0;
+        }
+        record(u);
+        emit(u, a64_vldur(in->op == XTD_MOVSS_ST ? 2 : 3, false, l, base,
+                          off));
+        return true;
+    case XTD_MOVSS_RR: case XTD_MOVSD_RR: case XTD_MOVLHPS: case XTD_MOVHLPS:
+    case XTD_MOVLP_LD: case XTD_MOVHP_LD:
+        /* a with one element replaced: INS into d's register. */
+        if (d < 0 || a < 0) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        if (o[2].has_ea) {
+            if (in->op != XTD_MOVLP_LD && in->op != XTD_MOVHP_LD) {
+                return NO(u);
+            }
+            l = vsrc(u, in, 2, 3);
+        } else if (s >= 0 && in->op != XTD_MOVLP_LD &&
+                   in->op != XTD_MOVHP_LD) {
+            l = vsrc(u, in, 2, 4);
+        } else {
+            return NO(u);
+        }
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        r = vbase(u, d, a, l);
+        switch (in->op) {
+        case XTD_MOVSS_RR:
+            emit(u, a64_ins_s(r, 0, l, 0));
+            break;
+        case XTD_MOVHLPS:
+            emit(u, a64_ins_d(r, 0, l, 1));
+            break;
+        case XTD_MOVLHPS: case XTD_MOVHP_LD:
+            emit(u, a64_ins_d(r, 1, l, 0));
+            break;
+        default:
+            emit(u, a64_ins_d(r, 0, l, 0));
+            break;
+        }
+        vwrite(u, d, r, VF_X);
+        return true;
+    case XTD_FADD ... XTD_FMAX: {
+        static const int8_t sop[] = { 2, 3, 0, 1, 5, 4 };
+        static const int8_t vop[] = { 0, 1, 2, 3, 5, 4 };
+        int k = in->op - XTD_FADD;
+
+        if (d < 0 || a < 0 ||
+            (o[2].has_ea && o[2].ot != (sz ? lg : MO_128))) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        l = vsrc(u, in, 2, lg);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        dl = u->vs.x[a].loc;
+        r = vdest(u, d);
+        emit(u, sz ? a64_fp2(sop[k], dbl, r, dl, l)
+                   : a64_vfp3(vop[k], dbl, r, dl, l));
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
+    case XTD_FSQRT: case XTD_CVTSS2SD: case XTD_CVTSD2SS: {
+        bool sdbl = in->op == XTD_FSQRT ? dbl : in->op == XTD_CVTSD2SS;
+
+        if (in->op != XTD_FSQRT) {
+            sz = sdbl ? 8 : 4;
+            lg = sdbl ? 3 : 2;
+        }
+        if (d < 0 || (o[2].has_ea && o[2].ot != (sz ? lg : MO_128)) ||
+            (sz && a < 0)) {
+            return NO(u);
+        }
+        if (sz) {
+            vconv(u, a, VF_X);
+        }
+        l = vsrc(u, in, 2, lg);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        if (!sz) {
+            r = vdest(u, d);
+            emit(u, a64_vfsqrt(dbl, r, l));
+        } else {
+            /* One source: the other elements are Rd's, a copy of a's. */
+            r = vbase(u, d, a, l);
+            emit(u, a64_fp1(in->op == XTD_FSQRT ? 3 : sdbl ? 4 : 5, sdbl, r,
+                            l));
+        }
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
+    case XTD_CVTSI2SX: {
+        bool simm;
+        uint64_t sval;
+
+        if (d < 0 || !sz || a < 0 ||
+            (o[2].ot != MO_32 && o[2].ot != MO_64)) {
+            return NO(u);
+        }
+        if (o[2].has_ea) {
+            /* As the vector accesses are: unordered (ea_ok's rule). */
+            bool ordered;
+
+            if (!address(u, in, &base, &off, &ordered)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, a64_ldur(o[2].ot, true, XTD_T1, base, off));
+            l = XTD_T1;
+        } else if (!operand(u, in, 2, XTD_T1, &l, &simm, &sval) || simm) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        r = vbase(u, d, a, -1);
+        emit(u, a64_scvtf(o[2].ot == MO_64, sz == 8, r, l));
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
+    case XTD_CVTTSX2SI: case XTD_CVTSX2SI: {
+        MemOp ot = o[0].ot;
+        bool rnd = in->op == XTD_CVTSX2SI;
+        int c;
+
+        /*
+         * CVTSD2SI to 32 bits is TCG's helper: rounding can carry a double
+         * to 2^31, raising inexact where x86 raises only invalid.
+         */
+        if (!sz || o[0].unit != X86_OP_INT || o[0].has_ea ||
+            (ot != MO_32 && ot != MO_64) || (o[2].has_ea && o[2].ot != lg) ||
+            (rnd && sz == 8 && ot != MO_64)) {
+            return NO(u);
+        }
+        l = vsrc(u, in, 2, lg);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        c = l;
+        if (rnd) {
+            c = l == XTD_VT0 ? XTD_VT1 : XTD_VT0;
+            emit(u, a64_frintx(sz == 8, c, l));
+        }
+        cvtt_si(u, sz == 8, ot == MO_64, l, c);
+        return write_reg(u, in, o[0].n, ot, XTD_T3);
+    }
+    case XTD_CVTDQ2PS: case XTD_CVTTPS2DQ: case XTD_CVTPS2DQ: {
+        /*
+         * CVTDQ2PS: SCVTF.  CVT(T)PS2DQ as TCG's native form: (FRINTX,)
+         * FCVTZS, then x86's indefinite 0x80000000 for a NaN (the source's
+         * bits << 1 above 0xff000000) and for an overflow (the saturated
+         * INT32_MAX; the saturated INT32_MIN is it already).
+         */
+        int c1, c2, m, t2;
+
+        if (d < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
+            return NO(u);
+        }
+        c1 = c2 = -1;
+        if (in->op != XTD_CVTDQ2PS) {
+            c1 = vcache_lit(u, 0xff000000ff000000ull, 0xff000000ff000000ull);
+            c2 = vcache_lit(u, 0x7fffffff7fffffffull, 0x7fffffff7fffffffull);
+        }
+        l = vsrc(u, in, 2, 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        if (in->op == XTD_CVTDQ2PS) {
+            r = vdest(u, d);
+            emit(u, a64_vscvtf(false, r, l));
+            vwrite(u, d, r, VF_X);
+            return true;
+        }
+        m = l == XTD_VT0 ? XTD_VT1 : XTD_VT0;
+        t2 = m == XTD_VT0 ? XTD_VT1 : XTD_VT0;
+        emit(u, a64_vshift_i(0, 2, m, l, 1));
+        emit(u, a64_cmgt(true, 2, m, m, c1));
+        emit(u, a64_vshift_i(0, 2, m, m, 31));
+        r = vdest(u, d);
+        if (in->op == XTD_CVTPS2DQ) {
+            emit(u, a64_vfrintx(false, r, l));
+            emit(u, a64_vfcvtzs(false, r, r));
+        } else {
+            emit(u, a64_vfcvtzs(false, r, l));
+        }
+        emit(u, a64_cmeq(2, t2, r, c2));
+        emit(u, a64_v3(2, r, r, t2));
+        emit(u, a64_v3(1, r, r, m));
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
+    case XTD_RSQRT: case XTD_RCP: {
+        /*
+         * The host's estimates, as TCG's native form takes them (with
+         * FEAT_RPRES, as precise as x86's); the scalar form keeps d's other
+         * elements (one source: Rd's, by FPCR.NEP).
+         */
+        bool recp = in->op == XTD_RCP;
+
+        if (d < 0 || !(cpuinfo & CPUINFO_RPRES) ||
+            (in->ds.prefix & (PREFIX_DATA | PREFIX_REPNZ)) ||
+            (o[2].has_ea && o[2].ot != (sz ? MO_32 : MO_128)) ||
+            (sz && a < 0)) {
+            return NO(u);
+        }
+        if (sz) {
+            vconv(u, a, VF_X);
+        }
+        l = vsrc(u, in, 2, sz ? 2 : 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        if (sz) {
+            r = vbase(u, d, a, l);
+            emit(u, a64_frsqrte(recp, false, r, l));
+        } else {
+            r = vdest(u, d);
+            emit(u, a64_frsqrte(recp, true, r, l));
+        }
+        vwrite(u, d, r, VF_X);
+        return true;
+    }
+    case XTD_UCOMI: case XTD_COMI: {
+        /*
+         * FCMP gives less 1000, equal 0110, greater 0010, unordered 0011.
+         * In the convention (C = !CF) the ordered results are x86's ZF and
+         * CF already; unordered becomes ZF = CF = 1 (Z, not C) by FCCMP's
+         * constant, then N is cleared (SF = OF = 0).  PF: unordered.  AF 0.
+         */
+        bool e = in->op == XTD_COMI;
+
+        dbl = in->ds.prefix & PREFIX_DATA;
+        lg = dbl ? 3 : 2;
+        if (a < 0 || (o[2].has_ea && o[2].ot != lg)) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        l = vsrc(u, in, 2, lg);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        dl = u->vs.x[a].loc;
+        emit(u, a64_fcmp(dbl, e, dl, l));
+        if (in->flive & F_PA) {
+            emit(u, a64_csinc(false, XTD_PF, A64_ZR, A64_ZR, A64_VS));
+        }
+        if (in->flive & F_A) {
+            emit(u, a64_mov_r(false, XTD_AF, XTD_PF));
+        }
+        if (in->flive & F_NZCV) {
+            emit(u, a64_fccmp(dbl, e, dl, l, 4, A64_VC));
+            emit(u, a64_rmif(A64_ZR, 0, 8));
+        }
+        u->c_normal = false;
+        return true;
+    }
+    default:
+        return NO(u);
+    }
+}
+
+/*
+ * The SSE instructions (legacy encodings, 128-bit).  The aligned forms'
+ * memory operands are accessed as the unaligned forms' are: a misaligned
+ * one doesn't raise #GP.
+ */
+static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex);
+static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex);
+static bool avx_pinsrw(XtdUnit *u, XtdInsn *in, bool vex);
+
+static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), s, base, off, r, l;
+
+    for (int k = 0; k < 3; k++) {
+        if (o[k].unit == X86_OP_MMX) {
+            return NO(u);
+        }
+    }
+    u->vstamp++;
+    u->vfail = false;
+    switch (in->op) {
+    case XTD_MOVDQ:
+        s = xreg(&o[2]);
+        if (o[0].ot != MO_128 || o[2].ot != MO_128) {
+            return NO(u);
+        }
+        if (d >= 0 && s >= 0) {
+            if (d != s) {
+                if (u->vs.x[s].kind == VK_E) {
+                    return NO(u);
+                }
+                u->vs.x[d] = u->vs.x[s];
+                u->xver[d]++;
+            }
+            break;
+        }
+        if (d >= 0) {
+            if (!vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            r = vdest(u, d);
+            record(u);
+            emit(u, a64_vldur(4, true, r, base, off));
+            vwrite(u, d, r, VF_X);
+            break;
+        }
+        if (s < 0) {
+            return NO(u);
+        }
+        vplain(u, s);
+        r = u->vs.x[s].loc;
+        if (u->vs.x[s].form == VF_R) {
+            vrev(u, XTD_VT0, r);
+            r = XTD_VT0;
+        }
+        if (!vaddress(u, in, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, false, r, base, off));
+        break;
+    case XTD_PSHUFD: {
+        unsigned imm = in->d.immediate & 0xff;
+        int sout = in->vpref[d] >= 0 ? in->vpref[d] : VF_X;
+        uint8_t idx[16];
+        uint64_t lo, hi;
+
+        s = xreg(&o[1]);
+        if (d < 0 || s < 0) {
+            return NO(u);
+        }
+        vplain(u, s);
+        if (imm == 0x1b || imm == 0xe4) {
+            /* The dwords reversed is the same value in the other form. */
+            u->vs.x[d] = u->vs.x[s];
+            u->vs.x[d].form ^= imm == 0x1b;
+            u->xver[d]++;
+            break;
+        }
+        for (int j = 0; j < 16; j++) {
+            int jx = sout == VF_R ? j ^ 12 : j;
+            int bx = ((imm >> (2 * (jx / 4))) & 3) * 4 + (jx & 3);
+
+            idx[j] = u->vs.x[s].form == VF_R ? bx ^ 12 : bx;
+        }
+        memcpy(&lo, idx, 8);
+        memcpy(&hi, idx + 8, 8);
+        l = vcache_lit(u, lo, hi);
+        r = vdest(u, d);
+        emit(u, a64_tbl(r, u->vs.x[s].loc, l));
+        vwrite(u, d, r, sout);
+        break;
+    }
+    case XTD_PSHUFB: {
+        int sin, sout;
+
+        s = xreg(&o[2]);
+        if (d < 0 || s < 0) {
+            return NO(u);
+        }
+        vplain(u, d);
+        vplain(u, s);
+        sin = u->vs.x[d].form;
+        sout = in->vpref[d] >= 0 ? in->vpref[d] : sin;
+        l = vcache_mask(u, s, sin, sout);
+        r = vdest(u, d);
+        emit(u, a64_tbl(r, u->vs.x[d].loc, l));
+        vwrite(u, d, r, sout);
+        break;
+    }
+    case XTD_PSLLDQ: {
+        unsigned n = in->d.immediate & 0xff;
+
+        s = xreg(&o[1]);
+        if (d < 0 || s < 0) {
+            return NO(u);
+        }
+        if (n == 0) {
+            if (d != s) {
+                vplain(u, s);
+                u->vs.x[d] = u->vs.x[s];
+                u->xver[d]++;
+            }
+            break;
+        }
+        if (n >= 16) {
+            r = vdest(u, d);
+            emit(u, a64_movi16b(r, 0));
+            vwrite(u, d, r, VF_X);
+            break;
+        }
+        vconv(u, s, VF_X);
+        l = u->vs.x[s].loc;
+        if (n == 12 && in->vpref[d] == VF_R) {
+            /* Only x86's dword 3 is nonzero, s's dword 0: lane 0 in VF_R. */
+            r = vdest(u, d);
+            emit(u, a64_fmov_s(r, l));
+            vwrite(u, d, r, VF_R);
+            break;
+        }
+        base = vcache_lit(u, 0, 0);
+        r = vdest(u, d);
+        emit(u, a64_ext(r, base, u->vs.x[s].loc, 16 - n));
+        vwrite(u, d, r, VF_X);
+        break;
+    }
+    case XTD_MOVD_TO: {
+        MemOp ot = o[2].ot;
+
+        if (d < 0 || (ot != MO_32 && ot != MO_64)) {
+            return NO(u);
+        }
+        if (o[2].has_ea) {
+            if (!vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            r = vdest(u, d);
+            record(u);
+            emit(u, a64_vldur(ot == MO_64 ? 3 : 2, true, r, base, off));
+        } else if (o[2].unit == X86_OP_INT) {
+            r = vdest(u, d);
+            emit(u, a64_fmov_gv(true, ot == MO_64, r, xtd_gpr[o[2].n]));
+        } else {
+            return NO(u);
+        }
+        vwrite(u, d, r, VF_X);
+        break;
+    }
+    case XTD_PADDD: case XTD_PXOR: {
+        int want;
+
+        s = xreg(&o[2]);
+        if (d >= 0 && s < 0 && xreg(&o[1]) == d && o[2].has_ea &&
+            o[2].ot == MO_128) {
+            /* A memory source: in x86 order, from VT0. */
+            vconv(u, d, VF_X);
+            l = vsrc(u, in, 2, 4);
+            if (l < 0 || u->vfail) {
+                return NO(u);
+            }
+            base = u->vs.x[d].loc;
+            r = vdest(u, d);
+            emit(u, a64_v3(in->op == XTD_PXOR ? 2 : 3, r, base, l));
+            vwrite(u, d, r, VF_X);
+            break;
+        }
+        if (d < 0 || s < 0 || xreg(&o[1]) != d) {
+            return NO(u);
+        }
+        if (in->vfused) {
+            break;              /* folded into the SHA1MSG1 before it */
+        }
+        if (in->op == XTD_PXOR && s == d) {
+            r = vdest(u, d);
+            emit(u, a64_movi16b(r, 0));
+            vwrite(u, d, r, in->vpref[d] >= 0 ? in->vpref[d] : VF_X);
+            break;
+        }
+        vplain(u, d);
+        vplain(u, s);
+        want = u->vs.x[d].form;
+        if (u->vs.x[s].form != want && in->vpref[d] >= 0) {
+            want = in->vpref[d];
+        }
+        vconv(u, d, want);
+        vconv(u, s, want);
+        r = vdest(u, d);
+        emit(u, a64_v3(in->op == XTD_PXOR ? 2 : 3, r, u->vs.x[d].loc,
+                       u->vs.x[s].loc));
+        vwrite(u, d, r, want);
+        break;
+    }
+    case XTD_EXTRACTPS: {
+        int lane;
+
+        s = xreg(&o[1]);
+        if (s < 0 || o[0].unit != X86_OP_INT) {
+            return NO(u);
+        }
+        vplain(u, s);
+        lane = in->d.immediate & 3;
+        if (u->vs.x[s].form == VF_R) {
+            lane = 3 - lane;
+        }
+        l = u->vs.x[s].loc;
+        if (o[0].has_ea) {
+            if (!vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            if (lane) {
+                emit(u, a64_dup_s(XTD_VT0, l, lane));
+                l = XTD_VT0;
+            }
+            record(u);
+            emit(u, a64_vldur(2, false, l, base, off));
+        } else {
+            r = xtd_gpr[o[0].n];
+            emit(u, lane ? a64_umov_s(r, l, lane)
+                         : a64_fmov_gv(false, false, r, l));
+        }
+        break;
+    }
+    case XTD_SHA1RNDS4:
+        s = xreg(&o[1]);
+        if (d < 0 || s < 0) {
+            return NO(u);
+        }
+        lower_sha1rnds4(u, in, d, s);
+        break;
+    case XTD_SHA1NEXTE:
+        s = xreg(&o[2]);
+        if (d < 0 || s < 0 || xreg(&o[1]) != d) {
+            return NO(u);
+        }
+        lower_sha1nexte(u, d, s);
+        break;
+    case XTD_SHA1MSG1: {
+        int j, x = -1, m;
+
+        s = xreg(&o[2]);
+        if (d < 0 || s < 0 || xreg(&o[1]) != d) {
+            return NO(u);
+        }
+        vconv(u, d, VF_R);
+        vconv(u, s, VF_R);
+        j = vfuse_xor(u, i, d, &x);
+        if (j >= 0) {
+            vconv(u, x, VF_R);
+            m = u->vs.x[x].loc;
+        } else {
+            m = vcache_lit(u, 0, 0);
+        }
+        l = vown(u, d);
+        emit(u, a64_sha1_3(3, l, u->vs.x[s].loc, m));
+        vwrite(u, d, l, VF_R);
+        if (j >= 0 && !u->vfail) {
+            u->insn[j].vfused = true;
+        }
+        break;
+    }
+    case XTD_SHA1MSG2:
+        s = xreg(&o[2]);
+        if (d < 0 || s < 0 || xreg(&o[1]) != d) {
+            return NO(u);
+        }
+        vconv(u, d, VF_R);
+        vconv(u, s, VF_R);
+        l = vown(u, d);
+        emit(u, a64_sha1su1(l, u->vs.x[s].loc));
+        vwrite(u, d, l, VF_R);
+        break;
+    case XTD_PUNPCKLBW ... XTD_SHUF: {
+        /*
+         * d = d OP s, in x86 order: ZIP1/ZIP2, CMEQ, CMGT, SQXTN/SQXTUN,
+         * ADD, SHUFPD's forms.
+         */
+        int op = in->op, dl, imm = in->d.immediate & 3, idx = -1;
+
+        if (d < 0 || xreg(&o[1]) != d || o[2].ot != MO_128) {
+            return NO(u);
+        }
+        vconv(u, d, VF_X);
+        l = vsrc(u, in, 2, 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        if (op == XTD_SHUF && !(in->ds.prefix & PREFIX_DATA)) {
+            /*
+             * SHUFPS's TBL index, two dwords of d then two of s: held
+             * before the destination is chosen, which mustn't be its
+             * register.
+             */
+            uint8_t ix[16];
+            unsigned i8 = in->d.immediate & 0xff;
+            uint64_t lo, hi;
+
+            for (int j = 0; j < 16; j++) {
+                ix[j] = (j >= 8 ? 16 : 0) + 4 * ((i8 >> (2 * (j / 4))) & 3) +
+                        (j & 3);
+            }
+            memcpy(&lo, ix, 8);
+            memcpy(&hi, ix + 8, 8);
+            idx = vcache_lit(u, lo, hi);
+        }
+        dl = u->vs.x[d].loc;
+        r = vdest(u, d);
+        if (op <= XTD_PUNPCKHQDQ) {
+            emit(u, a64_zip(op >= XTD_PUNPCKHBW, (op - XTD_PUNPCKLBW) & 3,
+                            r, dl, l));
+        } else if (op <= XTD_PCMPEQQ) {
+            emit(u, a64_cmeq(op - XTD_PCMPEQB, r, dl, l));
+        } else if (op <= XTD_PCMPGTQ) {
+            emit(u, a64_cmgt(false, op - XTD_PCMPGTB, r, dl, l));
+        } else if (op <= XTD_PACKUSDW) {
+            /* d's elements narrowed into the low half, s's the high. */
+            bool un = op >= XTD_PACKUSWB;
+            int nsz = (op - XTD_PACKSSWB) & 1;
+
+            emit(u, a64_sqxtn(un, false, nsz, r, dl));
+            emit(u, l == r ? a64_ins_d(r, 1, r, 0)
+                           : a64_sqxtn(un, true, nsz, r, l));
+        } else if (op == XTD_PADDQ) {
+            emit(u, a64_vadd(3, r, dl, l));
+        } else if (op <= XTD_PADDW) {
+            emit(u, a64_vadd(op - XTD_PADDB, r, dl, l));
+        } else if (op <= XTD_PSUBQ) {
+            emit(u, a64_vsub(op - XTD_PSUBB, r, dl, l));
+        } else if (op == XTD_PAND || op == XTD_POR) {
+            emit(u, a64_v3(op == XTD_PAND ? 0 : 1, r, dl, l));
+        } else if (op == XTD_PANDN) {
+            emit(u, a64_vbic(r, l, dl));
+        } else if (idx >= 0) {
+            /* SHUFPS: by TBL of both. */
+            if (l != XTD_VT1) {
+                emit(u, a64_vmov(XTD_VT1, l));
+            }
+            emit(u, a64_vmov(XTD_VT0, dl));
+            emit(u, a64_tbl2(r, XTD_VT0, idx));
+        } else if (imm == 0 || imm == 3) {
+            emit(u, a64_zip(imm == 3, 3, r, dl, l));     /* {d0,s0}, {d1,s1} */
+        } else if (imm == 1) {
+            emit(u, a64_ext(r, dl, l, 8));              /* {d1, s0} */
+        } else {
+            if (r != dl) {
+                emit(u, a64_vmov(r, dl));
+            }
+            emit(u, a64_ins_d(r, 1, l, 1));             /* {d0, s1} */
+        }
+        vwrite(u, d, r, VF_X);
+        break;
+    }
+    case XTD_PSHUFLW: case XTD_PSHUFHW: {
+        uint64_t lo, hi;
+
+        if (d < 0 || o[1].ot != MO_128) {
+            return NO(u);
+        }
+        l = vsrc(u, in, 1, 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        pshufw_idx(in->d.immediate & 0xff, in->op == XTD_PSHUFHW, &lo, &hi);
+        base = vcache_lit(u, lo, hi);
+        r = vdest(u, d);
+        emit(u, a64_tbl(r, l, base));
+        vwrite(u, d, r, VF_X);
+        break;
+    }
+    case XTD_MOVQ:
+        s = xreg(&o[2]);
+        if (d >= 0 && s >= 0) {
+            vconv(u, s, VF_X);
+            l = u->vs.x[s].loc;
+            r = vdest(u, d);
+            emit(u, a64_fmov_d(r, l));
+            vwrite(u, d, r, VF_X);
+        } else if (d >= 0) {
+            if (!o[2].has_ea || !vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            r = vdest(u, d);
+            record(u);
+            emit(u, a64_vldur(3, true, r, base, off));
+            vwrite(u, d, r, VF_X);
+        } else {
+            if (s < 0 || !o[0].has_ea) {
+                return NO(u);
+            }
+            vconv(u, s, VF_X);
+            if (!vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, a64_vldur(3, false, u->vs.x[s].loc, base, off));
+        }
+        break;
+    case XTD_MOVD_FROM: {
+        MemOp ot = o[0].ot;
+
+        s = xreg(&o[2]);
+        if (s < 0 || (ot != MO_32 && ot != MO_64)) {
+            return NO(u);
+        }
+        vconv(u, s, VF_X);
+        l = u->vs.x[s].loc;
+        if (o[0].has_ea) {
+            if (!vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, a64_vldur(ot == MO_64 ? 3 : 2, false, l, base, off));
+        } else if (o[0].unit == X86_OP_INT) {
+            emit(u, a64_fmov_gv(false, ot == MO_64, xtd_gpr[o[0].n], l));
+        } else {
+            return NO(u);
+        }
+        break;
+    }
+    case XTD_PEXTRW:
+        s = xreg(&o[1]);
+        if (s < 0 || o[0].unit != X86_OP_INT || o[0].has_ea) {
+            return NO(u);
+        }
+        vconv(u, s, VF_X);
+        emit(u, a64_umov_h(xtd_gpr[o[0].n], u->vs.x[s].loc,
+                           in->d.immediate & 7));
+        break;
+    case XTD_PSRLW_I ... XTD_PSLLQ_I: {
+        /*
+         * USHR, SSHR, SHL: a count past the element size gives zeros, or
+         * for PSRA the sign (SSHR by the size).
+         */
+        static const int8_t esz[] = { 1, 2, 3, 1, 2, 1, 2, 3 };
+        static const int8_t kind[] = { 1, 1, 1, 2, 2, 0, 0, 0 };
+        int k = in->op - XTD_PSRLW_I;
+        unsigned es = 8u << esz[k], n = in->d.immediate & 0xff;
+
+        s = xreg(&o[1]);
+        if (d < 0 || s < 0) {
+            return NO(u);
+        }
+        if (kind[k] == 2 && n > es) {
+            n = es;
+        }
+        if (kind[k] != 2 && n >= es) {
+            r = vdest(u, d);
+            emit(u, a64_movi16b(r, 0));
+            vwrite(u, d, r, VF_X);
+            break;
+        }
+        vconv(u, s, VF_X);
+        if (n == 0) {
+            if (d != s) {
+                u->vs.x[d] = u->vs.x[s];
+                u->xver[d]++;
+            }
+            break;
+        }
+        l = u->vs.x[s].loc;
+        r = vdest(u, d);
+        emit(u, a64_vshift_i(kind[k], esz[k], r, l, n));
+        vwrite(u, d, r, VF_X);
+        break;
+    }
+    case XTD_PSRLDQ: {
+        unsigned n = in->d.immediate & 0xff;
+
+        s = xreg(&o[1]);
+        if (d < 0 || s < 0) {
+            return NO(u);
+        }
+        if (n >= 16) {
+            r = vdest(u, d);
+            emit(u, a64_movi16b(r, 0));
+            vwrite(u, d, r, VF_X);
+            break;
+        }
+        vconv(u, s, VF_X);
+        if (n == 0) {
+            if (d != s) {
+                u->vs.x[d] = u->vs.x[s];
+                u->xver[d]++;
+            }
+            break;
+        }
+        base = vcache_lit(u, 0, 0);
+        l = u->vs.x[s].loc;
+        r = vdest(u, d);
+        emit(u, a64_ext(r, l, base, n));
+        vwrite(u, d, r, VF_X);
+        break;
+    }
+    case XTD_PMOVMSKB: case XTD_MOVMSK: {
+        /* The sign bits: CMLT, AND with their weights, summed. */
+        bool pd = in->ds.prefix & PREFIX_DATA;
+
+        s = xreg(&o[2]);
+        if (s < 0 || o[0].unit != X86_OP_INT || o[0].has_ea) {
+            return NO(u);
+        }
+        vconv(u, s, VF_X);
+        l = u->vs.x[s].loc;
+        if (in->op == XTD_PMOVMSKB) {
+            base = vcache_lit(u, 0x8040201008040201ull, 0x8040201008040201ull);
+            emit(u, a64_cmlt0(0, XTD_VT0, l));
+            emit(u, a64_v3(0, XTD_VT0, XTD_VT0, base));
+            emit(u, a64_ext(XTD_VT1, XTD_VT0, XTD_VT0, 8));
+            emit(u, a64_zip(false, 0, XTD_VT0, XTD_VT0, XTD_VT1));
+            emit(u, a64_addv(1, XTD_VT0, XTD_VT0));
+        } else if (!pd) {
+            base = vcache_lit(u, 0x0000000200000001ull, 0x0000000800000004ull);
+            emit(u, a64_cmlt0(2, XTD_VT0, l));
+            emit(u, a64_v3(0, XTD_VT0, XTD_VT0, base));
+            emit(u, a64_addv(2, XTD_VT0, XTD_VT0));
+        } else {
+            base = vcache_lit(u, 1, 2);
+            emit(u, a64_cmlt0(3, XTD_VT0, l));
+            emit(u, a64_v3(0, XTD_VT0, XTD_VT0, base));
+            emit(u, a64_addp_d(XTD_VT0, XTD_VT0));
+        }
+        emit(u, a64_fmov_gv(false, false, xtd_gpr[o[0].n], XTD_VT0));
+        break;
+    }
+    case XTD_MOVSS_LD ... XTD_COMI:
+        return lower_fp(u, in) && !u->vfail;
+    case XTD_PMULLW ... XTD_PBLENDVB:
+        return avx_binop(u, in, false);
+    case XTD_PMOVSXBW ... XTD_PMOVZXDQ:
+        return avx_pmovx(u, in, false);
+    case XTD_PINSRW ... XTD_PINSR:
+        return avx_pinsrw(u, in, false);
+    default:
+        return NO(u);
+    }
+    return !u->vfail;
+}
+
+/*
+ * The VEX encodings.  The YMM upper halves (bits 128-255) stay in env,
+ * where TCG keeps them: a 256-bit operation does its low half as the
+ * 128-bit one does and its upper half on VT0/VT1, loaded from env and
+ * stored back.  A VEX.128 write zeroes the destination's upper half.
+ * Memory operands are loaded before anything is written, so that a
+ * record's recovery leaves with the instruction undone.
+ */
+static uint32_t ymmh_off(int n)
+{
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, xmm_regs) % 16 ||
+                      offsetof(CPUX86State, xmm_regs) +
+                      16 * sizeof(ZMMReg) > 4095 * 16);
+    return offsetof(CPUX86State, xmm_regs) + n * sizeof(ZMMReg) +
+           offsetof(ZMMReg, ZMM_X(1));
+}
+
+/* VT = XMM N's upper half; and its upper half = VT. */
+static void yld(XtdUnit *u, int vt, int n)
+{
+    emit(u, a64_vldst_u(4, true, vt, XTD_ENV, ymmh_off(n)));
+}
+
+static void yst(XtdUnit *u, int vt, int n)
+{
+    emit(u, a64_vldst_u(4, false, vt, XTD_ENV, ymmh_off(n)));
+    u->yz &= ~xbit(n);
+}
+
+/* XMM N's upper half zeroed (once in a block: yz). */
+static void yzero(XtdUnit *u, int n)
+{
+    int z;
+
+    if (u->yz & xbit(n)) {
+        return;
+    }
+    z = vcache_lit(u, 0, 0);
+    emit(u, a64_vldst_u(4, false, z, XTD_ENV, ymmh_off(n)));
+    u->yz |= xbit(n);
+}
+
+/*
+ * A memory operand of 16 or 32 (Y) bytes: its address as BASE + OFF, both
+ * halves in reach of an imm9 (T1 = the address otherwise).
+ */
+static bool yaddress(XtdUnit *u, const XtdInsn *in, bool y, int *base,
+                     int *off)
+{
+    if (!vaddress(u, in, base, off)) {
+        return false;
+    }
+    if (y && *off > 255 - 16) {
+        emit(u, a64_addsub_i(0, true, XTD_T1, *base, *off, false));
+        *base = XTD_T1;
+        *off = 0;
+    }
+    return true;
+}
+
+/*
+ * One 128-bit lane of a lane-wise operation (PADDD, PXOR, PSHUFB and the
+ * group PUNPCKLBW to POR): RD = RN OP RM, in x86 order.  T is RM or free:
+ * PSHUFB's index, RM & 0x8f (K holds 0x8f), is made in it, and a PACK
+ * whose RM is RD but not RN is made in it.
+ */
+static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
+                     int z, int t2);
+
+static void lane_op(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
+                    int t, int k, int t2)
+{
+    int op = in->op;
+
+    if (op >= XTD_PMULLW && op <= XTD_PBLENDVB) {
+        lane_op2(u, in, rd, rn, rm, k, t2);
+    } else if (op == XTD_PADDD) {
+        emit(u, a64_vadd(2, rd, rn, rm));
+    } else if (op == XTD_PXOR) {
+        emit(u, a64_v3(2, rd, rn, rm));
+    } else if (op == XTD_PSHUFB) {
+        emit(u, a64_v3(0, t, rm, k));
+        emit(u, a64_tbl(rd, rn, t));
+    } else if (op <= XTD_PUNPCKHQDQ) {
+        emit(u, a64_zip(op >= XTD_PUNPCKHBW, (op - XTD_PUNPCKLBW) & 3,
+                        rd, rn, rm));
+    } else if (op <= XTD_PCMPEQQ) {
+        emit(u, a64_cmeq(op - XTD_PCMPEQB, rd, rn, rm));
+    } else if (op <= XTD_PCMPGTQ) {
+        emit(u, a64_cmgt(false, op - XTD_PCMPGTB, rd, rn, rm));
+    } else if (op <= XTD_PACKUSDW) {
+        bool un = op >= XTD_PACKUSWB;
+        int nsz = (op - XTD_PACKSSWB) & 1;
+
+        if (rm == rd && rn != rm) {
+            emit(u, a64_sqxtn(un, false, nsz, t, rn));
+            emit(u, a64_sqxtn(un, true, nsz, t, rm));
+            emit(u, a64_vmov(rd, t));
+        } else {
+            emit(u, a64_sqxtn(un, false, nsz, rd, rn));
+            emit(u, rm == rd ? a64_ins_d(rd, 1, rd, 0)
+                             : a64_sqxtn(un, true, nsz, rd, rm));
+        }
+    } else if (op == XTD_PADDQ) {
+        emit(u, a64_vadd(3, rd, rn, rm));
+    } else if (op <= XTD_PADDW) {
+        emit(u, a64_vadd(op - XTD_PADDB, rd, rn, rm));
+    } else if (op <= XTD_PSUBQ) {
+        emit(u, a64_vsub(op - XTD_PSUBB, rd, rn, rm));
+    } else if (op == XTD_PAND || op == XTD_POR) {
+        emit(u, a64_v3(op == XTD_PAND ? 0 : 1, rd, rn, rm));
+    } else {
+        emit(u, a64_vbic(rd, rm, rn));                  /* PANDN */
+    }
+}
+
+/*
+ * The multiplies, the AES rounds and PALIGNR: RD = RN OP RM, T2 a free
+ * register (none of the three), Z the zero constant.  x86's AESENC is
+ * MixColumns(SubBytes(ShiftRows(s))) ^ k: Arm's AESE with a zero key, then
+ * AESMC, then the key; the decryption likewise by AESD and AESIMC.
+ */
+static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
+                     int z, int t2)
+{
+    unsigned n = in->d.immediate & 0xff;
+    int op = in->op;
+
+    switch (op) {
+    case XTD_PMULLW: case XTD_PMULLD:
+        emit(u, a64_vmul(op == XTD_PMULLW ? 1 : 2, rd, rn, rm));
+        break;
+    case XTD_PMULHW: case XTD_PMULHUW: case XTD_PMADDWD: {
+        bool un = op == XTD_PMULHUW;
+
+        emit(u, a64_mull(un, true, 1, t2, rn, rm));
+        emit(u, a64_mull(un, false, 1, rd, rn, rm));
+        emit(u, op == XTD_PMADDWD ? a64_addp(2, rd, rd, t2)
+                                  : a64_uzp(true, 1, rd, rd, t2));
+        break;
+    }
+    case XTD_PMULUDQ: case XTD_PMULDQ:
+        /* The even dwords of each, multiplied to quadwords. */
+        emit(u, a64_uzp(false, 2, t2, rm, rm));
+        emit(u, a64_uzp(false, 2, rd, rn, rn));
+        emit(u, a64_mull(op == XTD_PMULUDQ, false, 2, rd, rd, t2));
+        break;
+    case XTD_AESENC ... XTD_AESDECLAST: {
+        bool dec = op >= XTD_AESDEC;
+
+        emit(u, a64_vmov(t2, rn));
+        emit(u, a64_aes(dec, t2, z));
+        if (op == XTD_AESENC || op == XTD_AESDEC) {
+            emit(u, a64_aes(dec ? 3 : 2, t2, t2));
+        }
+        emit(u, a64_v3(2, rd, t2, rm));
+        break;
+    }
+    case XTD_PMAXSB ... XTD_PMINUD: {
+        int j = op - XTD_PMAXSB;
+
+        emit(u, a64_minmax((j % 6) >= 3, j >= 6, j % 3, rd, rn, rm));
+        break;
+    }
+    case XTD_PSIGNB ... XTD_PSIGND: {
+        /* rn negated where rm < 0 ((rn ^ m) - m), zeroed where rm = 0. */
+        int sz = op - XTD_PSIGNB, t3 = z;
+
+        emit(u, a64_cmlt0(sz, t2, rm));
+        emit(u, a64_cmtst(sz, t3, rm, rm));
+        emit(u, a64_v3(2, rd, rn, t2));
+        emit(u, a64_vsub(sz, rd, rd, t2));
+        emit(u, a64_v3(0, rd, rd, t3));
+        break;
+    }
+    case XTD_BLENDVPS ... XTD_PBLENDVB:
+        /* t2 holds the mask's sign as all-ones elements (blend_mask). */
+        if (rd == rm) {
+            emit(u, a64_bit(true, rd, rn, t2));
+        } else {
+            if (rd != rn) {
+                emit(u, a64_vmov(rd, rn));
+            }
+            emit(u, a64_bit(false, rd, rm, t2));
+        }
+        break;
+    default:                                            /* PALIGNR */
+        if (n >= 32) {
+            emit(u, a64_movi16b(rd, 0));
+        } else if (n >= 16) {
+            emit(u, a64_ext(rd, rn, z, n - 16));
+        } else if (n == 0) {
+            emit(u, a64_vmov(rd, rm));
+        } else {
+            emit(u, a64_ext(rd, rm, rn, n));
+        }
+        break;
+    }
+}
+
+/* A free v-register of v18-v31 other than R: a scratch for one instruction. */
+static int vtemp(XtdUnit *u, int r)
+{
+    for (int t = XTD_VFIRST; t <= XTD_VLAST; t++) {
+        if (t != r && !vreg_used(u, t, -1)) {
+            return t;
+        }
+    }
+    u->vfail = true;
+    return XTD_VT1;
+}
+
+/*
+ * d = a OP b, lane by lane (lane_op's); VEX: the three-operand form, whose
+ * 128-bit form zeroes the upper half, else the legacy one (a is d).
+ */
+static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = vex && in->ds.vex_l;
+    bool aes = in->op >= XTD_AESENC && in->op <= XTD_AESDECLAST;
+    bool blend = in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB;
+    bool sign = in->op >= XTD_PSIGNB && in->op <= XTD_PSIGND;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int k = -1, t2 = -1, m = -1, base, off, al, bl, r;
+    static const int8_t bsz[] = { 2, 3, 0 };
+
+    if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
+        o[2].ot != (y ? MO_256 : MO_128) ||
+        (aes && !(cpuinfo & CPUINFO_AES))) {
+        return NO(u);
+    }
+    if (!vex) {
+        u->vstamp++;
+        u->vfail = false;
+    }
+    if (in->op == XTD_PSHUFB) {
+        k = vcache_lit(u, 0x8f8f8f8f8f8f8f8full, 0x8f8f8f8f8f8f8f8full);
+    } else if (aes || in->op == XTD_PALIGNR) {
+        k = vcache_lit(u, 0, 0);
+    }
+    if (blend) {
+        m = vex ? (in->d.immediate & 0xff) >> 4 : 0;
+        vconv(u, m, VF_X);
+    }
+    vconv(u, a, VF_X);
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        bl = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        if (y) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        bl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    al = u->vs.x[a].loc;
+    r = vdest(u, d);
+    if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || sign || blend) {
+        t2 = vtemp(u, r);
+        if (sign) {
+            k = vtemp(u, r);    /* PSIGN's second scratch */
+            if (k == t2) {
+                for (k = XTD_VFIRST; k <= XTD_VLAST; k++) {
+                    if (k != r && k != t2 && !vreg_used(u, k, -1)) {
+                        break;
+                    }
+                }
+                if (k > XTD_VLAST) {
+                    u->vfail = true;
+                }
+            }
+        }
+        if (u->vfail) {
+            return NO(u);
+        }
+    }
+    if (blend) {
+        /* The mask's sign bits as all-ones elements, before d is written. */
+        emit(u, a64_cmlt0(bsz[in->op - XTD_BLENDVPS], t2, u->vs.x[m].loc));
+    }
+    lane_op(u, in, r, al, bl, XTD_VT0, k, t2);
+    vwrite(u, d, r, VF_X);
+    if (y) {
+        yld(u, XTD_VT0, a);
+        if (b >= 0) {
+            yld(u, XTD_VT1, b);
+        }
+        if (blend) {
+            yld(u, t2, m);
+            emit(u, a64_cmlt0(bsz[in->op - XTD_BLENDVPS], t2, t2));
+        }
+        lane_op(u, in, XTD_VT0, XTD_VT0, XTD_VT1, XTD_VT1, k, t2);
+        yst(u, XTD_VT0, d);
+    } else if (vex) {
+        yzero(u, d);
+    }
+    return !u->vfail;
+}
+
+/*
+ * PMOVSX/PMOVZX: the source's low elements widened (UXTL/SXTL, chained for
+ * a factor of 4 or 8); a 256-bit form's upper half from the next ones.
+ */
+static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex)
+{
+    static const int8_t sv[] = { 0, 0, 0, 1, 1, 2 };
+    static const int8_t dv[] = { 1, 2, 3, 2, 3, 3 };
+    const X86DecodedOp *o = in->d.op;
+    bool y = vex && in->ds.vex_l;
+    int k = in->op - XTD_PMOVSXBW, d = xreg(&o[0]), s = xreg(&o[2]);
+    bool sg = k < 6;
+    int steps, lg, base, off, c, r;
+
+    k %= 6;
+    steps = dv[k] - sv[k];
+    lg = 4 - steps + y;         /* the source's bytes, log2 */
+    if (d < 0 || (s < 0 && (!o[2].has_ea || o[2].ot != lg))) {
+        return NO(u);
+    }
+    if (!vex) {
+        u->vstamp++;
+        u->vfail = false;
+    }
+    if (s >= 0) {
+        vconv(u, s, VF_X);
+        c = u->vs.x[s].loc;
+    } else {
+        if (!vaddress(u, in, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(lg, true, XTD_VT0, base, off));
+        c = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    for (int e = sv[k]; e < dv[k] - 1; e++) {
+        emit(u, a64_xtl(sg, false, e, XTD_VT0, c));
+        c = XTD_VT0;
+    }
+    if (y) {
+        emit(u, a64_xtl(sg, true, dv[k] - 1, XTD_VT1, c));
+    }
+    r = vdest(u, d);
+    emit(u, a64_xtl(sg, false, dv[k] - 1, r, c));
+    vwrite(u, d, r, VF_X);
+    if (y) {
+        yst(u, XTD_VT1, d);
+    } else if (vex) {
+        yzero(u, d);
+    }
+    return !u->vfail;
+}
+
+/*
+ * PINSRB/PINSRW/PINSRD/PINSRQ: d = a with the element IMM selects from a
+ * register or memory.
+ */
+static bool avx_pinsrw(XtdUnit *u, XtdInsn *in, bool vex)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), a = xreg(&o[1]), g, r, base, off;
+    int sz = in->op == XTD_PINSRB ? 0 : in->op == XTD_PINSRW ? 1
+             : o[2].ot == MO_64 ? 3 : 2;
+    bool ordered;
+
+    if (d < 0 || a < 0 || (in->op == XTD_PINSR && o[2].ot < MO_32)) {
+        return NO(u);
+    }
+    if (!vex) {
+        u->vstamp++;
+        u->vfail = false;
+    }
+    if (o[2].has_ea) {
+        /* As the vector accesses are: unordered. */
+        if (!address(u, in, &base, &off, &ordered)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_ldur(sz, true, XTD_T1, base, off));
+        g = XTD_T1;
+    } else if (o[2].unit == X86_OP_INT) {
+        g = xtd_gpr[o[2].n];
+    } else {
+        return NO(u);
+    }
+    vconv(u, a, VF_X);
+    if (u->vfail) {
+        return NO(u);
+    }
+    if (d == a) {
+        r = vown(u, d);
+    } else {
+        r = vdest(u, d);
+        emit(u, a64_vmov(r, u->vs.x[a].loc));
+    }
+    emit(u, a64_ins_g(sz, r, in->d.immediate & (15 >> sz), g));
+    vwrite(u, d, r, VF_X);
+    if (vex) {
+        yzero(u, d);
+    }
+    return !u->vfail;
+}
+
+/*
+ * One lane of d = f(s): the shifts by an immediate (a count past the
+ * element size zeroes, or for PSRA gives the sign), PSLLDQ/PSRLDQ, and
+ * PSHUFD/PSHUFLW/PSHUFHW by the TBL index K (Z: the zero constant).
+ */
+static void lane_un(XtdUnit *u, XtdInsn *in, int rd, int rn, int k, int z)
+{
+    static const int8_t esz[] = { 1, 2, 3, 1, 2, 1, 2, 3 };
+    static const int8_t kind[] = { 1, 1, 1, 2, 2, 0, 0, 0 };
+    unsigned n = in->d.immediate & 0xff;
+
+    switch (in->op) {
+    case XTD_PSRLW_I ... XTD_PSLLQ_I: {
+        int j = in->op - XTD_PSRLW_I;
+        unsigned es = 8u << esz[j];
+
+        if (kind[j] != 2 && n >= es) {
+            emit(u, a64_movi16b(rd, 0));
+        } else {
+            n = MIN(n, es);
+            emit(u, a64_vshift_i(n ? kind[j] : 0, esz[j], rd, rn, n));
+        }
+        break;
+    }
+    case XTD_PSLLDQ: case XTD_PSRLDQ:
+        if (n >= 16) {
+            emit(u, a64_movi16b(rd, 0));
+        } else if (n == 0) {
+            emit(u, a64_vmov(rd, rn));
+        } else if (in->op == XTD_PSLLDQ) {
+            emit(u, a64_ext(rd, z, rn, 16 - n));
+        } else {
+            emit(u, a64_ext(rd, rn, z, n));
+        }
+        break;
+    default:
+        emit(u, a64_tbl(rd, rn, k));
+        break;
+    }
+}
+
+static bool avx_unop(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l;
+    int d = xreg(&o[0]), s = xreg(&o[1]), k = -1, z = -1;
+    int base, off, sl, r;
+
+    if (d < 0 || (s < 0 && (in->op != XTD_PSHUFD || !o[1].has_ea))) {
+        return NO(u);
+    }
+    if (in->op == XTD_PSHUFD) {
+        unsigned imm = in->d.immediate & 0xff;
+        uint8_t idx[16];
+        uint64_t lo, hi;
+
+        for (int j = 0; j < 16; j++) {
+            idx[j] = ((imm >> (2 * (j / 4))) & 3) * 4 + (j & 3);
+        }
+        memcpy(&lo, idx, 8);
+        memcpy(&hi, idx + 8, 8);
+        k = vcache_lit(u, lo, hi);
+    } else if (in->op == XTD_PSHUFLW || in->op == XTD_PSHUFHW) {
+        uint64_t lo, hi;
+
+        pshufw_idx(in->d.immediate & 0xff, in->op == XTD_PSHUFHW, &lo, &hi);
+        k = vcache_lit(u, lo, hi);
+    } else if (in->op == XTD_PSLLDQ || in->op == XTD_PSRLDQ) {
+        z = vcache_lit(u, 0, 0);
+    }
+    if (s >= 0) {
+        vconv(u, s, VF_X);
+        sl = u->vs.x[s].loc;
+    } else {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        if (y) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        sl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    r = vdest(u, d);
+    lane_un(u, in, r, sl, k, z);
+    vwrite(u, d, r, VF_X);
+    if (y) {
+        if (s >= 0) {
+            yld(u, XTD_VT1, s);
+        }
+        lane_un(u, in, XTD_VT0, XTD_VT1, k, z);
+        yst(u, XTD_VT0, d);
+    } else {
+        yzero(u, d);
+    }
+    return !u->vfail;
+}
+
+/* VMOVDQA/VMOVDQU/VMOVAPS/VMOVUPS: register, load or store. */
+static bool avx_mov(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l;
+    int d = xreg(&o[0]), s = xreg(&o[2]), base, off, r, l;
+
+    if (o[0].ot != (y ? MO_256 : MO_128) || o[2].ot != o[0].ot) {
+        return NO(u);
+    }
+    if (d >= 0 && s >= 0) {
+        vplain(u, s);
+        if (d != s) {
+            u->vs.x[d] = u->vs.x[s];
+            u->xver[d]++;
+            if (y) {
+                yld(u, XTD_VT0, s);
+                yst(u, XTD_VT0, d);
+            }
+        }
+        if (!y) {
+            yzero(u, d);
+        }
+        return !u->vfail;
+    }
+    if (d >= 0) {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        if (y) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        r = vdest(u, d);
+        record(u);
+        emit(u, a64_vldur(4, true, r, base, off));
+        vwrite(u, d, r, VF_X);
+        if (y) {
+            yst(u, XTD_VT1, d);
+        } else {
+            yzero(u, d);
+        }
+        return !u->vfail;
+    }
+    if (s < 0) {
+        return NO(u);
+    }
+    vconv(u, s, VF_X);
+    l = u->vs.x[s].loc;
+    if (u->vfail || !vaddress(u, in, &base, &off)) {
+        return NO(u);
+    }
+    if (!y) {
+        record(u);
+        emit(u, a64_vldur(4, false, l, base, off));
+        return true;
+    }
+    /* Both halves by one STP: one access, so a record's leaves none done. */
+    yld(u, XTD_VT0, s);
+    if (off & 15) {
+        emit(u, off < 0 ? a64_addsub_i(2, true, XTD_T1, base, -off, false)
+                        : a64_addsub_i(0, true, XTD_T1, base, off, false));
+        base = XTD_T1;
+        off = 0;
+    }
+    record(u);
+    emit(u, a64_stp_q(l, XTD_VT0, base, off));
+    return true;
+}
+
+/* VPMOVMSKB r32, ymm: the low half's 16 sign bits, then the upper's. */
+static bool avx_pmovmskb(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    int s = xreg(&o[2]), w, g;
+
+    if (s < 0 || o[0].unit != X86_OP_INT || o[0].has_ea) {
+        return NO(u);
+    }
+    w = vcache_lit(u, 0x8040201008040201ull, 0x8040201008040201ull);
+    vconv(u, s, VF_X);
+    if (u->vfail) {
+        return NO(u);
+    }
+    g = xtd_gpr[o[0].n];
+    for (int h = 0; h < 2; h++) {
+        int l = u->vs.x[s].loc;
+
+        if (h) {
+            yld(u, XTD_VT0, s);
+            l = XTD_VT0;
+        }
+        emit(u, a64_cmlt0(0, XTD_VT0, l));
+        emit(u, a64_v3(0, XTD_VT0, XTD_VT0, w));
+        emit(u, a64_ext(XTD_VT1, XTD_VT0, XTD_VT0, 8));
+        emit(u, a64_zip(false, 0, XTD_VT0, XTD_VT0, XTD_VT1));
+        emit(u, a64_addv(1, XTD_VT0, XTD_VT0));
+        emit(u, a64_fmov_gv(false, false, h ? XTD_T1 : g, XTD_VT0));
+    }
+    emit(u, a64_logic_rs(1, false, g, g, XTD_T1, A64_LSL, 16));
+    return true;
+}
+
+/*
+ * VPERM2X128's lane source SEL (0-3: a's low and upper halves, b's; bit 3:
+ * zero) into T.  b's halves from memory at BASE + OFF when B < 0.
+ */
+static void perm2_src(XtdUnit *u, int t, unsigned sel, int a, int b,
+                      int base, int off)
+{
+    int n = sel & 2 ? b : a, l;
+
+    if (sel & 8) {
+        emit(u, a64_movi16b(t, 0));
+    } else if (n < 0) {
+        record(u);
+        emit(u, a64_vldur(4, true, t, base, off + (sel & 1) * 16));
+    } else if (sel & 1) {
+        yld(u, t, n);
+    } else {
+        l = u->vs.x[n].loc;
+        if (l != t) {
+            emit(u, a64_vmov(t, l));
+        }
+    }
+}
+
+/* The AVX-only forms: VZEROUPPER, the 128-bit lane moves, broadcasts. */
+static bool avx_only(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l;
+    unsigned imm = in->d.immediate & 0xff;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int base = 0, off = 0, r, l, k0, k1;
+
+    switch (in->op) {
+    case XTD_VZEROUPPER:
+        if (y) {
+            return NO(u);       /* VZEROALL */
+        }
+        for (int n = 0; n < 16; n++) {
+            yzero(u, n);
+        }
+        return !u->vfail;
+    case XTD_VBROADCAST128:
+        if (d < 0 || !o[2].has_ea || !vaddress(u, in, &base, &off)) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        record(u);
+        emit(u, a64_vldur(4, true, r, base, off));
+        vwrite(u, d, r, VF_X);
+        yst(u, r, d);
+        return !u->vfail;
+    case XTD_VINSERT128:
+        if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea)) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        if (b >= 0) {
+            vconv(u, b, VF_X);
+            l = u->vs.x[b].loc;
+        } else {
+            if (!vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off));
+            l = XTD_VT1;
+        }
+        if (u->vfail) {
+            return NO(u);
+        }
+        if (imm & 1) {
+            /* b into the upper half; the low half a's. */
+            yst(u, l, d);
+            if (d != a) {
+                u->vs.x[d] = u->vs.x[a];
+                u->xver[d]++;
+            }
+        } else {
+            if (d != a) {
+                yld(u, XTD_VT0, a);
+                yst(u, XTD_VT0, d);
+            }
+            if (b < 0) {
+                r = vdest(u, d);
+                emit(u, a64_vmov(r, l));
+                vwrite(u, d, r, VF_X);
+            } else if (d != b) {
+                u->vs.x[d] = u->vs.x[b];
+                u->xver[d]++;
+            }
+        }
+        return !u->vfail;
+    case XTD_VEXTRACT128:
+        if (a < 0 || (d < 0 && !o[0].has_ea)) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        if (u->vfail) {
+            return NO(u);
+        }
+        if (d >= 0) {
+            if (imm & 1) {
+                r = vdest(u, d);
+                yld(u, r, a);
+                vwrite(u, d, r, VF_X);
+            } else if (d != a) {
+                u->vs.x[d] = u->vs.x[a];
+                u->xver[d]++;
+            }
+            yzero(u, d);
+            return !u->vfail;
+        }
+        l = u->vs.x[a].loc;
+        if (imm & 1) {
+            yld(u, XTD_VT0, a);
+            l = XTD_VT0;
+        }
+        if (!vaddress(u, in, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, false, l, base, off));
+        return true;
+    case XTD_VPERM2X128:
+        /* The upper result into VT1, then the low one; every read first. */
+        if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) || !y) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        if (b >= 0) {
+            vconv(u, b, VF_X);
+        } else if (!yaddress(u, in, true, &base, &off)) {
+            return NO(u);
+        }
+        if (u->vfail) {
+            return NO(u);
+        }
+        perm2_src(u, XTD_VT1, imm >> 4, a, b, base, off);
+        perm2_src(u, XTD_VT0, imm & 15, a, b, base, off);
+        r = vdest(u, d);
+        emit(u, a64_vmov(r, XTD_VT0));
+        vwrite(u, d, r, VF_X);
+        yst(u, XTD_VT1, d);
+        return !u->vfail;
+    case XTD_VPERMQ: {
+        /* {VT0, VT1} = the source, by TBL of both: the upper half first. */
+        uint8_t ix[2][16];
+        uint64_t lo, hi;
+
+        a = xreg(&o[1]);
+        if (d < 0 || (a < 0 && !o[1].has_ea) || !y) {
+            return NO(u);
+        }
+        for (int j = 0; j < 32; j++) {
+            ix[j / 16][j % 16] = 8 * ((imm >> (2 * (j / 8))) & 3) + (j & 7);
+        }
+        memcpy(&lo, ix[0], 8);
+        memcpy(&hi, ix[0] + 8, 8);
+        k0 = vcache_lit(u, lo, hi);
+        memcpy(&lo, ix[1], 8);
+        memcpy(&hi, ix[1] + 8, 8);
+        k1 = vcache_lit(u, lo, hi);
+        if (a >= 0) {
+            vconv(u, a, VF_X);
+            if (u->vfail) {
+                return NO(u);
+            }
+            emit(u, a64_vmov(XTD_VT0, u->vs.x[a].loc));
+            yld(u, XTD_VT1, a);
+        } else {
+            if (!yaddress(u, in, true, &base, &off)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        if (u->vfail) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        emit(u, a64_tbl2(r, XTD_VT0, k1));
+        yst(u, r, d);
+        emit(u, a64_tbl2(r, XTD_VT0, k0));
+        vwrite(u, d, r, VF_X);
+        return !u->vfail;
+    }
+    case XTD_VPBROADCASTB ... XTD_VPBROADCASTQ: {
+        int sz = in->op - XTD_VPBROADCASTB;
+
+        if (d < 0 || (b < 0 && !o[2].has_ea)) {
+            return NO(u);
+        }
+        if (b >= 0) {
+            vconv(u, b, VF_X);
+            l = u->vs.x[b].loc;
+        } else {
+            if (!vaddress(u, in, &base, &off)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, a64_vldur(sz, true, XTD_VT0, base, off));
+            l = XTD_VT0;
+        }
+        if (u->vfail) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        emit(u, a64_dup0(sz, r, l));
+        vwrite(u, d, r, VF_X);
+        if (y) {
+            yst(u, r, d);
+        } else {
+            yzero(u, d);
+        }
+        return !u->vfail;
+    }
+    default:
+        return NO(u);
+    }
+}
+
+static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l, ok;
+    int d = xreg(&o[0]);
+
+    if ((in->ds.prefix & PREFIX_EVEX) || dt_off("avx")) {
+        return NO(u);
+    }
+    u->vstamp++;
+    u->vfail = false;
+    switch (in->op) {
+    case XTD_PADDD: case XTD_PXOR: case XTD_PSHUFB:
+    case XTD_PUNPCKLBW ... XTD_POR:
+    case XTD_PMULLW ... XTD_PBLENDVB:
+        return avx_binop(u, in, true);
+    case XTD_PMOVSXBW ... XTD_PMOVZXDQ:
+        return avx_pmovx(u, in, true);
+    case XTD_PINSRW ... XTD_PINSR:
+        return avx_pinsrw(u, in, true);
+    case XTD_PSRLW_I ... XTD_PSRLDQ: case XTD_PSLLDQ:
+    case XTD_PSHUFD: case XTD_PSHUFLW: case XTD_PSHUFHW:
+        return avx_unop(u, in);
+    case XTD_MOVDQ:
+        return avx_mov(u, in);
+    case XTD_VZEROUPPER ... XTD_VPBROADCASTQ:
+        return avx_only(u, in);
+    case XTD_PMOVMSKB:
+        if (y) {
+            return avx_pmovmskb(u, in);
+        }
+        break;
+    default:
+        break;
+    }
+    if (y) {
+        return NO(u);
+    }
+    /* A VEX.128 form as the legacy one, the destination's upper zeroed. */
+    ok = lower_sse(u, in, i);
+    if (ok && d >= 0 && !u->vfail) {
+        yzero(u, d);
+    }
+    return ok && !u->vfail;
+}
+
+/* The SSE and AVX instructions. */
+static bool lower_vec(XtdUnit *u, XtdInsn *in, int i)
+{
+    if (in->ds.prefix & PREFIX_VEX) {
+        return lower_avx(u, in, i);
+    }
+    return lower_sse(u, in, i);
+}
+
+/* XTCG_DT_OFF=a,b (development): the lowerings named left out. */
+static bool dt_off(const char *name)
+{
+    const char *l = getenv("XTCG_DT_OFF");
+
+    return l && strstr(l, name);
+}
+
+/*
+ * The forms that ended loops once TCG residency was off: 16-bit DIV, 8-
+ * and 16-bit ADC/SBB, PCMPGT, PACK, the shifts by an immediate, the
+ * rounding and packed conversions (XTCG_DT_OFF=list leaves them out).
+ */
+static bool list_form(const XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+
+    switch (in->op) {
+    case XTD_DIV: case XTD_IDIV:
+        return in->d.op[1].ot == MO_16;
+    case XTD_ADC: case XTD_SBB:
+        return ot < MO_32;
+    case XTD_PCMPGTB ... XTD_PACKUSDW:
+    case XTD_PSRLW_I ... XTD_PSRLDQ:
+    case XTD_CVTSX2SI ... XTD_CVTPS2DQ:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool lower(XtdUnit *u, XtdInsn *in, int i)
+{
+    static const char *const off_name[] = {
+        [XTD_NEG] = "neg", [XTD_NOT] = "not", [XTD_SETCC] = "setcc",
+        [XTD_BT] = "bt", [XTD_CBW] = "cbw", [XTD_CWD] = "cbw",
+        [XTD_ADC] = "adc", [XTD_SBB] = "adc", [XTD_INC] = "incdec",
+        [XTD_DEC] = "incdec", [XTD_SHL] = "shift", [XTD_SHR] = "shift",
+        [XTD_SAR] = "shift", [XTD_IMUL3] = "imul",
+        [XTD_ROL] = "rot", [XTD_ROR] = "rot", [XTD_BSF] = "bitscan",
+        [XTD_BSR] = "bitscan", [XTD_TZCNT] = "bitscan",
+        [XTD_LZCNT] = "bitscan", [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
+        [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
+        [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
+    };
+
+    if (in->op < ARRAY_SIZE(off_name) && off_name[in->op] &&
+        dt_off(off_name[in->op])) {
+        return NO(u);
+    }
+    if (in->op >= XTD_MOVQ && in->op < XTD_FPMOV_FIRST && dt_off("sse2")) {
+        return NO(u);
+    }
+    if (dt_off("list") && list_form(in)) {
+        return NO(u);
+    }
+    if (dt_off("list2") &&
+        (in->op == XTD_SHLD || in->op == XTD_SHRD || in->op == XTD_RSQRT ||
+         in->op == XTD_RCP || (in->op >= XTD_PMULLW && in->op <= XTD_PALIGNR) ||
+         (in->op >= XTD_PMOVSXBW && in->op <= XTD_PINSRW))) {
+        return NO(u);
+    }
+    if (dt_off("list3") &&
+        ((in->op >= XTD_PMAXSB && in->op <= XTD_PBLENDVB) ||
+         in->op == XTD_PINSRB || in->op == XTD_PINSR)) {
+        return NO(u);
+    }
+    if (dt_off("rmw") && in->d.op[0].has_ea && in->op >= XTD_ADD &&
+        in->op <= XTD_XOR) {
+        return NO(u);
+    }
+    if (in->ds.prefix & PREFIX_LOCK) {
+        return NO(u);           /* atomic: TCG's */
+    }
+    for (int k = 0; k < 3 && !is_vec(in); k++) {
+        /* Segment, control and debug registers (MOV Sreg): TCG's. */
+        if (in->d.op[k].unit != X86_OP_SKIP &&
+            in->d.op[k].unit != X86_OP_INT && in->d.op[k].unit != X86_OP_IMM) {
+            return NO(u);
+        }
+    }
+    switch (in->op) {
+    case XTD_MOV:
+        return lower_mov(u, in);
+    case XTD_LEA:
+        return lower_lea(u, in);
+    case XTD_ADD: case XTD_SUB: case XTD_CMP:
+    case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST:
+        return lower_alu(u, in, i);
+    case XTD_IMUL3:
+        return lower_imul(u, in, i);
+    case XTD_INC: case XTD_DEC:
+        return lower_incdec(u, in);
+    case XTD_SHL: case XTD_SHR: case XTD_SAR:
+        return lower_shift(u, in);
+    case XTD_JCC:
+        return lower_jcc(u, in, i);
+    case XTD_JMP:
+        if (in->target >= 0 && in->target <= i) {
+            poll_back(u, in->target);
+            return true;
+        }
+        if (in->target > i) {
+            normalize(u, in->target);
+        }
+        if (in->target >= 0) {
+            add_fix(u, 0, in->target, -1, -1);
+            emit(u, a64_b(0));
+        } else {
+            branch_exit(u, 0, 0, in->target_pc);
+        }
+        return true;
+    case XTD_NOP:
+        return true;
+    case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
+    case XTD_RET: case XTD_JMPM:
+        return lower_stack(u, in, i);
+    case XTD_CMOV:
+        return lower_cmov(u, in);
+    case XTD_NEG:
+        return lower_neg(u, in);
+    case XTD_NOT:
+        return lower_not(u, in);
+    case XTD_SETCC:
+        return lower_setcc(u, in);
+    case XTD_BT:
+        return lower_bt(u, in);
+    case XTD_CBW: case XTD_CWD:
+        return lower_cbw(u, in);
+    case XTD_ADC: case XTD_SBB:
+        return lower_adc(u, in);
+    case XTD_ROL: case XTD_ROR:
+        return lower_rot(u, in);
+    case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
+        return lower_bitscan(u, in);
+    case XTD_BSWAP:
+        return lower_bswap(u, in);
+    case XTD_MUL: case XTD_IMUL1:
+        return lower_mul(u, in);
+    case XTD_DIV: case XTD_IDIV:
+        return lower_div(u, in);
+    case XTD_BTC: case XTD_BTS: case XTD_BTR:
+        return lower_btx(u, in);
+    case XTD_SHLD: case XTD_SHRD:
+        return lower_shd(u, in);
+    default:
+        return is_vec(in) ? lower_vec(u, in, i) : NO(u);
+    }
+}
+
+/* The poll (CH-105-design §6): TCG's own exit check, scratch x11. */
+static void poll(XtdUnit *u, vaddr rip)
+{
+    int off = (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                    sizeof(CPUState));
+    int s = add_stub(rip, false, true);
+
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV, off));
+    add_fix(u, 2, -1, s, -1);
+    emit(u, a64_tbnz(XTD_T1, 31, 0));
+}
+
+/*
+ * MOV r, s followed by an operation that reads r as its first operand and
+ * writes r (ADD r, x; IMUL r, x ...): elide the MOV and let the operation
+ * read s (its intermediate r is never observable: a fault in the second
+ * restores r = s, the record's one recipe).
+ */
+static bool fusable(XtdUnit *u, int i)
+{
+    XtdInsn *mv = &u->insn[i], *nx;
+    const X86DecodedOp *d, *s;
+    int dst, other = -1;
+
+    if (mv->op != XTD_MOV || i + 1 >= u->n) {
+        return false;
+    }
+    d = &mv->d.op[0];
+    s = &mv->d.op[1];
+    if (d->has_ea || s->has_ea || s->unit != X86_OP_INT ||
+        d->unit != X86_OP_INT || d->ot != s->ot || d->ot < MO_32 ||
+        mv->ext != XTD_EXT_NONE) {
+        return false;
+    }
+    nx = &u->insn[i + 1];
+    if (mv->ft != i + 1 || nx->join) {
+        return false;       /* the next one is a join */
+    }
+    switch (nx->op) {
+    case XTD_ADD: case XTD_SUB: case XTD_AND: case XTD_OR: case XTD_XOR:
+    case XTD_IMUL3:
+        break;
+    case XTD_SHL: case XTD_SHR: case XTD_SAR:
+        if (nx->d.op[2].unit != X86_OP_IMM) {
+            return false;
+        }
+        break;
+    default:
+        return false;
+    }
+    if (nx->d.op[0].has_ea || nx->d.op[0].n != d->n ||
+        nx->d.op[0].ot != d->ot) {
+        return false;
+    }
+    /* The copy of r must be one operand; the other must not read r. */
+    for (int k = 1; k <= 2; k++) {
+        const X86DecodedOp *o = &nx->d.op[k];
+
+        if (o->unit == X86_OP_INT && !o->has_ea && o->n == d->n) {
+            continue;
+        }
+        other = k;
+    }
+    if (other > 0) {
+        const X86DecodedOp *o = &nx->d.op[other];
+
+        if (o->unit == X86_OP_INT && !o->has_ea && o->n == d->n) {
+            return false;
+        }
+        if (o->has_ea &&
+            (nx->d.mem.base == d->n || nx->d.mem.index == d->n)) {
+            return false;
+        }
+    }
+    dst = greg(u, mv, d->n, d->ot);
+    if (dst < 0 || greg(u, mv, s->n, s->ot) < 0 ||
+        (nx->op == XTD_SUB && nx->d.op[2].unit == X86_OP_INT &&
+         !nx->d.op[2].has_ea && nx->d.op[2].n == d->n)) {
+        return false;
+    }
+    u->fuse_reg = dst;
+    u->fuse_src = greg(u, mv, s->n, s->ot);
+    u->fuse_w = d->ot;
+    u->fused++;
+    return true;
+}
+
+static void compile(XtdUnit *u, vaddr entry)
+{
+    static int stub_word[XTD_MAX_STUBS];
+    int lit_word;
+
+    xtd_nstub = 0;
+    xtd_cur = u;
+    u->fuse_reg = u->fuse_src = -1;
+    u->nc = u->nfix = u->nlit = u->records = 0;
+    u->ndisp = u->nback = u->nflt = u->nlink = 0;
+    u->cur = NULL;
+    u->overflow = false;
+    u->fused = u->deferred_mat = 0;
+    u->dfr = 0;
+    u->a_valid = u->k_valid = u->a_new = u->l_valid = false;
+    u->zx_reg = -1;
+    u->zx_set = false;
+    u->pf_bool = false;
+    u->yz = 0;
+    u->tf_kind = 0;
+    u->skip_next = false;
+    u->decline = NULL;
+    u->redo = false;
+    vcanon(&u->vs);
+    memset(u->xver, 0, sizeof(u->xver));
+    memset(u->bst_set, 0, sizeof(u->bst_set));
+    u->vstamp = 0;
+    u->vfail = false;
+    u->vrecords = u->vmat = 0;
+    discover(u, entry);
+    liveness(u);
+    vliveness(u);
+    vprefs(u);
+    /* Joins expect canonical vectors; loop heads, their back edges' state. */
+    for (int i = 0; i < u->n; i++) {
+        vcanon(&u->jv[i]);
+        for (int j = 0; j < u->njst && u->insn[i].join &&
+                        !u->insn[i].landing; j++) {
+            if (u->jst_pc[j] == u->insn[i].pc) {
+                u->jv[i] = u->jst[j];
+            }
+        }
+    }
+
+    /*
+     * The entry polls; flags arrive in the convention, vectors canonical,
+     * converted to the entry's join state.
+     */
+    u->c_normal = false;
+    poll(u, entry);
+    if (u->entry_idx >= 0) {
+        vnorm(u, &u->jv[u->entry_idx]);
+    }
+    if (u->entry_idx < 0) {
+        branch_exit(u, 0, 0, entry);
+    } else if (u->entry_idx > 0) {
+        add_fix(u, 0, u->entry_idx, -1, -1);
+        emit(u, a64_b(0));
+    }
+    for (int i = 0; i < u->n; i++) {
+        XtdInsn *in = &u->insn[i];
+        int mark;
+
+        if (in->join) {
+            /* Every edge in arrives normalized; the caches hold for none. */
+            u->c_normal = false;
+            u->dfr = 0;
+            u->a_valid = u->k_valid = u->l_valid = false;
+            u->fuse_reg = u->fuse_src = -1;
+            u->zx_reg = -1;
+            u->pf_bool = false;
+            u->yz = 0;
+            vjoin_enter(u, &u->jv[i]);
+        }
+        in->code_start = mark = u->nc;
+        u->cur = in;
+        if (in->landing) {
+            poll(u, in->pc);        /* every return landing polls (§6) */
+        }
+        deferred_before(u, in);
+        u->no_line = 0;
+        if (u->skip_next) {
+            u->skip_next = false;       /* folded into the previous one */
+        } else if (fusable(u, i)) {
+            in->code_end = u->nc;
+            continue;
+        } else if (!lower(u, in, i)) {
+            /* Not lowered: an exit from now on; compile again without it. */
+            u->decline = "not lowered";
+            u->decline_at = i;
+            if (u->nexcl < ARRAY_SIZE(u->excl)) {
+                u->excl_line[u->nexcl] = u->no_line;
+                u->excl[u->nexcl++] = in->pc;
+                u->redo = true;
+            }
+            return;
+        }
+        in->code_end = u->nc;
+        u->fuse_reg = u->fuse_src = -1;
+        if (in->fdef & F_P) {
+            u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI;
+        }
+        address_after(u, in, mark);
+        if (!u->zx_set) {
+            u->zx_reg = -1;
+        }
+        u->zx_set = false;
+        /* The fall-through edge. */
+        if (in->ft_done) {
+            /* taken by its lowering */
+        } else if (in->ft >= 0) {
+            if (u->insn[in->ft].join) {
+                normalize(u, in->ft);
+            }
+            if (in->ft != i + 1) {
+                add_fix(u, 0, in->ft, -1, -1);
+                emit(u, a64_b(0));
+            }
+        } else if (in->ft == -1) {
+            branch_exit(u, 0, 0, in->pc + in->len);
+        }
+        in->code_end = u->nc;
+    }
+    u->body_end = u->nc;
+
+    /*
+     * Stubs.  An exit or the entry poll's slow path: the deferred flags
+     * from their recipe, the carry to the convention, RIP into x10, to the
+     * dispatcher.  (Back edges poll inline: poll_back.)
+     */
+    for (int s = 0; s < xtd_nstub; s++) {
+        XtdStub *st = &xtd_stub[s];
+        int k;
+
+        u->vs = st->vs;
+        memcpy(u->xver, st->xver, sizeof(u->xver));
+        if (st->to_insn >= 0) {
+            /* An edge into a join: the vectors into its state. */
+            stub_word[s] = u->nc;
+            vnorm(u, &u->jv[st->to_insn]);
+            add_fix(u, 0, st->to_insn, -1, -1);
+            emit(u, a64_b(0));
+            continue;
+        }
+        if (st->rec) {
+            /*
+             * A record's recovery: as an exit to the instruction's own RIP,
+             * the elided MOV before it completed, to the fault exit.
+             */
+            k = add_lit(u, st->rip);
+            stub_word[s] = u->nc;
+            vout(u);
+            if (st->dfr) {
+                materialize_from(u, st->dfr, st->dfr_kind, st->dfr_sf,
+                                 st->dfr_a, st->dfr_b, st->dfr_res,
+                                 st->dfr_bimm, st->dfr_imm, st->dfr_nsh);
+            }
+            if (st->c_normal && !(st->dfr & F_NZCV)) {
+                emit(u, a64_cfinv());
+            }
+            if (st->fuse_reg >= 0) {
+                emit(u, a64_mov_r(st->fuse_w == MO_64, st->fuse_reg,
+                                  st->fuse_src));
+            }
+            add_fix(u, 3, -1, -1, k);
+            emit(u, a64_ldr_lit(XTD_T0, 0));
+            if (u->nflt < XTD_MAX_REC) {
+                u->flt_at[u->nflt++] = u->nc;
+            }
+            emit(u, a64_b(0));      /* the fault exit: linked at run time */
+            continue;
+        }
+        if (st->x10) {
+            /* RIP already in x10, the flags out: to the dispatcher. */
+            stub_word[s] = u->nc;
+            u->disp_at[u->ndisp++] = u->nc;
+            emit(u, a64_b(0));
+            continue;
+        }
+        k = add_lit(u, st->rip);
+
+        stub_word[s] = u->nc;
+        vout(u);
+        if (st->dfr) {
+            materialize_from(u, st->dfr, st->dfr_kind, st->dfr_sf, st->dfr_a,
+                             st->dfr_b, st->dfr_res, st->dfr_bimm,
+                             st->dfr_imm, st->dfr_nsh);
+        }
+        if (st->c_normal && !(st->dfr & F_NZCV)) {
+            emit(u, a64_cfinv());
+        }
+        add_fix(u, 3, -1, -1, k);
+        emit(u, a64_ldr_lit(XTD_T0, 0));
+        if (xtd_build_linkable && !st->poll) {
+            /*
+             * A static exit that may link: it polls itself, as the
+             * dispatcher would, so that its branch may go to any unit's
+             * code for RIP, polling or not.
+             */
+            emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                             (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                                   sizeof(CPUState))));
+            emit(u, a64_tb(true, XTD_T1, 31, 8));
+            u->link_at[u->nlink] = u->nc;
+            u->link_rip[u->nlink++] = st->rip;
+            u->disp_at[u->ndisp++] = u->nc;
+            emit(u, a64_b(0));      /* the dispatcher, or the target's unit */
+        }
+        u->disp_at[u->ndisp++] = u->nc;
+        emit(u, a64_b(0));          /* the dispatcher: linked at run time */
+    }
+    /*
+     * Entries at joins other than the unit's (the run tool's): canonical
+     * vectors into the join's state.
+     */
+    for (int i = 0; i < u->n; i++) {
+        XtdInsn *in = &u->insn[i];
+        XtdVState c;
+
+        vcanon(&c);
+        in->enter_at = i == u->entry_idx ? 2 : in->code_start;
+        if (i == u->entry_idx || !in->join || vjoin_eq(&c, &u->jv[i])) {
+            continue;
+        }
+        in->enter_at = u->nc;
+        u->vs = c;
+        vnorm(u, &u->jv[i]);
+        add_fix(u, 0, i, -1, -1);
+        emit(u, a64_b(0));
+    }
+    if (u->vfail) {
+        fprintf(stderr, "xtd: a vector state error outside lowering\n");
+    }
+    for (int r = 0; r < u->records; r++) {
+        u->rec_word[r] = stub_word[u->rec_stub[r]];
+    }
+    if (u->nc & 1) {
+        emit(u, 0xd503201f);        /* NOP, to align the pool */
+    }
+    lit_word = u->nc;
+    for (int k = 0; k < u->nlit; k++) {
+        emit(u, (uint32_t)u->lit[k]);
+        emit(u, (uint32_t)(u->lit[k] >> 32));
+    }
+
+    /* Resolve the branches and literal loads. */
+    for (int f = 0; f < u->nfix; f++) {
+        XtdFix *x = &u->fix[f];
+        int to = x->to_insn >= 0 ? u->insn[x->to_insn].code_start
+                 : x->to_stub >= 0 ? stub_word[x->to_stub]
+                 : x->to_word >= 0 ? x->to_word
+                 : lit_word + 2 * x->to_lit;
+        int disp = (to - x->at) * 4;
+        uint32_t w = u->code[x->at];
+
+        switch (x->kind) {
+        case 0:
+            u->code[x->at] = a64_b(disp);
+            break;
+        case 1:
+        case 3:
+            u->code[x->at] = (w & ~(0x7ffffu << 5)) |
+                             (((disp >> 2) & 0x7ffff) << 5);
+            break;
+        case 2:
+            u->code[x->at] = (w & ~(0x3fffu << 5)) |
+                             (((disp >> 2) & 0x3fff) << 5);
+            break;
+        case 4:
+            u->code[x->at] = a64_adr(w & 31, disp);
+            break;
+        }
+    }
+
+    /* A loop head whose back edge brings another vector state: take it. */
+    for (int t = 0; t < u->n && u->jiter < 4; t++) {
+        int j;
+
+        if (!u->bst_set[t] || u->insn[t].landing ||
+            vjoin_eq(&u->bst[t], &u->jv[t])) {
+            continue;
+        }
+        for (j = 0; j < u->njst && u->jst_pc[j] != u->insn[t].pc; j++) {
+            continue;
+        }
+        if (j == u->njst) {
+            if (j == ARRAY_SIZE(u->jst_pc)) {
+                continue;
+            }
+            u->jst_pc[u->njst++] = u->insn[t].pc;
+        }
+        u->jst[j] = u->bst[t];
+        u->redo = true;
+    }
+    u->jiter += u->redo;
+}
+
+
+/* Compile, excluding each instruction that isn't lowered, until none is. */
+/*
+ * A build's fresh state: U zeroed, but for the arrays a build writes
+ * before it reads them, which are most of U's size: the instructions
+ * (each cleared when decoded), the code, fixes, literals and link points
+ * (appended to, behind counts that compile resets), the join states (each
+ * set for every instruction first; the back edges' behind bst_set) and
+ * the records (appended to).
+ */
+static void unit_reset(XtdUnit *u)
+{
+    static const struct {
+        size_t lo, hi;
+    } keep[] = {
+        { offsetof(XtdUnit, insn), offsetof(XtdUnit, n) },
+        { offsetof(XtdUnit, code), offsetof(XtdUnit, nc) },
+        { offsetof(XtdUnit, fix), offsetof(XtdUnit, nfix) },
+        { offsetof(XtdUnit, lit), offsetof(XtdUnit, nlit) },
+        { offsetof(XtdUnit, disp_at), offsetof(XtdUnit, ndisp) },
+        { offsetof(XtdUnit, back_fast_at), offsetof(XtdUnit, nback) },
+        { offsetof(XtdUnit, jv), offsetof(XtdUnit, bst_set) },
+        { offsetof(XtdUnit, rec_at), offsetof(XtdUnit, nflt) },
+    };
+    size_t at = 0;
+
+    for (int i = 0; i < ARRAY_SIZE(keep); i++) {
+        memset((char *)u + at, 0, keep[i].lo - at);
+        at = keep[i].hi;
+    }
+    memset((char *)u + at, 0, sizeof(*u) - at);
+}
+
+static void compile_unit(XtdUnit *u, vaddr entry)
+{
+    u->nexcl = 0;
+    u->njst = u->jiter = 0;
+    do {
+        compile(u, entry);
+    } while (u->redo);
+}
+
+#ifdef CONFIG_USER_ONLY
+/*
+ * The module's interface: one unit at a time (the translation lock
+ * serializes builds), built from BYTES (guest BASE .. BASE + SIZE).
+ */
+static XtdUnit xtd_built;
+
+bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
+               const uint8_t *bytes, vaddr base, size_t size,
+               const vaddr *excl, int nexcl,
+               bool (*is_join)(vaddr pc, vaddr entry, bool *holds),
+               XtdBuild *b)
+{
+    XtdUnit *u = &xtd_built;
+
+    unit_reset(u);
+    u->env = env;
+    u->hflags = hflags;
+    u->bytes = bytes;
+    u->base = base;
+    u->size = size;
+    u->nexcl = MIN(nexcl, (int)ARRAY_SIZE(u->excl));
+    memcpy(u->excl, excl, u->nexcl * sizeof(vaddr));
+    xtd_unit_join = is_join;
+    do {
+        compile(u, entry);
+    } while (u->redo);
+    xtd_unit_join = NULL;
+    memset(b, 0, sizeof(*b));
+    b->why = u->entry_idx < 0 ? "entry" : u->overflow ? "size"
+             : u->vfail ? "vector" : NULL;
+    if (b->why) {
+        return false;
+    }
+    b->words = u->nc;
+    b->insns = u->n;
+    b->nrec = u->records;
+    b->lo = u->insn[0].pc;
+    b->hi = u->insn[u->n - 1].pc + u->insn[u->n - 1].len;
+    for (int i = 0; i < u->n; i++) {
+        b->nland += u->insn[i].landing;
+        b->njoin += u->insn[i].join;
+    }
+    b->nlink = u->nlink;
+    b->nstop_unit = count_stops(u, XTD_STOP_UNIT);
+    b->nkept = u->nkept;
+    return true;
+}
+
+/* The unit just built, at DST: its branches to DISP and FAULT linked. */
+bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault)
+{
+    XtdUnit *u = &xtd_built;
+    intptr_t reach = 128 * MiB - 4;
+
+    memcpy(dst, u->code, 4 * u->nc);
+    for (int i = 0; i < u->ndisp + u->nflt; i++) {
+        int at = i < u->ndisp ? u->disp_at[i] : u->flt_at[i - u->ndisp];
+        intptr_t d = (intptr_t)(i < u->ndisp ? disp : fault) -
+                     (intptr_t)(dst + at);
+
+        if (d < -reach || d > reach) {
+            return false;
+        }
+        dst[at] = a64_b(d);
+    }
+    return true;
+}
+
+/* Record K of the unit just built. */
+void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live)
+{
+    XtdUnit *u = &xtd_built;
+
+    *at = u->rec_at[k];
+    *stub = u->rec_word[k];
+    *rip = xtd_stub[u->rec_stub[k]].rip;
+    *live = u->rec_live[k];
+}
+
+/* Linkable exit K of the unit just built: its branch's word, its RIP. */
+void xtd_build_link(int k, int *word, vaddr *rip)
+{
+    XtdUnit *u = &xtd_built;
+
+    *word = u->link_at[k];
+    *rip = u->link_rip[k];
+}
+
+/* Return landing K of the unit just built: its RIP and word. */
+void xtd_build_landing(int k, vaddr *rip, int *word)
+{
+    XtdUnit *u = &xtd_built;
+
+    for (int i = 0; i < u->n; i++) {
+        if (u->insn[i].landing && k-- == 0) {
+            *rip = u->insn[i].pc;
+            *word = u->insn[i].code_start;
+            return;
+        }
+    }
+    g_assert_not_reached();
+}
+
+/*
+ * Join K of the unit just built (its entry, its landings and every other
+ * join): its RIP and the word an entry at it starts at, the poll's for
+ * the unit's own entry.
+ */
+vaddr xtd_build_insn(int k)
+{
+    return xtd_built.insn[k].pc;
+}
+
+void xtd_build_join(int k, vaddr *rip, int *word)
+{
+    XtdUnit *u = &xtd_built;
+
+    for (int i = 0; i < u->n; i++) {
+        if (u->insn[i].join && k-- == 0) {
+            *rip = u->insn[i].pc;
+            *word = i == u->entry_idx ? 0 : u->insn[i].enter_at;
+            return;
+        }
+    }
+    g_assert_not_reached();
+}
+#endif
+
+static void report(XtdUnit *u, const char *name, vaddr entry)
+{
+    int body = u->body_end;
+    int prev = 0;
+
+    fprintf(stderr, "== unit %s at %" VADDR_PRIx ": %d guest insns, entry"
+            " insn %d\n", name, entry, u->n, u->entry_idx);
+    for (int i = 0; i < u->nexcl; i++) {
+        fprintf(stderr, "   not lowered (an exit): %" VADDR_PRIx "\n",
+                u->excl[i]);
+    }
+    fprintf(stderr, "   exits:");
+    for (int i = 0; i < xtd_nstub; i++) {
+        if (!xtd_stub[i].poll) {
+            fprintf(stderr, " %" VADDR_PRIx, xtd_stub[i].rip);
+        }
+    }
+    fprintf(stderr, "\n");
+    fprintf(stderr, "   host words: main line %d (poll 2), stubs and pool %d;"
+            " literals %d; records %d; MOVs fused %d; deferred flags"
+            " materialized on the main line %d%s\n", body, u->nc - body,
+            u->nlit, u->records, u->fused, u->deferred_mat,
+            u->overflow ? "; OVER A LIMIT" : "");
+    fprintf(stderr, "   vectors: records with XMM moved or reversed %d;"
+            " SHA1NEXTEs materialized %d\n", u->vrecords, u->vmat);
+    for (int i = 0; i < u->n; i++) {
+        const XtdVState *t = &u->jv[i];
+        XtdVState c;
+
+        vcanon(&c);
+        if (!u->insn[i].join || vjoin_eq(t, &c)) {
+            continue;
+        }
+        fprintf(stderr, "   join %" VADDR_PRIx " state: xmm0-15 ",
+                u->insn[i].pc);
+        for (int n = 0; n < 16; n++) {
+            fputc(t->x[n].form == VF_R ? 'R' : 'X', stderr);
+        }
+        for (int k = 0; k < XTD_VCACHE; k++) {
+            if (t->c[k].what == VC_LIT) {
+                fprintf(stderr, "; v%d {%" PRIx64 ", %" PRIx64 "}",
+                        t->c[k].reg, t->c[k].lo, t->c[k].hi);
+            } else if (t->c[k].what == VC_MASK) {
+                fprintf(stderr, "; v%d pshufb mask of xmm%d (%c to %c)",
+                        t->c[k].reg, t->c[k].src,
+                        t->c[k].sin ? 'R' : 'X', t->c[k].sout ? 'R' : 'X');
+            }
+        }
+        fprintf(stderr, "; entered at word %d\n", u->insn[i].enter_at);
+    }
+    for (int i = 0; i < u->n; i++) {
+        XtdInsn *in = &u->insn[i];
+
+        if (in->code_start > prev) {
+            disas(stderr, u->code + prev, (in->code_start - prev) * 4);
+        }
+        fprintf(stderr, "  -- %" VADDR_PRIx "%s op %d live-after %02x: %d\n",
+                in->pc, in->join ? " (join)" : "", in->op, in->flive,
+                in->code_end - in->code_start);
+        if (in->code_end > in->code_start) {
+            disas(stderr, u->code + in->code_start,
+                  (in->code_end - in->code_start) * 4);
+        }
+        prev = in->code_end;
+    }
+    fprintf(stderr, "  -- stubs, pool\n");
+    disas(stderr, u->code + prev, (u->nc - prev) * 4);
+}
+
+void xtd_compile_tool(CPUX86State *env, uint32_t hflags, const char *file)
+{
+    FILE *f = fopen(file, "r");
+    static char line[40000];
+    static XtdUnit u;
+
+    if (!f) {
+        fprintf(stderr, "xtd: can't open %s\n", file);
+        exit(1);
+    }
+    while (fgets(line, sizeof(line), f)) {
+        static char name[64], hex[36000];
+        uint64_t base, entry;
+        static uint8_t bytes[16384];
+        size_t n = 0;
+
+        if (sscanf(line, "%63s %" SCNx64 " %" SCNx64 " %35999s", name, &base,
+                   &entry, hex) != 4) {
+            continue;
+        }
+        for (const char *p = hex; p[0] && p[1] && n < sizeof(bytes);
+             p += 2) {
+            unsigned v;
+
+            sscanf(p, "%2x", &v);
+            bytes[n++] = v;
+        }
+        memset(&u, 0, sizeof(u));
+        u.env = env;
+        u.hflags = hflags;
+        u.bytes = bytes;
+        u.base = base;
+        u.size = n;
+        compile_unit(&u, entry);
+        report(&u, name, entry);
+    }
+    fclose(f);
+    exit(0);
+}
+
+#ifdef CONFIG_LINUX
+/*
+ * SUM (FNV-1a) folded over what a build made: the unit's words, its
+ * records' places and stubs, its instructions' addresses and landings.
+ * Two builders that agree on every unit agree on it.
+ */
+static uint64_t code_sum(uint64_t sum, const XtdUnit *u)
+{
+    const uint8_t *p;
+    size_t n;
+
+#define SUM(x, len) \
+    for (p = (const uint8_t *)(x), n = (len); n; n--) { \
+        sum = (sum ^ *p++) * 0x100000001b3ull; \
+    }
+    SUM(&u->nc, sizeof(u->nc));
+    SUM(u->code, u->nc * sizeof(u->code[0]));
+    SUM(&u->records, sizeof(u->records));
+    SUM(u->rec_at, u->records * sizeof(u->rec_at[0]));
+    SUM(u->rec_word, u->records * sizeof(u->rec_word[0]));
+    SUM(u->rec_live, u->records * sizeof(u->rec_live[0]));
+    for (int i = 0; i < u->n; i++) {
+        SUM(&u->insn[i].pc, sizeof(u->insn[i].pc));
+        SUM(&u->insn[i].landing, sizeof(u->insn[i].landing));
+    }
+#undef SUM
+    return sum;
+}
+
+/*
+ * The corpus tool (XTCG_DT_CORPUS=FILE, development): every entry of a
+ * corpus (direct.h) built again; where units stop, and which lowering
+ * declined, by instruction form, counted and weighted by the activations
+ * of the unit the module built there.
+ */
+static bool has_modrm(const uint8_t *op, int n)
+{
+    uint8_t b = op[n - 1];
+
+    if (n == 1) {
+        return (b < 0x40 && (b & 7) < 4) || b == 0x63 || b == 0x69 ||
+               b == 0x6b || (b >= 0x80 && b <= 0x8f) || b == 0xc0 ||
+               b == 0xc1 || b == 0xc6 || b == 0xc7 ||
+               (b >= 0xd0 && b <= 0xd3) || (b >= 0xd8 && b <= 0xdf) ||
+               b == 0xf6 || b == 0xf7 || b == 0xfe || b == 0xff;
+    }
+    if (n == 3) {
+        return true;
+    }
+    return !((b >= 0x05 && b <= 0x09) || b == 0x0b || b == 0x0e ||
+             (b >= 0x30 && b <= 0x37) || b == 0x77 ||
+             (b >= 0x80 && b <= 0x8f) || (b >= 0xa0 && b <= 0xa2) ||
+             (b >= 0xa8 && b <= 0xaa) || (b >= 0xc8 && b <= 0xcf));
+}
+
+static bool is_group(const uint8_t *op, int n)
+{
+    static const uint8_t g1[] = {
+        0x80, 0x81, 0x83, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0, 0xd1, 0xd2,
+        0xd3, 0xf6, 0xf7, 0xfe, 0xff,
+    };
+    static const uint8_t g2[] = {
+        0x00, 0x01, 0x18, 0x71, 0x72, 0x73, 0xae, 0xba, 0xc7,
+    };
+
+    if (n == 1) {
+        return memchr(g1, op[0], sizeof(g1));
+    }
+    return n == 2 && memchr(g2, op[1], sizeof(g2));
+}
+
+/* The form of the instruction at P: prefixes kept, REX.W, opcode, /reg. */
+static void insn_key(const uint8_t *p, size_t avail, GString *k)
+{
+    size_t i = 0;
+    bool w = false;
+    int n;
+
+    while (i < avail && i < 14) {
+        uint8_t b = p[i];
+
+        if (b == 0x66 || b == 0xf2 || b == 0xf3 || b == 0xf0 || b == 0x64 ||
+            b == 0x65) {
+            g_string_append_printf(k, "%02x ", b);
+        } else if ((b & 0xf0) == 0x40) {
+            w = b & 8;
+        } else if (b != 0x2e && b != 0x3e && b != 0x26 && b != 0x36) {
+            break;
+        }
+        i++;
+    }
+    if (w) {
+        g_string_append(k, "W ");
+    }
+    if (i + 3 >= avail) {
+        g_string_append(k, "?");
+        return;
+    }
+    n = p[i] != 0x0f ? 1 : p[i + 1] == 0x38 || p[i + 1] == 0x3a ? 3 : 2;
+    for (int j = 0; j < n; j++) {
+        g_string_append_printf(k, "%02x", p[i + j]);
+    }
+    if (has_modrm(p + i, n)) {
+        uint8_t m = p[i + n];
+
+        if (is_group(p + i, n)) {
+            g_string_append_printf(k, "/%d", (m >> 3) & 7);
+        }
+        g_string_append(k, (m >> 6) == 3 ? " r" : " m");
+    }
+}
+
+typedef struct XtdTally {
+    uint64_t n, w;
+    vaddr pc;
+    uint8_t bytes[15];
+} XtdTally;
+
+/*
+ * XTCG_DT_CORPUS_REGIONS=FILE: for each form lowered inside a unit, the
+ * XTD_PICK units with the most activations that hold it, written to FILE
+ * as the run tool's regions (each unit once).
+ */
+#define XTD_PICK 3
+
+typedef struct XtdPick {
+    uint64_t w[XTD_PICK];
+    guint e[XTD_PICK];          /* the entry's index */
+    int n;
+} XtdPick;
+
+static void pick(GHashTable *h, const char *key, uint64_t w, guint e)
+{
+    XtdPick *p = g_hash_table_lookup(h, key);
+    int k;
+
+    if (!p) {
+        p = g_new0(XtdPick, 1);
+        g_hash_table_insert(h, g_strdup(key), p);
+    }
+    for (k = 0; k < p->n; k++) {
+        if (p->e[k] == e) {
+            return;
+        }
+    }
+    if (p->n < XTD_PICK) {
+        k = p->n++;
+    } else {
+        k = 0;
+        for (int j = 1; j < XTD_PICK; j++) {
+            if (p->w[j] < p->w[k]) {
+                k = j;
+            }
+        }
+        if (p->w[k] >= w) {
+            return;
+        }
+    }
+    p->w[k] = w;
+    p->e[k] = e;
+}
+
+static void tally(GHashTable *h, const char *key, uint64_t w, vaddr pc,
+                  const uint8_t *p, size_t avail)
+{
+    XtdTally *t = g_hash_table_lookup(h, key);
+
+    if (!t) {
+        t = g_new0(XtdTally, 1);
+        t->pc = pc;
+        memcpy(t->bytes, p, MIN(avail, sizeof(t->bytes)));
+        g_hash_table_insert(h, g_strdup(key), t);
+    }
+    t->n++;
+    t->w += w;
+}
+
+static gint tally_cmp(gconstpointer a, gconstpointer b, gpointer h)
+{
+    const XtdTally *x = g_hash_table_lookup(h, *(char *const *)a);
+    const XtdTally *y = g_hash_table_lookup(h, *(char *const *)b);
+
+    return x->n < y->n ? 1 : x->n > y->n ? -1 : 0;
+}
+
+static void tally_print(GHashTable *h, const char *title, int top)
+{
+    guint n;
+    gpointer *keys = g_hash_table_get_keys_as_array(h, &n);
+
+    g_qsort_with_data(keys, n, sizeof(gpointer), tally_cmp, h);
+    fprintf(stderr, "%s (%u forms): count, weighted, form, reason, a"
+            " sample\n", title, n);
+    for (guint i = 0; i < n && i < top; i++) {
+        const XtdTally *t = g_hash_table_lookup(h, keys[i]);
+
+        fprintf(stderr, "  %7" PRIu64 " %12" PRIu64 "  %-28s %" VADDR_PRIx
+                " ", t->n, t->w, (char *)keys[i], t->pc);
+        for (int j = 0; j < sizeof(t->bytes); j++) {
+            fprintf(stderr, "%02x", t->bytes[j]);
+        }
+        fprintf(stderr, "\n");
+    }
+    g_free(keys);
+}
+
+/*
+ * The corpus tool's overlap analysis (XTCG_DT_CORPUS_OVERLAP): the joins
+ * and instructions of the units built so far, and where they stopped.
+ */
+static GHashTable *ov_joins, *ov_cover, *ov_stops, *ov_prev;
+
+static GHashTable **ov_ins;   /* by corpus entry: the unit's instructions */
+
+static bool ov_is_join(vaddr pc, vaddr entry, bool *holds)
+{
+    uint64_t k = pc;
+    guint e = GPOINTER_TO_UINT(g_hash_table_lookup(ov_joins, &k));
+
+    if (e) {
+        k = entry;
+        *holds = g_hash_table_contains(ov_ins[e - 1], &k);
+    }
+    return e != 0;
+}
+
+static void ov_add(GHashTable *h, vaddr pc, guint v)
+{
+    uint64_t k = pc, *key;
+
+    if (!g_hash_table_contains(h, &k)) {
+        key = g_new(uint64_t, 1);
+        *key = pc;
+        g_hash_table_insert(h, key, GUINT_TO_POINTER(v));
+    }
+}
+
+void xtd_corpus_tool(CPUX86State *env, const char *file)
+{
+    static const char *const cls_name[5] = {
+        "fresh", "an earlier unit's join", "inside an earlier unit's block",
+        "an earlier unit's size stop", "an earlier unit's other stop",
+    };
+    const char *ov = getenv("XTCG_DT_CORPUS_OVERLAP");
+    bool ov_join = ov && !strcmp(ov, "join");
+    uint64_t cls[5] = { 0 }, cls_w[5] = { 0 }, dup = 0, side = 0, side_w = 0;
+    uint64_t kept = 0, kept_insns = 0;
+    bool holds;
+    GHashTable *ov_mid = g_hash_table_new(g_str_hash, g_str_equal);
+    static const char *const stop_name[XTD_STOP__MAX] = {
+        "op", "declined", "window", "size", "decode", "unit",
+    };
+    FILE *f = fopen(file, "rb");
+    GHashTable *pages = g_hash_table_new(g_int64_hash, g_int64_equal);
+    GHashTable *acts = g_hash_table_new(g_int64_hash, g_int64_equal);
+    GHashTable *seen = g_hash_table_new(g_int64_hash, g_int64_equal);
+    GHashTable *at_entry = g_hash_table_new(g_str_hash, g_str_equal);
+    GHashTable *inside = g_hash_table_new(g_str_hash, g_str_equal);
+    GArray *ents = g_array_new(false, false, sizeof(XtdCorpusRec));
+    static uint8_t bytes[2 * 4096];
+    static XtdUnit u;
+    uint64_t stops[XTD_STOP__MAX] = { 0 }, built = 0, insns = 0, words = 0;
+    uint64_t why[4] = { 0 }, us = 0, sum = 0xcbf29ce484222325ull;
+    XtdCorpusRec r;
+    GString *k = g_string_new(NULL);
+    const char *rfile = getenv("XTCG_DT_CORPUS_REGIONS");
+    const char *pc_env = getenv("XTCG_DT_CORPUS_PC");
+    vaddr pc_only = pc_env ? g_ascii_strtoull(pc_env, NULL, 16) : 0;
+    GHashTable *picks = g_hash_table_new(g_str_hash, g_str_equal);
+
+    if (!f) {
+        fprintf(stderr, "xtd: can't open %s\n", file);
+        exit(1);
+    }
+    while (fread(&r, sizeof(r), 1, f) == 1) {
+        if (r.tag == 'P') {
+            uint64_t *key = g_new(uint64_t, 2);
+            uint8_t *pg = g_malloc(4096);
+
+            if (fread(pg, 4096, 1, f) != 1) {
+                break;
+            }
+            key[0] = r.addr;
+            g_hash_table_insert(pages, key, pg);
+        } else if (r.tag == 'E') {
+            if (!g_hash_table_contains(seen, &r.addr)) {
+                uint64_t *key = g_new(uint64_t, 1);
+
+                *key = r.addr;
+                g_hash_table_add(seen, key);
+                g_array_append_val(ents, r);
+            }
+        } else if (r.tag == 'A') {
+            uint64_t *key = g_new(uint64_t, 2);
+            uint64_t *old = g_hash_table_lookup(acts, &r.addr);
+
+            if (old) {
+                *old += r.n;
+            } else {
+                key[0] = r.addr;
+                key[1] = r.n;
+                g_hash_table_insert(acts, key, key + 1);
+            }
+        }
+    }
+    fclose(f);
+    if (ov) {
+        ov_joins = g_hash_table_new(g_int64_hash, g_int64_equal);
+        ov_ins = g_new0(GHashTable *, ents->len);
+        ov_cover = g_hash_table_new(g_int64_hash, g_int64_equal);
+        ov_stops = g_hash_table_new(g_int64_hash, g_int64_equal);
+        ov_prev = g_hash_table_new(g_int64_hash, g_int64_equal);
+        xtd_unit_join = ov_join ? ov_is_join : NULL;
+    }
+    for (guint e = 0; e < ents->len; e++) {
+        XtdCorpusRec *er = &g_array_index(ents, XtdCorpusRec, e);
+        vaddr base = er->addr & ~(vaddr)4095;
+        uint64_t second = base + 4096;
+        uint8_t *p0 = g_hash_table_lookup(pages, &base);
+        uint8_t *p1 = g_hash_table_lookup(pages, &second);
+        size_t size = er->n + (er->addr - base);
+        uint64_t *a = g_hash_table_lookup(acts, &er->addr);
+        uint64_t wgt = a ? *a : 0;
+        int64_t t0;
+
+        if (!p0 || (size > 4096 && !p1)) {
+            continue;
+        }
+        memcpy(bytes, p0, 4096);
+        if (size > 4096) {
+            memcpy(bytes + 4096, p1, 4096);
+        }
+        if (ov_join && ov_is_join(er->addr, 0, &holds)) {
+            /* Entered at the earlier unit's join: nothing built. */
+            side++;
+            side_w += wgt;
+            continue;
+        }
+        t0 = g_get_monotonic_time();
+        unit_reset(&u);
+        u.env = env;
+        u.hflags = er->hflags;
+        u.bytes = bytes;
+        u.base = base;
+        u.size = size;
+        compile_unit(&u, er->addr);
+        us += g_get_monotonic_time() - t0;
+        if (u.entry_idx < 0 || u.overflow || u.vfail) {
+            /* Declined: the form at the entry, if that's why. */
+            why[u.entry_idx < 0 ? 0 : u.overflow ? 1 : 2]++;
+            if (u.entry_idx < 0) {
+                int line = -1;
+
+                for (int i = 0; i < u.nexcl; i++) {
+                    if (u.excl[i] == er->addr) {
+                        line = u.excl_line[i];
+                    }
+                }
+                g_string_truncate(k, 0);
+                insn_key(bytes + (er->addr - base), base + size - er->addr,
+                         k);
+                g_string_append_printf(k, line >= 0 ? " L%d" : " op", line);
+                tally(at_entry, k->str, 1, er->addr,
+                      bytes + (er->addr - base), base + size - er->addr);
+            }
+            continue;
+        }
+        if (pc_only && !rfile && find_insn(&u, pc_only) >= 0) {
+            /* XTCG_DT_CORPUS_PC without regions: each unit holding it */
+            fprintf(stderr, "unit %u at %" VADDR_PRIx ": %d insns %"
+                    VADDR_PRIx "-%" VADDR_PRIx ", kept %d (%d insns);"
+                    " stops:", e, er->addr, u.n, u.insn[0].pc,
+                    u.insn[u.n - 1].pc + u.insn[u.n - 1].len, u.nkept,
+                    u.nkept_insns);
+            for (int i = 0; i < u.nstop; i++) {
+                fprintf(stderr, " %" VADDR_PRIx ":%s", u.stop_pc[i],
+                        stop_name[u.stop_kind[i]]);
+            }
+            fprintf(stderr, "\n");
+        }
+        built++;
+        sum = code_sum(sum, &u);
+        insns += u.n;
+        kept += u.nkept;
+        kept_insns += u.nkept_insns;
+        words += u.nc;
+        if (ov) {
+            uint64_t ok = er->addr;
+            gpointer sv;
+            int c = ov_is_join(er->addr, 0, &holds) ? 1
+                    : g_hash_table_contains(ov_cover, &ok) ? 2
+                    : (sv = g_hash_table_lookup(ov_stops, &ok)) == NULL ? 0
+                    : GPOINTER_TO_UINT(sv) == XTD_STOP_SIZE + 1 ? 3 : 4;
+
+            cls[c]++;
+            cls_w[c] += wgt;
+            if (c == 2) {
+                /* What falls through to it in the earlier unit. */
+                vaddr pp = GPOINTER_TO_UINT(g_hash_table_lookup(ov_prev, &ok));
+                vaddr ppc = er->addr - pp, pb = ppc & ~(vaddr)4095;
+                uint8_t *pg = g_hash_table_lookup(pages, &pb);
+
+                g_string_truncate(k, 0);
+                if (pp && pg) {
+                    insn_key(pg + (ppc - pb), 4096 - (ppc - pb), k);
+                    if ((er->addr & 4095) < pp) {
+                        g_string_append(k, " (crosses a page)");
+                    }
+                } else {
+                    g_string_append(k, "?");
+                }
+                if (pp && pg) {
+                    tally(ov_mid, k->str, wgt, ppc, pg + (ppc - pb),
+                          4096 - (ppc - pb));
+                } else {
+                    tally(ov_mid, k->str, wgt, er->addr,
+                          bytes + (er->addr - base), base + size - er->addr);
+                }
+            }
+            ov_ins[e] = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                              g_free, NULL);
+            for (int i = 0; i < u.n; i++) {
+                ok = u.insn[i].pc;
+                ov_add(ov_ins[e], ok, 1);
+                dup += g_hash_table_contains(ov_cover, &ok);
+                ov_add(ov_cover, u.insn[i].pc, e + 1);
+                if (i > 0 && u.insn[i - 1].ft == i) {
+                    ov_add(ov_prev, u.insn[i].pc, u.insn[i - 1].len);
+                }
+                if (u.insn[i].join) {
+                    ov_add(ov_joins, u.insn[i].pc, e + 1);
+                }
+
+            }
+            for (int i = 0; i < u.nstop; i++) {
+                ov_add(ov_stops, u.stop_pc[i], u.stop_kind[i] + 1);
+            }
+        }
+        for (int i = 0; rfile && i < u.n; i++) {
+            vaddr pc = u.insn[i].pc;
+
+            g_string_truncate(k, 0);
+            if (pc_only) {
+                /* XTCG_DT_CORPUS_PC: every unit holding that instruction */
+                if (pc != pc_only) {
+                    continue;
+                }
+                g_string_printf(k, "%u", e);
+            } else {
+                insn_key(bytes + (pc - base), base + size - pc, k);
+            }
+            pick(picks, k->str, wgt, e);
+        }
+        for (int i = 0; i < u.nstop; i++) {
+            vaddr pc = u.stop_pc[i];
+            int kind = u.stop_kind[i];
+
+            stops[kind]++;
+            if (kind != XTD_STOP_OP && kind != XTD_STOP_EXCL) {
+                continue;
+            }
+            g_string_truncate(k, 0);
+            insn_key(bytes + (pc - base), base + size - pc, k);
+            if (kind == XTD_STOP_EXCL) {
+                for (int j = 0; j < u.nexcl; j++) {
+                    if (u.excl[j] == pc) {
+                        g_string_append_printf(k, " L%d", u.excl_line[j]);
+                    }
+                }
+            } else {
+                g_string_append(k, " op");
+            }
+            tally(inside, k->str, wgt, pc, bytes + (pc - base),
+                  base + size - pc);
+        }
+    }
+    fprintf(stderr, "corpus: %u entries; built %" PRIu64 " (guest insns %"
+            PRIu64 ", words %" PRIu64 "); declined: entry %" PRIu64
+            ", size %" PRIu64 ", vector %" PRIu64 "; compiling %" PRIu64
+            " ms; code sum %016" PRIx64 "\n", ents->len, built, insns, words,
+            why[0], why[1], why[2], us / 1000, sum);
+    fprintf(stderr, "stops inside units:");
+    for (int i = 0; i < XTD_STOP__MAX; i++) {
+        fprintf(stderr, " %s %" PRIu64, stop_name[i], stops[i]);
+    }
+    fprintf(stderr, "\n");
+    if (ov) {
+        uint64_t distinct = g_hash_table_size(ov_cover);
+
+        fprintf(stderr, "overlap (%s): units %" PRIu64 ", guest insns %" PRIu64
+                ", distinct %" PRIu64 " (%.2f each), already covered %" PRIu64
+                "; entered at an earlier unit's join instead %" PRIu64
+                " (activations %" PRIu64 "); joins %u\n",
+                ov_join ? "join" : "as built", built, insns, distinct,
+                distinct ? (double)insns / distinct : 0, dup, side, side_w,
+                g_hash_table_size(ov_joins));
+        fprintf(stderr, "  paths kept past a join, leading back: %" PRIu64
+                " (guest insns %" PRIu64 ")\n", kept, kept_insns);
+        for (int c = 0; c < 5; c++) {
+            fprintf(stderr, "  entries at %s: %" PRIu64 " (activations %"
+                    PRIu64 ")\n", cls_name[c], cls[c], cls_w[c]);
+        }
+        tally_print(ov_mid, "entries inside a block: the instruction before",
+                    40);
+    }
+    tally_print(at_entry, "declined at the entry", 60);
+    tally_print(inside, "stops inside units (op, declined)", 80);
+    if (rfile) {
+        FILE *o = fopen(rfile, "w");
+        GHashTableIter it;
+        gpointer key, val;
+        GHashTable *done = g_hash_table_new(g_direct_hash, g_direct_equal);
+
+        g_hash_table_iter_init(&it, picks);
+        while (o && g_hash_table_iter_next(&it, &key, &val)) {
+            const XtdPick *p = val;
+
+            for (int j = 0; j < p->n; j++) {
+                XtdCorpusRec *er = &g_array_index(ents, XtdCorpusRec,
+                                                  p->e[j]);
+                vaddr base = er->addr & ~(vaddr)4095;
+                uint64_t second = base + 4096;
+                size_t size = er->n + (er->addr - base);
+                uint8_t *p0 = g_hash_table_lookup(pages, &base);
+                uint8_t *p1 = g_hash_table_lookup(pages, &second);
+
+                if (g_hash_table_contains(done, GUINT_TO_POINTER(p->e[j]))) {
+                    continue;
+                }
+                g_hash_table_add(done, GUINT_TO_POINTER(p->e[j]));
+                fprintf(o, "c%" VADDR_PRIx " %" VADDR_PRIx " %" VADDR_PRIx
+                        " ", er->addr, base, er->addr);
+                for (size_t b = 0; b < size; b++) {
+                    fprintf(o, "%02x", b < 4096 ? p0[b] : p1[b - 4096]);
+                }
+                fprintf(o, "\n");
+            }
+        }
+        fprintf(stderr, "regions: %u units for %u forms\n",
+                g_hash_table_size(done), g_hash_table_size(picks));
+        if (o) {
+            fclose(o);
+        }
+    }
+    exit(0);
+}
+#endif
+
+#if defined(CONFIG_LINUX) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+#include <sys/mman.h>
+#include "user/guest-host.h"
+#include "user/mmap.h"
+#include "accel/tcg/cpu-loop.h"
+#include "exec/target_page.h"
+#include "qemu/memalign.h"
+#include "fpu/softfloat.h"
+#include "../host-fpenv.h"
+
+/*
+ * The run tool (XTCG_DT_RUN=FILE, a development aid, qemu-x86_64 only):
+ * each region's unit run from random states and compared with TCG, which
+ * single-steps the same instructions from the same state.  Three runs per
+ * state: the entry poll firing (nothing executes); the first back edge's
+ * poll firing; N back edges taken (N 2-16, counted by a thunk in place of
+ * each back edge's fast-path branch, so the loop head is reached with the
+ * flags as the back edge leaves them).  Compared: the 16 GPRs, XMM0-15,
+ * RIP, the flags the executed path left defined, and the scratch memory.
+ */
+
+typedef struct XtdState {
+    uint64_t r[16];
+    uint64_t rip, nzcv, pf, af;
+    uint64_t ring;                  /* x17, the direct ring's top */
+    uint64_t pad;
+    uint64_t x[32];                 /* XMM0-15, low quadword first (+176) */
+    uint64_t y[32];                 /* their upper halves (env's) */
+} XtdState;
+
+
+/* Set by xtd_exit_hit_asm: the run left through a landing (a hit). */
+uint32_t xtd_hit;
+
+/*
+ * Enter a unit: X0 the state, X1 the code, X2 env (x28).  A stub leaves
+ * through xtd_exit_asm with the next RIP in x10.  sp is the unit's
+ * untouched; the state's address is kept at [sp, #112], d8-d15 at
+ * [sp, #128].
+ */
+asm(
+    "   .text\n"
+    "   .p2align 4\n"
+    "   .globl xtd_enter_asm\n"
+    "   .hidden xtd_enter_asm\n"
+    "   .type xtd_enter_asm, %function\n"
+    "xtd_enter_asm:\n"
+    "   hint #34\n"
+    "   stp x29, x30, [sp, #-192]!\n"
+    "   stp x19, x20, [sp, #16]\n"
+    "   stp x21, x22, [sp, #32]\n"
+    "   stp x23, x24, [sp, #48]\n"
+    "   stp x25, x26, [sp, #64]\n"
+    "   stp x27, x28, [sp, #80]\n"
+    "   str x0, [sp, #112]\n"
+    "   stp d8, d9, [sp, #128]\n"
+    "   stp d10, d11, [sp, #144]\n"
+    "   stp d12, d13, [sp, #160]\n"
+    "   stp d14, d15, [sp, #176]\n"
+    "   ldp q0, q1, [x0, #176]\n"
+    "   ldp q2, q3, [x0, #208]\n"
+    "   ldp q4, q5, [x0, #240]\n"
+    "   ldp q6, q7, [x0, #272]\n"
+    "   ldp q8, q9, [x0, #304]\n"
+    "   ldp q10, q11, [x0, #336]\n"
+    "   ldp q12, q13, [x0, #368]\n"
+    "   ldp q14, q15, [x0, #400]\n"
+    "   mov x28, x2\n"
+    "   mov x16, x1\n"
+    "   ldr x10, [x0, #136]\n"
+    "   msr nzcv, x10\n"
+    "   ldr x9, [x0, #144]\n"
+    "   ldr x24, [x0, #152]\n"
+    "   ldr x17, [x0, #160]\n"
+    "   ldr x8, [x0, #0]\n"
+    "   ldr x1, [x0, #16]\n"
+    "   ldr x27, [x0, #24]\n"
+    "   ldr x23, [x0, #32]\n"
+    "   ldr x29, [x0, #40]\n"
+    "   ldr x25, [x0, #48]\n"
+    "   ldr x26, [x0, #56]\n"
+    "   ldp x2, x3, [x0, #64]\n"
+    "   ldp x4, x5, [x0, #80]\n"
+    "   ldp x19, x20, [x0, #96]\n"
+    "   ldp x21, x22, [x0, #112]\n"
+    "   ldr x0, [x0, #8]\n"
+    "   br x16\n"
+    "   .size xtd_enter_asm, . - xtd_enter_asm\n"
+    "   .p2align 4\n"
+    "   .globl xtd_exit_asm\n"
+    "   .hidden xtd_exit_asm\n"
+    "   .type xtd_exit_asm, %function\n"
+    "xtd_exit_asm:\n"
+    "   hint #36\n"
+    "   ldr x11, [sp, #112]\n"
+    "   str x8, [x11, #0]\n"
+    "   str x0, [x11, #8]\n"
+    "   str x1, [x11, #16]\n"
+    "   str x27, [x11, #24]\n"
+    "   str x23, [x11, #32]\n"
+    "   str x29, [x11, #40]\n"
+    "   str x25, [x11, #48]\n"
+    "   str x26, [x11, #56]\n"
+    "   stp x2, x3, [x11, #64]\n"
+    "   stp x4, x5, [x11, #80]\n"
+    "   stp x19, x20, [x11, #96]\n"
+    "   stp x21, x22, [x11, #112]\n"
+    "   str x10, [x11, #128]\n"
+    "   mrs x12, nzcv\n"
+    "   str x12, [x11, #136]\n"
+    "   str x9, [x11, #144]\n"
+    "   str x24, [x11, #152]\n"
+    "   str x17, [x11, #160]\n"
+    "   stp q0, q1, [x11, #176]\n"
+    "   stp q2, q3, [x11, #208]\n"
+    "   stp q4, q5, [x11, #240]\n"
+    "   stp q6, q7, [x11, #272]\n"
+    "   stp q8, q9, [x11, #304]\n"
+    "   stp q10, q11, [x11, #336]\n"
+    "   stp q12, q13, [x11, #368]\n"
+    "   stp q14, q15, [x11, #400]\n"
+    "   ldp d8, d9, [sp, #128]\n"
+    "   ldp d10, d11, [sp, #144]\n"
+    "   ldp d12, d13, [sp, #160]\n"
+    "   ldp d14, d15, [sp, #176]\n"
+    "   ldp x19, x20, [sp, #16]\n"
+    "   ldp x21, x22, [sp, #32]\n"
+    "   ldp x23, x24, [sp, #48]\n"
+    "   ldp x25, x26, [sp, #64]\n"
+    "   ldp x27, x28, [sp, #80]\n"
+    "   ldp x29, x30, [sp], #192\n"
+    "   ret\n"
+    "   .size xtd_exit_asm, . - xtd_exit_asm\n"
+    "   .p2align 4\n"
+    "   .globl xtd_exit_hit_asm\n"
+    "   .hidden xtd_exit_hit_asm\n"
+    "   .type xtd_exit_hit_asm, %function\n"
+    "xtd_exit_hit_asm:\n"
+    "   hint #36\n"
+    "   adrp x11, xtd_hit\n"
+    "   mov w12, #1\n"
+    "   str w12, [x11, :lo12:xtd_hit]\n"
+    "   b xtd_exit_asm\n"
+    "   .size xtd_exit_hit_asm, . - xtd_exit_hit_asm\n"
+);
+
+#define XTD_SCR         0x200000000ull      /* the scratch memory, guest */
+#define XTD_SCR_SIZE    (1u << 20)
+#define XTD_ARITH       (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C)
+#define XTD_FENV_AT     1024                /* x28 within the fake env */
+#define XTD_FENV_COUNT  8                   /* the back-edge counter */
+
+static uint64_t xtd_rng;
+
+static uint64_t rnd(void)
+{
+    xtd_rng ^= xtd_rng >> 12;
+    xtd_rng ^= xtd_rng << 25;
+    xtd_rng ^= xtd_rng >> 27;
+    return xtd_rng * 0x2545f4914f6cdd1dull;
+}
+
+/*
+ * A value: a pointer into the scratch (PTR percent, mostly 16-byte
+ * aligned), else mostly small integers.  MEM: a memory word, whose small
+ * values are two 32-bit halves (fields as well as pointers).
+ */
+static uint64_t rnd_val(unsigned ptr, bool mem)
+{
+    /* Sign and width boundaries, where overflow and carries change. */
+    static const uint64_t edge[] = {
+        0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000,
+        0xffffffff, 0x7fffffffffffffffull, 0x8000000000000000ull, 0,
+    };
+    unsigned k = rnd() % 100;
+
+    if (k < ptr) {
+        uint64_t p = XTD_SCR + 0x1000 + rnd() % (XTD_SCR_SIZE - 0x2000);
+
+        return rnd() % 4 ? p & ~15ull : p;
+    } else if (!mem && k < ptr + (100 - ptr) * 15 / 100) {
+        return edge[rnd() % ARRAY_SIZE(edge)] + rnd() % 3 - 1;
+    } else if (k < ptr + (100 - ptr) * 6 / 10) {
+        return mem ? (rnd() % 16) | (rnd() % 16) << 32 : rnd() % 64;
+    } else if (k < ptr + (100 - ptr) * 7 / 10) {
+        return mem ? (uint32_t)-(rnd() % 16) : -(rnd() % 64);
+    } else if (k < ptr + (100 - ptr) * 85 / 100) {
+        return (uint32_t)rnd();
+    }
+    return rnd();
+}
+
+/*
+ * A floating point value's bits: a double (half the time) or two floats,
+ * mostly the values where results and flags change: zeros, infinities,
+ * quiet and signaling NaNs, denormals, the integer conversions' limits,
+ * halves (rounding); else of moderate magnitude.
+ */
+static uint64_t rnd_fp32(void)
+{
+    static const uint32_t edge[] = {
+        0, 0x80000000, 0x3f800000, 0xbfc00000, 0x40200000, 0x3f000000,
+        0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000, 0x7f800001,
+        0x7fa00000, 1, 0x007fffff, 0x00800000, 0x80000001, 0x7f7fffff,
+        0x4f000000, 0xcf000000, 0x4effffff, 0xcf000001, 0x5f000000,
+        0xdf000000, 0x5effffff,
+    };
+
+    if (rnd() % 2) {
+        return edge[rnd() % ARRAY_SIZE(edge)];
+    }
+    return (rnd() & 0x807fffff) | (uint32_t)(127 - 30 + rnd() % 61) << 23;
+}
+
+static uint64_t rnd_fp(void)
+{
+    static const uint64_t edge[] = {
+        0, 0x8000000000000000ull, 0x3ff0000000000000ull,
+        0xbff8000000000000ull, 0x4004000000000000ull, 0x3fe0000000000000ull,
+        0x7ff0000000000000ull, 0xfff0000000000000ull, 0x7ff8000000000000ull,
+        0xfff8000000000000ull, 0x7ff0000000000001ull, 0x7ff4000000000000ull,
+        1, 0x000fffffffffffffull, 0x0010000000000000ull,
+        0x8000000000000001ull, 0x7fefffffffffffffull, 0x41e0000000000000ull,
+        0xc1e0000000000000ull, 0x41dfffffffe00000ull, 0xc1e0000000200000ull,
+        0x43e0000000000000ull, 0xc3e0000000000000ull, 0x43dfffffffffffffull,
+        0x3fd5555555555555ull, 0x36a0000000000000ull,
+    };
+
+    if (rnd() % 2) {
+        return rnd_fp32() | rnd_fp32() << 32;
+    }
+    if (rnd() % 2) {
+        return edge[rnd() % ARRAY_SIZE(edge)];
+    }
+    return (rnd() & 0x800fffffffffffffull) |
+           (uint64_t)(1023 - 60 + rnd() % 121) << 52;
+}
+
+static const char *const xtd_reg_name[16] = {
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+};
+
+static uint64_t f2ef(uint8_t f)
+{
+    return (f & F_C ? CC_C : 0) | (f & F_P ? CC_P : 0) |
+           (f & F_A ? CC_A : 0) | (f & F_Z ? CC_Z : 0) |
+           (f & F_S ? CC_S : 0) | (f & F_O ? CC_O : 0);
+}
+
+/* EFLAGS' arithmetic flags into the direct ABI's form, and back. */
+static void ef_to_direct(uint64_t ef, XtdState *st)
+{
+    uint64_t pf = rnd(), af = rnd();
+
+    st->nzcv = (ef & CC_S ? 1ull << 31 : 0) | (ef & CC_Z ? 1ull << 30 : 0) |
+               (ef & CC_C ? 0 : 1ull << 29) | (ef & CC_O ? 1ull << 28 : 0);
+    /* PF: even parity of x9's low byte; AF: bit 4 of x24 ^ x9. */
+    if (!__builtin_parity(pf & 0xff) != !!(ef & CC_P)) {
+        pf ^= 1;
+    }
+    if ((((af ^ pf) >> 4) & 1) != !!(ef & CC_A)) {
+        af ^= 16;
+    }
+    st->pf = pf;
+    st->af = af;
+}
+
+static uint64_t ef_from_direct(const XtdState *st)
+{
+    return (st->nzcv & (1ull << 31) ? CC_S : 0) |
+           (st->nzcv & (1ull << 30) ? CC_Z : 0) |
+           (st->nzcv & (1ull << 29) ? 0 : CC_C) |
+           (st->nzcv & (1ull << 28) ? CC_O : 0) |
+           (__builtin_parity(st->pf & 0xff) ? 0 : CC_P) |
+           ((st->af ^ st->pf) & 16 ? CC_A : 0);
+}
+
+/* The flags undefined after IN executes, from those undefined before. */
+static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
+{
+    MemOp ot = in->d.op[0].ot;
+    unsigned cnt;
+
+    switch (in->op) {
+    case XTD_ADD: case XTD_SUB: case XTD_CMP: case XTD_NEG:
+    case XTD_ADC: case XTD_SBB:
+        return 0;
+    case XTD_BT: case XTD_BTC: case XTD_BTS: case XTD_BTR:
+        return (undef & F_Z) | (F_ALL & ~F_Z & ~F_C);
+    case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
+        return F_A;
+    case XTD_MUL: case XTD_IMUL1:
+        return F_S | F_Z | F_A | F_P;
+    case XTD_DIV: case XTD_IDIV:
+        return F_ALL;
+    case XTD_ROL: case XTD_ROR:
+        cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
+              : (in->d.op[2].unit == X86_OP_INT ? rcx : in->d.immediate) &
+                (ot == MO_64 ? 63 : 31);
+        return cnt ? undef & ~(F_C | F_O) : undef;
+    case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST:
+        return F_A;
+    case XTD_INC: case XTD_DEC:
+        return undef & F_C;
+    case XTD_IMUL3:
+        return F_S | F_Z | F_A | F_P;
+    case XTD_SHLD: case XTD_SHRD:
+        cnt = (in->d.e.op3 != X86_TYPE_I ? rcx : in->d.immediate) &
+              (ot == MO_64 ? 63 : 31);
+        return cnt ? F_A | (cnt != 1 ? F_O : 0) : undef;
+    case XTD_SHL: case XTD_SHR: case XTD_SAR:
+        cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
+              : (in->d.op[2].unit == X86_OP_INT ? rcx : in->d.immediate) &
+                (ot == MO_64 ? 63 : 31);
+        if (!cnt) {
+            return undef;
+        }
+        return F_A | (cnt != 1 ? F_O : 0) |
+               (ot < MO_32 && cnt >= (8u << ot) ? F_C : 0);
+    default:
+        return undef;
+    }
+}
+
+enum { RUN_OK, RUN_OOB, RUN_FAULT, RUN_LONG, RUN_CROSS };
+
+/*
+ * Pages the unit reads at constant addresses (RIP-relative accesses, a
+ * RIP-relative LEA's table): mapped at their guest addresses, filled per
+ * state, compared like the scratch.
+ */
+#define XTD_XPAGES 16
+static vaddr xtd_xpage[XTD_XPAGES];
+static int xtd_nxpage;
+
+/* The unit's code window: its bytes may be read (jump tables), not written. */
+static vaddr xtd_code_lo, xtd_code_hi;
+
+static bool in_xpage(uint64_t a, unsigned size)
+{
+    for (int i = 0; i < xtd_nxpage; i++) {
+        if (a - xtd_xpage[i] <= 4096 - size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The implicit stack access of a stack operation: its address, or false. */
+static bool stack_ea(CPUX86State *env, const XtdInsn *in, uint64_t *a)
+{
+    switch (in->op) {
+    case XTD_PUSH: case XTD_CALL: case XTD_CALLM:
+        *a = env->regs[R_ESP] - 8;
+        return true;
+    case XTD_POP: case XTD_RET:
+        *a = env->regs[R_ESP];
+        return true;
+    default:
+        return false;
+    }
+}
+
+/*
+ * Whether IN's memory access, if any, lies in the scratch memory: RUN_OK,
+ * RUN_OOB, or RUN_CROSS for one across a 16-byte boundary (an ordered
+ * access's alignment fault, the runtime's CROSSING record).
+ */
+/* IN's memory operand's index (-1: none) and address. */
+static int ea_of(CPUX86State *env, const XtdInsn *in, uint64_t *addr)
+{
+    const AddressParts *m = &in->d.mem;
+    uint64_t a;
+    int i;
+
+    if (in->op == XTD_LEA || in->op == XTD_NOP) {
+        return -1;
+    }
+    for (i = 0; i < 3 && !in->d.op[i].has_ea; i++) {
+        continue;
+    }
+    if (i == 3) {
+        return -1;
+    }
+    a = m->disp;
+    if (m->base >= 0) {
+        a += env->regs[m->base];
+    }
+    if (m->index >= 0) {
+        a += env->regs[m->index] << m->scale;
+    }
+    if (in->ds.aflag == MO_32) {
+        a = (uint32_t)a;
+    }
+    *addr = a;
+    return i;
+}
+
+static int ea_ok(CPUX86State *env, const XtdInsn *in)
+{
+    uint64_t a;
+    int i;
+
+    if (stack_ea(env, in, &a) &&
+        (a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16)) {
+        return RUN_OOB;
+    }
+    i = ea_of(env, in, &a);
+    if (i < 0) {
+        return RUN_OK;
+    }
+    if (!in_xpage(a, 1u << in->d.op[i].ot) &&
+        !(i > 0 && a - xtd_code_lo <= xtd_code_hi - xtd_code_lo - 8)) {
+        if (in->ds.override == R_FS || in->ds.override == R_GS) {
+            return RUN_OOB;
+        }
+        if (a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16) {
+            return RUN_OOB;
+        }
+    }
+    if (!is_vec(in) && (a & 15) + (1u << in->d.op[i].ot) > 16) {
+        return RUN_CROSS;       /* vector accesses are unordered */
+    }
+    return RUN_OK;
+}
+
+/*
+ * Whether DIV/IDIV IN, about to run in ENV, is off the fast path its
+ * lowering takes (lower_div): the unit leaves to it.
+ */
+static bool div_slow(CPUX86State *env, const XtdInsn *in)
+{
+    bool sf = in->d.op[1].ot == MO_64;
+    uint64_t ax = env->regs[R_EAX], dx = env->regs[R_EDX], b, a;
+
+    if (!may_leave(in) || in->d.op[1].ot < MO_16) {
+        return false;
+    }
+    if (ea_of(env, in, &a) == 1) {
+        b = sf ? ldq_le_p(g2h_untagged(a))
+            : in->d.op[1].ot == MO_16 ? lduw_le_p(g2h_untagged(a))
+                                      : ldl_le_p(g2h_untagged(a));
+    } else {
+        b = env->regs[in->d.op[1].n];
+    }
+    if (in->d.op[1].ot == MO_16) {
+        int64_t n = (int32_t)((uint32_t)(uint16_t)dx << 16 | (uint16_t)ax);
+
+        if (in->op == XTD_DIV) {
+            return (uint16_t)dx >= (uint16_t)b;
+        }
+        return (int16_t)b == 0 || n / (int16_t)b != (int16_t)(n / (int16_t)b);
+    }
+    if (!sf) {
+        int64_t n = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)ax);
+
+        if (in->op == XTD_DIV) {
+            return (uint32_t)dx >= (uint32_t)b;
+        }
+        return (int32_t)b == 0 || (n == INT64_MIN && (int32_t)b == -1) ||
+               n / (int32_t)b != (int32_t)(n / (int32_t)b);
+    }
+    if (in->op == XTD_DIV) {
+        return dx != 0 || b == 0;
+    }
+    return dx != (uint64_t)((int64_t)ax >> 63) || b == 0 ||
+           (ax == 1ull << 63 && b == ~0ull);
+}
+
+/*
+ * Where each GPR's value came from, during a TCG run: initial registers
+ * and memory words, so that a state whose access leaves the scratch can be
+ * repaired at its sources and run again.
+ */
+typedef struct XtdSrc {
+    int n;
+    struct {
+        int8_t reg;             /* an initial register, or -1: memory */
+        uint8_t size;
+        uint64_t addr;
+    } e[8];
+} XtdSrc;
+
+static XtdSrc xtd_src[16];
+
+/* Memory the run stored to: a later load's sources are the stored value's. */
+static struct {
+    uint64_t addr;
+    XtdSrc src;
+} xtd_stored[64];
+static int xtd_nstored;
+
+static void src_add(XtdSrc *acc, int reg, int size, uint64_t addr)
+{
+    for (int i = 0; i < acc->n; i++) {
+        if (acc->e[i].reg == reg && acc->e[i].addr == addr) {
+            return;
+        }
+    }
+    if (acc->n < 8) {
+        acc->e[acc->n].reg = reg;
+        acc->e[acc->n].size = size;
+        acc->e[acc->n++].addr = addr;
+    }
+}
+
+static void src_union(XtdSrc *acc, const XtdSrc *b)
+{
+    for (int i = 0; i < b->n; i++) {
+        src_add(acc, b->e[i].reg, b->e[i].size, b->e[i].addr);
+    }
+}
+
+static void src_mem(XtdSrc *acc, uint64_t a, int size)
+{
+    for (int i = xtd_nstored - 1; i >= 0; i--) {
+        if (xtd_stored[i].addr == a) {
+            src_union(acc, &xtd_stored[i].src);
+            return;
+        }
+    }
+    src_add(acc, -1, size, a);
+}
+
+/* Before IN executes: its destination's sources. */
+static void src_track(CPUX86State *env, const XtdInsn *in)
+{
+    const X86DecodedOp *o0 = &in->d.op[0];
+    XtdSrc acc = { 0 };
+    uint64_t a;
+
+    if (in->op == XTD_PUSH || in->op == XTD_CALL || in->op == XTD_CALLM) {
+        int k = xtd_nstored < ARRAY_SIZE(xtd_stored) ? xtd_nstored++
+                : ARRAY_SIZE(xtd_stored) - 1;
+
+        xtd_stored[k].addr = env->regs[R_ESP] - 8;
+        xtd_stored[k].src.n = 0;
+        if (in->op == XTD_PUSH && in->d.op[1].unit == X86_OP_INT &&
+            !in->d.op[1].has_ea) {
+            xtd_stored[k].src = xtd_src[in->d.op[1].n];
+        }
+        return;
+    }
+    if (in->op == XTD_POP) {
+        if (o0->unit == X86_OP_INT && !o0->has_ea && o0->n != R_ESP) {
+            XtdSrc pacc = { 0 };
+
+            src_mem(&pacc, env->regs[R_ESP], 8);
+            xtd_src[o0->n] = pacc;
+        }
+        return;
+    }
+    if (is_vec(in)) {
+        if (o0->unit == X86_OP_INT && !o0->has_ea) {
+            xtd_src[o0->n].n = 0;
+        }
+        return;
+    }
+    if (in->op == XTD_MOV && o0->has_ea && in->d.op[1].unit == X86_OP_INT &&
+        ea_of(env, in, &a) == 0) {
+        /* A register stored: remember where its value came from. */
+        int k = xtd_nstored < ARRAY_SIZE(xtd_stored) ? xtd_nstored++
+                : ARRAY_SIZE(xtd_stored) - 1;
+
+        xtd_stored[k].addr = a;
+        xtd_stored[k].src = xtd_src[in->d.op[1].n];
+        return;
+    }
+    if (implicit_writes(in)) {
+        /* rDX:rAX from both and the operand. */
+        int m = ea_of(env, in, &a);
+
+        src_union(&acc, &xtd_src[R_EAX]);
+        src_union(&acc, &xtd_src[R_EDX]);
+        if (m == 1) {
+            src_mem(&acc, a, 1 << in->d.op[1].ot);
+        } else if (in->d.op[1].unit == X86_OP_INT) {
+            src_union(&acc, &xtd_src[in->d.op[1].n]);
+        }
+        xtd_src[R_EAX] = xtd_src[R_EDX] = acc;
+        return;
+    }
+    if (in->op == XTD_CMP || in->op == XTD_TEST || in->op == XTD_JCC ||
+        in->op == XTD_JMP || in->op == XTD_NOP ||
+        o0->unit != X86_OP_INT || o0->has_ea) {
+        return;
+    }
+    if (in->op == XTD_LEA) {
+        if (in->d.mem.base >= 0) {
+            src_union(&acc, &xtd_src[in->d.mem.base]);
+        }
+        if (in->d.mem.index >= 0) {
+            src_union(&acc, &xtd_src[in->d.mem.index]);
+        }
+    } else {
+        int m = ea_of(env, in, &a);
+
+        if (in->op != XTD_MOV || hbyte(in, o0) || o0->ot < MO_32) {
+            src_union(&acc, &xtd_src[gnum(in, o0)]);
+        }
+        for (int k = 1; k < 3; k++) {
+            if (k == m) {
+                src_mem(&acc, a, 1 << in->d.op[k].ot);
+            } else if (in->d.op[k].unit == X86_OP_INT) {
+                src_union(&acc, &xtd_src[gnum(in, &in->d.op[k])]);
+            }
+        }
+    }
+    xtd_src[gnum(in, o0)] = acc;
+}
+
+static void src_set(const XtdSrc *sr, int i, uint64_t v, XtdState *st,
+                    uint8_t *pre)
+{
+    if (sr->e[i].reg >= 0) {
+        st->r[sr->e[i].reg] = v;
+    } else if (sr->e[i].addr >= XTD_SCR &&
+               sr->e[i].addr + sr->e[i].size <= XTD_SCR + XTD_SCR_SIZE) {
+        memcpy(pre + sr->e[i].addr - XTD_SCR, &v, sr->e[i].size);
+    }
+}
+
+/*
+ * IN's access left the scratch or crossed 16 bytes: an index from small
+ * values, a base from a new aligned pointer (its other sources small).
+ * False if there is nothing to repair.
+ */
+static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
+                       uint8_t *pre, bool cross)
+{
+    const AddressParts *m = &in->d.mem;
+    bool done = false;
+    int base = m->base, index = m->index;
+    uint64_t sa;
+
+    if (stack_ea(env, in, &sa) &&
+        (sa < XTD_SCR || sa > XTD_SCR + XTD_SCR_SIZE - 16)) {
+        base = R_ESP;       /* the stack itself */
+        index = -1;
+    }
+
+    /*
+     * Which of base and index is the pointer: the one already in the
+     * scratch, else either (an unscaled index can be the pointer).
+     */
+    if (base >= 0 && index >= 0 && m->scale == 0) {
+        bool bp = env->regs[base] - XTD_SCR < XTD_SCR_SIZE ||
+                  in_xpage(env->regs[base], 1) ||
+                  env->regs[base] - xtd_code_lo < xtd_code_hi - xtd_code_lo;
+        bool ip = env->regs[index] - XTD_SCR < XTD_SCR_SIZE;
+
+        if ((ip && !bp) || (!ip && !bp && rnd() % 2)) {
+            base = m->index;
+            index = m->base;
+        }
+    }
+    if (index >= 0) {
+        int64_t v = env->regs[index] << m->scale;
+
+        if (cross || v < -0x8000 || v > 0x8000) {
+            /* Small; for a crossing, multiples of 16 (aligned). */
+            for (int i = 0; i < xtd_src[index].n; i++) {
+                src_set(&xtd_src[index], i,
+                        cross ? (rnd() % 4) * 16 : rnd() % 8, st, pre);
+            }
+            done = xtd_src[index].n > 0;
+        }
+    }
+    if (base >= 0 && !in_xpage(env->regs[base], 1) &&
+        env->regs[base] - xtd_code_lo >= xtd_code_hi - xtd_code_lo &&
+        (!done || cross || env->regs[base] < XTD_SCR + 0x1000 ||
+         env->regs[base] > XTD_SCR + XTD_SCR_SIZE - 0x1000)) {
+        const XtdSrc *sr = &xtd_src[base];
+        uint64_t p = (XTD_SCR + 0x4000 +
+                      rnd() % (XTD_SCR_SIZE - 0x8000)) & ~15ull;
+
+        for (int i = 0; i < sr->n; i++) {
+            src_set(sr, i, i == 0 && (sr->e[i].reg >= 0 ||
+                                      sr->e[i].size == 8) ? p : rnd() % 8,
+                    st, pre);
+        }
+        done |= sr->n > 0;
+    }
+    return done;
+}
+
+static int lowered_index(XtdUnit *u, int nlow, vaddr pc)
+{
+    for (int i = 0; i < nlow; i++) {
+        if (u->insn[i].pc == pc) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/*
+ * TCG, one instruction at a time from IN (EF its flags) until an exit (an
+ * instruction not in the unit) or the NBACK'th back edge (a step to an
+ * instruction at or before the last).
+ */
+static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
+                   const XtdState *in, uint64_t ef, int nback, XtdState *out,
+                   uint64_t *ef_out, uint8_t *undef, uint64_t *hits,
+                   int *fail, int *last_out, vaddr stop_pc, bool *stopped)
+{
+    CPUX86State *env = cpu_env(cs);
+    int backs = 0, steps;
+    uint64_t rcx = 0;
+
+    xtd_nstored = 0;
+    for (int i = 0; i < 16; i++) {
+        xtd_src[i].n = 1;
+        xtd_src[i].e[0].reg = i;
+        xtd_src[i].e[0].size = 8;
+        xtd_src[i].e[0].addr = 0;
+    }
+
+    memcpy(env->regs, in->r, sizeof(in->r));
+    for (int i = 0; i < 16; i++) {
+        env->xmm_regs[i].ZMM_Q(0) = in->x[2 * i];
+        env->xmm_regs[i].ZMM_Q(1) = in->x[2 * i + 1];
+        env->xmm_regs[i].ZMM_Q(2) = in->y[2 * i];
+        env->xmm_regs[i].ZMM_Q(3) = in->y[2 * i + 1];
+    }
+    env->eip = start;
+    env->eflags = (env->eflags & ~XTD_ARITH) | ef;
+    *undef = 0;
+    steps = 0;
+    *stopped = false;
+    for (int last = -1; steps < 100000; steps++) {
+        int idx = lowered_index(u, nlow, env->eip), r;
+
+        if (idx < 0) {
+            break;
+        }
+        /*
+         * A back edge polls; so does a landing reached from inside the run
+         * (its poll fires in the poll run, NBACK 1).
+         */
+        if (last >= 0 && (idx <= last || (nback == 1 && u->insn[idx].landing))
+            && ++backs == nback) {
+            break;
+        }
+        last = idx;
+        r = ea_ok(env, &u->insn[idx]);
+        if (r != RUN_OK) {
+            *fail = idx;
+            return r;
+        }
+        if (div_slow(env, &u->insn[idx])) {
+            /* The unit leaves to it, with the state before it. */
+            break;
+        }
+        if (stop_pc && env->eip == stop_pc) {
+            /*
+             * The record's instruction, not executed: its accesses before
+             * the record's are the direct side's, checked above.
+             */
+            *stopped = true;
+            break;
+        }
+        src_track(env, &u->insn[idx]);
+        rcx = env->regs[R_ECX];
+        /* An exit request (EXCP_INTERRUPT) executes nothing: again. */
+        for (int k = 0; k < 4; k++) {
+            cpu_exec_start(cs);
+            r = cpu_exec(cs);
+            cpu_exec_end(cs);
+            qemu_process_cpu_events(cs);
+            if (r != EXCP_INTERRUPT) {
+                break;
+            }
+        }
+        if (r != EXCP_DEBUG) {
+            if (getenv("XTCG_DT_VERBOSE")) {
+                fprintf(stderr, "xtd: tcg stopped with 0x%x at %" PRIx64
+                        " (step %d, cr2 %" PRIx64 ")\n", r,
+                        (uint64_t)env->eip, steps, (uint64_t)env->cr[2]);
+            }
+            return RUN_FAULT;
+        }
+        *undef = undef_after(&u->insn[idx], *undef, rcx);
+        hits[idx]++;
+        *last_out = idx;
+        if (u->insn[idx].op == XTD_CALL || u->insn[idx].op == XTD_CALLM ||
+            u->insn[idx].op == XTD_RET || u->insn[idx].op == XTD_JMPM) {
+            steps++;
+            break;          /* the direct side leaves the unit here */
+        }
+    }
+    if (steps == 100000) {
+        return RUN_LONG;
+    }
+    memcpy(out->r, env->regs, sizeof(out->r));
+    for (int i = 0; i < 16; i++) {
+        out->x[2 * i] = env->xmm_regs[i].ZMM_Q(0);
+        out->x[2 * i + 1] = env->xmm_regs[i].ZMM_Q(1);
+        out->y[2 * i] = env->xmm_regs[i].ZMM_Q(2);
+        out->y[2 * i + 1] = env->xmm_regs[i].ZMM_Q(3);
+    }
+    out->rip = env->eip;
+    *ef_out = env->eflags & XTD_ARITH;
+    return RUN_OK;
+}
+
+typedef struct XtdRunStats {
+    uint64_t states, oob, fault, longrun, cross, compared, bad, repairs,
+             unrepaired, hits_owed, hits_seen;
+    uint64_t hits[XTD_MAX_INSNS];
+    uint64_t exit_rip[16], exit_n[4][16];   /* poll, count, join, record */
+    uint64_t rec_reached, rec_compared;
+    uint64_t rec_hit[XTD_MAX_REC];
+    uint64_t fail_at[XTD_MAX_INSNS];        /* skipped runs' last insn */
+    int nexit;
+} XtdRunStats;
+
+/* Compare and report one run; true if they agree. */
+static bool compare(const char *name, const char *mode, uint64_t state,
+                    int nback, const XtdState *in, uint64_t ef_in,
+                    const XtdState *t, uint64_t ef_t, uint8_t undef,
+                    const XtdState *d, const uint8_t *tmem,
+                    const uint8_t *dmem, XtdRunStats *rs, bool xok)
+{
+    uint64_t mask = XTD_ARITH & ~f2ef(undef);
+    uint64_t ef_d = ef_from_direct(d);
+    bool ok = t->rip == d->rip && (ef_t & mask) == (ef_d & mask) &&
+              !memcmp(t->r, d->r, sizeof(t->r)) &&
+              !memcmp(t->x, d->x, sizeof(t->x)) &&
+              !memcmp(t->y, d->y, sizeof(t->y)) &&
+              !memcmp(tmem, dmem, XTD_SCR_SIZE) && xok;
+
+    rs->compared++;
+    if (ok) {
+        return true;
+    }
+    if (rs->bad++ >= 8) {
+        return false;
+    }
+    fprintf(stderr, "MISMATCH %s %s state %" PRIu64 " n %d: rip tcg %"
+            PRIx64 " direct %" PRIx64 "; flags in %03" PRIx64 " tcg %03"
+            PRIx64 " direct %03" PRIx64 " (compared %03" PRIx64 ")\n",
+            name, mode, state, nback, t->rip, d->rip, ef_in, ef_t, ef_d,
+            mask);
+    for (int i = 0; i < 16; i++) {
+        fprintf(stderr, "   %-3s in %016" PRIx64 " tcg %016" PRIx64
+                " direct %016" PRIx64 "%s\n", xtd_reg_name[i], in->r[i],
+                t->r[i], d->r[i], t->r[i] != d->r[i] ? "  <<" : "");
+    }
+    for (int i = 0; i < 16; i++) {
+        if (t->x[2 * i] != d->x[2 * i] || t->x[2 * i + 1] != d->x[2 * i + 1]) {
+            fprintf(stderr, "   xmm%-2d in %016" PRIx64 "%016" PRIx64
+                    " tcg %016" PRIx64 "%016" PRIx64 " direct %016" PRIx64
+                    "%016" PRIx64 "  <<\n", i, in->x[2 * i + 1], in->x[2 * i],
+                    t->x[2 * i + 1], t->x[2 * i], d->x[2 * i + 1], d->x[2 * i]);
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        if (t->y[2 * i] != d->y[2 * i] || t->y[2 * i + 1] != d->y[2 * i + 1]) {
+            fprintf(stderr, "   ymm%-2dh in %016" PRIx64 "%016" PRIx64
+                    " tcg %016" PRIx64 "%016" PRIx64 " direct %016" PRIx64
+                    "%016" PRIx64 "  <<\n", i, in->y[2 * i + 1], in->y[2 * i],
+                    t->y[2 * i + 1], t->y[2 * i], d->y[2 * i + 1], d->y[2 * i]);
+        }
+    }
+    if (!xok) {
+        fprintf(stderr, "   an extra page differs\n");
+    }
+    for (size_t o = 0; o < XTD_SCR_SIZE; o++) {
+        if (tmem[o] != dmem[o]) {
+            fprintf(stderr, "   memory differs first at %" PRIx64
+                    ": tcg %02x direct %02x\n", (uint64_t)(XTD_SCR + o),
+                    tmem[o], dmem[o]);
+            break;
+        }
+    }
+    return false;
+}
+
+/* The exit glue: to xtd_exit_asm with RIP in x10 (an empty entry's hit). */
+static uint32_t *xtd_glue;
+
+/*
+ * Landings for lookup-table entries and ring seeds, one per RIP: each
+ * leaves with its own key as the RIP (ldr x10, key; ldr x11, exit; br x11),
+ * so a hit on the wrong entry shows as the wrong RIP.
+ */
+#define XTD_LANDINGS 4096
+static uint32_t *xtd_land;
+static int xtd_nland;
+
+static uintptr_t landing_for(uint64_t rip)
+{
+    uint32_t *l;
+
+    for (int i = 0; i < xtd_nland; i++) {
+        uint64_t k;
+
+        memcpy(&k, xtd_land + 8 * i + 4, 8);
+        if (k == rip) {
+            return (uintptr_t)(xtd_land + 8 * i);
+        }
+    }
+    if (xtd_nland == XTD_LANDINGS) {
+        return (uintptr_t)xtd_glue;
+    }
+    l = xtd_land + 8 * xtd_nland++;
+    l[0] = a64_ldr_lit(XTD_T0, 16);
+    l[1] = a64_ldr_lit(XTD_T1, 20);
+    l[2] = a64_br(XTD_T1);
+    l[3] = 0xd503201f;
+    memcpy(l + 4, &rip, 8);
+    l[6] = (uint32_t)(uintptr_t)xtd_exit_hit_asm;
+    l[7] = (uint32_t)((uintptr_t)xtd_exit_hit_asm >> 32);
+    __builtin___clear_cache((char *)l, (char *)(l + 8));
+    return (uintptr_t)l;
+}
+
+/* The extra pages' contents per state, and after TCG's run. */
+static uint8_t xpre[XTD_XPAGES][4096], xpost[XTD_XPAGES][4096];
+
+static void xpages_set(uint8_t (*from)[4096])
+{
+    for (int i = 0; i < xtd_nxpage; i++) {
+        memcpy(g2h_untagged(xtd_xpage[i]), from[i], 4096);
+    }
+}
+
+static void xpages_get(uint8_t (*to)[4096])
+{
+    for (int i = 0; i < xtd_nxpage; i++) {
+        memcpy(to[i], g2h_untagged(xtd_xpage[i]), 4096);
+    }
+}
+
+static bool xpages_are(uint8_t (*want)[4096])
+{
+    for (int i = 0; i < xtd_nxpage; i++) {
+        if (memcmp(want[i], g2h_untagged(xtd_xpage[i]), 4096)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Map the pages the unit reads at constant addresses (not its code's). */
+static void xpages_map(XtdUnit *u, vaddr code_lo, vaddr code_hi)
+{
+    xtd_nxpage = 0;
+    for (int i = 0; i < u->n; i++) {
+        const XtdInsn *in = &u->insn[i];
+        bool has = false;
+
+        for (int k = 0; k < 3; k++) {
+            has |= in->d.op[k].has_ea;
+        }
+        if (!has || in->d.mem.base != -2) {
+            continue;
+        }
+        for (int k = 0; k < (in->op == XTD_LEA ? 2 : 1); k++) {
+            vaddr pg = (in->d.mem.disp & TARGET_PAGE_MASK) + 4096 * k;
+            bool dup = pg >= code_lo && pg < code_hi;
+
+            for (int j = 0; j < xtd_nxpage; j++) {
+                dup |= xtd_xpage[j] == pg;
+            }
+            if (dup || xtd_nxpage == XTD_XPAGES ||
+                target_mmap(pg, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1,
+                            0) == -1) {
+                continue;
+            }
+            xtd_xpage[xtd_nxpage++] = pg;
+        }
+    }
+}
+
+/* The unit's code, linked for the run tool, in an executable buffer. */
+static uint32_t *link_unit(XtdUnit *u)
+{
+    size_t sz = 4 * (u->nc + 8 + 6 * u->nback) + 64;
+    uint32_t *b = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint64_t exit_addr = (uintptr_t)xtd_exit_asm;
+    int w = u->nc, glue;
+
+    if (b == MAP_FAILED) {
+        fprintf(stderr, "xtd: no code buffer\n");
+        exit(1);
+    }
+    memcpy(b, u->code, 4 * u->nc);
+    if (w & 1) {
+        b[w++] = 0xd503201f;
+    }
+    glue = w;
+    xtd_glue = b + glue;
+    b[w++] = a64_ldr_lit(XTD_T1, 8);
+    b[w++] = a64_br(XTD_T1);
+    b[w++] = (uint32_t)exit_addr;
+    b[w++] = (uint32_t)(exit_addr >> 32);
+    for (int i = 0; i < u->ndisp; i++) {
+        b[u->disp_at[i]] = a64_b((glue - u->disp_at[i]) * 4);
+    }
+    for (int i = 0; i < u->nflt; i++) {
+        b[u->flt_at[i]] = a64_b((glue - u->flt_at[i]) * 4);
+    }
+    for (int k = 0; k < u->nback; k++) {
+        int thunk = w;
+
+        b[w++] = a64_ldur(3, true, XTD_T1, XTD_ENV, XTD_FENV_COUNT);
+        b[w++] = a64_addsub_i(2, true, XTD_T1, XTD_T1, 1, false);
+        b[w++] = a64_ldur(3, false, XTD_T1, XTD_ENV, XTD_FENV_COUNT);
+        b[w] = 0xb4000000 | (((u->back_slow_at[k] - w) & 0x7ffff) << 5) |
+               XTD_T1;                          /* CBZ x11 */
+        w++;
+        b[w] = a64_b((u->insn[u->back_to[k]].code_start - w) * 4);
+        w++;
+        if (u->back_tbz[k]) {
+            int at = u->back_fast_at[k];
+
+            b[at] = (b[at] & ~(0x3fffu << 5)) |
+                    (((thunk - at) & 0x3fff) << 5);
+        } else {
+            b[u->back_fast_at[k]] = a64_b((thunk - u->back_fast_at[k]) * 4);
+        }
+    }
+    /*
+     * XTCG_DT_MUTATE, the harness's own check: "cfinv" makes every CFINV a
+     * NOP; a number N flips bit 0 of word N's Rd field (the main line's
+     * word N: another register written).
+     */
+    if (getenv("XTCG_DT_MUTATE")) {
+        const char *m = getenv("XTCG_DT_MUTATE");
+
+        if (!strcmp(m, "cfinv")) {
+            for (int i = 0; i < u->nc; i++) {
+                if (b[i] == a64_cfinv()) {
+                    b[i] = 0xd503201f;
+                }
+            }
+        } else {
+            b[atoi(m)] ^= 1;
+        }
+    }
+    __builtin___clear_cache((char *)b, (char *)(b + w));
+    return b;
+}
+
+/*
+ * The word a run in MODE enters at START: the entry (mode 1), or the join's
+ * entry; the poll run enters a landing past its own poll (two words, from
+ * its code: the unit's entry, entered past the entry poll, may be one), so
+ * the next poll is the one that fires.
+ */
+static int enter_word(XtdUnit *u, int start, int mode)
+{
+    if (mode == 1) {
+        return 0;
+    }
+    if (mode == 0 && u->insn[start].landing) {
+        return u->insn[start].code_start + 2;
+    }
+    return u->insn[start].enter_at;
+}
+
+/* The YMM upper halves, which units keep in env, into and out of ENV. */
+static void ymm_to_env(void *env, const XtdState *st)
+{
+    CPUX86State *e = env;
+
+    for (int i = 0; i < 16; i++) {
+        e->xmm_regs[i].ZMM_Q(2) = st->y[2 * i];
+        e->xmm_regs[i].ZMM_Q(3) = st->y[2 * i + 1];
+    }
+}
+
+static void ymm_from_env(const void *env, XtdState *st)
+{
+    const CPUX86State *e = env;
+
+    for (int i = 0; i < 16; i++) {
+        st->y[2 * i] = e->xmm_regs[i].ZMM_Q(2);
+        st->y[2 * i + 1] = e->xmm_regs[i].ZMM_Q(3);
+    }
+}
+
+static void run_region(CPUState *cs, XtdUnit *u, const char *name,
+                       uint64_t nstates, uint8_t *tscr, uint8_t *dscr)
+{
+    static uint8_t pre[XTD_SCR_SIZE], post[XTD_SCR_SIZE];
+    static uint8_t fenv[XTD_FENV_AT + sizeof(CPUX86State)] QEMU_ALIGNED(64);
+    static XtdRunStats rs;
+    int poll_off = (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                         sizeof(CPUState));
+    uint32_t *pollw = (uint32_t *)(fenv + XTD_FENV_AT + poll_off);
+    uint64_t *count = (uint64_t *)(fenv + XTD_FENV_AT + XTD_FENV_COUNT);
+    int nlow = u->n;
+    uint32_t *code = link_unit(u);
+    vaddr pg = u->base & TARGET_PAGE_MASK;
+    size_t span = TARGET_PAGE_ALIGN(u->base + u->size) - pg;
+    bool fp = false;
+
+    memset(&rs, 0, sizeof(rs));
+    for (int i = 0; i < u->n; i++) {
+        fp |= u->insn[i].op >= XTD_FPMOV_FIRST;
+    }
+    if (target_mmap(pg, span, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == -1) {
+        fprintf(stderr, "xtd: can't map %s's code\n", name);
+        exit(1);
+    }
+    memset(g2h_untagged(pg), 0xcc, span);
+    memcpy(g2h_untagged(u->base), u->bytes, u->size);
+    xpages_map(u, pg, pg + span);
+    xtd_code_lo = pg;
+    xtd_code_hi = pg + span;
+
+    /*
+     * The lookup table (aligned to its size) and the ring, in the fake
+     * env.  Every RIP a run leaves to is entered in the table, mapped to the
+     * exit glue, so later lookups of it hit; the ring is seeded half the
+     * time with the return a RET will pop, so it takes the ring's hit path.
+     */
+    static uint64_t *ring;
+    uint64_t *lut = (uint64_t *)(uintptr_t)xtd_lut_base;
+
+    if (!ring) {
+        ring = g_malloc0(1 << 16);
+        xtd_land = mmap(NULL, XTD_LANDINGS * 32, PROT_READ | PROT_WRITE |
+                        PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+    xtd_nland = 0;
+    /*
+     * Empty entries are {0, the miss path}: a lookup of RIP 0 must not
+     * branch to 0 (here the miss path is the exit glue).
+     */
+    for (int i = 0; i < 2 << XTD_LUT_BITS; i += 2) {
+        lut[i] = 0;
+        lut[i + 1] = (uintptr_t)xtd_glue;
+    }
+
+    for (uint64_t s = 0; s < nstates; s++) {
+        XtdState in, t, d;
+        uint64_t ef, ef_t;
+        uint32_t mx;
+        int fx_t, fx_d;
+        uint8_t undef;
+        int nback, r, fail, last = -1;
+        uint64_t ring0;
+        bool owed;
+        unsigned ptr = 20 + rnd() % 41;
+
+        rs.states++;
+        for (int i = 0; i < 16; i++) {
+            in.r[i] = rnd_val(ptr, false);
+        }
+        for (int i = 0; i < 32; i++) {
+            unsigned k = rnd() % 8;
+
+            in.x[i] = k == 0 ? rnd_val(ptr, false) : k < 4 ? rnd_fp() : rnd();
+            in.y[i] = k < 2 ? rnd_fp() : rnd();
+        }
+        /* MXCSR: every rounding mode, FTZ and DAZ, some flags set. */
+        mx = 0x1f80 | (rnd() % 4) << 13 | (rnd() % 4 ? 0 : 0x8000) |
+             (rnd() % 4 ? 0 : 0x40) | (rnd() % 2 ? rnd() & 0x3f : 0);
+        in.rip = u->entry;
+        ef = rnd() & XTD_ARITH;
+        ef_to_direct(ef, &in);
+        for (size_t o = 0; o < XTD_SCR_SIZE; o += 8) {
+            uint64_t v = rnd() % 8 >= (fp ? 4 : 1) ? rnd_val(ptr, true)
+                                                    : rnd_fp();
+
+            memcpy(pre + o, &v, 8);
+        }
+        for (int i = 0; i < xtd_nxpage; i++) {
+            for (int o = 0; o < 4096; o += 8) {
+                uint64_t v = rnd_val(ptr, true);
+
+                memcpy(&xpre[i][o], &v, 8);
+            }
+        }
+        if (xtd_nland > XTD_LANDINGS - 64) {
+            /* The landings are used up: start the table and them again. */
+            for (int i = 0; i < 2 << XTD_LUT_BITS; i += 2) {
+                lut[i] = 0;
+                lut[i + 1] = (uintptr_t)xtd_glue;
+            }
+            xtd_nland = 0;
+        }
+        for (int i = 0; i < (1 << 16) / 8; i += 2) {
+            ring[i] = 0;                        /* empty: {0, the miss path} */
+            ring[i + 1] = (uintptr_t)xtd_glue;
+        }
+        in.ring = (uintptr_t)ring + (1 << 15);
+
+        /* The entry poll fires: nothing runs, the state comes back. */
+        memcpy(dscr, pre, XTD_SCR_SIZE);
+        xpages_set(xpre);
+        d = in;
+        *pollw = 0xffff0000;
+        ymm_to_env(fenv + XTD_FENV_AT, &d);
+        xtd_enter_asm(&d, code, fenv + XTD_FENV_AT);
+        ymm_from_env(fenv + XTD_FENV_AT, &d);
+        compare(name, "entry", s, 0, &in, ef, &in, ef, 0, &d, pre, dscr,
+                &rs, xpages_are(xpre));
+
+        /*
+         * Mode 0: the first back edge's poll firing, from the entry or (half
+         * the time) a join; 1: N back edges from the entry, through the
+         * entry poll; 2: N back edges from a join chosen at random.  A join's
+         * state is the same on every edge in, so it is an entry for the test.
+         */
+        for (int mode = 0; mode < (u->records ? 4 : 3); mode++) {
+            int start = u->entry_idx;
+            int rk = -1;
+            uint32_t rec_was = 0;
+            vaddr stop_pc = 0;
+            bool stopped = false;
+
+            if (mode == 3) {
+                /*
+                 * Mode 3: a fault at a record chosen at random.  Its access
+                 * branches to its recovery stub instead; TCG runs from the
+                 * entry, or half the time a join, to that instruction's
+                 * first execution.  The flags dead into the instruction
+                 * aren't compared: a handler sees env's last exported ones
+                 * there (CH-105-design §8).
+                 */
+                rk = rnd() % u->records;
+                stop_pc = xtd_stub[u->rec_stub[rk]].rip;
+            }
+            if (mode == 2 || (mode != 1 && rnd() % 2)) {
+                do {
+                    start = rnd() % nlow;
+                } while (!u->insn[start].join);
+            }
+            nback = mode == 0 ? 1 : mode == 3 ? 1000 : 2 + rnd() % 15;
+            for (int tries = 0;; tries++) {
+                memcpy(tscr, pre, XTD_SCR_SIZE);
+                xpages_set(xpre);
+                last = -1;
+                cpu_set_mxcsr(cpu_env(cs), mx);
+                r = tcg_run(cs, u, nlow, u->insn[start].pc, &in, ef, nback,
+                            &t, &ef_t, &undef, rs.hits, &fail, &last,
+                            stop_pc, &stopped);
+                if ((r != RUN_OOB && r != RUN_CROSS) || tries == 32 ||
+                    !src_repair(cpu_env(cs), &u->insn[fail], &in, pre,
+                                r == RUN_CROSS)) {
+                    break;
+                }
+                rs.repairs++;
+            }
+            if (r != RUN_OK) {
+                rs.unrepaired++;
+                if (r == RUN_OOB || r == RUN_CROSS) {
+                    rs.fail_at[fail]++;
+                }
+                rs.oob += r == RUN_OOB;
+                rs.fault += r == RUN_FAULT;
+                rs.longrun += r == RUN_LONG;
+                rs.cross += r == RUN_CROSS;
+                continue;
+            }
+            memcpy(post, tscr, XTD_SCR_SIZE);
+            xpages_get(xpost);
+            memcpy(dscr, pre, XTD_SCR_SIZE);
+            xpages_set(xpre);
+            d = in;
+            if (mode == 1 || (mode == 2 && rnd() % 2)) {
+                uint64_t *top = (uint64_t *)(uintptr_t)in.ring - 2;
+
+                top[0] = t.rip;     /* the RIP a RET will pop, if one ends it */
+                top[1] = landing_for(t.rip);
+                d.ring = (uintptr_t)top;
+            }
+            /* The poll alone stops the poll run: the counter can't. */
+            *pollw = mode == 0 ? 0xffff0000 : 0;
+            *count = mode == 0 ? 1000 : nback;
+            if (mode == 3) {
+                int at = u->rec_at[rk];
+
+                if (getenv("XTCG_DT_VERBOSE")) {
+                    fprintf(stderr, "xtd: state %" PRIu64 " record %d at"
+                            " word %d (%08x), stub %d, rip %" VADDR_PRIx
+                            ", stopped %d\n", s, rk, at, code[at],
+                            u->rec_word[rk], stop_pc, stopped);
+                }
+                rec_was = code[at];
+                code[at] = a64_b((u->rec_word[rk] - at) * 4);
+                __builtin___clear_cache((char *)(code + at),
+                                        (char *)(code + at + 1));
+                rs.rec_reached += stopped;
+                rs.rec_hit[rk] += stopped;
+                undef |= stopped ? F_ALL & ~u->rec_live[rk] : 0;
+            }
+            in.rip = d.rip = u->insn[start].pc;
+            ring0 = d.ring;
+            /*
+             * A hit is owed when the run ends in a lookup of a RIP the table
+             * holds, or a RET whose ring top was seeded with its return, and
+             * no poll is pending.
+             */
+            {
+                const XtdInsn *li = last >= 0 ? &u->insn[last] : NULL;
+                uint64_t *e = lut + 2 * (t.rip & ((1u << XTD_LUT_BITS) - 1));
+
+                owed = (mode == 1 || mode == 2) && li && t.rip != 0 &&
+                       ((li->op == XTD_RET && d.ring != in.ring) ||
+                        ((li->op == XTD_JMPM || li->op == XTD_CALLM ||
+                          li->op == XTD_RET) && e[0] == t.rip));
+            }
+            xtd_hit = 0;
+            /* MXCSR's flags as TCG's run left them, then the unit's. */
+            fx_t = get_float_exception_flags(&cpu_env(cs)->sse_status);
+            cpu_set_mxcsr(cpu_env(cs), mx);
+            x86_host_fp_enter(cpu_env(cs));
+            ymm_to_env(fenv + XTD_FENV_AT, &d);
+            xtd_enter_asm(&d, code + enter_word(u, start, mode),
+                          fenv + XTD_FENV_AT);
+            ymm_from_env(fenv + XTD_FENV_AT, &d);
+            x86_host_fp_exit(cpu_env(cs));
+            fx_d = get_float_exception_flags(&cpu_env(cs)->sse_status);
+            in.rip = u->entry;
+            if (d.rip & XTD_RIP_TCG) {
+                /* For TCG to run (a DIV), or a guest's non-canonical RIP. */
+                int k = find_insn(u, d.rip & ~XTD_RIP_TCG);
+
+                if (k >= 0 && may_leave(&u->insn[k])) {
+                    d.rip &= ~XTD_RIP_TCG;
+                }
+            }
+            {
+                uint64_t *e = lut + 2 * (d.rip & ((1u << XTD_LUT_BITS) - 1));
+
+                e[0] = d.rip;
+                e[1] = landing_for(d.rip);
+            }
+            if (mode == 3) {
+                /* As linked: XTCG_DT_MUTATE's change kept. */
+                code[u->rec_at[rk]] = rec_was;
+                __builtin___clear_cache((char *)(code + u->rec_at[rk]),
+                                        (char *)(code + u->rec_at[rk] + 1));
+            }
+            XtdOp lop = last >= 0 ? u->insn[last].op : XTD_NONE;
+
+            if (mode == 0 && xtd_hit && (lop == XTD_JMPM ||
+                                         lop == XTD_CALLM || lop == XTD_RET) &&
+                rs.bad++ < 8) {
+                /* With the poll pending a lookup must leave by its poll. */
+                fprintf(stderr, "MISMATCH %s poll state %" PRIu64 ": a lookup"
+                        " hit with a poll pending\n", name, s);
+            }
+            if (owed && !xtd_hit && t.rip == d.rip && rs.bad++ < 8) {
+                fprintf(stderr, "MISMATCH %s %s state %" PRIu64 ": the run"
+                        " left by a miss where a hit was owed (to %" PRIx64
+                        ")\n", name, mode == 1 ? "count" : "join", s, t.rip);
+            }
+            rs.hits_owed += owed;
+            rs.hits_seen += owed && xtd_hit;
+            /*
+             * A call's ring push: {its return RIP, its landing} on top (the
+             * ring isn't guest state: checked here, not by compare).
+             */
+            if (mode != 3 && last >= 0 && (u->insn[last].op == XTD_CALL ||
+                                            u->insn[last].op == XTD_CALLM) &&
+                u->insn[last].ft >= 0) {
+                const XtdInsn *c = &u->insn[last];
+                uint64_t *top = (uint64_t *)(uintptr_t)d.ring;
+                uint64_t land = (uintptr_t)(code +
+                                            u->insn[c->ft].code_start);
+
+                if (d.ring != ring0 - 16 ||
+                    top[0] != c->pc + c->len || top[1] != land) {
+                    if (rs.bad++ < 8) {
+                        fprintf(stderr, "MISMATCH %s ring push after the call"
+                                " at %" VADDR_PRIx ": top %" PRIx64 " {%"
+                                PRIx64 ", %" PRIx64 "}\n", name, c->pc,
+                                d.ring, top[0], top[1]);
+                    }
+                }
+            }
+            if (getenv("XTCG_DT_VERBOSE")) {
+                fprintf(stderr, "xtd: state %" PRIu64 " mode %d start %"
+                        VADDR_PRIx " landing %d last %d (entered at word"
+                        " %d; ended at %" PRIx64 ")\n", s, mode,
+                        u->insn[start].pc, u->insn[start].landing, last,
+                        enter_word(u, start, mode), d.rip);
+            }
+            if (fx_t != fx_d && rs.bad < 8) {
+                fprintf(stderr, "   MXCSR %04x: FP flags tcg %02x direct %02x"
+                        "\n", mx, fx_t, fx_d);
+            }
+            if (compare(name, mode == 0 ? "poll" : mode == 1 ? "count"
+                        : mode == 2 ? "join" : "record",
+                        s, nback, &in, ef,
+                        &t, ef_t, undef, &d, post, dscr, &rs,
+                        xpages_are(xpost) && fx_t == fx_d)) {
+                rs.rec_compared += stopped;
+            }
+            for (int e = 0;; e++) {
+                if (e == rs.nexit && e < 16) {
+                    rs.exit_rip[rs.nexit++] = t.rip;
+                }
+                if (e == rs.nexit || rs.exit_rip[e] == t.rip) {
+                    rs.exit_n[mode][e] += e < rs.nexit;
+                    break;
+                }
+            }
+        }
+    }
+    fprintf(stderr, "== %s: %d insns, %d lowered; %" PRIu64 " states; runs"
+            " compared %" PRIu64 ", mismatches %" PRIu64 "; skipped: out of"
+            " scratch %" PRIu64 ", 16-byte crossings %" PRIu64 ", faults %"
+            PRIu64 ", too long %" PRIu64 " (states repaired %" PRIu64
+            " times)\n   executed per insn:", name, u->n, nlow, rs.states,
+            rs.compared, rs.bad, rs.oob, rs.cross, rs.fault, rs.longrun,
+            rs.repairs);
+    for (int i = 0; i < nlow; i++) {
+        fprintf(stderr, " %" PRIu64, rs.hits[i]);
+    }
+    fprintf(stderr, "\n   lookup and ring hits owed %" PRIu64 ", taken %"
+            PRIu64, rs.hits_owed, rs.hits_seen);
+    fprintf(stderr, "\n   records %d: faults at them reached %" PRIu64
+            ", agreeing %" PRIu64 "; never reached:", u->records,
+            rs.rec_reached, rs.rec_compared);
+    for (int k = 0; k < u->records; k++) {
+        if (!rs.rec_hit[k]) {
+            fprintf(stderr, " %d (%" VADDR_PRIx ")", k,
+                    xtd_stub[u->rec_stub[k]].rip);
+        }
+    }
+    fprintf(stderr, "\n   skipped at:");
+    for (int i = 0; i < nlow; i++) {
+        if (rs.fail_at[i]) {
+            fprintf(stderr, " %" VADDR_PRIx " %" PRIu64, u->insn[i].pc,
+                    rs.fail_at[i]);
+        }
+    }
+    fprintf(stderr, "\n   never executed: ");
+    for (int i = 0, run = -1; i <= nlow; i++) {
+        bool z = i < nlow && !rs.hits[i];
+
+        if (z && run < 0) {
+            run = i;
+        } else if (!z && run >= 0) {
+            fprintf(stderr, " %" VADDR_PRIx "-%" VADDR_PRIx, u->insn[run].pc,
+                    u->insn[i - 1].pc);
+            run = -1;
+        }
+    }
+    fprintf(stderr, "\n   stopped at (poll, count, join, record):");
+    for (int e = 0; e < rs.nexit; e++) {
+        fprintf(stderr, " %" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                " %" PRIu64, rs.exit_rip[e], rs.exit_n[0][e],
+                rs.exit_n[1][e], rs.exit_n[2][e], rs.exit_n[3][e]);
+    }
+    fprintf(stderr, "\n");
+}
+
+/*
+ * XTCG_DT_JOINS=SEED: other units' joins, for discovery to end at or keep
+ * past: the region's joins and Jcc fall-throughs, each chosen by a hash
+ * of its RIP and SEED (all when SEED is 0), their units not holding the
+ * entry.
+ */
+static vaddr dt_joins[XTD_MAX_INSNS * 2];
+static int dt_njoins;
+
+static bool dt_is_join(vaddr pc, vaddr entry, bool *holds)
+{
+    *holds = false;
+    for (int i = 0; i < dt_njoins; i++) {
+        if (dt_joins[i] == pc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dt_pick_joins(XtdUnit *u, uint64_t seed)
+{
+    dt_njoins = 0;
+    for (int i = 0; i < u->n; i++) {
+        XtdInsn *in = &u->insn[i];
+        vaddr c[2] = { in->join && i != u->entry_idx ? in->pc : 0,
+                       in->op == XTD_JCC && in->ft >= 0
+                       ? u->insn[in->ft].pc : 0 };
+
+        for (int k = 0; k < 2; k++) {
+            if (c[k] && dt_njoins < ARRAY_SIZE(dt_joins) &&
+                (!seed || ((c[k] ^ seed) * 0x9e3779b97f4a7c15ull) >> 63)) {
+                dt_joins[dt_njoins++] = c[k];
+            }
+        }
+    }
+}
+
+void xtd_run_tool(CPUX86State *env, const char *file)
+{
+    CPUState *cs = env_cpu(env);
+    FILE *f = fopen(file, "r");
+    const char *ns = getenv("XTCG_DT_STATES");
+    const char *seed = getenv("XTCG_DT_SEED");
+    uint64_t nstates = 2000;
+    uint32_t hflags = env->hflags |
+        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
+    static char line[40000];
+    static XtdUnit u;
+    static uint8_t bytes[16384];
+    uint8_t *tscr, *dscr;
+
+    xtd_rng = 0x9e3779b97f4a7c15ull;
+    if ((ns && qemu_strtou64(ns, NULL, 0, &nstates)) ||
+        (seed && qemu_strtou64(seed, NULL, 0, &xtd_rng))) {
+        fprintf(stderr, "xtd: bad XTCG_DT_STATES or XTCG_DT_SEED\n");
+        exit(1);
+    }
+    if (!f) {
+        fprintf(stderr, "xtd: can't open %s\n", file);
+        exit(1);
+    }
+    if (target_mmap(XTD_SCR, XTD_SCR_SIZE, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == -1) {
+        fprintf(stderr, "xtd: can't map the scratch\n");
+        exit(1);
+    }
+    tscr = g2h_untagged(XTD_SCR);
+    dscr = (uint8_t *)(uintptr_t)XTD_SCR;
+    if (tscr != dscr &&
+        mmap(dscr, XTD_SCR_SIZE, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) !=
+        dscr) {
+        fprintf(stderr, "xtd: can't map the direct side's scratch\n");
+        exit(1);
+    }
+    /* The lookup table, aligned to its size, before any unit's lookup. */
+    xtd_lut_base = (uintptr_t)qemu_memalign(16u << XTD_LUT_BITS,
+                                            16u << XTD_LUT_BITS);
+    fprintf(stderr, "xtd run: seed %" PRIx64 ", %" PRIu64 " states per"
+            " region, guest_base %" PRIxPTR "\n", xtd_rng, nstates,
+            guest_base);
+    cpu_single_step(cs, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
+    while (fgets(line, sizeof(line), f)) {
+        static char name[64], hex[36000];
+        uint64_t base, entry;
+        size_t n = 0;
+
+        if (sscanf(line, "%63s %" SCNx64 " %" SCNx64 " %35999s", name, &base,
+                   &entry, hex) != 4) {
+            continue;
+        }
+        for (const char *p = hex; p[0] && p[1] && n < sizeof(bytes);
+             p += 2) {
+            unsigned v;
+
+            sscanf(p, "%2x", &v);
+            bytes[n++] = v;
+        }
+        memset(&u, 0, sizeof(u));
+        u.env = env;
+        u.hflags = hflags;
+        u.bytes = bytes;
+        u.base = base;
+        u.size = n;
+        compile_unit(&u, entry);
+        if (getenv("XTCG_DT_JOINS") && u.entry_idx >= 0) {
+            uint64_t js = 0;
+
+            qemu_strtou64(getenv("XTCG_DT_JOINS"), NULL, 0, &js);
+            dt_pick_joins(&u, js);
+            xtd_unit_join = dt_is_join;
+            compile_unit(&u, entry);
+            xtd_unit_join = NULL;
+            fprintf(stderr, "-- %s: joins of other units %d, paths kept past"
+                    " them %d (insns %d), ended at them %d\n", name,
+                    dt_njoins, u.nkept, u.nkept_insns,
+                    (int)count_stops(&u, XTD_STOP_UNIT));
+        }
+        if (u.entry_idx < 0 || u.overflow) {
+            fprintf(stderr, "== %s: %s\n", name, u.overflow
+                    ? "over a limit" : "its entry isn't lowered");
+            continue;
+        }
+        run_region(cs, &u, name, nstates, tscr, dscr);
+    }
+    fclose(f);
+    exit(0);
+}
+#endif

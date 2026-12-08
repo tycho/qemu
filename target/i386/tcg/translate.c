@@ -36,6 +36,9 @@
 #include "helper-tcg.h"
 #include "host/counter.h"
 #include "decode-new.h"
+#include "direct/direct.h"
+
+static void gen_lea_modrm(struct DisasContext *s, X86DecodedInsn *decode);
 
 #include "exec/log.h"
 
@@ -46,16 +49,6 @@
 /* Fixes for Windows namespace pollution.  */
 #undef IN
 #undef OUT
-
-#define PREFIX_REPZ   0x01
-#define PREFIX_REPNZ  0x02
-#define PREFIX_LOCK   0x04
-#define PREFIX_DATA   0x08
-#define PREFIX_ADR    0x10
-#define PREFIX_VEX    0x20
-#define PREFIX_REX    0x40
-#define PREFIX_REX2   0x80
-#define PREFIX_EVEX   0x100
 
 #ifdef TARGET_X86_64
 # define ctztl  ctz64
@@ -5153,6 +5146,12 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     int cpl = (flags >> HF_CPL_SHIFT) & 3;
     int iopl = (flags >> IOPL_SHIFT) & 3;
 
+#ifdef HOST_AARCH64
+    if (unlikely(getenv("XTCG_DT_COMPILE"))) {
+        /* Development: the direct translator's compile tool. */
+        xtd_compile_tool(env, flags, getenv("XTCG_DT_COMPILE"));
+    }
+#endif
     dc->fetch = NULL;
 #ifndef CONFIG_USER_ONLY
     dc->fp_runtime = tcg_fpcheck_runtime;
@@ -5501,4 +5500,141 @@ X86DecodeResult x86_decode_insn(CPUX86State *env, vaddr pc, uint32_t hflags,
     *ds = dc.ds;
     *len = dc.pc - pc;
     return r;
+}
+
+XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
+{
+    static const struct {
+        X86GenFunc gen;
+        XtdOp op;
+    } map[] = {
+        { gen_MOV, XTD_MOV }, { gen_LEA, XTD_LEA },
+        { gen_ADD, XTD_ADD }, { gen_SUB, XTD_SUB },
+        { gen_AND, XTD_AND }, { gen_OR, XTD_OR }, { gen_XOR, XTD_XOR },
+        { gen_CMP, XTD_CMP }, { gen_TEST, XTD_TEST },
+        { gen_INC, XTD_INC }, { gen_DEC, XTD_DEC },
+        { gen_NEG, XTD_NEG }, { gen_NOT, XTD_NOT },
+        { gen_IMUL3, XTD_IMUL3 },
+        { gen_SHL, XTD_SHL }, { gen_SHR, XTD_SHR }, { gen_SAR, XTD_SAR },
+        { gen_Jcc, XTD_JCC }, { gen_JMP, XTD_JMP },
+        { gen_PUSH, XTD_PUSH }, { gen_POP, XTD_POP },
+        { gen_CALL, XTD_CALL }, { gen_CALL_m, XTD_CALLM },
+        { gen_RET, XTD_RET }, { gen_JMP_m, XTD_JMPM },
+        { gen_CMOVcc, XTD_CMOV },
+        { gen_SETcc, XTD_SETCC }, { gen_BT, XTD_BT },
+        { gen_CBW, XTD_CBW }, { gen_CWD, XTD_CWD },
+        { gen_ADC, XTD_ADC }, { gen_SBB, XTD_SBB },
+        { gen_MOVDQ, XTD_MOVDQ }, { gen_PSHUFD, XTD_PSHUFD },
+        { gen_PSHUFB, XTD_PSHUFB }, { gen_PSLLDQ_i, XTD_PSLLDQ },
+        { gen_MOVD_to, XTD_MOVD_TO }, { gen_PADDD, XTD_PADDD },
+        { gen_PXOR, XTD_PXOR }, { gen_VEXTRACTPS, XTD_EXTRACTPS },
+        { gen_SHA1RNDS4, XTD_SHA1RNDS4 }, { gen_SHA1NEXTE, XTD_SHA1NEXTE },
+        { gen_SHA1MSG1, XTD_SHA1MSG1 }, { gen_SHA1MSG2, XTD_SHA1MSG2 },
+        { gen_ROL, XTD_ROL }, { gen_ROR, XTD_ROR },
+        { gen_BSF, XTD_BSF }, { gen_BSR, XTD_BSR },
+        { gen_TZCNT, XTD_TZCNT }, { gen_LZCNT, XTD_LZCNT },
+        { gen_BSWAP, XTD_BSWAP }, { gen_MUL, XTD_MUL }, { gen_IMUL, XTD_IMUL1 },
+        { gen_DIV, XTD_DIV }, { gen_IDIV, XTD_IDIV },
+        { gen_BTC, XTD_BTC }, { gen_BTS, XTD_BTS }, { gen_BTR, XTD_BTR },
+        { gen_MOVQ, XTD_MOVQ }, { gen_MOVD_from, XTD_MOVD_FROM },
+        { gen_PUNPCKLBW, XTD_PUNPCKLBW }, { gen_PUNPCKLWD, XTD_PUNPCKLWD },
+        { gen_PUNPCKLDQ, XTD_PUNPCKLDQ }, { gen_PUNPCKLQDQ, XTD_PUNPCKLQDQ },
+        { gen_PUNPCKHBW, XTD_PUNPCKHBW }, { gen_PUNPCKHWD, XTD_PUNPCKHWD },
+        { gen_PUNPCKHDQ, XTD_PUNPCKHDQ }, { gen_PUNPCKHQDQ, XTD_PUNPCKHQDQ },
+        { gen_PCMPEQB, XTD_PCMPEQB }, { gen_PCMPEQW, XTD_PCMPEQW },
+        { gen_PCMPEQD, XTD_PCMPEQD }, { gen_PCMPEQQ, XTD_PCMPEQQ },
+        { gen_PADDQ, XTD_PADDQ }, { gen_VSHUF, XTD_SHUF },
+        { gen_PMOVMSKB, XTD_PMOVMSKB }, { gen_MOVMSK, XTD_MOVMSK },
+        { gen_PSHUFLW, XTD_PSHUFLW }, { gen_PSHUFHW, XTD_PSHUFHW },
+        { gen_PADDB, XTD_PADDB }, { gen_PADDW, XTD_PADDW },
+        { gen_PSUBB, XTD_PSUBB }, { gen_PSUBW, XTD_PSUBW },
+        { gen_PSUBD, XTD_PSUBD }, { gen_PSUBQ, XTD_PSUBQ },
+        { gen_PAND, XTD_PAND }, { gen_PANDN, XTD_PANDN }, { gen_POR, XTD_POR },
+        { gen_PEXTRW, XTD_PEXTRW },
+        { gen_VMOVSS_ld, XTD_MOVSS_LD }, { gen_VMOVSD_ld, XTD_MOVSD_LD },
+        { gen_VMOVSS_st, XTD_MOVSS_ST }, { gen_VMOVLPx_st, XTD_MOVLP_ST },
+        { gen_VMOVHPx_st, XTD_MOVHP_ST }, { gen_VMOVSS, XTD_MOVSS_RR },
+        { gen_VMOVLPx, XTD_MOVSD_RR }, { gen_VMOVLPx_ld, XTD_MOVLP_LD },
+        { gen_VMOVHPx_ld, XTD_MOVHP_LD }, { gen_VMOVLHPS, XTD_MOVLHPS },
+        { gen_VMOVHLPS, XTD_MOVHLPS },
+        { gen_VUNPCKLPx, XTD_UNPCKLP }, { gen_VUNPCKHPx, XTD_UNPCKHP },
+        { gen_VADD, XTD_FADD }, { gen_VSUB, XTD_FSUB },
+        { gen_VMUL, XTD_FMUL }, { gen_VDIV, XTD_FDIV },
+        { gen_VMIN, XTD_FMIN }, { gen_VMAX, XTD_FMAX },
+        { gen_VSQRT, XTD_FSQRT },
+        { gen_VCVTSI2Sx, XTD_CVTSI2SX }, { gen_VCVTTSx2SI, XTD_CVTTSX2SI },
+        { gen_VCVTSS2SD, XTD_CVTSS2SD }, { gen_VCVTSD2SS, XTD_CVTSD2SS },
+        { gen_VUCOMI, XTD_UCOMI }, { gen_VCOMI, XTD_COMI },
+        { gen_PCMPGTB, XTD_PCMPGTB }, { gen_PCMPGTW, XTD_PCMPGTW },
+        { gen_PCMPGTD, XTD_PCMPGTD }, { gen_PCMPGTQ, XTD_PCMPGTQ },
+        { gen_PACKSSWB, XTD_PACKSSWB }, { gen_PACKSSDW, XTD_PACKSSDW },
+        { gen_PACKUSWB, XTD_PACKUSWB }, { gen_VPACKUSDW, XTD_PACKUSDW },
+        { gen_PSRLW_i, XTD_PSRLW_I }, { gen_PSRLD_i, XTD_PSRLD_I },
+        { gen_PSRLQ_i, XTD_PSRLQ_I }, { gen_PSRAW_i, XTD_PSRAW_I },
+        { gen_PSRAD_i, XTD_PSRAD_I }, { gen_PSLLW_i, XTD_PSLLW_I },
+        { gen_PSLLD_i, XTD_PSLLD_I }, { gen_PSLLQ_i, XTD_PSLLQ_I },
+        { gen_PSRLDQ_i, XTD_PSRLDQ },
+        { gen_VZEROUPPER, XTD_VZEROUPPER },
+        { gen_VBROADCASTx128, XTD_VBROADCAST128 },
+        { gen_VINSERTx128, XTD_VINSERT128 },
+        { gen_VEXTRACTx128, XTD_VEXTRACT128 },
+        { gen_VPERM2x128, XTD_VPERM2X128 }, { gen_VPERMQ, XTD_VPERMQ },
+        { gen_VPBROADCASTB, XTD_VPBROADCASTB },
+        { gen_VPBROADCASTW, XTD_VPBROADCASTW },
+        { gen_VPBROADCASTD, XTD_VPBROADCASTD },
+        { gen_VPBROADCASTQ, XTD_VPBROADCASTQ },
+        { gen_SHLD, XTD_SHLD }, { gen_SHRD, XTD_SHRD },
+        { gen_PMULLW, XTD_PMULLW }, { gen_PMULLD, XTD_PMULLD },
+        { gen_PMULHW, XTD_PMULHW }, { gen_PMULHUW, XTD_PMULHUW },
+        { gen_PMADDWD, XTD_PMADDWD }, { gen_PMULUDQ, XTD_PMULUDQ },
+        { gen_PMULDQ, XTD_PMULDQ },
+        { gen_VAESENC, XTD_AESENC }, { gen_VAESENCLAST, XTD_AESENCLAST },
+        { gen_VAESDEC, XTD_AESDEC }, { gen_VAESDECLAST, XTD_AESDECLAST },
+        { gen_PALIGNR, XTD_PALIGNR },
+        { gen_VPMOVSXBW, XTD_PMOVSXBW }, { gen_VPMOVSXBD, XTD_PMOVSXBD },
+        { gen_VPMOVSXBQ, XTD_PMOVSXBQ }, { gen_VPMOVSXWD, XTD_PMOVSXWD },
+        { gen_VPMOVSXWQ, XTD_PMOVSXWQ }, { gen_VPMOVSXDQ, XTD_PMOVSXDQ },
+        { gen_VPMOVZXBW, XTD_PMOVZXBW }, { gen_VPMOVZXBD, XTD_PMOVZXBD },
+        { gen_VPMOVZXBQ, XTD_PMOVZXBQ }, { gen_VPMOVZXWD, XTD_PMOVZXWD },
+        { gen_VPMOVZXWQ, XTD_PMOVZXWQ }, { gen_VPMOVZXDQ, XTD_PMOVZXDQ },
+        { gen_PINSRW, XTD_PINSRW },
+        { gen_PINSRB, XTD_PINSRB }, { gen_PINSR, XTD_PINSR },
+        { gen_PMAXSB, XTD_PMAXSB }, { gen_PMAXSW, XTD_PMAXSW },
+        { gen_PMAXSD, XTD_PMAXSD }, { gen_PMAXUB, XTD_PMAXUB },
+        { gen_PMAXUW, XTD_PMAXUW }, { gen_PMAXUD, XTD_PMAXUD },
+        { gen_PMINSB, XTD_PMINSB }, { gen_PMINSW, XTD_PMINSW },
+        { gen_PMINSD, XTD_PMINSD }, { gen_PMINUB, XTD_PMINUB },
+        { gen_PMINUW, XTD_PMINUW }, { gen_PMINUD, XTD_PMINUD },
+        { gen_PSIGNB, XTD_PSIGNB }, { gen_PSIGNW, XTD_PSIGNW },
+        { gen_PSIGND, XTD_PSIGND },
+        { gen_BLENDVPS, XTD_BLENDVPS }, { gen_VBLENDVPS, XTD_BLENDVPS },
+        { gen_BLENDVPD, XTD_BLENDVPD }, { gen_VBLENDVPD, XTD_BLENDVPD },
+        { gen_PBLENDVB, XTD_PBLENDVB }, { gen_VPBLENDVB, XTD_PBLENDVB },
+        { gen_VRSQRT, XTD_RSQRT }, { gen_VRCP, XTD_RCP },
+        { gen_VCVTSx2SI, XTD_CVTSX2SI }, { gen_VCVTDQ2PS, XTD_CVTDQ2PS },
+        { gen_VCVTTPS2DQ, XTD_CVTTPS2DQ }, { gen_VCVTPS2DQ, XTD_CVTPS2DQ },
+    };
+
+    *ext = decode->e.ext1 == X86_EXT_Signed ? XTD_EXT_SIGN
+           : decode->e.ext1 == X86_EXT_Unsigned ? XTD_EXT_ZERO
+           : XTD_EXT_NONE;
+    /*
+     * Not with a check the translator makes before emitting (privilege,
+     * IOPL, mode) or an intercept: a NOP with one (WBINVD) is no NOP.
+     */
+    if (decode->e.is_decode || decode->e.has_intercept ||
+        (decode->e.check & (X86_CHECK_cpl0 | X86_CHECK_iopl |
+                            X86_CHECK_prot | X86_CHECK_smm))) {
+        return XTD_NONE;
+    }
+    for (int i = 0; i < ARRAY_SIZE(map); i++) {
+        if (decode->e.gen == map[i].gen) {
+            /* gen_NOP is gen_MOV: a NOP writes nothing. */
+            if (map[i].op == XTD_MOV && decode->op[0].unit == X86_OP_SKIP) {
+                return XTD_NOP;
+            }
+            return map[i].op;
+        }
+    }
+    return XTD_NONE;
 }

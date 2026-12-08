@@ -1,0 +1,347 @@
+/*
+ * x86 direct translator: the interface between QEMU's x86 decoder and the
+ * direct translator's units
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef XTD_DIRECT_H
+#define XTD_DIRECT_H
+
+typedef struct X86DecodedInsn X86DecodedInsn;
+
+/* The operations the direct translator lowers, as the decoder names them. */
+typedef enum XtdOp {
+    XTD_NONE,       /* not covered: the unit ends before it */
+    XTD_MOV,        /* MOV, MOVZX, MOVSX, MOVSXD */
+    XTD_LEA,
+    XTD_ADD,
+    XTD_SUB,
+    XTD_AND,
+    XTD_OR,
+    XTD_XOR,
+    XTD_CMP,
+    XTD_TEST,
+    XTD_INC,
+    XTD_DEC,
+    XTD_NEG,
+    XTD_NOT,
+    XTD_IMUL3,      /* IMUL r, r/m and IMUL r, r/m, imm */
+    XTD_SHL,
+    XTD_SHR,
+    XTD_SAR,
+    XTD_JCC,
+    XTD_JMP,
+    XTD_NOP,
+    XTD_PUSH,
+    XTD_POP,
+    XTD_CALL,       /* CALL rel */
+    XTD_CALLM,      /* CALL r/m */
+    XTD_RET,
+    XTD_JMPM,       /* JMP r/m */
+    XTD_CMOV,
+    XTD_SETCC,
+    XTD_BT,         /* BT r/m, r and BT r/m, imm */
+    XTD_CBW,        /* CBW, CWDE, CDQE */
+    XTD_CWD,        /* CWD, CDQ, CQO */
+    XTD_ADC,
+    XTD_SBB,
+    XTD_ROL,
+    XTD_ROR,
+    XTD_BSF,
+    XTD_BSR,
+    XTD_TZCNT,
+    XTD_LZCNT,
+    XTD_BSWAP,
+    XTD_MUL,        /* MUL r/m: rDX:rAX = rAX * r/m */
+    XTD_IMUL1,      /* IMUL r/m */
+    XTD_DIV,
+    XTD_IDIV,
+    XTD_BTC,
+    XTD_BTS,
+    XTD_BTR,
+    XTD_SHLD,       /* SHLD/SHRD r/m, r, imm */
+    XTD_SHRD,
+    /*
+     * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
+     * some, 128 or 256 bits (the YMM upper halves in env).
+     */
+    XTD_MOVDQ,      /* MOVDQA/MOVDQU/MOVAPS/MOVUPS: register or memory */
+    XTD_PSHUFD,
+    XTD_PSHUFB,
+    XTD_PSLLDQ,
+    XTD_MOVD_TO,    /* MOVD/MOVQ xmm, r/m */
+    XTD_PADDD,
+    XTD_PXOR,       /* PXOR, XORPS, XORPD */
+    XTD_EXTRACTPS,
+    XTD_SHA1RNDS4,
+    XTD_SHA1NEXTE,
+    XTD_SHA1MSG1,
+    XTD_SHA1MSG2,
+    XTD_MOVQ,       /* MOVQ xmm, xmm/m64 and MOVQ xmm/m64, xmm */
+    XTD_MOVD_FROM,  /* MOVD/MOVQ r/m, xmm */
+    XTD_PUNPCKLBW,  /* PUNPCKL* then PUNPCKH*, each BW, WD, DQ, QDQ */
+    XTD_PUNPCKLWD,
+    XTD_PUNPCKLDQ,
+    XTD_PUNPCKLQDQ,
+    XTD_PUNPCKHBW,
+    XTD_PUNPCKHWD,
+    XTD_PUNPCKHDQ,
+    XTD_PUNPCKHQDQ,
+    XTD_PCMPEQB,    /* PCMPEQB, W, D, Q */
+    XTD_PCMPEQW,
+    XTD_PCMPEQD,
+    XTD_PCMPEQQ,
+    XTD_PCMPGTB,    /* PCMPGTB, W, D, Q */
+    XTD_PCMPGTW,
+    XTD_PCMPGTD,
+    XTD_PCMPGTQ,
+    XTD_PACKSSWB,
+    XTD_PACKSSDW,
+    XTD_PACKUSWB,
+    XTD_PACKUSDW,
+    XTD_PADDQ,
+    XTD_PADDB,
+    XTD_PADDW,
+    XTD_PSUBB,      /* PSUBB, W, D, Q */
+    XTD_PSUBW,
+    XTD_PSUBD,
+    XTD_PSUBQ,
+    XTD_PAND,       /* PAND, ANDPS, ANDPD */
+    XTD_PANDN,      /* PANDN, ANDNPS, ANDNPD */
+    XTD_POR,        /* POR, ORPS, ORPD */
+    XTD_SHUF,       /* SHUFPD, SHUFPS */
+    XTD_PMOVMSKB,
+    XTD_MOVMSK,     /* MOVMSKPS, MOVMSKPD */
+    XTD_PSHUFLW,
+    XTD_PSHUFHW,
+    XTD_PEXTRW,     /* PEXTRW r32, xmm, imm */
+    XTD_PSRLW_I,    /* shifts by an immediate: PSRL W, D, Q; PSRA W, D; */
+    XTD_PSRLD_I,    /* PSLL W, D, Q */
+    XTD_PSRLQ_I,
+    XTD_PSRAW_I,
+    XTD_PSRAD_I,
+    XTD_PSLLW_I,
+    XTD_PSLLD_I,
+    XTD_PSLLQ_I,
+    XTD_PSRLDQ,     /* PSRLDQ by an immediate */
+    /* AVX and AVX2 only (VEX encodings) */
+    XTD_VZEROUPPER,
+    XTD_VBROADCAST128,  /* VBROADCASTI128, VBROADCASTF128 */
+    XTD_VINSERT128,     /* VINSERTI128, VINSERTF128 */
+    XTD_VEXTRACT128,    /* VEXTRACTI128, VEXTRACTF128 */
+    XTD_VPERM2X128,     /* VPERM2I128, VPERM2F128 */
+    XTD_VPERMQ,         /* VPERMQ, VPERMPD */
+    XTD_VPBROADCASTB,   /* VPBROADCASTB, W, D, Q; VBROADCASTSS, SD */
+    XTD_VPBROADCASTW,
+    XTD_VPBROADCASTD,
+    XTD_VPBROADCASTQ,
+    /* d = a OP b, lane by lane, with a scratch register */
+    XTD_PMULLW,
+    XTD_PMULLD,
+    XTD_PMULHW,
+    XTD_PMULHUW,
+    XTD_PMADDWD,
+    XTD_PMULUDQ,
+    XTD_PMULDQ,
+    XTD_AESENC,         /* AESENC, AESENCLAST, AESDEC, AESDECLAST */
+    XTD_AESENCLAST,
+    XTD_AESDEC,
+    XTD_AESDECLAST,
+    XTD_PALIGNR,
+    XTD_PMAXSB,         /* PMAXS B, W, D; PMAXU B, W, D; PMINS; PMINU */
+    XTD_PMAXSW,
+    XTD_PMAXSD,
+    XTD_PMAXUB,
+    XTD_PMAXUW,
+    XTD_PMAXUD,
+    XTD_PMINSB,
+    XTD_PMINSW,
+    XTD_PMINSD,
+    XTD_PMINUB,
+    XTD_PMINUW,
+    XTD_PMINUD,
+    XTD_PSIGNB,
+    XTD_PSIGNW,
+    XTD_PSIGND,
+    XTD_BLENDVPS,       /* by the mask's sign bits: XMM0, or VEX's fourth */
+    XTD_BLENDVPD,
+    XTD_PBLENDVB,
+    XTD_PMOVSXBW,       /* PMOVSX BW, BD, BQ, WD, WQ, DQ; then PMOVZX */
+    XTD_PMOVSXBD,
+    XTD_PMOVSXBQ,
+    XTD_PMOVSXWD,
+    XTD_PMOVSXWQ,
+    XTD_PMOVSXDQ,
+    XTD_PMOVZXBW,
+    XTD_PMOVZXBD,
+    XTD_PMOVZXBQ,
+    XTD_PMOVZXWD,
+    XTD_PMOVZXWQ,
+    XTD_PMOVZXDQ,
+    XTD_PINSRW,
+    XTD_PINSRB,
+    XTD_PINSR,          /* PINSRD, PINSRQ */
+    /* SSE floating point moves (XTD_FPMOV_FIRST on) */
+    XTD_MOVSS_LD,   /* MOVSS xmm, m32: the upper elements zeroed */
+    XTD_MOVSD_LD,   /* MOVSD xmm, m64 */
+    XTD_MOVSS_ST,   /* MOVSS m32, xmm */
+    XTD_MOVLP_ST,   /* MOVSD m64, xmm; MOVLPS/MOVLPD m64, xmm */
+    XTD_MOVHP_ST,   /* MOVHPS/MOVHPD m64, xmm */
+    XTD_MOVSS_RR,   /* MOVSS xmm, xmm: element 0 replaced */
+    XTD_MOVSD_RR,   /* MOVSD xmm, xmm */
+    XTD_MOVLP_LD,   /* MOVLPS/MOVLPD xmm, m64: the low half replaced */
+    XTD_MOVHP_LD,   /* MOVHPS/MOVHPD xmm, m64: the high half replaced */
+    XTD_MOVLHPS,
+    XTD_MOVHLPS,
+    XTD_UNPCKLP,    /* UNPCKLPS, UNPCKLPD */
+    XTD_UNPCKHP,    /* UNPCKHPS, UNPCKHPD */
+    /*
+     * SSE floating point (XTD_FP_FIRST on): scalar by a REP prefix, else
+     * packed; under the guest's FP mode (x-ssefp=native).
+     */
+    XTD_FADD,
+    XTD_FSUB,
+    XTD_FMUL,
+    XTD_FDIV,
+    XTD_FMIN,
+    XTD_FMAX,
+    XTD_FSQRT,
+    XTD_CVTSI2SX,   /* CVTSI2SS/SD xmm, r/m32/64 */
+    XTD_CVTTSX2SI,  /* CVTTSS2SI/CVTTSD2SI r32/64, xmm/m */
+    XTD_CVTSS2SD,
+    XTD_CVTSD2SS,
+    XTD_CVTSX2SI,   /* CVTSS2SI/CVTSD2SI r32/64, xmm/m: MXCSR's rounding */
+    XTD_CVTDQ2PS,
+    XTD_CVTTPS2DQ,
+    XTD_CVTPS2DQ,
+    XTD_RSQRT,      /* RSQRTSS/PS, RCPSS/PS: the host's estimates */
+    XTD_RCP,
+    XTD_UCOMI,      /* UCOMISS/UCOMISD */
+    XTD_COMI,       /* COMISS/COMISD */
+} XtdOp;
+
+#define XTD_FPMOV_FIRST XTD_MOVSS_LD
+#define XTD_FP_FIRST XTD_FADD
+
+#define XTD_VEC_FIRST XTD_MOVDQ
+
+/* How the decoder extends a narrower source (X86_SPECIAL_ZExtOp0 etc.). */
+typedef enum XtdExt {
+    XTD_EXT_NONE,
+    XTD_EXT_ZERO,
+    XTD_EXT_SIGN,
+} XtdExt;
+
+/* translate.c: which covered operation DECODE is, and how it extends. */
+XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext);
+
+/*
+ * The compile tool (XTCG_DT_COMPILE=FILE, a development aid): compile each
+ * region of FILE (lines "name base entry hexbytes") as a unit under HFLAGS,
+ * print its code and instruction counts to stderr, and exit.
+ */
+G_NORETURN void xtd_compile_tool(CPUX86State *env, uint32_t hflags,
+                                 const char *file);
+
+/*
+ * The run tool (XTCG_DT_RUN=FILE, qemu-x86_64 on aarch64 hosts): run each
+ * region's unit from random states against TCG, report, and exit.
+ */
+G_NORETURN void xtd_run_tool(CPUX86State *env, const char *file);
+
+/*
+ * The run tool's trampolines, in unit.c's top-level assembly: enter a
+ * unit's code from a saved state, and its exits back (a landing's hit
+ * through xtd_exit_hit_asm).
+ */
+struct XtdState;
+void xtd_enter_asm(struct XtdState *s, const void *code, void *env);
+void xtd_exit_asm(void);
+void xtd_exit_hit_asm(void);
+
+/*
+ * The corpus (development): a stream of these, each 'P' followed by the
+ * page's 4096 bytes.  The module writes the code pages its builds read,
+ * each entry it built or declined ('E', N the bytes the build was given
+ * from the entry's page on) and at exit each unit's activations ('A');
+ * the corpus tool (XTCG_DT_CORPUS=FILE) builds every entry again and
+ * reports what the builder declines and where units stop.
+ */
+typedef struct XtdCorpusRec {
+    uint32_t tag;           /* 'P', 'E' or 'A' */
+    uint32_t hflags;        /* 'E': the build's */
+    uint64_t addr;          /* the page, or the entry */
+    uint64_t n;
+} XtdCorpusRec;
+
+G_NORETURN void xtd_corpus_tool(CPUX86State *env, const char *file);
+
+/*
+ * The lookup table units index (CH-105-design §7): 2^XTD_LUT_BITS entries
+ * of {guest RIP, host entry}, at XTD_LUT_BASE, aligned to its size.  Set
+ * before the first build.
+ */
+#define XTD_LUT_BITS    18
+extern uint64_t xtd_lut_base;
+
+/*
+ * An exit's RIP with this bit set: TCG runs the instruction at the RIP
+ * (with it clear) before a unit is entered again (DIV/IDIV off their fast
+ * path).  No table entry matches it, so the dispatcher misses.
+ */
+#define XTD_RIP_TCG     (1ull << 63)
+
+/* A unit built for the module (xtd_build). */
+typedef struct XtdBuild {
+    const char *why;        /* not built: why */
+    int words;              /* its code: entry at word 0 */
+    int insns;              /* guest instructions in it */
+    int nrec;               /* records (xtd_build_record) */
+    int nland;              /* return landings (xtd_build_landing) */
+    int njoin;              /* joins, entry and landings included */
+    int nstop_unit;         /* paths ended at another unit's join */
+    int nkept;              /* paths kept past one, leading back into it */
+    int nlink;              /* exits that may link (xtd_build_link) */
+    vaddr lo, hi;           /* the guest bytes its instructions span */
+} XtdBuild;
+
+/*
+ * Build the unit at ENTRY from BYTES (guest BASE .. BASE + SIZE) under
+ * HFLAGS, the NEXCL instructions at EXCL left out (exits), each path
+ * ending (an exit) at a RIP other than ENTRY for which IS_JOIN, if
+ * given, is true (another unit's join, *HOLDS whether that unit has an
+ * instruction at ENTRY), except where what follows leads back into the
+ * unit: true if built, *B describing it; one unit at a time.
+ * Then
+ * xtd_build_emit copies it to DST, its exits linked to the dispatcher at
+ * DISP (target RIP in x10) and its records' recovery stubs to the fault
+ * exit at FAULT (the instruction's RIP in x10), both within a branch's
+ * reach: false if not.
+ */
+bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
+               const uint8_t *bytes, vaddr base, size_t size,
+               const vaddr *excl, int nexcl,
+               bool (*is_join)(vaddr pc, vaddr entry, bool *holds),
+               XtdBuild *b);
+bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault);
+
+/*
+ * Record K: the word of its access, the word of its recovery stub, the
+ * instruction's RIP and the flags live into it (CC_* bits' order: C, P, A,
+ * Z, S, O as bits 0-5).
+ */
+void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live);
+void xtd_build_landing(int k, vaddr *rip, int *word);
+/*
+ * With xtd_build_linkable, a static exit's stub polls and then branches
+ * to the dispatcher by a branch of its own (xtd_build_link), which the
+ * module may point at the unit for the exit's RIP instead.
+ */
+extern bool xtd_build_linkable;
+void xtd_build_link(int k, int *word, vaddr *rip);
+void xtd_build_join(int k, vaddr *rip, int *word);
+/* The RIP of the unit's instruction K, of B->insns, in address order. */
+vaddr xtd_build_insn(int k);
+
+#endif
