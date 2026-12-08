@@ -101,6 +101,37 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
         f->busy = 0;
         siglongjmp(t->adapter_jmp, 1);
     }
+#ifdef TARGET_X86_64
+    /*
+     * A direct unit's access: a write to a page QEMU protected for its
+     * translations is unprotected and retried; anything else resumes the
+     * unit at the access's recovery stub, which leaves with the state at
+     * the instruction's start for the engine to raise the fault from.
+     */
+    if (f->kind == XT_FK_DIRECT) {
+        uintptr_t stub;
+
+        if (f->is_write && f->code == STATUS_ACCESS_VIOLATION &&
+            !xt_mem_stale_write(f->addr) &&
+            page_unprotect(NULL, f->addr, 0)) {      /* not in a TB */
+            t->active = prev;
+            f->busy = 0;
+            xt_continue_native(&f->ctx);
+        }
+        stub = xt_direct_fault(t, f);
+        if (!stub) {
+            fprintf(stderr, "xtajit: a fault in direct code at %" PRIx64
+                    " with no record (address %" VADDR_PRIx ")\n",
+                    (uint64_t)f->ctx.Pc, f->addr);
+            xt_log_flush(t);
+            abort();
+        }
+        t->active = prev;
+        f->busy = 0;
+        f->ctx.Pc = stub;
+        xt_continue_native(&f->ctx);
+    }
+#endif
     /*
      * The check a TB emits of its own code, at its entry, read a page gone
      * since: resume at the TB's path that discards it, with the registers
@@ -307,7 +338,7 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
         break;
     case STATUS_DATATYPE_MISALIGNMENT:
     case STATUS_ILLEGAL_INSTRUCTION:
-        if (!tcg_tso_cross_faults) {
+        if (!tcg_tso_cross_faults && t->active != XT_ACT_DIRECT) {
             return false;
         }
         cross = true;
@@ -382,6 +413,23 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
         hpc = pc;
         access = adjust_signal_pc(&hpc, is_write);
         break;
+#ifdef TARGET_X86_64
+    case XT_ACT_DIRECT:
+        /*
+         * A direct unit's guest access; a ring push or pop into the ring's
+         * guard is recentred and retried here.
+         */
+        if (!xt_direct_pc(pc)) {
+            return false;
+        }
+        if (!cross && xt_direct_ring_fault(t, addr, ctx)) {
+            return true;
+        }
+        kind = XT_FK_DIRECT;
+        hpc = pc;
+        access = is_write ? MMU_DATA_STORE : MMU_DATA_LOAD;
+        break;
+#endif
     default:
         return false;
     }

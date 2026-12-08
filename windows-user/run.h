@@ -12,6 +12,7 @@
 #include "qemu/atomic.h"
 #include "hw/core/cpu.h"
 #include "accel/tcg/cpu-loop.h"
+#include "tcg/startup.h"
 #include "xtajit.h"
 
 /* exec.c: the core's slow paths */
@@ -44,8 +45,8 @@ static inline QEMU_ALWAYS_INLINE bool xt_run_preamble(XtThread *t,
     return false;
 }
 
-/* The run: cpu_exec inside the exclusive protocol; its trap number. */
-static inline QEMU_ALWAYS_INLINE int xt_run_exec(XtThread *t, CPUState *cs)
+/* cpu_exec inside the exclusive protocol; its trap number. */
+static inline QEMU_ALWAYS_INLINE int xt_run_tcg(XtThread *t, CPUState *cs)
 {
     int trapnr;
 
@@ -55,6 +56,46 @@ static inline QEMU_ALWAYS_INLINE int xt_run_exec(XtThread *t, CPUState *cs)
     cpu_exec_end(cs);
     t->active = XT_ACT_NONE;
     return trapnr;
+}
+
+/*
+ * x-direct: after cpu_exec's XT_EXCP_DIRECT, the direct engine from
+ * env->eip, then cpu_exec again when TCG has to run, until a trap number
+ * other than XT_EXCP_DIRECT: a guest fault's from the engine, or
+ * cpu_exec's.
+ */
+static inline QEMU_ALWAYS_INLINE int xt_run_direct(XtThread *t, CPUState *cs,
+                                                   int trapnr)
+{
+#ifdef TARGET_X86_64
+    while (unlikely(trapnr == XT_EXCP_DIRECT)) {
+        trapnr = xt_direct_run(t, false);
+        if (trapnr < 0) {
+            trapnr = xt_run_tcg(t, cs);
+        }
+    }
+#endif
+    return trapnr;
+}
+
+/*
+ * The run: cpu_exec, and the direct engine where it routes; a trap number.
+ * With x-direct, the engine first, where cpu_exec would only have found
+ * a unit at env->eip and left for it.
+ */
+static inline QEMU_ALWAYS_INLINE int xt_run_exec(XtThread *t, CPUState *cs)
+{
+    int trapnr = -1;
+
+#ifdef TARGET_X86_64
+    if (tcg_direct) {
+        trapnr = xt_direct_run(t, true);
+    }
+#endif
+    if (trapnr < 0) {
+        trapnr = xt_run_tcg(t, cs);
+    }
+    return xt_run_direct(t, cs, trapnr);
 }
 
 /*

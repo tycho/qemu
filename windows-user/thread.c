@@ -319,6 +319,7 @@ static void free_record(XtThread *t)
 
     xt_log_flush(t);
 #ifdef TARGET_X86_64
+    xt_direct_thread_end(t);
     xt_rcu_ensure();
     xt_cpu_free(cs);
 #else
