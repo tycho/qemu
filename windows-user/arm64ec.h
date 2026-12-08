@@ -89,13 +89,34 @@ static inline uint64_t xt_ec_bitmap_word(uint64_t addr)
 }
 
 /*
+ * The 128 MiB windows of the address space (one 4 KiB page of the bitmap)
+ * found to hold EC code: their bitmap page is committed, so assembly may
+ * read it directly.  The rest of the bitmap is reserved but not committed,
+ * and a read there faults.  Entry (addr >> 27) + 1 at its low three bits;
+ * 0 empty.  Written racily: an entry is a window's number or another's.
+ */
+#define XT_EC_WINDOW_SHIFT 27
+#define XT_EC_WINDOWS 8
+extern uint64_t xt_ec_windows[XT_EC_WINDOWS];
+
+/*
  * Whether ADDR is EC code (native), by the PEB's bitmap.  ntdll's test
  * checks the address against the bitmap's range and reads the bitmap
  * directly, with no system call: it runs on every transfer to native code.
  */
 static inline bool xt_is_ec_code(uint64_t addr)
 {
-    return RtlIsEcCode(addr);
+    bool ec = RtlIsEcCode(addr);
+
+    if (ec) {
+        uint64_t w = (addr >> XT_EC_WINDOW_SHIFT) + 1;
+        uint64_t *e = &xt_ec_windows[w % XT_EC_WINDOWS];
+
+        if (qatomic_read(e) != w) {
+            qatomic_set(e, w);
+        }
+    }
+    return ec;
 }
 
 /* arm64ec.S */
@@ -162,6 +183,20 @@ typedef struct XtEcFrame {
 
 #define XT_EC_KEPT_C        0
 #define XT_EC_KEPT_FAST     1
+/*
+ * x-direct: a direct activation's frame (xt_direct_run), its state in env,
+ * the host FP state released; resumed into the activation, not a TB
+ * (xt_direct_resume).
+ */
+#define XT_EC_KEPT_DIRECT   2
+/*
+ * x-direct's departure in assembly (xtd_mod_out): a unit's frame, its
+ * registers in their ARM64EC places, the host FP state held, as
+ * XT_EC_KEPT_FAST keeps a TB's; the resume in assembly takes the ring's
+ * landing (fr_key, fr_land, fr_next the ring's top past it) and checks
+ * the engine's generation (in fr_slot's place).
+ */
+#define XT_EC_KEPT_DIRECT_FAST 3
 
 /*
  * The operation a notification's two halves surround (XtGateRoot.kind).

@@ -102,6 +102,8 @@ QEMU_BUILD_BUG_ON(offsetof(XtThread, fault.busy) != 0xb0);
 QEMU_BUILD_BUG_ON(sizeof(((XtThread *)0)->fault.busy) != 4);
 QEMU_BUILD_BUG_ON(offsetof(XtThread, co_rsp) != 0x6d0);
 QEMU_BUILD_BUG_ON(offsetof(XtThread, co_flush) != 0x6d8);
+QEMU_BUILD_BUG_ON(offsetof(XtThread, direct) != 0x6f0);
+QEMU_BUILD_BUG_ON(XT_ACT_DIRECT != 5);
 QEMU_BUILD_BUG_ON(XT_WINDOWS != 0 || XT_ACT_NONE != 0);
 QEMU_BUILD_BUG_ON(offsetof(CPUState, host_fp_guest) != 0x208);
 QEMU_BUILD_BUG_ON(offsetof(CPUState, host_fp_suspended) != 0x209);
@@ -432,7 +434,17 @@ static bool ec_foreign_pc(CPUState *cs, vaddr pc, bool exit)
     if (!exit) {
         t->ec_seen = xt_is_ec_code(pc);
         t->ec_seen_pc = pc;
+        /* x-direct: a RIP the direct engine runs leaves cpu_exec too. */
+        if (!t->ec_seen && tcg_direct && xt_direct_routes(t, pc)) {
+            t->direct_seen = pc;
+            return true;
+        }
         return t->ec_seen;
+    }
+    if (tcg_direct && t->direct_seen == pc && !t->ec_seen) {
+        t->direct_seen = 0;
+        cs->exception_index = XT_EXCP_DIRECT;
+        return true;
     }
     if (!(t->ec_seen && t->ec_seen_pc == pc) && !xt_is_ec_code(pc)) {
         if (cross_process_work) {
@@ -468,7 +480,8 @@ static const void *ec_foreign_goto(CPUState *cs)
     uint64_t pc = t->native_target;
     uint32_t insn;
 
-    if (!tcg_ecinline || !tcg_ec_callout_entry) {
+    if (!tcg_ecinline || !tcg_ec_callout_entry ||
+        cs->exception_index == XT_EXCP_DIRECT) {
         return NULL;
     }
     if (pc != t->fg_pc) {
@@ -650,6 +663,7 @@ static bool ec_fast_asm_ok(void);
  * at init; arm64ec.S reads it).
  */
 bool xt_ec_fast_asm;
+uint64_t xt_ec_windows[XT_EC_WINDOWS];
 /* Their rare ways through C, for exitreport: XT_EC_TAIL_*, XT_EC_FAST_* */
 static unsigned ec_fast_tails[4], ec_fast_slows[3];
 
@@ -667,6 +681,7 @@ static int process_init(void)
     tcg_ec_leave_fn = xt_stub_inject.point ?
                       (const void *)xt_ec_exit_native_env_inj :
                       (const void *)xt_ec_exit_native_env;
+    xt_direct_init();
     xt_engine_init(settings, &init_applied, &init_rejected);
     xt_ec_fast_asm = ec_fast_asm_ok();
     tcg_foreign_pc = ec_foreign_pc;
@@ -2264,6 +2279,9 @@ static void ec_process_term(HANDLE h, BOOL after, NTSTATUS status)
             }
         }
         xt_ec_stub_inject_report();
+        if (xt_exit_report || getenv("XTCG_DIRECT_STATS")) {
+            xt_direct_print_stats();
+        }
         if (xt_exit_report && tcg_ecfast) {
             char line[160];
 
@@ -2791,6 +2809,27 @@ void leave_native(XtThread *t, vaddr target)
     xt_ec_exit_native_env(env, target, xt_ec_ymm(t));
 }
 
+/*
+ * x-direct's call-out (xt_direct_run's direct_callout): the departure to
+ * native code at t->native_target, as ec_callout's, with the activation's
+ * frame kept from SP up (XT_EC_KEPT_DIRECT), below which the entries run.
+ */
+void xt_ec_direct_depart(XtThread *t, uintptr_t sp)
+{
+    XtEcFrame *f = xt_cpu_area(NtCurrentTeb())->EmulatorData[1];
+    CPUState *cs = t->cpu;
+
+    t->ec_seen = false;
+    t->co_rsp = t->env->regs[R_ESP];
+    t->co_flush = qatomic_read(&tb_ctx.tb_flush_count);
+    cs->exception_index = -1;
+    f->resume_kind = XT_EC_KEPT_DIRECT;
+    f->fr_key = 0;
+    f->resume_sp = sp;
+    leave_native(t, t->native_target);
+    __builtin_unreachable();
+}
+
 static G_NORETURN void leave_syscall(XtThread *t)
 {
     XtKiFrame k;
@@ -3061,6 +3100,7 @@ void ec_dispatch_fallback(XtThread *t, XtEcFrame *f, EcFallback how,
 
     switch (how) {
     case EC_FB_TRAP:
+        trapnr = xt_run_direct(t, cs, trapnr);
         if (xt_run_complete(t, cs, trapnr, false)) {
             ec_exit(t, f, trapnr);
         }
@@ -3412,7 +3452,8 @@ static TCGEcCallout ec_callout(uintptr_t sp, void *envp)
  */
 static void ec_frame_normalize(XtThread *t, XtEcFrame *f, uint64_t fpsr)
 {
-    if (f->resume_kind == XT_EC_KEPT_FAST) {
+    if (f->resume_kind == XT_EC_KEPT_FAST ||
+        f->resume_kind == XT_EC_KEPT_DIRECT_FAST) {
         x86_host_fp_exit_fpsr(t->env, fpsr);
         f->resume_kind = XT_EC_KEPT_C;
         f->fr_key = 0;
@@ -3555,7 +3596,9 @@ uintptr_t xt_ec_fast_slow(XtEcFrame *f, int why)
     if (why == XT_EC_FAST_START) {
         cpu_exec_start_finish(t->cpu);
         rcu_read_lock_reader(t->rcu_reader);
-        if (likely(ec_resume_clear(t, t->cpu))) {
+        /* x-direct's frame resumes only in assembly: given back instead. */
+        if (f->resume_kind != XT_EC_KEPT_DIRECT_FAST &&
+            likely(ec_resume_clear(t, t->cpu))) {
             code = ec_resume_owned(t, f);
             host_fp_status_write(fpsr);
             return code;
@@ -3641,9 +3684,64 @@ static inline QEMU_ALWAYS_INLINE bool ec_fast_resume_ready(XtThread *t,
            qatomic_read(&tb_ctx.tb_flush_count) == t->co_flush;
 }
 
+/*
+ * x-direct's kept activation resumed at the call's return: ec_resume's
+ * acquisition and checks (a failure gives back what was taken and
+ * discards the frame), the frame consumed, the return's state imported as
+ * a C entry imports it (EFLAGS complete in env, as the activation keeps
+ * them; the selectors, TCG's return stack), the host FP state the guest's
+ * again, then into the activation (xt_direct_resume).
+ */
+static G_NORETURN __attribute__((noinline))
+void ec_resume_direct(XtThread *t, XtEcFrame *f)
+{
+    CPUState *cs = t->cpu;
+
+    t->ec_suspended = false;
+    t->state = XT_ACQUIRING;
+    xt_inject(t, XT_INJ_ACQUIRE);
+    t->active = XT_ACT_DIRECT;
+    cpu_exec_start(cs);
+    if (!tcg_cpu_bound) {
+        current_cpu = cs;
+    }
+    rcu_read_lock_reader(t->rcu_reader);
+    if (unlikely(!ec_resume_clear(t, cs))) {
+        ec_resume_decline(t, f);
+    }
+    f->resume_go = f->resume_sp;
+    f->resume_sp = 0;
+    f->resume_kind = XT_EC_KEPT_C;
+    f->fr_key = 0;
+    xt_ec_import_entry(t, f->pc, f->nzcv);
+    t->state = XT_ENGINE;
+    if (tcg_retalign) {
+        ec_retstack_entry(t, f);
+    }
+    t->after_suspend = false;
+    t->gfault.code = 0;
+    x86_host_fp_enter(t->env);
+    xt_direct_resume(t);
+}
+
 static __attribute__((noinline)) uintptr_t ec_enter_kept(XtThread *t,
                                                          XtEcFrame *f)
 {
+    /*
+     * x-direct's kept activation: resumed at its call's own return, else
+     * discarded.
+     */
+    if (f->resume_kind == XT_EC_KEPT_DIRECT) {
+        if (ec_resume_ready(t, f) && xt_direct_resumable(t)) {
+            ec_resume_direct(t, f);
+        }
+        ec_rebase(t, f);
+    }
+    /* Its assembly form resumes only there (xt_ec_fast_resume). */
+    if (f->resume_kind == XT_EC_KEPT_DIRECT_FAST) {
+        ec_frame_normalize(t, f, host_fp_status_read());
+        ec_rebase(t, f);
+    }
     /*
      * x-ecfast's kept frame resumes as it was left (ec_fast_resume_ready);
      * else it is normalized first, so the resume or the discard finds it

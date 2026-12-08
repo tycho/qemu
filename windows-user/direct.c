@@ -1,0 +1,2112 @@
+/*
+ * xtajit: the direct translator's engine in the x64 module (x-direct)
+ *
+ * Units built by target/i386/tcg/direct run between TCG's runs.  TCG's
+ * lookup of a RIP the engine routes (one it has a unit for, or builds one
+ * for on first sight) leaves cpu_exec with XT_EXCP_DIRECT, through the
+ * module's foreign-code hook (ec_foreign_pc), and the run loop enters the
+ * engine (xt_direct_run).  The engine enters the unit with the guest state
+ * from env, and units go from one to the next through their lookups (the
+ * shared lookup table, the dispatcher at the code buffer's start) and the
+ * thread's return ring, until one leaves for a RIP no unit has, or a poll
+ * or a fault stops it.  The state goes back to env, and the engine either
+ * enters the next unit (building it), leaves for native code (as cpu_exec
+ * would, XT_EXCP_NATIVE) or returns to TCG.  A run from native code (a
+ * call's return, a callback) starts in the engine where cpu_exec would
+ * only have left for it.  env is the interface at every boundary: TCG's
+ * entry and exit already keep it canonical.
+ *
+ * Units are built only from pages that are executable and were never
+ * writable, so the guest's own stores never change their code; a change
+ * of mapping or protection reaches them through tb_invalidate_phys_range
+ * (tcg_direct_invalidate), which retires them.  A retired unit's code
+ * stays (a thread may still be inside it until its next poll, which every
+ * other thread is made to reach); its routes and table entries go, and
+ * the rings start again at each thread's next activation.
+ *
+ * A fault at a unit's guest access resumes the unit at the access's
+ * recovery stub, which leaves through the exit with the state at the
+ * instruction's start (the flags dead there taken from env, as last
+ * exported); the engine then raises the guest's fault as TCG would.  An
+ * ordered access that faults because it crosses 16 bytes declines its
+ * instruction instead: TCG runs it from then on.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/atomic.h"
+#include "qemu/units.h"
+#include "qemu/rcu.h"
+#include "qemu/host-utils.h"
+#include "qemu/thread.h"
+#include "hw/core/cpu.h"
+#include "cpu.h"
+#include "tcg/startup.h"
+#include "exec/mmap-lock.h"
+#include "exec/page-protection.h"
+#include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/dispatch.h"
+#include "user/cpu_loop.h"
+#include "user/page-protection.h"
+#include "host/cpuinfo.h"
+#include "tcg/tcg-cache.h"
+#include "target/i386/tcg/direct/direct.h"
+#include "target/i386/tcg/direct/a64.h"
+#include "tcg/host-fpenv.h"
+#include "xtajit.h"
+#include "arm64ec.h"
+
+/* The state a unit is entered with and leaves with (xtd_mod_enter's). */
+typedef struct XtDirectState {
+    uint64_t r[16];
+    uint64_t rip, nzcv, pf, af;
+    uint64_t ring;                  /* x17, the direct ring's top */
+    uint64_t pad;
+    uint64_t x[32];                 /* XMM0-15, low quadword first */
+} XtDirectState;
+
+QEMU_BUILD_BUG_ON(offsetof(XtDirectState, rip) != 128);
+QEMU_BUILD_BUG_ON(offsetof(XtDirectState, ring) != 160);
+QEMU_BUILD_BUG_ON(offsetof(XtDirectState, x) != 176);
+
+
+
+/*
+ * The code buffer: the dispatcher and the exit's glue at its start, then
+ * the units, all within a branch's reach of the start.
+ */
+#define XTD_CODE_SIZE   (120 * MiB)
+static uint8_t *xtd_code;
+static size_t xtd_code_used;
+static uintptr_t xtd_disp, xtd_out;
+
+/* The lookup table units and the dispatcher index (CH-105-design §7). */
+static uint64_t *xtd_lut;
+
+/*
+ * The routing map: a RIP's unit entry (a host address), XTD_TCG for a RIP
+ * a build declined, 0 for none yet.  Open addressing; keys are written
+ * once, under the mmap lock, and read without it.
+ */
+#define XTD_TCG         1
+#define XTD_ROUTE_BITS  19
+typedef struct XtdRoute {
+    vaddr pc;
+    uintptr_t host;
+} XtdRoute;
+static XtdRoute *xtd_routes;
+static unsigned xtd_nroutes;
+
+/*
+ * Units, in the order (and so at the addresses) they were made, with
+ * their records sorted by the access's address, and the RIPs routes may
+ * lead into them from (the entry, its landings, its other joins).
+ */
+typedef struct XtdRec {
+    uintptr_t at, stub;
+    uint8_t live;
+} XtdRec;
+typedef struct XtdUnitInfo {
+    uintptr_t start, end;
+    vaddr lo, hi;
+    uint32_t rec, nrec;
+    uint32_t pcs, npcs;
+    uint32_t ins, nins;     /* its instructions: offsets from lo, sorted */
+    uint32_t hflags;        /* the build's */
+    bool retired;
+    uint32_t in;            /* 1 + the first link into it (xtd_links), or 0 */
+    uint32_t acts;          /* activations it began (entered from TCG) */
+    uint64_t ticks;         /* their time, in counter ticks */
+} XtdUnitInfo;
+#define XTD_UNITS       (128 * 1024)
+#define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
+#define XTD_RECS_STEP   (64 * 1024)
+#define XTD_PCS         (2 * 1024 * 1024)
+#define XTD_INS         (8 * 1024 * 1024)
+static XtdUnitInfo *xtd_units;
+static unsigned xtd_nunits;
+static XtdRec *xtd_recs;
+static unsigned xtd_recs_committed;
+static unsigned xtd_nrecs;
+static vaddr *xtd_pcs;
+static uint16_t *xtd_ins;
+
+/* Links' records (link_add, below) */
+typedef struct XtdLink {
+    uint32_t site;          /* the branch: its word in the code buffer */
+    uint32_t owner;         /* the unit it is in */
+    uint32_t target;        /* the unit it points into, or XTD_UNLINKED */
+    uint32_t next;          /* 1 + the next record in its chain, or 0 */
+    vaddr rip;
+} XtdLink;
+#define XTD_UNLINKED    UINT32_MAX
+#define XTD_LINKS_MAX   (16 * 1024 * 1024)   /* reserved; committed as used */
+#define XTD_LINKS_STEP  (64 * 1024)
+#define XTD_PEND_BITS   18
+static XtdLink *xtd_links;
+static uint32_t xtd_nlinks, xtd_links_cap;
+static uint32_t *xtd_pend;      /* by bucket: 1 + the first pending link */
+static unsigned xtd_nins;
+static unsigned xtd_npcs;
+
+/*
+ * The join map (CH-105-design §3.1): each unit's joins, {RIP, unit, the
+ * word an entry there starts at}.  A RIP with no route yet that is a
+ * valid unit's join is entered there, not built again, and discovery
+ * ends a path at one.  Append-only, open addressing, under the mmap lock;
+ * a RIP may be several units' join (a probe skips retired units and
+ * units built under other hflags).
+ */
+#define XTD_JOIN_BITS   20
+typedef struct XtdJoin {
+    vaddr pc;
+    uint32_t unit, word;
+} XtdJoin;
+static XtdJoin *xtd_joins;
+static unsigned xtd_njoins;
+static uint32_t xtd_build_hflags;   /* the build under way's, for its query */
+
+/* Dispatcher hits (XTCG_DIRECT_COUNT, development): unit to unit. */
+static uint64_t xtd_disp_hits;
+
+/* Instructions declined after a crossing fault: TCG's from then on. */
+#define XTD_DECLINED    1024
+static vaddr xtd_declined[XTD_DECLINED];
+static unsigned xtd_ndeclined;
+
+/*
+ * TCG residency (CH-105-design §12): a unit whose activations average less
+ * than this long (counter ticks: 4 µs) over 1024 of them is entered from
+ * TCG for little work each time, as a loop with an instruction the unit
+ * doesn't lower is; its routes go to TCG, which then runs the loop alone.
+ */
+static uint64_t xtd_resident_ticks;
+static uint64_t xtd_cntfrq;
+
+static inline uint64_t ticks_now(void)
+{
+    uint64_t v;
+
+    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+/* The counter without ordering: for the residency check's estimates. */
+static inline uint64_t ticks_fast(void)
+{
+    uint64_t v;
+
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+/* Bumped when a unit is retired: rings made before it start again. */
+uint32_t xtd_gen;
+
+/* The thread's state: its ring, between two guard regions. */
+#define XTD_RING_SIZE   (64 * KiB)
+typedef struct XtDirectThread {
+    uint8_t *ring_base;     /* guard, ring, guard: 64 KiB each */
+    uint64_t top;
+    uint32_t gen;
+    struct {
+        bool pending, cross, maperr;
+        uint32_t code;
+        vaddr addr;
+        MMUAccessType access;
+        uint8_t live;
+    } f;
+    /* The activation profile's (XTCG_DIRECT_PROF) */
+    uint64_t p_end, p_hook;
+    vaddr p_end_pc;
+    int p_end_slot, p_end_cls;
+    uint32_t p_hooks;
+    /* A RIP TCG runs before a unit is entered there (XTD_RIP_TCG). */
+    vaddr tcg_once;
+    /*
+     * The activation kept across a call to native code (direct_callout):
+     * where it resumes, and the engine's generation when it left.
+     */
+    sigjmp_buf keep;
+    uint32_t keep_gen;
+    bool kept;
+} XtDirectThread;
+/* The assembly departure's (arm64ec.S's xtd_mod_out) */
+QEMU_BUILD_BUG_ON(offsetof(XtDirectThread, top) != 8);
+QEMU_BUILD_BUG_ON(offsetof(XtDirectThread, ring_base) != 0);
+QEMU_BUILD_BUG_ON(XTD_RING_SIZE != 0x10000);
+
+/*
+ * Entries a build declined, by opcode (development: XTCG_DIRECT_STATS):
+ * the entry's first opcode bytes past legacy and REX prefixes, as a key.
+ */
+#define XTD_DECL_KEYS   64
+static struct {
+    uint32_t key;
+    uint64_t n;
+} xtd_decl[XTD_DECL_KEYS];
+
+static void decline_note(const uint8_t *p, size_t avail)
+{
+    uint32_t key = 0;
+    size_t i = 0;
+
+    while (i < avail && i < 4 &&
+           (p[i] == 0x66 || p[i] == 0xf2 || p[i] == 0xf3 || p[i] == 0xf0 ||
+            (p[i] & 0xf0) == 0x40)) {
+        key = key << 8 | p[i];
+        i++;
+    }
+    key = key << 8 | (i < avail ? p[i] : 0);
+    if (i < avail && p[i] == 0x0f && i + 1 < avail) {
+        key = key << 8 | p[i + 1];
+    }
+    for (unsigned k = 0; k < XTD_DECL_KEYS; k++) {
+        if (xtd_decl[k].key == key || !xtd_decl[k].n) {
+            xtd_decl[k].key = key;
+            xtd_decl[k].n++;
+            return;
+        }
+    }
+}
+
+static struct {
+    uint64_t builds, insns, words, recs, landings;
+    uint64_t declined_build, declined_page, full;
+    uint64_t activations, entries, faults, crosses, retired, recentred;
+    uint64_t tcg_once;
+    uint64_t threads, threads_freed, resident;
+    uint64_t build_ticks;
+    uint64_t why[4];
+    uint64_t join_entries, stops_unit, joins_full;
+    uint64_t kept, refills;
+    uint64_t natives, first_entries;
+    uint64_t links_built, links_published, unlinks, links_dropped;
+    uint64_t ring_pops;
+    uint64_t kept_departs, kept_resumes;
+} xtd_stats;
+
+/*
+ * Development: XTCG_DIRECT_CALLS=0 leaves native calls to cpu_exec, both
+ * ways (an activation ending at native code, a run starting in a unit).
+ */
+static bool xtd_calls = true;
+
+/* Development: XTCG_DIRECT_LINK=0 leaves every exit to the dispatcher. */
+static bool xtd_link = true;
+
+/*
+ * Development: XTCG_DIRECT_RING=0 leaves a call's ring entry in place when
+ * the call returns other than by a unit's RET (ring_pop).
+ */
+static bool xtd_ringpop = true;
+
+/*
+ * Development: XTCG_DIRECT_KEEP=0 ends the activation at every call to
+ * native code (direct_callout).
+ */
+static bool xtd_keep = true;
+
+/*
+ * The kept activation's departure and resume in assembly (arm64ec.S's
+ * xtd_mod_out and xt_ec_fast_resume), where x-ecfast's run
+ * (xt_ec_fast_asm): with xtd_keep and the RCU reader the thread's own.
+ * Development: XTCG_DIRECT_FAST=0 leaves them to C.
+ */
+bool xtd_fast;
+
+/*
+ * An activation's own costs, trimmed (development: XTCG_DIRECT_TRIM, a
+ * mask of these in decimal, all by default):
+ *   STATS  the per-activation counters only with the exit report or
+ *          XTCG_DIRECT_STATS (atomic increments of shared lines);
+ *   TIMER  the residency check's clock read without an ISB, and neither
+ *          the read nor the check when residency is never;
+ *   RESID  the unit's residency counters updated without atomic
+ *          read-modify-writes (a racing update may be lost: they feed a
+ *          heuristic);
+ *   RCU    the thread's RCU reader from its record, not its TLS.
+ */
+enum {
+    XTD_TRIM_STATS = 1,
+    XTD_TRIM_TIMER = 2,
+    XTD_TRIM_RESID = 4,
+    XTD_TRIM_RCU = 8,
+};
+static unsigned xtd_trim = 15;
+static bool xtd_counting;
+
+/* A per-activation counter. */
+static inline void act_inc(uint64_t *c)
+{
+    if (!(xtd_trim & XTD_TRIM_STATS) || xtd_counting || xt_exit_report) {
+        qatomic_inc(c);
+    }
+}
+
+/*
+ * The activation profile (development: XTCG_DIRECT_PROF): why each
+ * activation ended, where TCG entered, and the time between two on a
+ * thread (TCG's, native code's and the kernel's, with the exit from
+ * cpu_exec and the entry back).  A route to TCG keeps why it is one.
+ */
+enum {
+    XTD_END_POLL, XTD_END_MODE, XTD_END_PAGE, XTD_END_TABLE,
+    XTD_END_UNREADABLE, XTD_END_ENTRY, XTD_END_SIZE, XTD_END_OTHER,
+    XTD_END_FULL, XTD_END_RESIDENT, XTD_END_DECLINED, XTD_END_CROSS,
+    XTD_END_FAULT, XTD_END_ONCE, XTD_END_N
+};
+static const char *const xtd_end_name[XTD_END_N] = {
+    "poll", "mode", "page", "route table", "unreadable",
+    "build declined (entry)", "build declined (size)",
+    "build declined (other)", "full", "TCG-resident unit",
+    "declined instruction", "crossing", "fault", "TCG once (DIV)",
+};
+static bool xtd_prof;
+static uint8_t *xtd_route_why;
+
+#define XTD_PROF_BITS   16
+#define XTD_HIST        32
+typedef struct XtdProfEnt {
+    vaddr a, b;
+    uint32_t cls;
+    uint64_t n, x, y;
+} XtdProfEnt;
+typedef struct XtdProfTab {
+    XtdProfEnt *e;
+    uint64_t dropped;
+} XtdProfTab;
+static struct {
+    QemuSpin lock;
+    XtdProfTab ends, starts, pairs;
+    uint64_t end_n[XTD_END_N], end_gap[XTD_END_N], end_gapn[XTD_END_N];
+    uint64_t act_hist[XTD_HIST], ent_hist[XTD_HIST], gap_hist[XTD_HIST];
+    uint64_t exit_hist[XTD_HIST], hook_hist[XTD_HIST];
+    uint64_t act_ticks, unit_ticks, gap_ticks, exit_ticks, exits;
+    uint64_t start_entry, start_inner, start_first;
+} xtd_p;
+
+static unsigned prof_lg(uint64_t v)
+{
+    unsigned b = v ? 64 - clz64(v) : 0;
+
+    return b < XTD_HIST ? b : XTD_HIST - 1;
+}
+
+/* T's entry for {A, B, CLS}, made if new; NULL if the table is full. */
+static XtdProfEnt *prof_ent(XtdProfTab *t, vaddr a, vaddr b, uint32_t cls)
+{
+    unsigned mask = (1u << XTD_PROF_BITS) - 1;
+    unsigned h = ((a ^ b * 31 ^ cls * 7) * 0x9e3779b97f4a7c15ull) >>
+                 (64 - XTD_PROF_BITS);
+
+    for (unsigned i = 0; i < 256; i++) {
+        XtdProfEnt *e = &t->e[(h + i) & mask];
+
+        if (!e->n) {
+            e->a = a;
+            e->b = b;
+            e->cls = cls;
+            return e;
+        }
+        if (e->a == a && e->b == b && e->cls == cls) {
+            return e;
+        }
+    }
+    t->dropped++;
+    return NULL;
+}
+
+static void route_tcg(XtdRoute *r, int why)
+{
+    if (xtd_route_why) {
+        xtd_route_why[r - xtd_routes] = why;
+    }
+    qatomic_store_release(&r->host, XTD_TCG);
+}
+
+static int xtd_poll_off(void)
+{
+    return (int)(offsetof(CPUState, neg.icount_decr.u32) - sizeof(CPUState));
+}
+
+/* The host can run units, and the engine is set up: x-direct's check. */
+static bool xtd_ok(void)
+{
+    static int state;
+    uint32_t *w;
+    uint8_t *lut;
+
+    if (state) {
+        return state > 0;
+    }
+    state = -1;
+    if (!(cpuinfo & CPUINFO_LSE2) || !(cpuinfo & CPUINFO_LRCPC2) ||
+        !(cpuinfo & CPUINFO_SHA1)) {
+        return false;
+    }
+    xtd_code = VirtualAlloc(NULL, XTD_CODE_SIZE, MEM_RESERVE | MEM_COMMIT,
+                            PAGE_EXECUTE_READWRITE);
+    lut = VirtualAlloc(NULL, 32u << XTD_LUT_BITS, MEM_RESERVE | MEM_COMMIT,
+                       PAGE_READWRITE);
+    xtd_routes = g_new0(XtdRoute, 1u << XTD_ROUTE_BITS);
+    xtd_units = g_new0(XtdUnitInfo, XTD_UNITS);
+    xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
+                            PAGE_READWRITE);
+    xtd_pcs = g_new0(vaddr, XTD_PCS);
+    xtd_ins = g_new0(uint16_t, XTD_INS);
+    xtd_joins = VirtualAlloc(NULL, sizeof(XtdJoin) << XTD_JOIN_BITS,
+                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!xtd_code || !lut || !xtd_recs || !xtd_joins) {
+        return false;
+    }
+    if (getenv("XTCG_DIRECT_CALLS") && !atoi(getenv("XTCG_DIRECT_CALLS"))) {
+        xtd_calls = false;
+    }
+    if (getenv("XTCG_DIRECT_LINK") && !atoi(getenv("XTCG_DIRECT_LINK"))) {
+        xtd_link = false;
+    }
+    if (getenv("XTCG_DIRECT_RING") && !atoi(getenv("XTCG_DIRECT_RING"))) {
+        xtd_ringpop = false;
+    }
+    if (getenv("XTCG_DIRECT_KEEP") && !atoi(getenv("XTCG_DIRECT_KEEP"))) {
+        xtd_keep = false;
+    }
+    xtd_build_linkable = xtd_link;
+    if (getenv("XTCG_DIRECT_TRIM")) {
+        xtd_trim = atoi(getenv("XTCG_DIRECT_TRIM"));
+    }
+    xtd_fast = xtd_keep && (xtd_trim & XTD_TRIM_RCU) &&
+               !(getenv("XTCG_DIRECT_FAST") &&
+                 !atoi(getenv("XTCG_DIRECT_FAST")));
+    /* The exit report's setting comes later, and is read at each count. */
+    xtd_counting = getenv("XTCG_DIRECT_STATS");
+    xtd_pend = VirtualAlloc(NULL, sizeof(uint32_t) << XTD_PEND_BITS,
+                            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    xtd_links = VirtualAlloc(NULL, XTD_LINKS_MAX * sizeof(XtdLink),
+                             MEM_RESERVE, PAGE_READWRITE);
+    if (!xtd_pend || !xtd_links) {
+        return false;
+    }
+    if (getenv("XTCG_DIRECT_PROF")) {
+        xtd_route_why = g_new0(uint8_t, 1u << XTD_ROUTE_BITS);
+        xtd_p.ends.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
+        xtd_p.starts.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
+        xtd_p.pairs.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
+        qemu_spin_init(&xtd_p.lock);
+        xtd_prof = true;
+    }
+    xtd_lut = (uint64_t *)ROUND_UP((uintptr_t)lut, 16u << XTD_LUT_BITS);
+    xtd_lut_base = (uintptr_t)xtd_lut;
+    {
+        uint64_t frq;
+
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+        xtd_cntfrq = frq;
+        /*
+         * Units stay the engine's however short their activations.
+         * Development: XTCG_DIRECT_RESIDENT_US=N makes a unit whose
+         * activations average under N us TCG-resident (checked every 1024
+         * activations).
+         */
+        xtd_resident_ticks = 0;
+        if (getenv("XTCG_DIRECT_RESIDENT_US")) {
+            xtd_resident_ticks =
+                frq * atoi(getenv("XTCG_DIRECT_RESIDENT_US")) / 1000000;
+        }
+    }
+
+    /*
+     * The dispatcher (x10 the target RIP): the table's entry for it, its
+     * poll, the jump; a miss or a poll goes out, to the exit.
+     */
+    w = (uint32_t *)xtd_code;
+    w[0] = a64_ldr_lit(12, 40);
+    w[1] = a64_bitfield(1, true, 12, 10, 60, XTD_LUT_BITS - 1);
+    w[2] = a64_ldp(12, 13, 12);
+    w[3] = a64_addsub_r(2, true, 12, 12, 10, A64_LSL, 0);
+    w[4] = a64_cb(true, true, 12, 16);
+    w[5] = a64_ldur(2, true, 11, 28, xtd_poll_off());
+    w[6] = a64_tb(true, 11, 31, 8);
+    w[7] = a64_br(13);
+    if (getenv("XTCG_DIRECT_COUNT")) {
+        /* A hit counts itself first (an atomic add), at w[16]. */
+        uint64_t hits = (uintptr_t)&xtd_disp_hits;
+
+        w[7] = a64_b(9 * 4);
+        w[16] = a64_ldr_lit(11, 6 * 4);
+        w[17] = 0xd2800020 | 12;                /* mov x12, #1 */
+        w[18] = 0xf820001f | 12 << 16 | 11 << 5;  /* stadd x12, [x11] */
+        w[19] = a64_br(13);
+        memcpy(w + 22, &hits, 8);
+    }
+    w[8] = a64_ldr_lit(11, 16);         /* out: */
+    w[9] = a64_br(11);
+    memcpy(w + 10, &xtd_lut_base, 8);
+    {
+        uint64_t exit_addr = (uintptr_t)xtd_mod_out;
+
+        memcpy(w + 12, &exit_addr, 8);
+    }
+    xtd_disp = (uintptr_t)w;
+    xtd_out = (uintptr_t)(w + 8);
+    xtd_code_used = 96;
+    FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
+    for (unsigned i = 0; i < 2u << XTD_LUT_BITS; i += 2) {
+        xtd_lut[i] = 0;                 /* empty: {0, the miss path} */
+        xtd_lut[i + 1] = xtd_out;
+    }
+    state = 1;
+    return true;
+}
+
+static XtdRoute *route_find(vaddr pc, bool insert)
+{
+    unsigned mask = (1u << XTD_ROUTE_BITS) - 1;
+    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_ROUTE_BITS);
+
+    for (unsigned i = 0; i < 64; i++) {
+        XtdRoute *r = &xtd_routes[(h + i) & mask];
+        vaddr k = qatomic_load_acquire(&r->pc);
+
+        if (k == pc) {
+            return r;
+        }
+        if (k == 0) {
+            if (!insert || xtd_nroutes >= (mask + 1) / 4 * 3) {
+                return NULL;
+            }
+            r->host = 0;
+            qatomic_store_release(&r->pc, pc);
+            xtd_nroutes++;
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * A lookup table entry, as one single-copy-atomic pair (FEAT_LSE2): a
+ * reader sees the old pair or the new one, never a key with another's
+ * entry.
+ */
+static void lut_store(uint64_t *e, vaddr pc, uintptr_t host)
+{
+    /* What the entry leads to (code, records, routes) before the entry. */
+    smp_wmb();
+    asm volatile("stp %1, %2, [%0]" : : "r"(e), "r"(pc), "r"(host)
+                 : "memory");
+}
+
+static void lut_set(vaddr pc, uintptr_t host)
+{
+    lut_store(xtd_lut + 2 * (pc & ((1u << XTD_LUT_BITS) - 1)), pc, host);
+}
+
+/*
+ * Empty the entries that lead into UI: {0, the miss path}.  An entry is
+ * set only for a RIP whose route leads into a unit, and every such RIP is
+ * in that unit's list (its entry, landings and joins).
+ */
+static void lut_clear_unit(const XtdUnitInfo *ui)
+{
+    for (unsigned k = 0; k < ui->npcs; k++) {
+        vaddr pc = xtd_pcs[ui->pcs + k];
+        uint64_t *e = xtd_lut + 2 * (pc & ((1u << XTD_LUT_BITS) - 1));
+        uintptr_t h = qatomic_read(&e[1]);
+
+        if (qatomic_read(&e[0]) == pc && h >= ui->start && h < ui->end) {
+            lut_store(e, 0, xtd_out);
+        }
+    }
+}
+
+/*
+ * The corpus (development, XTCG_DIRECT_CORPUS=DIR): DIR\xtd-corpus-PID.bin,
+ * XtdCorpusRec records (direct.h), written under the mmap lock.
+ */
+NTSTATUS NTAPI NtCreateFile(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                            PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG,
+                            ULONG, ULONG, PVOID, ULONG);
+NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
+                           PVOID, ULONG, PLARGE_INTEGER, PULONG);
+
+#define XTD_CORPUS_PAGES (1u << 16)
+static HANDLE xtd_corpus;
+static vaddr xtd_corpus_pages[XTD_CORPUS_PAGES];    /* page + 1; 0 free */
+
+static void corpus_open(void)
+{
+    const char *dir = getenv("XTCG_DIRECT_CORPUS");
+    char name[600];
+    WCHAR path[600];
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    int k;
+
+    if (!dir || !*dir) {
+        return;
+    }
+    snprintf(name, sizeof(name), "\\??\\%s\\xtd-corpus-%lu.bin", dir,
+             GetCurrentProcessId());
+    for (k = 0; name[k] && k < ARRAY_SIZE(path) - 1; k++) {
+        path[k] = (unsigned char)name[k];
+    }
+    path[k] = 0;
+    us.Buffer = path;
+    us.Length = k * sizeof(WCHAR);
+    us.MaximumLength = us.Length + sizeof(WCHAR);
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NtCreateFile(&xtd_corpus, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io,
+                     NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                     FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL,
+                     0) < 0) {
+        xtd_corpus = NULL;
+    }
+}
+
+static void corpus_rec(uint32_t tag, uint32_t hflags, uint64_t addr,
+                       uint64_t n, const void *page)
+{
+    XtdCorpusRec r = { .tag = tag, .hflags = hflags, .addr = addr, .n = n };
+    IO_STATUS_BLOCK io;
+
+    NtWriteFile(xtd_corpus, NULL, NULL, NULL, &io, &r, sizeof(r), NULL,
+                NULL);
+    if (page) {
+        NtWriteFile(xtd_corpus, NULL, NULL, NULL, &io, (void *)page,
+                    TARGET_PAGE_SIZE, NULL, NULL);
+    }
+}
+
+/* PAGE's bytes, once. */
+static void corpus_page(vaddr page, const uint8_t *bytes)
+{
+    unsigned h = (uint32_t)((page >> 12) * 0x9e3779b97f4a7c15ull >> 48);
+
+    for (unsigned i = 0; i < XTD_CORPUS_PAGES; i++) {
+        vaddr *e = &xtd_corpus_pages[(h + i) & (XTD_CORPUS_PAGES - 1)];
+
+        if (*e == page + 1) {
+            return;
+        }
+        if (!*e) {
+            *e = page + 1;
+            corpus_rec('P', 0, page, 0, bytes);
+            return;
+        }
+    }
+}
+
+/* Executable, mapped, never writable: the guest's stores can't change it. */
+static bool page_eligible(vaddr page)
+{
+    int f;
+
+    if (page > guest_addr_max || xt_is_ec_code(page)) {
+        return false;
+    }
+    f = page_get_flags(page);
+    return (f & (PAGE_VALID | PAGE_EXEC | PAGE_READ)) ==
+           (PAGE_VALID | PAGE_EXEC | PAGE_READ) &&
+           !(f & (PAGE_WRITE | PAGE_WRITE_ORG));
+}
+
+/* Room for N more records, committing the array's next steps as needed. */
+static bool recs_room(unsigned n)
+{
+    while (xtd_nrecs + n > xtd_recs_committed) {
+        if (xtd_recs_committed + XTD_RECS_STEP > XTD_RECS ||
+            !VirtualAlloc(xtd_recs + xtd_recs_committed,
+                          XTD_RECS_STEP * sizeof(XtdRec), MEM_COMMIT,
+                          PAGE_READWRITE)) {
+            return false;
+        }
+        xtd_recs_committed += XTD_RECS_STEP;
+    }
+    return true;
+}
+
+/* A valid unit's join at PC built under HFLAGS (the mmap lock held). */
+static XtdJoin *join_find(vaddr pc, uint32_t hflags)
+{
+    unsigned mask = (1u << XTD_JOIN_BITS) - 1;
+    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_JOIN_BITS);
+
+    for (unsigned i = 0; i < 64; i++) {
+        XtdJoin *j = &xtd_joins[(h + i) & mask];
+
+        if (j->pc == 0) {
+            return NULL;
+        }
+        if (j->pc == pc && !xtd_units[j->unit].retired &&
+            xtd_units[j->unit].hflags == hflags) {
+            return j;
+        }
+    }
+    return NULL;
+}
+
+static void join_add(vaddr pc, uint32_t unit, uint32_t word)
+{
+    unsigned mask = (1u << XTD_JOIN_BITS) - 1;
+    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_JOIN_BITS);
+
+    if (xtd_njoins < (mask + 1) / 4 * 3) {
+        for (unsigned i = 0; i < 64; i++) {
+            XtdJoin *j = &xtd_joins[(h + i) & mask];
+
+            if (j->pc == 0) {
+                j->unit = unit;
+                j->word = word;
+                j->pc = pc;
+                xtd_njoins++;
+                return;
+            }
+        }
+    }
+    xtd_stats.joins_full++;
+}
+
+/* Whether UI has an instruction at PC (its list kept, if room was). */
+static bool unit_holds(const XtdUnitInfo *ui, vaddr pc)
+{
+    const uint16_t *v = xtd_ins + ui->ins;
+    unsigned a = 0, b = ui->nins;
+
+    if (pc < ui->lo || pc >= ui->hi) {
+        return false;
+    }
+    while (a < b) {
+        unsigned m = (a + b) / 2;
+
+        if (v[m] == pc - ui->lo) {
+            return true;
+        }
+        if (v[m] < pc - ui->lo) {
+            a = m + 1;
+        } else {
+            b = m;
+        }
+    }
+    return false;
+}
+
+/*
+ * Discovery's query: another unit's join, where a path ends; *HOLDS
+ * whether that unit has an instruction at ENTRY.
+ */
+static bool join_query(vaddr pc, vaddr entry, bool *holds)
+{
+    XtdJoin *j = join_find(pc, xtd_build_hflags);
+
+    if (j) {
+        *holds = unit_holds(&xtd_units[j->unit], entry);
+    }
+    return j != NULL;
+}
+
+/*
+ * Build the unit at PC (under the mmap lock): its route (the entry, or
+ * XTD_TCG), its landings' routes, its joins, the table's entries; or, if
+ * PC is a valid unit's join, its route into that unit.
+ */
+
+/*
+ * Links (CH-105-design §14, L1).  A static exit's stub polls, then
+ * branches to the dispatcher by a branch of its own (xtd_build_link),
+ * which points instead at the unit code the lookup table would give for
+ * the exit's RIP while that code is published.  Each such branch is a
+ * link record, in one of two chains: the incoming links of the unit it
+ * points into, or the pending links of its RIP's bucket, waiting for a
+ * unit there.  Records stay; a pending one whose owner retired is dropped
+ * from its chain when next seen.  Everything here is under the
+ * translation lock (the mmap lock).
+ *
+ * A branch changes by one aligned word store of another B, which another
+ * core may run either way until the word is synchronized: both are
+ * valid.  A branch is pointed at code only after that code's own
+ * synchronization (publication's), and back at the dispatcher before the
+ * unit's routes go, synchronized before its retirement completes.
+ */
+
+static XtdUnitInfo *unit_at(uintptr_t pc);
+
+static inline uint32_t *pend_bucket(vaddr rip)
+{
+    return &xtd_pend[(rip ^ (rip >> XTD_PEND_BITS)) &
+                     ((1u << XTD_PEND_BITS) - 1)];
+}
+
+/* Branches patched, to synchronize: each, or their range when many. */
+typedef struct XtdSync {
+    uint32_t *site[8];
+    uint32_t *lo, *hi;
+    unsigned n;
+} XtdSync;
+
+static void link_point(XtdSync *y, uint32_t *site, uintptr_t to)
+{
+    qatomic_set(site, a64_b((intptr_t)to - (intptr_t)site));
+    if (y->n < ARRAY_SIZE(y->site)) {
+        y->site[y->n] = site;
+    }
+    y->lo = y->n && y->lo < site ? y->lo : site;
+    y->hi = y->n && y->hi > site ? y->hi : site;
+    y->n++;
+}
+
+static void link_sync(XtdSync *y)
+{
+    if (y->n > ARRAY_SIZE(y->site)) {
+        FlushInstructionCache(GetCurrentProcess(), y->lo,
+                              4 * (y->hi - y->lo + 1));
+    } else {
+        for (unsigned i = 0; i < y->n; i++) {
+            FlushInstructionCache(GetCurrentProcess(), y->site[i], 4);
+        }
+    }
+    y->n = 0;
+}
+
+/* A record for the branch at SITE in unit OWNER, to RIP, in its chain. */
+static void link_add(uint32_t *site, uint32_t owner, vaddr rip,
+                     uint32_t target)
+{
+    XtdLink *l;
+    uint32_t *head;
+
+    if (xtd_nlinks == xtd_links_cap) {
+        if (xtd_links_cap == XTD_LINKS_MAX ||
+            !VirtualAlloc(xtd_links + xtd_links_cap,
+                          XTD_LINKS_STEP * sizeof(XtdLink), MEM_COMMIT,
+                          PAGE_READWRITE)) {
+            return;         /* the branch stays the dispatcher's */
+        }
+        xtd_links_cap += XTD_LINKS_STEP;
+    }
+    l = &xtd_links[xtd_nlinks];
+    l->site = site - (uint32_t *)xtd_code;
+    l->owner = owner;
+    l->target = target;
+    l->rip = rip;
+    head = target == XTD_UNLINKED ? pend_bucket(rip) : &xtd_units[target].in;
+    l->next = *head;
+    *head = ++xtd_nlinks;
+}
+
+/*
+ * The published unit code for RIP, without building any: its route's, or
+ * a unit's join there (routed now, as build_unit routes one), else 0.
+ */
+static uintptr_t link_host(vaddr rip, uint32_t hflags, XtdSync *y);
+
+/* Pending links to RIP pointed at HOST, the code just routed there. */
+static void link_pending(vaddr rip, uintptr_t host, XtdSync *y)
+{
+    XtdUnitInfo *v = unit_at(host);
+    uint32_t *at = pend_bucket(rip);
+
+    if (!v) {
+        return;
+    }
+    while (*at) {
+        XtdLink *l = &xtd_links[*at - 1];
+
+        if (l->rip != rip && !xtd_units[l->owner].retired) {
+            at = &l->next;
+            continue;
+        }
+        *at = l->next;
+        if (xtd_units[l->owner].retired) {
+            xtd_stats.links_dropped++;
+            continue;
+        }
+        link_point(y, (uint32_t *)xtd_code + l->site, host);
+        l->target = v - xtd_units;
+        l->next = v->in;
+        v->in = l - xtd_links + 1;
+        xtd_stats.links_published++;
+    }
+}
+
+static uintptr_t link_host(vaddr rip, uint32_t hflags, XtdSync *y)
+{
+    XtdRoute *r = route_find(rip, false);
+    uintptr_t host = r ? qatomic_read(&r->host) : 0;
+    XtdJoin *j;
+
+    if (host > XTD_TCG) {
+        return host;
+    }
+    j = host ? NULL : join_find(rip, hflags);
+    r = j ? route_find(rip, true) : NULL;
+    if (!r) {
+        return 0;
+    }
+    host = xtd_units[j->unit].start + 4 * (uintptr_t)j->word;
+    qatomic_store_release(&r->host, host);
+    lut_set(rip, host);
+    xtd_stats.join_entries++;
+    link_pending(rip, host, y);
+    return host;
+}
+
+/* UI's incoming links back to the dispatcher, pending again. */
+static void unlink_unit(XtdUnitInfo *ui, XtdSync *y)
+{
+    while (ui->in) {
+        XtdLink *l = &xtd_links[ui->in - 1];
+        uint32_t *head = pend_bucket(l->rip);
+
+        ui->in = l->next;
+        link_point(y, (uint32_t *)xtd_code + l->site, xtd_disp);
+        l->target = XTD_UNLINKED;
+        l->next = *head;
+        *head = l - xtd_links + 1;
+        xtd_stats.unlinks++;
+    }
+}
+
+static uintptr_t build_unit(XtThread *t, vaddr pc)
+{
+    static uint8_t bytes[2 * TARGET_PAGE_SIZE];
+    static vaddr excl[64];
+    CPUX86State *env = t->env;
+    vaddr base = pc & TARGET_PAGE_MASK;
+    size_t size = TARGET_PAGE_SIZE, need;
+    uint32_t hflags;
+    unsigned nexcl = 0;
+    XtdUnitInfo *ui;
+    XtdRoute *r;
+    XtdBuild b;
+    XtdJoin *j;
+    uint32_t *dst;
+    uintptr_t host;
+    XtdSync y = { 0 };
+
+    r = route_find(pc, true);
+    if (!r) {
+        return XTD_TCG;
+    }
+    host = qatomic_read(&r->host);
+    if (host) {
+        return host;
+    }
+    hflags = env->hflags |
+        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
+    j = join_find(pc, hflags);
+    if (j) {
+        host = xtd_units[j->unit].start + 4 * (uintptr_t)j->word;
+        qatomic_store_release(&r->host, host);
+        lut_set(pc, host);
+        xtd_stats.join_entries++;
+        if (xtd_link) {
+            link_pending(pc, host, &y);
+            link_sync(&y);
+        }
+        return host;
+    }
+    if (page_eligible(base + TARGET_PAGE_SIZE)) {
+        size *= 2;
+    }
+    if (tcg_cache_gcopy(bytes, (void *)(uintptr_t)base, size)) {
+        /* Not readable after all: the entry's page alone, or not routed. */
+        if (size == TARGET_PAGE_SIZE ||
+            tcg_cache_gcopy(bytes, (void *)(uintptr_t)base,
+                            TARGET_PAGE_SIZE)) {
+            return XTD_TCG;
+        }
+        size = TARGET_PAGE_SIZE;
+    }
+    for (unsigned i = 0; i < xtd_ndeclined && nexcl < ARRAY_SIZE(excl);
+         i++) {
+        if (xtd_declined[i] >= base && xtd_declined[i] < base + size) {
+            excl[nexcl++] = xtd_declined[i];
+        }
+    }
+    if (xtd_corpus) {
+        corpus_page(base, bytes);
+        if (size > TARGET_PAGE_SIZE) {
+            corpus_page(base + TARGET_PAGE_SIZE, bytes + TARGET_PAGE_SIZE);
+        }
+        corpus_rec('E', hflags, pc, base + size - pc, NULL);
+    }
+    xtd_build_hflags = hflags;
+    if (!xtd_build(env, hflags, pc, bytes, base, size, excl, nexcl,
+                   join_query, &b)) {
+        decline_note(bytes + (pc - base), base + size - pc);
+        xtd_stats.declined_build++;
+        xtd_stats.why[!strcmp(b.why, "entry") ? 0 : !strcmp(b.why, "size")
+                      ? 1 : 2]++;
+        route_tcg(r, !strcmp(b.why, "entry") ? XTD_END_ENTRY :
+                  !strcmp(b.why, "size") ? XTD_END_SIZE : XTD_END_OTHER);
+        return XTD_TCG;
+    }
+    need = ROUND_UP(4 * (size_t)b.words, 16);
+    if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits == XTD_UNITS ||
+        !recs_room(b.nrec) ||
+        xtd_npcs + 1 + b.nland + b.njoin > XTD_PCS) {
+        xtd_stats.full++;
+        route_tcg(r, XTD_END_FULL);
+        return XTD_TCG;
+    }
+    dst = (uint32_t *)(xtd_code + xtd_code_used);
+    if (!xtd_build_emit(dst, xtd_disp, xtd_out)) {
+        xtd_stats.full++;
+        route_tcg(r, XTD_END_FULL);
+        return XTD_TCG;
+    }
+    xtd_code_used += need;
+    /* Its exits to published units linked before its code is visible. */
+    for (int k = 0; xtd_link && k < b.nlink; k++) {
+        uintptr_t to;
+        vaddr rip;
+        int word;
+
+        xtd_build_link(k, &word, &rip);
+        to = link_host(rip, hflags, &y);
+        if (to) {
+            dst[word] = a64_b((intptr_t)to - (intptr_t)(dst + word));
+            link_add(dst + word, xtd_nunits, rip, unit_at(to) - xtd_units);
+            xtd_stats.links_built++;
+        } else {
+            link_add(dst + word, xtd_nunits, rip, XTD_UNLINKED);
+        }
+    }
+    FlushInstructionCache(GetCurrentProcess(), dst, 4 * b.words);
+
+    ui = &xtd_units[xtd_nunits];
+    ui->start = (uintptr_t)dst;
+    ui->end = (uintptr_t)(dst + b.words);
+    ui->lo = b.lo;
+    ui->hi = b.hi;
+    ui->rec = xtd_nrecs;
+    ui->nrec = b.nrec;
+    ui->pcs = xtd_npcs;
+    ui->npcs = 1;
+    ui->ins = xtd_nins;
+    ui->nins = 0;
+    if (xtd_nins + b.insns <= XTD_INS && b.hi - b.lo <= UINT16_MAX) {
+        for (int k = 0; k < b.insns; k++) {
+            xtd_ins[xtd_nins + k] = xtd_build_insn(k) - b.lo;
+        }
+        ui->nins = b.insns;
+        xtd_nins += b.insns;
+    }
+    ui->hflags = hflags;
+    ui->retired = false;
+    ui->in = 0;
+    for (int k = 0; k < b.nrec; k++) {
+        XtdRec *rc = &xtd_recs[xtd_nrecs + k];
+        int at, stub;
+        vaddr rip;
+
+        xtd_build_record(k, &at, &stub, &rip, &rc->live);
+        rc->at = (uintptr_t)(dst + at);
+        rc->stub = (uintptr_t)(dst + stub);
+    }
+    xtd_nrecs += b.nrec;
+    xtd_pcs[xtd_npcs++] = pc;
+    qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
+
+    host = (uintptr_t)dst;
+    qatomic_store_release(&r->host, host);
+    lut_set(pc, host);
+    if (xtd_link) {
+        link_pending(pc, host, &y);
+    }
+    for (int k = 0; k < b.nland; k++) {
+        XtdRoute *lr;
+        vaddr rip;
+        int word;
+
+        xtd_build_landing(k, &rip, &word);
+        lr = route_find(rip, true);
+        if (lr && !qatomic_read(&lr->host)) {
+            qatomic_store_release(&lr->host, (uintptr_t)(dst + word));
+            lut_set(rip, (uintptr_t)(dst + word));
+            xtd_pcs[xtd_npcs++] = rip;
+            ui->npcs++;
+            if (xtd_link) {
+                link_pending(rip, (uintptr_t)(dst + word), &y);
+            }
+        }
+    }
+    link_sync(&y);
+    xtd_stats.landings += ui->npcs - 1;
+    for (int k = 0; k < b.njoin; k++) {
+        vaddr rip;
+        int word;
+
+        xtd_build_join(k, &rip, &word);
+        join_add(rip, ui - xtd_units, word);
+        if (rip != pc) {
+            /* Listed for retirement: a route made to it later. */
+            xtd_pcs[xtd_npcs++] = rip;
+            ui->npcs++;
+        }
+    }
+    xtd_stats.stops_unit += b.nstop_unit;
+    xtd_stats.kept += b.nkept;
+    xtd_stats.builds++;
+    xtd_stats.insns += b.insns;
+    xtd_stats.words += b.words;
+    xtd_stats.recs += b.nrec;
+    return host;
+}
+
+/*
+ * The route for PC on thread T: its unit's entry, built if PC has none
+ * yet; 0 where TCG runs it.
+ */
+/* Whether the engine may run thread T's code now: its mode, no debugging. */
+static bool route_mode(XtThread *t)
+{
+    CPUState *cs = t->cpu;
+    CPUX86State *env = t->env;
+
+    return tcg_direct && (env->hflags & HF_CS64_MASK) &&
+           !(env->eflags & (TF_MASK | RF_MASK)) && !cpu_single_stepping(cs) &&
+           QTAILQ_EMPTY(&cs->breakpoints);
+}
+
+static uintptr_t route(XtThread *t, vaddr pc, int *why)
+{
+    XtdRoute *r;
+    uintptr_t host;
+
+    if (!route_mode(t)) {
+        *why = XTD_END_MODE;
+        return 0;
+    }
+    r = route_find(pc, false);
+    host = r ? qatomic_load_acquire(&r->host) : 0;
+    if (host > XTD_TCG &&
+        qatomic_read(&xtd_lut[2 * (pc & ((1u << XTD_LUT_BITS) - 1))]) != pc) {
+        /*
+         * The table missed (another RIP took the entry): refill it, under
+         * the lock, so that a retirement's clearing comes after.
+         */
+        WITH_MMAP_LOCK_GUARD() {
+            if (qatomic_read(&r->host) == host) {
+                lut_set(pc, host);
+                xtd_stats.refills++;
+            }
+        }
+    }
+    if (!host) {
+        if (!page_eligible(pc & TARGET_PAGE_MASK)) {
+            xtd_stats.declined_page++;
+            *why = XTD_END_PAGE;
+            return 0;
+        }
+        WITH_MMAP_LOCK_GUARD() {
+            uint64_t t0 = ticks_now();
+
+            host = build_unit(t, pc);
+            xtd_stats.build_ticks += ticks_now() - t0;
+        }
+    }
+    if (host > XTD_TCG) {
+        return host;
+    }
+    if (xtd_prof) {
+        r = route_find(pc, false);
+        *why = !r ? XTD_END_TABLE :
+               !qatomic_read(&r->host) ? XTD_END_UNREADABLE :
+               xtd_route_why[r - xtd_routes];
+    }
+    return 0;
+}
+
+bool xt_direct_routes(XtThread *t, vaddr pc)
+{
+    XtDirectThread *d = t->direct;
+    int why;
+    bool yes;
+
+    if (d && d->tcg_once == pc) {
+        d->tcg_once = 0;
+        return false;           /* TCG runs it first */
+    }
+    yes = route(t, pc, &why) != 0;
+
+    if (xtd_prof && d) {
+        d->p_hooks++;
+        if (yes) {
+            d->p_hook = ticks_now();
+        }
+    }
+    return yes;
+}
+
+static XtdUnitInfo *unit_at(uintptr_t pc);
+
+/* An activation from PC begins, NOW: the time since the last, its kind. */
+static XtdProfEnt *prof_start(XtDirectThread *d, vaddr pc, uintptr_t host,
+                              uint64_t now)
+{
+    XtdUnitInfo *ui = host ? unit_at(host) : NULL;
+    XtdProfEnt *e;
+
+    qemu_spin_lock(&xtd_p.lock);
+    if (d->p_hook && d->p_hook <= now) {
+        xtd_p.exit_ticks += now - d->p_hook;
+        xtd_p.exit_hist[prof_lg(now - d->p_hook)]++;
+        xtd_p.exits++;
+    }
+    d->p_hook = 0;
+    if (d->p_end) {
+        uint64_t gap = now - d->p_end;
+
+        xtd_p.gap_ticks += gap;
+        xtd_p.gap_hist[prof_lg(gap)]++;
+        xtd_p.hook_hist[prof_lg(d->p_hooks)]++;
+        xtd_p.end_gap[d->p_end_cls] += gap;
+        xtd_p.end_gapn[d->p_end_cls]++;
+        if (d->p_end_slot >= 0) {
+            xtd_p.ends.e[d->p_end_slot].x += gap;
+        }
+        e = prof_ent(&xtd_p.pairs, d->p_end_pc, pc, 0);
+        if (e) {
+            e->n++;
+            e->x += gap;
+        }
+    }
+    d->p_hooks = 0;
+    if (ui) {
+        if (host == ui->start && pc == xtd_pcs[ui->pcs]) {
+            xtd_p.start_entry++;
+        } else {
+            xtd_p.start_inner++;
+        }
+        if (!qatomic_read(&ui->acts)) {
+            xtd_p.start_first++;
+        }
+    }
+    e = prof_ent(&xtd_p.starts, pc, 0, 0);
+    if (e) {
+        e->n++;
+    }
+    qemu_spin_unlock(&xtd_p.lock);
+    return e;
+}
+
+/* The activation that began at START ends at PC, for CLS, after DT. */
+static void prof_end(XtDirectThread *d, XtdProfEnt *start, vaddr pc,
+                     int cls, unsigned nent, uint64_t dt, uint64_t ut)
+{
+    XtdProfEnt *e;
+
+    qemu_spin_lock(&xtd_p.lock);
+    xtd_p.end_n[cls]++;
+    xtd_p.act_hist[prof_lg(dt)]++;
+    xtd_p.ent_hist[prof_lg(nent)]++;
+    xtd_p.act_ticks += dt;
+    xtd_p.unit_ticks += ut;
+    if (start) {
+        start->x += dt;
+        start->y += nent;
+    }
+    e = prof_ent(&xtd_p.ends, pc, 0, cls);
+    if (e) {
+        e->n++;
+        e->y += nent;
+    }
+    d->p_end_slot = e ? e - xtd_p.ends.e : -1;
+    d->p_end_pc = pc;
+    d->p_end_cls = cls;
+    d->p_end = ticks_now();
+    qemu_spin_unlock(&xtd_p.lock);
+}
+
+static XtDirectThread *direct_thread(XtThread *t)
+{
+    XtDirectThread *d = t->direct;
+
+    if (!d) {
+        d = g_new0(XtDirectThread, 1);
+        d->ring_base = VirtualAlloc(NULL, 3 * XTD_RING_SIZE, MEM_RESERVE,
+                                    PAGE_NOACCESS);
+        if (!d->ring_base ||
+            !VirtualAlloc(d->ring_base + XTD_RING_SIZE, XTD_RING_SIZE,
+                          MEM_COMMIT, PAGE_READWRITE)) {
+            fprintf(stderr, "xtajit: no direct ring\n");
+            abort();
+        }
+        d->gen = qatomic_read(&xtd_gen) - 1;
+        t->direct = d;
+        qatomic_inc(&xtd_stats.threads);
+    }
+    return d;
+}
+
+/* An empty ring ({0, the miss path} throughout), its top in the middle. */
+static uint64_t ring_reset(XtDirectThread *d)
+{
+    uint64_t *e = (uint64_t *)(d->ring_base + XTD_RING_SIZE);
+
+    for (unsigned i = 0; i < XTD_RING_SIZE / 8; i += 2) {
+        e[i] = 0;
+        e[i + 1] = xtd_out;
+    }
+    return (uintptr_t)(d->ring_base + XTD_RING_SIZE + XTD_RING_SIZE / 2);
+}
+
+bool xt_direct_ring_fault(XtThread *t, vaddr addr, XtNativeContext *ctx)
+{
+    XtDirectThread *d = t->direct;
+    uintptr_t b;
+
+    if (!d || !xt_direct_pc(ctx->Pc)) {
+        return false;
+    }
+    b = (uintptr_t)d->ring_base;
+    if (!((addr >= b && addr < b + XTD_RING_SIZE) ||
+          (addr >= b + 2 * XTD_RING_SIZE && addr < b + 3 * XTD_RING_SIZE))) {
+        return false;
+    }
+    ctx->X17 = ring_reset(d);
+    qatomic_inc(&xtd_stats.recentred);
+    return true;
+}
+
+bool xt_direct_pc(uintptr_t pc)
+{
+    return xtd_code && pc >= (uintptr_t)xtd_code &&
+           pc < (uintptr_t)xtd_code + XTD_CODE_SIZE;
+}
+
+/* The unit holding host PC, or NULL. */
+static XtdUnitInfo *unit_at(uintptr_t pc)
+{
+    unsigned lo = 0, hi = qatomic_load_acquire(&xtd_nunits);
+
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+
+        if (pc < xtd_units[mid].start) {
+            hi = mid;
+        } else if (pc >= xtd_units[mid].end) {
+            lo = mid + 1;
+        } else {
+            return &xtd_units[mid];
+        }
+    }
+    return NULL;
+}
+
+uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
+{
+    XtDirectThread *d = t->direct;
+    XtdUnitInfo *ui = unit_at(f->ctx.Pc);
+    unsigned lo, hi;
+
+    if (!d || !ui) {
+        return 0;
+    }
+    lo = ui->rec;
+    hi = ui->rec + ui->nrec;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        XtdRec *rc = &xtd_recs[mid];
+
+        if (f->ctx.Pc < rc->at) {
+            hi = mid;
+        } else if (f->ctx.Pc > rc->at) {
+            lo = mid + 1;
+        } else {
+            d->f.pending = true;
+            d->f.cross = f->code == STATUS_DATATYPE_MISALIGNMENT ||
+                         f->code == STATUS_ILLEGAL_INSTRUCTION;
+            d->f.code = f->code;
+            d->f.addr = f->addr;
+            d->f.access = f->access;
+            d->f.maperr = !(page_get_flags(f->addr) & PAGE_VALID);
+            d->f.live = rc->live;
+            qatomic_inc(&xtd_stats.faults);
+            return rc->stub;
+        }
+    }
+    return 0;
+}
+
+/* tcg_direct_invalidate: retire the units with code in [START, LAST]. */
+static void direct_invalidate(vaddr start, vaddr last)
+{
+    unsigned n = qatomic_read(&xtd_nunits);
+    bool any = false;
+    XtdSync y = { 0 };
+    CPUState *cs;
+
+    for (unsigned i = 0; i < n; i++) {
+        XtdUnitInfo *ui = &xtd_units[i];
+
+        if (ui->retired || ui->lo > last || ui->hi <= start) {
+            continue;
+        }
+        unlink_unit(ui, &y);
+        ui->retired = true;
+        any = true;
+        for (unsigned k = 0; k < ui->npcs; k++) {
+            XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+
+            if (r) {
+                uintptr_t h = qatomic_read(&r->host);
+
+                if (h >= ui->start && h < ui->end) {
+                    qatomic_store_release(&r->host, 0);
+                }
+            }
+        }
+        lut_clear_unit(ui);
+        xtd_stats.retired++;
+    }
+    /* No core follows a link into the retired units after this. */
+    link_sync(&y);
+    if (any) {
+        /*
+         * A thread inside a retired unit stops at its next poll; rings
+         * made before now start again at each thread's next activation.
+         */
+        qatomic_inc(&xtd_gen);
+        CPU_FOREACH(cs) {
+            cpu_exit(cs);
+        }
+    }
+}
+
+/*
+ * UI's routes to TCG and its table entries emptied: TCG runs its code from
+ * now on.  Its code stays valid (nothing changed), so the rings keep it.
+ */
+static void make_resident(XtdUnitInfo *ui)
+{
+    WITH_MMAP_LOCK_GUARD() {
+        XtdSync y = { 0 };
+
+        if (ui->retired) {
+            break;
+        }
+        unlink_unit(ui, &y);
+        link_sync(&y);
+        ui->retired = true;
+        for (unsigned k = 0; k < ui->npcs; k++) {
+            XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+
+            if (r) {
+                uintptr_t h = qatomic_read(&r->host);
+
+                if (h >= ui->start && h < ui->end) {
+                    route_tcg(r, XTD_END_RESIDENT);
+                }
+            }
+        }
+        lut_clear_unit(ui);
+        xtd_stats.resident++;
+    }
+}
+
+/* An activation that began at UI and took DT ticks. */
+static void resident_check(XtdUnitInfo *ui, uint64_t dt)
+{
+    uint32_t n;
+    uint64_t sum;
+
+    if (xtd_trim & XTD_TRIM_RESID) {
+        n = qatomic_read(&ui->acts) + 1;
+        sum = qatomic_read(&ui->ticks) + dt;
+        qatomic_set(&ui->acts, n);
+        qatomic_set(&ui->ticks, sum);
+    } else {
+        n = qatomic_fetch_inc(&ui->acts) + 1;
+        sum = qatomic_fetch_add(&ui->ticks, dt) + dt;
+    }
+
+    if (!(n & 1023) && sum / n < xtd_resident_ticks) {
+        make_resident(ui);
+    }
+}
+
+/* Decline the instruction at PC: TCG's from now on (after a crossing). */
+static void decline(vaddr pc)
+{
+    WITH_MMAP_LOCK_GUARD() {
+        XtdRoute *r;
+
+        if (xtd_ndeclined < XTD_DECLINED) {
+            xtd_declined[xtd_ndeclined++] = pc;
+        }
+        direct_invalidate(pc, pc);
+        r = route_find(pc, true);
+        if (r) {
+            route_tcg(r, XTD_END_DECLINED);
+        }
+    }
+}
+
+static void state_in(CPUX86State *env, XtDirectThread *d,
+                     XtDirectState *st)
+{
+    uint64_t ef = env->eflags;
+
+    memcpy(st->r, env->regs, sizeof(st->r));
+    st->rip = env->eip;
+    st->nzcv = (ef & CC_S ? 1ull << 31 : 0) | (ef & CC_Z ? 1ull << 30 : 0) |
+               (ef & CC_C ? 0 : 1ull << 29) | (ef & CC_O ? 1ull << 28 : 0);
+    /* PF: even parity of x9's low byte; AF: bit 4 of x24 ^ x9. */
+    st->pf = ef & CC_P ? 0 : 1;
+    st->af = (ef & CC_A ? 16 : 0) ^ st->pf;
+    st->ring = d->top;
+    for (int i = 0; i < 16; i++) {
+        st->x[2 * i] = env->xmm_regs[i].ZMM_Q(0);
+        st->x[2 * i + 1] = env->xmm_regs[i].ZMM_Q(1);
+    }
+}
+
+/*
+ * The state a unit left back into env; LIVE: the flags it defines (as
+ * the unit compiler's F_* bits), the rest staying env's.
+ */
+static void state_out(const XtDirectState *st, XtDirectThread *d,
+                      CPUX86State *env, uint8_t live)
+{
+    uint64_t ef = (st->nzcv & (1ull << 31) ? CC_S : 0) |
+                  (st->nzcv & (1ull << 30) ? CC_Z : 0) |
+                  (st->nzcv & (1ull << 29) ? 0 : CC_C) |
+                  (st->nzcv & (1ull << 28) ? CC_O : 0) |
+                  (__builtin_parity(st->pf & 0xff) ? 0 : CC_P) |
+                  ((st->af ^ st->pf) & 16 ? CC_A : 0);
+    uint64_t keep = (live & 1 ? CC_C : 0) | (live & 2 ? CC_P : 0) |
+                    (live & 4 ? CC_A : 0) | (live & 8 ? CC_Z : 0) |
+                    (live & 16 ? CC_S : 0) | (live & 32 ? CC_O : 0);
+
+    memcpy(env->regs, st->r, sizeof(st->r));
+    env->eip = st->rip;
+    env->eflags = (env->eflags & ~keep) | (ef & keep);
+    for (int i = 0; i < 16; i++) {
+        env->xmm_regs[i].ZMM_Q(0) = st->x[2 * i];
+        env->xmm_regs[i].ZMM_Q(1) = st->x[2 * i + 1];
+    }
+    d->top = st->ring;
+}
+
+/*
+ * Whether an exit to PC with XTD_RIP_TCG is a unit's (a DIV/IDIV at PC),
+ * not a guest's jump to a non-canonical RIP.
+ */
+static bool once_exit(vaddr pc)
+{
+    uint8_t b[8];
+    int i = 0;
+
+    if (tcg_cache_gcopy(b, (void *)(uintptr_t)pc, sizeof(b))) {
+        return false;
+    }
+    while (i < 4 && (b[i] == 0x26 || b[i] == 0x2e || b[i] == 0x36 ||
+                     b[i] == 0x3e || b[i] == 0x64 || b[i] == 0x65 ||
+                     b[i] == 0x67 || b[i] == 0xf2 || b[i] == 0xf3)) {
+        i++;
+    }
+    if ((b[i] & 0xf0) == 0x40) {
+        i++;
+    }
+    return b[i] == 0xf7 && ((b[i + 1] >> 3) & 7) >= 6;
+}
+
+/*
+ * A run's first activation (xt_run_exec) starts in a unit where cpu_exec
+ * would have found one and left for it at once: its preamble's
+ * conditions (no one-shot cflags or pending exception, no exit or
+ * suspension request), no TB in the jump cache for the state (the
+ * cache is looked up before ec_foreign_pc), and the hook's own answer
+ * (xt_direct_routes: route, after a RIP TCG runs once).  The unit's
+ * code, or 0.  Routing raises no fault, so it needs no jmp_env.
+ */
+static uintptr_t direct_entry(XtThread *t, CPUState *cs, XtDirectThread *d,
+                              uintptr_t land)
+{
+    vaddr pc = t->env->eip;
+    int why;
+
+    if (!xtd_calls || cs->cflags_next_tb != -1 || cs->exception_index >= 0 ||
+        (int32_t)qatomic_read(&cs->neg.icount_decr.u32) < 0 ||
+        qatomic_read(&t->suspend_req) || d->tcg_once == pc ||
+        cpu_exec_tb_cached(cs, cpu_exec_tb_state(cs))) {
+        return 0;
+    }
+    return land && route_mode(t) ? land : route(t, pc, &why);
+}
+
+/*
+ * An activation that begins at PC, the return address on the ring's top:
+ * the call it was pushed for has returned other than by a unit's RET
+ * (native code, or TCG's code, returned), so it is popped, as a unit's RET
+ * would have popped it.  Its landing, the unit's code for PC, or 0.  An
+ * entry with another key stays: it was pushed for a call still open.
+ */
+static uintptr_t ring_pop(XtDirectThread *d, vaddr pc)
+{
+    uintptr_t lo = (uintptr_t)d->ring_base + XTD_RING_SIZE;
+    uint64_t *e = (uint64_t *)(uintptr_t)d->top;
+
+    if (!xtd_ringpop || d->top < lo || d->top > lo + XTD_RING_SIZE - 16 ||
+        e[0] != pc) {
+        return 0;
+    }
+    d->top += 16;
+    act_inc(&xtd_stats.ring_pops);
+    return e[1];
+}
+
+/*
+ * An activation that ends at native code leaves for it as cpu_exec would
+ * (ec_foreign_pc's XT_EXCP_NATIVE), without a run of cpu_exec to find
+ * that out.  Route's mode checks have passed (no single step, breakpoint,
+ * TF or RF) and the loop's poll found no request; a one-shot cflags is
+ * cpu_exec's to consume.
+ */
+static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
+{
+    if (!xtd_calls || cs->cflags_next_tb != -1 || !xt_is_ec_code(pc)) {
+        return false;
+    }
+    t->native_target = pc;
+    act_inc(&xtd_stats.natives);
+    return true;
+}
+
+
+/*
+ * The activation kept across a call to native code at env->eip, as
+ * x-ecinline keeps a TB's frame (ec_callout): ownership given back and the
+ * host FP state released, as the activation's end gives them, then out to
+ * native code with this frame left on the emulator stack, below which the
+ * call's return enters.  It returns only when that return resumes it
+ * (xt_direct_resume), with ownership taken again and the return's state in
+ * env; any other entry discards the frame (ec_rebase), and with it the
+ * activation, which holds nothing by then.  Only when nothing waits on the
+ * thread (no request, no fault in hand, no one-shot cflags, no frame kept
+ * already) and the RCU reader is the thread's own, which the resume takes.
+ */
+static bool __attribute__((noinline))
+direct_callout(XtThread *t, CPUState *cs, XtDirectThread *d,
+               struct rcu_reader_data *rr)
+{
+    XtEcFrame *f = xt_cpu_area(NtCurrentTeb())->EmulatorData[1];
+    uintptr_t sp;
+
+    if (!xtd_keep || !tcg_ecinline || rr != t->rcu_reader || f->resume_sp ||
+        t->fault.busy || cs->cflags_next_tb != -1 ||
+        qatomic_read(&t->suspend_req) || qatomic_read(&cs->exit_request) ||
+        qatomic_read(&cs->neg.icount_decr.u16.high)) {
+        return false;
+    }
+    if (sigsetjmp(d->keep, 0)) {
+        d->kept = false;
+        act_inc(&xtd_stats.kept_resumes);
+        return true;
+    }
+    d->kept = true;
+    d->keep_gen = qatomic_read(&xtd_gen);
+    act_inc(&xtd_stats.kept_departs);
+    x86_host_fp_exit(t->env);
+    rcu_read_unlock_reader(rr);
+    cpu_exec_end(cs);
+    t->active = XT_ACT_NONE;
+    asm volatile("mov %0, sp" : "=r"(sp));
+    xt_ec_direct_depart(t, sp);
+}
+
+bool xt_direct_resumable(XtThread *t)
+{
+    XtDirectThread *d = t->direct;
+
+    return d && d->kept && d->keep_gen == qatomic_read(&xtd_gen);
+}
+
+void xt_direct_resume(XtThread *t)
+{
+    t->active = XT_ACT_DIRECT;
+    siglongjmp(t->direct->keep, 1);
+}
+
+int xt_direct_run(XtThread *t, bool entry)
+{
+    CPUState *cs = t->cpu;
+    CPUX86State *env = t->env;
+    XtDirectThread *d = direct_thread(t);
+    XtDirectState st QEMU_ALIGNED(16);
+    XtdUnitInfo *first = NULL;
+    XtdProfEnt *pstart = NULL;
+    /* The clock: the profile's ordered reads, else the residency check's. */
+    bool fast = (xtd_trim & XTD_TRIM_TIMER) && !xtd_prof;
+    bool timed = !fast || xtd_resident_ticks;
+    uint64_t t0 = !timed ? 0 : fast ? ticks_fast() : ticks_now(), ut = 0;
+    struct rcu_reader_data *rr = (xtd_trim & XTD_TRIM_RCU) && t->rcu_reader ?
+                                 t->rcu_reader : get_ptr_rcu_reader();
+    uintptr_t pre = 0;
+    unsigned nent = 0;
+    int ret = -1, end = XTD_END_POLL;
+
+    t->active = XT_ACT_DIRECT;
+    cpu_exec_start(cs);
+    rcu_read_lock_reader(rr);
+    if (d->gen != qatomic_read(&xtd_gen)) {
+        d->gen = qatomic_read(&xtd_gen);
+        d->top = ring_reset(d);
+    }
+    pre = ring_pop(d, env->eip);
+    if (entry) {
+        pre = direct_entry(t, cs, d, pre);
+        if (!pre) {
+            rcu_read_unlock_reader(rr);
+            cpu_exec_end(cs);
+            t->active = XT_ACT_NONE;
+            return -1;
+        }
+        act_inc(&xtd_stats.first_entries);
+    }
+    act_inc(&xtd_stats.activations);
+    if (sigsetjmp(cs->jmp_env, 0) != 0) {
+        /* The guest's fault, raised below (cpu_loop_exit_sigsegv). */
+        cpu_exec_longjmp_cleanup(cs);
+        ret = cs->exception_index;
+        cs->exception_index = -1;
+        goto out;
+    }
+    /*
+     * Units run guest floating point on the host FPU in the guest's FP
+     * mode, as TCG's code does inside cpu_exec: the host FP state is the
+     * guest's for the activation (host-fpenv.h), and its C code, which
+     * runs no FP of its own, obeys host-fp.h's rules as TCG's C does.
+     */
+    x86_host_fp_enter(env);
+    d->tcg_once = 0;
+    for (;;) {
+        uintptr_t host;
+        uint64_t tu = 0;
+
+        if ((int32_t)qatomic_read(&cs->neg.icount_decr.u32) < 0 ||
+            qatomic_read(&t->suspend_req)) {
+            end = XTD_END_POLL;
+            break;
+        }
+        host = pre ? pre : route(t, env->eip, &end);
+        pre = 0;
+        if (!host) {
+            if (end == XTD_END_PAGE && direct_native(t, cs, env->eip)) {
+                if (direct_callout(t, cs, d, rr)) {
+                    /* Resumed at the call's return, its landing popped. */
+                    pre = ring_pop(d, env->eip);
+                    continue;
+                }
+                ret = XT_EXCP_NATIVE;
+            }
+            break;
+        }
+        if (!first) {
+            first = unit_at(host);
+            if (xtd_prof) {
+                pstart = prof_start(d, env->eip, host, t0);
+            }
+        }
+        act_inc(&xtd_stats.entries);
+        nent++;
+        state_in(env, d, &st);
+        d->f.pending = false;
+        if (xtd_prof) {
+            tu = ticks_now();
+        }
+        xtd_mod_enter(&st, host, env);
+        if (xtd_prof) {
+            ut += ticks_now() - tu;
+        }
+        if (!d->f.pending) {
+            state_out(&st, d, env, 0x3f);
+            if ((env->eip & XTD_RIP_TCG) &&
+                once_exit(env->eip & ~XTD_RIP_TCG)) {
+                /* TCG runs this instruction, then units go on. */
+                env->eip &= ~XTD_RIP_TCG;
+                d->tcg_once = env->eip;
+                qatomic_inc(&xtd_stats.tcg_once);
+                end = XTD_END_ONCE;
+                break;
+            }
+            continue;
+        }
+        d->f.pending = false;
+        state_out(&st, d, env, d->f.live);
+        if (d->f.cross) {
+            if (getenv("XTCG_DIRECT_DIAG")) {
+                fprintf(stderr, "direct: cross code %08x addr %" VADDR_PRIx
+                        " rip %" VADDR_PRIx "\n", d->f.code, d->f.addr,
+                        (vaddr)env->eip);
+            }
+            qatomic_inc(&xtd_stats.crosses);
+            decline(env->eip);
+            end = XTD_END_CROSS;
+            break;
+        }
+        if (getenv("XTCG_DIRECT_DIAG")) {
+            fprintf(stderr, "direct: fault code %08x addr %" VADDR_PRIx
+                    " rip %" VADDR_PRIx " access %d\n", d->f.code,
+                    d->f.addr, (vaddr)env->eip, d->f.access);
+        }
+        t->gfault.code = d->f.code;
+        if (xtd_prof && first) {
+            prof_end(d, pstart, env->eip, XTD_END_FAULT, nent,
+                     ticks_now() - t0, ut);
+        }
+        cpu_loop_exit_sigsegv(cs, d->f.addr, d->f.access, d->f.maperr, 0);
+    }
+    if (first && timed) {
+        uint64_t dt = (fast ? ticks_fast() : ticks_now()) - t0;
+
+        if (xtd_prof) {
+            prof_end(d, pstart, env->eip, end, nent, dt, ut);
+        }
+        resident_check(first, dt);
+    }
+out:
+    x86_host_fp_exit(env);
+    rcu_read_unlock_reader(rr);
+    cpu_exec_end(cs);
+    t->active = XT_ACT_NONE;
+    return ret;
+}
+
+void xt_direct_thread_end(XtThread *t)
+{
+    XtDirectThread *d = t->direct;
+
+    if (d) {
+        t->direct = NULL;
+        VirtualFree(d->ring_base, 0, MEM_RELEASE);
+        g_free(d);
+        qatomic_inc(&xtd_stats.threads_freed);
+    }
+}
+
+NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
+                                     PSIZE_T);
+
+/*
+ * PC as its image's file name and offset, and its first 32 bytes, into
+ * BUF: ntdll's queries (the module imports nothing else).
+ */
+static void prof_where(vaddr pc, char *buf, size_t len)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    struct {
+        UNICODE_STRING s;
+        WCHAR w[MAX_PATH];
+    } fn;
+    uint8_t bytes[32];
+    int n = 0, last = 0;
+
+    if (NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)pc, 0,
+                             &mbi, sizeof(mbi), NULL) >= 0 &&
+        NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)pc, 2,
+                             &fn, sizeof(fn), NULL) >= 0) {
+        unsigned nw = fn.s.Length / 2;
+
+        for (unsigned i = 0; i < nw; i++) {
+            if (fn.s.Buffer[i] == '\\') {
+                last = i + 1;
+            }
+        }
+        for (unsigned i = last; i < nw && n < 60; i++) {
+            buf[n++] = fn.s.Buffer[i] < 128 ? fn.s.Buffer[i] : '?';
+        }
+        n += snprintf(buf + n, len - n, "+%" PRIx64,
+                      (uint64_t)(pc - (uintptr_t)mbi.AllocationBase));
+    } else {
+        n = snprintf(buf, len, "?");
+    }
+    if (n > 0 && (size_t)n < len &&
+        !tcg_cache_gcopy(bytes, (void *)(uintptr_t)pc, sizeof(bytes))) {
+        n += snprintf(buf + n, len - n, " ");
+        for (unsigned i = 0; i < sizeof(bytes) && (size_t)n < len - 3; i++) {
+            n += snprintf(buf + n, len - n, "%02x", bytes[i]);
+        }
+    }
+}
+
+static XtdProfTab *prof_sort_tab;
+
+static int prof_cmp(const void *a, const void *b)
+{
+    uint64_t x = prof_sort_tab->e[*(const unsigned *)a].n;
+    uint64_t y = prof_sort_tab->e[*(const unsigned *)b].n;
+
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void prof_top(const char *title, XtdProfTab *t, int kind)
+{
+    unsigned n = 1u << XTD_PROF_BITS, used = 0;
+    unsigned *ix = g_new(unsigned, n);
+    uint64_t total = 0;
+    char wa[160], wb[160];
+
+    for (unsigned i = 0; i < n; i++) {
+        if (t->e[i].n) {
+            ix[used++] = i;
+            total += t->e[i].n;
+        }
+    }
+    prof_sort_tab = t;
+    qsort(ix, used, sizeof(*ix), prof_cmp);
+    fprintf(stderr, "direct prof: %s: %u distinct, %" PRIu64 " in all"
+            " (%" PRIu64 " not kept)\n", title, used, total, t->dropped);
+    for (unsigned k = 0; k < used && k < 40; k++) {
+        XtdProfEnt *e = &t->e[ix[k]];
+
+        prof_where(e->a, wa, sizeof(wa));
+        if (kind == 0) {
+            fprintf(stderr, "  %10" PRIu64 " %" VADDR_PRIx " %s;"
+                    " entries/act %.2f, after it %.2f us: %s\n", e->n,
+                    e->a, xtd_end_name[e->cls], (double)e->y / e->n,
+                    (double)e->x * 1e6 / xtd_cntfrq / e->n, wa);
+        } else if (kind == 1) {
+            fprintf(stderr, "  %10" PRIu64 " %" VADDR_PRIx " %.2f us,"
+                    " entries/act %.2f: %s\n", e->n, e->a,
+                    (double)e->x * 1e6 / xtd_cntfrq / e->n,
+                    (double)e->y / e->n, wa);
+        } else {
+            prof_where(e->b, wb, sizeof(wb));
+            fprintf(stderr, "  %10" PRIu64 " %" VADDR_PRIx " -> %" VADDR_PRIx
+                    " %.2f us\n      from %s\n      to   %s\n", e->n, e->a,
+                    e->b, (double)e->x * 1e6 / xtd_cntfrq / e->n, wa, wb);
+        }
+    }
+    g_free(ix);
+}
+
+static void prof_hist(const char *title, const uint64_t *h, bool ticks)
+{
+    fprintf(stderr, "direct prof: %s:", title);
+    for (unsigned b = 0; b < XTD_HIST; b++) {
+        if (h[b]) {
+            if (ticks) {
+                fprintf(stderr, " <%.3gus:%" PRIu64,
+                        (double)(1ull << b) * 1e6 / xtd_cntfrq, h[b]);
+            } else {
+                fprintf(stderr, " <%" PRIu64 ":%" PRIu64, 1ull << b, h[b]);
+            }
+        }
+    }
+    fprintf(stderr, "\n");
+}
+
+static void prof_print(void)
+{
+    double us = 1e6 / xtd_cntfrq;
+    uint64_t acts = 0;
+
+    for (int c = 0; c < XTD_END_N; c++) {
+        acts += xtd_p.end_n[c];
+    }
+    fprintf(stderr, "direct prof: cntfrq %" PRIu64 "; activations %" PRIu64
+            ": in them %.0f ms (in units %.0f ms), between them %.0f ms;"
+            " the exit from cpu_exec %.0f ms over %" PRIu64 "\n",
+            xtd_cntfrq, acts, xtd_p.act_ticks * us / 1000,
+            xtd_p.unit_ticks * us / 1000, xtd_p.gap_ticks * us / 1000,
+            xtd_p.exit_ticks * us / 1000, xtd_p.exits);
+    fprintf(stderr, "direct prof: started at a unit's entry %" PRIu64
+            ", inside one (a landing or join) %" PRIu64 "; a unit's first"
+            " %" PRIu64 "\n", xtd_p.start_entry, xtd_p.start_inner,
+            xtd_p.start_first);
+    fprintf(stderr, "direct prof: ended by:\n");
+    for (int c = 0; c < XTD_END_N; c++) {
+        if (xtd_p.end_n[c]) {
+            fprintf(stderr, "  %-24s %10" PRIu64 " (%.1f%%), then %.2f us"
+                    " outside\n", xtd_end_name[c], xtd_p.end_n[c],
+                    100.0 * xtd_p.end_n[c] / acts,
+                    xtd_p.end_gapn[c] ?
+                    (double)xtd_p.end_gap[c] * us / xtd_p.end_gapn[c] : 0);
+        }
+    }
+    prof_hist("activation time", xtd_p.act_hist, true);
+    prof_hist("unit entries per activation", xtd_p.ent_hist, false);
+    prof_hist("time between activations", xtd_p.gap_hist, true);
+    prof_hist("the exit from cpu_exec", xtd_p.exit_hist, true);
+    prof_hist("TCG lookup misses between activations", xtd_p.hook_hist,
+              false);
+    prof_top("where activations ended", &xtd_p.ends, 0);
+    prof_top("where activations began", &xtd_p.starts, 1);
+    prof_top("an end, then the next start", &xtd_p.pairs, 2);
+}
+
+void xt_direct_print_stats(void)
+{
+    if (!tcg_direct) {
+        return;
+    }
+    if (xtd_corpus) {
+        WITH_MMAP_LOCK_GUARD() {
+            for (unsigned i = 0; i < xtd_nunits; i++) {
+                corpus_rec('A', 0, xtd_pcs[xtd_units[i].pcs],
+                           xtd_units[i].acts, NULL);
+            }
+        }
+    }
+    fprintf(stderr, "direct: units %" PRIu64 " (guest insns %" PRIu64
+            ", words %" PRIu64 ", records %" PRIu64 ", landings %" PRIu64
+            "); declined: by the build %" PRIu64 " (entry %" PRIu64
+            ", size %" PRIu64 ", other %" PRIu64 "), by the page %" PRIu64
+            ", full %" PRIu64 "; activations %" PRIu64 ", unit entries %"
+            PRIu64 "; faults %" PRIu64 " (crossings %" PRIu64 "); to TCG once %"
+            PRIu64 "; retired %"
+            PRIu64 "; TCG-resident %" PRIu64 "; rings recentred %" PRIu64
+            "; threads %" PRIu64
+            " (freed %" PRIu64 "); code %zu KiB\n",
+            xtd_stats.builds, xtd_stats.insns, xtd_stats.words,
+            xtd_stats.recs, xtd_stats.landings, xtd_stats.declined_build,
+            xtd_stats.why[0], xtd_stats.why[1], xtd_stats.why[2],
+            xtd_stats.declined_page, xtd_stats.full, xtd_stats.activations,
+            xtd_stats.entries, xtd_stats.faults, xtd_stats.crosses,
+            xtd_stats.tcg_once, xtd_stats.retired, xtd_stats.resident,
+            xtd_stats.recentred,
+            xtd_stats.threads,
+            xtd_stats.threads_freed, xtd_code_used / KiB);
+    fprintf(stderr, "direct: joins %u (map full %" PRIu64 "), entered at a"
+            " join %" PRIu64 ", paths ended at a unit's join %" PRIu64
+            " (kept past one %" PRIu64 "); dispatcher hits %" PRIu64
+            "%s; table refills %" PRIu64 "; to native code %" PRIu64
+            ", runs entered in a unit %" PRIu64 "; links %u (built linked %"
+            PRIu64 ", linked at publication %" PRIu64 ", unlinked %" PRIu64
+            ", dropped %" PRIu64 "); ring entries popped at entry %" PRIu64
+            "; activations kept across native calls %" PRIu64 " (resumed %"
+            PRIu64 ")\n", xtd_njoins,
+            xtd_stats.joins_full, xtd_stats.join_entries,
+            xtd_stats.stops_unit, xtd_stats.kept,
+            qatomic_read(&xtd_disp_hits),
+            getenv("XTCG_DIRECT_COUNT") ? "" : " (not counted)",
+            xtd_stats.refills, xtd_stats.natives,
+            xtd_stats.first_entries, xtd_nlinks, xtd_stats.links_built,
+            xtd_stats.links_published, xtd_stats.unlinks,
+            xtd_stats.links_dropped, xtd_stats.ring_pops,
+            xtd_stats.kept_departs, xtd_stats.kept_resumes);
+    fprintf(stderr, "direct: building (declines included) %" PRIu64 " ms\n",
+            xtd_cntfrq ? xtd_stats.build_ticks * 1000 / xtd_cntfrq : 0);
+    fprintf(stderr, "direct: declined entries by opcode:");
+    for (unsigned k = 0; k < XTD_DECL_KEYS && xtd_decl[k].n; k++) {
+        fprintf(stderr, " %x:%" PRIu64, xtd_decl[k].key, xtd_decl[k].n);
+    }
+    fprintf(stderr, "\n");
+    if (xtd_prof) {
+        prof_print();
+    }
+}
+
+void xt_direct_init(void)
+{
+    corpus_open();
+    tcg_direct_ok = xtd_ok;
+    tcg_direct_invalidate = direct_invalidate;
+}
