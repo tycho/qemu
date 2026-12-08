@@ -14,6 +14,7 @@ i386_ss.add(when: 'CONFIG_TCG', if_true: files(
 
 if host_arch == 'aarch64'
   i386_ss.add(when: 'CONFIG_TCG', if_true: files('host-fpenv-aarch64.c'))
+  i386_ss.add(when: 'CONFIG_TCG', if_true: files('direct/unit.c'))
 endif
 
 subdir('system')
