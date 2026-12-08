@@ -191,7 +191,14 @@ static unsigned xtd_ndeclined;
  *   - the duration test (xtd_resident_ticks, counter ticks; 0, never): it
  *     goes when the 1024 average under that long.
  */
+/*
+ * The endings that bounce: a page units decline, and a unit the bounce
+ * test made TCG-resident (PAGE); code TCG runs for good, but not such a
+ * unit (TCG); either (ALL).
+ */
+enum { XTD_BOUNCE_PAGE, XTD_BOUNCE_TCG, XTD_BOUNCE_ALL };
 static unsigned xtd_bounce_min = 512;
+static int xtd_bounce_ends = XTD_BOUNCE_PAGE;
 static uint64_t xtd_resident_ticks;
 static uint64_t xtd_cntfrq;
 
@@ -567,6 +574,19 @@ static bool xtd_ok(void)
      */
     if (getenv("XTCG_DIRECT_BOUNCE")) {
         xtd_bounce_min = atoi(getenv("XTCG_DIRECT_BOUNCE"));
+    }
+    /*
+     * Development: XTCG_DIRECT_BOUNCE_ENDS=page|tcg|all, the endings that
+     * bounce.
+     */
+    if (getenv("XTCG_DIRECT_BOUNCE_ENDS")) {
+        const char *e = getenv("XTCG_DIRECT_BOUNCE_ENDS");
+
+        xtd_bounce_ends = !strcmp(e, "tcg") ? XTD_BOUNCE_TCG :
+                          !strcmp(e, "all") ? XTD_BOUNCE_ALL : XTD_BOUNCE_PAGE;
+    }
+    if (xtd_bounce_min && !xtd_route_why) {
+        xtd_route_why = g_new0(uint8_t, 1u << XTD_ROUTE_BITS);
     }
 
     /*
@@ -1343,13 +1363,13 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
     if (host > XTD_TCG) {
         return host;
     }
-    if (xtd_prof) {
+    if (xtd_route_why) {
         r = route_find(pc, false);
         *why = !r ? XTD_END_TABLE :
                !qatomic_read(&r->host) ? XTD_END_UNREADABLE :
                xtd_route_why[r - xtd_routes];
     } else {
-        /* Why it is one is kept only for the profile. */
+        /* Why it is one is kept only for the profile and the bounce test. */
         *why = host == XTD_TCG ? XTD_END_ROUTED : XTD_END_TABLE;
     }
     return 0;
@@ -1644,18 +1664,25 @@ static void make_resident(XtdUnitInfo *ui)
     }
 }
 
-/* Whether an activation's END is guest code that TCG runs for good. */
+/*
+ * Whether an activation's END bounces.  A page units decline is code that
+ * TCG runs for good, and so is a unit the bounce test made TCG-resident for
+ * it: its callers follow it.  Code a build declined is too, but a unit that
+ * leaves for it is better kept: its callers would bounce at it instead.
+ */
 static bool end_tcg(int end)
 {
     switch (end) {
     case XTD_END_PAGE:
+        return true;
+    case XTD_END_RESIDENT:
+        return xtd_bounce_ends != XTD_BOUNCE_TCG;
     case XTD_END_ENTRY:
     case XTD_END_SIZE:
     case XTD_END_OTHER:
-    case XTD_END_RESIDENT:
     case XTD_END_DECLINED:
     case XTD_END_ROUTED:
-        return true;
+        return xtd_bounce_ends != XTD_BOUNCE_PAGE;
     default:
         return false;
     }
