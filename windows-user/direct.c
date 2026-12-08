@@ -1859,7 +1859,6 @@ static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
     /* The ring's generation, which the resume compares with xtd_gen. */
     f->fr_slot = (uint64_t **)(uintptr_t)t->direct->gen;
     f->fr_adm = &g->checking[c - 1];
-    f->fr_level = c;
     t->ec_seen = false;
     return XTD_LEAN_ON |
            (tcg_ncfpcr != TCG_NCFPCR_QEMU ? XTD_LEAN_FLAGS : 0);

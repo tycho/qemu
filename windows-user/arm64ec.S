@@ -136,7 +136,7 @@ xt_check_call:
 #define F_FR_READER 0x418
 #define F_FR_FLUSH  0x420
 #define F_FR_LO     0x428       /* then fr_hi */
-#define F_FR_ADM    0x438       /* then fr_level */
+#define F_FR_ADM    0x438
 #define F_DEP_FPSR  0x3d8
 #define C_X(n)      (0x08 + 8 * (n))
 #define C_SP        0x100
@@ -719,8 +719,9 @@ DispatchJump:
  * A units' lean call's own return (the frame kept XT_EC_KEPT_DIRECT_LEAN,
  * its key lr, its RSP sp: the x64 return address the units pushed, not EC
  * code) adopts the gate level the departure kept by the address the entry
- * into units recorded (fr_adm, fr_level): its byte set, the word re-read,
- * the gate read as adm_enter reads it, the byte cleared.  The word must
+ * into units recorded (fr_adm, whose place in XtGate.checking gives the
+ * level's COUNT): its byte set, the word re-read, the gate read as
+ * adm_enter reads it, the byte cleared.  The word must
  * hold that level innermost, neither parked nor poisoned; else an entry
  * during the call (an interruption, a callback) adopted and popped it, or
  * the departure popped it (a tail in C), and adm_enter takes the entry
@@ -729,8 +730,9 @@ DispatchJump:
  * the level the return holds.  With the byte set, an entry interrupting
  * pushes above it, so COUNT no longer moves under it.
  * Then into simulation and the lean resume (.Lfrl), which finds the frame
- * still kept.  As adm_enter: x10-x13, x16, x17, and nothing that sets
- * flags before NZCV is read.
+ * still kept.  As adm_enter: x10-x12, x16, x17 (outside simulation, an
+ * x64 context applied here keeps them), and nothing that sets flags
+ * before NZCV is read.
  */
     .globl RetToEntryThunk
 RetToEntryThunk:
@@ -740,20 +742,21 @@ RetToEntryThunk:
     ldr     w10, [x16, #F_KIND]
     ldr     x11, [x16, #F_FR_KEY]
     ldr     x12, [x16, #F_FR_RSP]
-    mov     x13, sp
     eor     x10, x10, #XT_EC_KEPT_DIRECT_LEAN
     eor     x11, x11, lr
-    eor     x12, x12, x13
+    sub     x12, sp, x12
     orr     x10, x10, x11
     orr     x10, x10, x12
     cbnz    x10, .Lret_entry
     ldr     x12, [x16, #F_FR_ADM]
-    ldr     x13, [x16, #(F_FR_ADM + 8)] /* fr_level */
     ldr     x16, [x17, #AREA_GATE]
     mov     w10, #1
     strb    w10, [x12]
+    /* The level's COUNT: its byte's index in checking, plus 1. */
+    sub     x11, x12, x16
+    sub     x11, x11, #(G_CHECKING - 1)
     ldr     x10, [x16, #G_ADM]
-    eor     x10, x13, x10, lsr #32
+    eor     x10, x11, x10, lsr #32
     cbnz    x10, .Lret_entry
     ldr     w10, [x16, #G_CLOSED]
     cbnz    w10, .Lret_closed
@@ -775,7 +778,7 @@ RetToEntryThunk:
     ldr     w10, [x16, #G_INTERNAL]
     cbnz    w10, .Lret_admit
 .Lret_closed:
-    sub     x11, x13, #1
+    sub     x11, x11, #1
     b       xt_ec_adm_reject_entry
 .Lret_entry:
     adm_enter

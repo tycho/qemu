@@ -184,11 +184,10 @@ typedef struct XtEcFrame {
     /*
      * x-direct's lean form (XT_EC_KEPT_DIRECT_LEAN), from the entry into
      * units (direct_lean): the units' gate level, the innermost, as its
-     * byte in XtGate.checking and its COUNT.  Nothing changes it while
-     * units run, in simulation; a lean call to native code keeps it.
+     * byte in XtGate.checking.  Nothing changes it while units run, in
+     * simulation; a lean call to native code keeps it.
      */
     uint8_t *fr_adm;
-    uint64_t fr_level;
 } XtEcFrame;
 
 #define XT_EC_KEPT_C        0
