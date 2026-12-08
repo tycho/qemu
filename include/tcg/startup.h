@@ -839,6 +839,17 @@ extern bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
 extern const void *(*tcg_foreign_goto)(CPUState *cpu);
 
 /*
+ * tcg_direct (x-direct, user mode): the front end's direct translator runs
+ * guest code where it can, TCG the rest.  tcg_direct_ok: set by a front
+ * end that has one, whether the host can run it; x-direct=on needs it.
+ * tcg_direct_invalidate: set with it, called by tb_invalidate_phys_range
+ * with the range (under the mmap lock), whose direct translations go too.
+ */
+extern bool tcg_direct;
+extern bool (*tcg_direct_ok)(void);
+extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
+
+/*
  * tcg_foreign_code: whether @pc is code that isn't the guest's, with no
  * other effect: for the translator, which may then leave a direct jump to
  * it through tcg_ec_callout_entry (translator_use_foreign_call).

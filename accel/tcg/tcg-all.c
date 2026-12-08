@@ -1093,6 +1093,21 @@ static void tcg_set_retalign(Object *obj, bool value, Error **errp)
     tcg_retalign = value;
 }
 
+static bool tcg_get_direct(Object *obj, Error **errp)
+{
+    return tcg_direct;
+}
+
+static void tcg_set_direct(Object *obj, bool value, Error **errp)
+{
+    if (value && !(tcg_direct_ok && tcg_direct_ok())) {
+        error_setg(errp, "x-direct: the x64 Windows module only, on a host "
+                   "with FlagM2, LRCPC2 and LSE2");
+        return;
+    }
+    tcg_direct = value;
+}
+
 static bool tcg_get_ecinline(Object *obj, Error **errp)
 {
     return tcg_ecinline;
@@ -1815,6 +1830,12 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "In the x64 Windows module: leave for native code from generated "
         "code with its frame kept, and resume that frame when the call "
         "returns before anything else enters the engine");
+
+    object_class_property_add_bool(oc, "x-direct", tcg_get_direct,
+                                   tcg_set_direct);
+    object_class_property_set_description(oc, "x-direct",
+        "In the x64 Windows module: run guest code with the direct "
+        "translator where it can, TCG the rest");
 
     object_class_property_add_bool(oc, "x-ecfast", tcg_get_ecfast,
                                    tcg_set_ecfast);
