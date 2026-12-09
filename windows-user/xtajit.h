@@ -292,6 +292,12 @@ bool xt_cross_probe_take(uint32_t code, uint64_t *pc);
  * code is handled as that access's crossing fault.
  */
 extern bool xt_cross_inject;
+/*
+ * Testing (keyword heapcycle=env or heapcycle=lock): a lock held across
+ * heap allocations against the mmap lock (arm64ec.c).
+ */
+enum { XT_HEAP_CYCLE_ENV = 1, XT_HEAP_CYCLE_LOCK };
+extern int xt_heap_cycle;
 CPUState *xt_cpu_new(void);
 void xt_cpu_free(CPUState *cs);
 extern const char *xt_cpu_model;   /* -cpu syntax; set before init */

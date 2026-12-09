@@ -927,6 +927,19 @@ static void set_settings(Object *accel, const char *settings)
             applied++;
             continue;
         }
+        if (!strncmp(kv[i], "heapcycle=", 10)) {
+            /* Testing: a lock held across heap allocations (arm64ec.c). */
+            if (!strcmp(eq + 1, "env")) {
+                xt_heap_cycle = XT_HEAP_CYCLE_ENV;
+                applied++;
+            } else if (!strcmp(eq + 1, "lock")) {
+                xt_heap_cycle = XT_HEAP_CYCLE_LOCK;
+                applied++;
+            } else {
+                reject(kv[i], NULL);
+            }
+            continue;
+        }
 #endif
         if (!strncmp(kv[i], "cacheflush=", 11)) {
             tcg_cache_flush_every = atoi(eq + 1);
@@ -1029,6 +1042,7 @@ bool xt_diag;
 bool xt_rcu_stress;
 bool xt_exit_strict, xt_exit_report, xt_lock_check, xt_gate_check;
 int xt_rcu_inj_step;
+int xt_heap_cycle;
 int xt_term_hold_us;
 bool xt_term_noanswer;
 

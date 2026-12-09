@@ -8,6 +8,7 @@
 #ifndef WINDOWS_USER_RUNTIME_H
 #define WINDOWS_USER_RUNTIME_H
 
+#include <stdbool.h>
 #include <winternl.h>
 
 /*
@@ -132,6 +133,7 @@ void xt_heap_init(void);
 void xt_heap_thread_init(void);
 void xt_heap_thread_fini(void);
 void *xt_heap_aligned(size_t size, size_t align);
+bool xt_heap_own_op(void);
 
 /* stdio.c: the process's standard error, and a fatal error */
 void xt_stderr_write(const void *p, size_t n);

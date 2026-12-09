@@ -292,9 +292,19 @@ bool fd_is_socket(int fd)
 /*
  * The environment, from the process's: each variable read once, its value
  * kept for the life of the process, as getenv's result must stay valid.
+ * A variable read is pushed onto its bucket's list without a lock, and
+ * allocated before that: the heap's growth must never wait for a lock
+ * that its caller's other work may hold, such as a translation's.
  */
-static GHashTable *env_cache;
-static SRWLOCK env_lock = SRWLOCK_INIT;
+typedef struct EnvVar {
+    struct EnvVar *next;    /* fixed once the variable is in its list */
+    char *val;
+    char name[];
+} EnvVar;
+
+#define ENV_BUCKETS 64
+
+static EnvVar *env_vars[ENV_BUCKETS];
 
 static char *env_read(const char *name)
 {
@@ -319,23 +329,46 @@ static char *env_read(const char *name)
     return val;
 }
 
+/* NAME in the list from V to its end (STOP, if not NULL). */
+static EnvVar *env_find(EnvVar *v, EnvVar *stop, const char *name)
+{
+    for (; v && v != stop; v = v->next) {
+        if (!strcmp(v->name, name)) {
+            return v;
+        }
+    }
+    return NULL;
+}
+
 char *__cdecl getenv(const char *name)
 {
-    char *val;
-    gpointer found;
+    EnvVar **head = &env_vars[g_str_hash(name) % ENV_BUCKETS];
+    EnvVar *first = qatomic_load_acquire(head);
+    EnvVar *v = env_find(first, NULL, name), *seen, *found;
+    size_t len;
 
-    AcquireSRWLockExclusive(&env_lock);
-    if (!env_cache) {
-        env_cache = g_hash_table_new(g_str_hash, g_str_equal);
+    if (v) {
+        return v->val;
     }
-    if (g_hash_table_lookup_extended(env_cache, name, NULL, &found)) {
-        val = found;
-    } else {
-        val = env_read(name);
-        g_hash_table_insert(env_cache, g_strdup(name), val);
+    len = strlen(name);
+    v = g_malloc(sizeof(*v) + len + 1);
+    memcpy(v->name, name, len + 1);
+    v->val = env_read(name);
+    for (;;) {
+        v->next = first;
+        seen = qatomic_cmpxchg(head, first, v);
+        if (seen == first) {
+            return v->val;
+        }
+        /* Another thread got in first, maybe with this variable. */
+        found = env_find(seen, first, name);
+        if (found) {
+            free(v->val);
+            g_free(v);
+            return found->val;
+        }
+        first = seen;
     }
-    ReleaseSRWLockExclusive(&env_lock);
-    return val;
 }
 
 int __cdecl getpid(void)

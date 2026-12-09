@@ -52,9 +52,12 @@ static int dir_writer_state;
 static int dir_writer_id;
 static uint64_t dir_seg_counter;
 static int64_t dir_last_refresh;
-/* The exit's segment, written without allocating. */
+/*
+ * The exit's segment, written without allocating: room for the largest
+ * buffer's (dir_resize), changed only by the writer, under dir_wwork.
+ */
 static void *dir_exit_buf;
-static size_t dir_exit_cap;
+static size_t dir_exit_cap, dir_exit_data;
 
 /*
  * The writer's work (publishing, building and publishing snapshots) is
@@ -1041,6 +1044,38 @@ static void dir_drain_bufs(bool force, bool scan)
         }
         dir_publish(d, len, dir_pause_publish_ms);
         tcg_cache_sink_give(d);
+    }
+}
+
+/* The exit's buffer, for a buffer of @data bytes; as it was on failure. */
+static void dir_exit_realloc(size_t data)
+{
+    size_t cap = tcg_cache_segment_bound(data);
+    void *fresh = g_try_malloc(cap);
+
+    if (fresh) {
+        g_free(dir_exit_buf);
+        dir_exit_buf = fresh;
+        dir_exit_cap = cap;
+        dir_exit_data = data;
+    }
+}
+
+/*
+ * The writer's, after its round: the free buffers to the size the sink
+ * wants.  The exit's buffer grows before them and shrinks after them, so
+ * that it always holds any buffer's segment.
+ */
+static void dir_resize(void)
+{
+    size_t want = tcg_cache_sink_want(), largest;
+
+    if (want > dir_exit_data) {
+        dir_exit_realloc(want);
+    }
+    largest = tcg_cache_sink_resize(dir_exit_data);
+    if (largest < dir_exit_data) {
+        dir_exit_realloc(largest);
     }
 }
 
@@ -2393,6 +2428,7 @@ static void *dir_writer_main(void *arg)
         qemu_mutex_lock(&dir_wwork);
         qatomic_set(&dir_writer_state, DIR_WRITER_ACTIVE);
         dir_drain(false);
+        dir_resize();
         if (dir_hold_ms) {
             tcg_cache_sink_hold(dir_hold_ms);
             qemu_mutex_lock(&dir_wlock);
@@ -2636,8 +2672,6 @@ void tcg_cache_dir_start(const TCGCacheDirOps *ops, int64_t t0)
                              TCG_CACHE_SLOTS_MAX);
     dir_test_samehash = getenv("XTCG_CACHE_TEST_SAMEHASH");
     dir_pause_plan_ms = dir_env_ms("XTCG_CACHE_PAUSE_PLAN_MS");
-    dir_exit_cap = tcg_cache_segment_bound(TCG_CACHE_BUF_SIZE);
-    dir_exit_buf = g_malloc(dir_exit_cap);
     if (getenv("XTCG_CACHE_CHECKALL")) {
         dir_test_check();
     }
@@ -2653,6 +2687,9 @@ void tcg_cache_dir_start(const TCGCacheDirOps *ops, int64_t t0)
     qemu_cond_init(&dir_wcond);
     tcg_cache_sink_wake = dir_writer_wake;
     tcg_cache_sink_init();
+    dir_exit_data = tcg_cache_sink_want();
+    dir_exit_cap = tcg_cache_segment_bound(dir_exit_data);
+    dir_exit_buf = g_malloc(dir_exit_cap);
     dir_writer_on = true;
     /*
      * Against an abandonment meanwhile (tcg_cache_dir_abandon): either it
