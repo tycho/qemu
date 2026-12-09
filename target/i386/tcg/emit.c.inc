@@ -7627,10 +7627,12 @@ static void gen_VCVTSx2SI(DisasContext *s, X86DecodedInsn *decode)
 
 /*
  * CVTSS2SI/CVTSD2SI and the truncating CVTTSS2SI/CVTTSD2SI with
- * x-ssefp=native.  The rounding forms first round to an integer in the
- * current rounding mode (the host's follows MXCSR), which raises inexact
- * as x86 does; then both convert with the host's conversion, which rounds
- * toward zero.  x86 returns the "integer indefinite" (the most negative
+ * x-ssefp=native.  The rounding forms first round element 0 to an integer
+ * in the current rounding mode (the host's follows MXCSR), which raises
+ * inexact as x86 does: a scalar rounding, so that the other elements of a
+ * register source raise nothing.  Then both convert with the host's
+ * conversion, which rounds toward zero.
+ * x86 returns the "integer indefinite" (the most negative
  * value) where the input is a NaN or out of range; the host gives 0 or
  * saturates.  So take the indefinite value wherever the input's
  * magnitude, tested as an integer, is at least 2^31 (2^63): that is every
@@ -7656,7 +7658,7 @@ static bool gen_cvtsx2si_native(DisasContext *s, X86DecodedInsn *decode,
     is64 = decode->op[0].ot == MO_64;
 #endif
     if (!fp_native_s(INDEX_op_fcvtzsi_vec, vece) ||
-        (round && (!fp_native_s(INDEX_op_frintx_vec, vece) ||
+        (round && (!fp_native_s(INDEX_op_frintxs_vec, vece) ||
                    (vece == MO_64 && !is64)))) {
         return false;
     }
@@ -7664,7 +7666,7 @@ static bool gen_cvtsx2si_native(DisasContext *s, X86DecodedInsn *decode,
     if (round) {
         TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V128);
 
-        tcg_gen_frintx_vec(vece, t, a);
+        tcg_gen_frintxs_vec(vece, t, a, a);
         a = t;
     }
     bits = tcg_temp_new_i64();
