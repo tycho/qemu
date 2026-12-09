@@ -26,6 +26,27 @@
 
 #define HIGH_BASE 0x100000000ull
 
+/*
+ * Set while this thread maps, commits, decommits or releases the heap's
+ * memory.  In an x64 process that memory lies inside the guest's address
+ * range, so each of those calls gets a memory notification, which would
+ * drop QEMU's page flags for the range under the mmap lock (memory.c).
+ * The heap's memory is reserved and committed read-write by these calls
+ * alone and is never the guest's: QEMU has no translations of it and no
+ * write protection on it to drop, and page flags it may have filled there
+ * are refreshed from Windows at the next refused access, as after any
+ * change made without a notification.  So the notification skips the
+ * range (xt_heap_own_op), and the heap grows and shrinks without the mmap
+ * lock: a thread holding a lock across an allocation would otherwise wait
+ * for a translation that waits for that lock.
+ */
+static __thread bool own_op;
+
+bool xt_heap_own_op(void)
+{
+    return own_op;
+}
+
 static void *high_map(size_t size, size_t align, size_t *offset,
                       size_t *mapped_size)
 {
@@ -34,6 +55,7 @@ static void *high_map(size_t size, size_t align, size_t *offset,
     MEM_EXTENDED_PARAMETER ext = { 0 };
     PVOID base = NULL;
     SIZE_T len = size;
+    NTSTATUS st;
 
     if (NtQuerySystemInformation(SystemBasicInformation, &sbi, sizeof(sbi),
                                  NULL) < 0) {
@@ -45,8 +67,11 @@ static void *high_map(size_t size, size_t align, size_t *offset,
     req.Alignment = align > sbi.AllocationGranularity ? align : 0;
     ext.Type = MemExtendedParameterAddressRequirements;
     ext.Pointer = &req;
-    if (NtAllocateVirtualMemoryEx(GetCurrentProcess(), &base, &len,
-                                  MEM_RESERVE, PAGE_READWRITE, &ext, 1) < 0) {
+    own_op = true;
+    st = NtAllocateVirtualMemoryEx(GetCurrentProcess(), &base, &len,
+                                   MEM_RESERVE, PAGE_READWRITE, &ext, 1);
+    own_op = false;
+    if (st < 0) {
         return NULL;
     }
     *offset = 0;
@@ -58,9 +83,13 @@ static void high_commit(void *addr, size_t size)
 {
     PVOID base = addr;
     SIZE_T len = size;
+    NTSTATUS st;
 
-    if (NtAllocateVirtualMemory(GetCurrentProcess(), &base, 0, &len,
-                                MEM_COMMIT, PAGE_READWRITE) < 0) {
+    own_op = true;
+    st = NtAllocateVirtualMemory(GetCurrentProcess(), &base, 0, &len,
+                                 MEM_COMMIT, PAGE_READWRITE);
+    own_op = false;
+    if (st < 0) {
         xt_fatal("heap: commit failed");
     }
 }
@@ -70,7 +99,9 @@ static void high_decommit(void *addr, size_t size)
     PVOID base = addr;
     SIZE_T len = size;
 
+    own_op = true;
     NtFreeVirtualMemory(GetCurrentProcess(), &base, &len, MEM_DECOMMIT);
+    own_op = false;
 }
 
 static void high_unmap(void *addr, size_t offset, size_t mapped_size)
@@ -78,7 +109,9 @@ static void high_unmap(void *addr, size_t offset, size_t mapped_size)
     PVOID base = (char *)addr - offset;
     SIZE_T len = 0;
 
+    own_op = true;
     NtFreeVirtualMemory(GetCurrentProcess(), &base, &len, MEM_RELEASE);
+    own_op = false;
 }
 
 static rpmalloc_interface_t high_memory = {
