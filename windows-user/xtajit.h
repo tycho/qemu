@@ -248,6 +248,12 @@ extern bool xt_lock_check, xt_gate_check;
 void xt_lock_checked(void *caller);
 /* Testing (keyword rcuinj=N): registrations interrupted at step N. */
 extern int xt_rcu_inj_step;
+/*
+ * Testing (keyword heapcycle=env or heapcycle=lock): a lock held across
+ * heap allocations against the mmap lock (arm64ec.c).
+ */
+enum { XT_HEAP_CYCLE_ENV = 1, XT_HEAP_CYCLE_LOCK };
+extern int xt_heap_cycle;
 CPUState *xt_cpu_new(void);
 void xt_cpu_free(CPUState *cs);
 extern const char *xt_cpu_model;   /* -cpu syntax; set before init */
