@@ -314,7 +314,15 @@ static struct {
     uint64_t links_built, links_published, unlinks, links_dropped;
     uint64_t ring_pops;
     uint64_t kept_departs, kept_resumes, native_returns;
+    uint64_t admit_changed, admit_forced, bad_pages;
 } xtd_stats;
+
+/*
+ * Test: XTCG_DIRECT_TEST_ADMIT=N drops the entry page's flags (as another
+ * thread's protection change would) before every Nth build takes the
+ * mmap lock.
+ */
+static unsigned xtd_test_admit, xtd_admit_n;
 
 /*
  * Development: XTCG_DIRECT_CALLS=0 leaves native calls to cpu_exec, both
@@ -506,6 +514,9 @@ static bool xtd_ok(void)
     }
     if (getenv("XTCG_DIRECT_CALLS") && !atoi(getenv("XTCG_DIRECT_CALLS"))) {
         xtd_calls = false;
+    }
+    if (getenv("XTCG_DIRECT_TEST_ADMIT")) {
+        xtd_test_admit = atoi(getenv("XTCG_DIRECT_TEST_ADMIT"));
     }
     if (getenv("XTCG_DIRECT_LINK") && !atoi(getenv("XTCG_DIRECT_LINK"))) {
         xtd_link = false;
@@ -1193,6 +1204,10 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
         return XTD_TCG;
     }
     need = ROUND_UP(4 * (size_t)b.words, 16);
+    /* Every page it covers eligible (counted: none should not be). */
+    for (vaddr p = b.lo & TARGET_PAGE_MASK; p < b.hi; p += TARGET_PAGE_SIZE) {
+        xtd_stats.bad_pages += !page_eligible(p);
+    }
     if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits == XTD_UNITS ||
         !recs_room(b.nrec) ||
         xtd_npcs + 1 + b.nland + b.njoin > XTD_PCS) {
@@ -1348,16 +1363,39 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
         }
     }
     if (!host) {
+        bool ok;
+
         if (!page_eligible(pc & TARGET_PAGE_MASK)) {
             xtd_stats.declined_page++;
             *why = XTD_END_PAGE;
             return 0;
         }
+        if (xtd_test_admit &&
+            qatomic_fetch_inc(&xtd_admit_n) % xtd_test_admit == 0) {
+            xtd_stats.admit_forced++;
+            xt_mem_forget(2, PAGE_EXECUTE_READ, pc & TARGET_PAGE_MASK,
+                          TARGET_PAGE_SIZE);
+        }
         WITH_MMAP_LOCK_GUARD() {
             uint64_t t0 = ticks_now();
 
-            host = build_unit(t, pc);
+            /*
+             * Again under the lock, which every change to page flags
+             * takes: a unit built for a page whose mapping or protection
+             * changed since the check above would miss that change's
+             * invalidation.
+             */
+            ok = page_eligible(pc & TARGET_PAGE_MASK);
+            if (ok) {
+                host = build_unit(t, pc);
+            }
             xtd_stats.build_ticks += ticks_now() - t0;
+        }
+        if (!ok) {
+            xtd_stats.admit_changed++;
+            xtd_stats.declined_page++;
+            *why = XTD_END_PAGE;
+            return 0;
         }
     }
     if (host > XTD_TCG) {
@@ -2416,6 +2454,10 @@ void xt_direct_print_stats(void)
             xtd_stats.links_dropped, xtd_stats.ring_pops,
             xtd_stats.kept_departs, xtd_stats.kept_resumes,
             xtd_stats.native_returns);
+    fprintf(stderr, "direct: admission: entry pages changed before the lock %"
+            PRIu64 " (forced %" PRIu64 "); units published on pages not "
+            "eligible %" PRIu64 "\n", xtd_stats.admit_changed,
+            xtd_stats.admit_forced, xtd_stats.bad_pages);
     fprintf(stderr, "direct: building (declines included) %" PRIu64 " ms\n",
             xtd_cntfrq ? xtd_stats.build_ticks * 1000 / xtd_cntfrq : 0);
     fprintf(stderr, "direct: declined entries by opcode:");
