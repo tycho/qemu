@@ -1170,7 +1170,7 @@ typedef struct DirCompact {
     uint32_t nin;
     DirArt *arts;
     size_t n, cap;
-    void *buf, *buf2;
+    void *buf;
     /* Reads go through one window of an input's data, in order. */
     uint8_t *win;
     uint32_t win_src;
@@ -1182,7 +1182,7 @@ typedef struct DirCompact {
 #define DIR_WIN_SIZE        (1u << 20)
 
 #define DIR_BUF_SIZE        (sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX)
-/* The distinct contents of one key and content identity a merge takes. */
+/* The distinct artifacts of one key and content identity a merge takes. */
 #define DIR_DUP_CMP         16
 #define DIR_COMPACT_ARTS    (1u << 20)
 
@@ -1420,13 +1420,15 @@ static const TCGCacheEnv *dir_reget(DirCompact *c, const DirArt *x, void *buf)
 }
 
 /*
- * Copies merged: artifacts of one key and content identity whose bytes
- * compare equal, into the earliest born.  Each is compared with every
- * distinct one before it in its group; a group of more than DIR_DUP_CMP
- * distinct ones (contents whose identities collide) gives the merge up,
+ * Copies merged: artifacts of one key, content identity and length, into
+ * the earliest born.  The content identity hashes the key and the
+ * artifact's bytes, and each entry's was checked against both when it was
+ * read, so entries that agree are taken as one artifact without reading
+ * them again.  A group of one key and content identity with more than
+ * DIR_DUP_CMP distinct ones (identities that collide) gives the merge up,
  * since a copy left unmerged could displace one of them in the selection.
  * In place; the number left, or 0 with *@giveup if the merge is given up
- * (that, an input changed under the reads, or the process is ending).
+ * (that, or the process is ending).
  */
 static size_t dir_compact_dedup(DirCompact *c, bool *giveup)
 {
@@ -1449,19 +1451,9 @@ static size_t dir_compact_dedup(DirCompact *c, bool *giveup)
             g = m;
         }
         for (size_t k = g; !dup && k < m; k++) {
-            const DirArt *r = &a[k];
-            const TCGCacheEnv *x, *y;
-
-            if (r->key.len != a[i].key.len) {
-                continue;
-            }
-            x = dir_reget(c, r, c->buf);
-            y = dir_reget(c, &a[i], c->buf2);
-            if (!x || !y) {
-                *giveup = true;
-                return 0;
-            }
-            dup = !memcmp(x + 1, y + 1, x->len - sizeof(*x));
+            dup = a[k].key.content == a[i].key.content
+                  && a[k].key.len == a[i].key.len
+                  && !dir_key_cmp(&a[k].key, &a[i].key);
         }
         if (dup) {
             tcg_cache_stats.compact_dups++;
@@ -2321,7 +2313,6 @@ static bool dir_compact(bool loose)
     }
     wanted = nk > 0;
     c->buf = g_malloc(DIR_BUF_SIZE);
-    c->buf2 = g_malloc(DIR_BUF_SIZE);
     c->win = g_malloc(DIR_WIN_SIZE);
     for (int i = 0; i < nk && r == DIR_M_NONE; i++) {
         kind = kinds[i];
@@ -2395,7 +2386,6 @@ out:
     dir_scan_done(sc);
     g_free(c->arts);
     g_free(c->buf);
-    g_free(c->buf2);
     g_free(c->win);
     dir_ops->unlock(lh);
     tcg_cache_stats.compact_ns += get_clock() - t0;
