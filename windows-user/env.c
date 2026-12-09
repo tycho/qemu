@@ -1,6 +1,7 @@
 /*
  * xtajit: the module's variables (XTAJIT_SETTINGS, XTAJIT_CPU,
- * XTCG_CACHE_DIR) for a process whose environment block lacks them.
+ * XTCG_CACHE_DIR) and the user's local application data directory, for a
+ * process whose environment block lacks them.
  *
  * A process another runtime starts may have a reduced Windows environment:
  * Cygwin and MSYS2 give a program of theirs that they start PATH,
@@ -12,6 +13,10 @@
  * System Properties dialog) reaches every process; one set in a parent's
  * block alone doesn't reach a process started with a reduced one.  A
  * variable in the block is used as it is, even if empty.
+ *
+ * LOCALAPPDATA is none of those: Windows sets it for a logon from the
+ * user's profile.  Without it, the profile's directory (ProfileList) and
+ * AppData\Local below it stand for it.
  *
  * Copyright (c) 2026 Steven Noonan
  *
@@ -183,4 +188,26 @@ bool xt_env(const WCHAR *name, WCHAR *buf, size_t size, size_t *lenp)
     }
     *lenp = r;
     return true;
+}
+
+size_t xt_local_appdata(WCHAR *buf, size_t size)
+{
+    static const WCHAR list[] = L"\\Registry\\Machine\\Software\\Microsoft\\"
+        L"Windows NT\\CurrentVersion\\ProfileList\\";
+    WCHAR path[256];
+    size_t n, k;
+    ptrdiff_t r;
+
+    if (xt_env(L"LOCALAPPDATA", buf, size, &n)) {
+        return n;
+    }
+    k = wcat(path, 0, ARRAY_SIZE(path), list, wlen(list));
+    if (!k || !user_sid_string(path + k, ARRAY_SIZE(path) - k)) {
+        return 0;
+    }
+    r = reg_string(path, L"ProfileImagePath", buf, size);
+    if (r <= 0) {
+        return 0;
+    }
+    return wcat(buf, r, size, L"\\AppData\\Local", 14);
 }
