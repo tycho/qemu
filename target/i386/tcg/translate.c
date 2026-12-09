@@ -5600,6 +5600,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VPBROADCASTQ, XTD_VPBROADCASTQ },
         { gen_SHLD, XTD_SHLD }, { gen_SHRD, XTD_SHRD },
         { gen_XADD, XTD_XADD }, { gen_CMPXCHG, XTD_CMPXCHG },
+        { gen_STOS, XTD_STOS },
         { gen_XCHG, XTD_XCHG }, { gen_INT, XTD_INT },
         { gen_LFENCE, XTD_LFENCE },
         { gen_SFENCE, XTD_SFENCE }, { gen_MFENCE, XTD_MFENCE },

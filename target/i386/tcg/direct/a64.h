@@ -409,6 +409,13 @@ static inline uint32_t a64_ldr_post(int rt, int rn, int imm9)
     return 0xf8400400 | ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
 }
 
+/* STRB/STRH/STR Wt/STR Xt (SIZE 0-3), [Xn], #imm9 (post-index) */
+static inline uint32_t a64_str_post_sz(int size, int rt, int rn, int imm9)
+{
+    return 0x38000400 | ((uint32_t)size << 30) | ((imm9 & 0x1ff) << 12) |
+           (rn << 5) | rt;
+}
+
 /* STP Xt, Xt2, [Xn, #imm]! (pre-index) and LDP Xt, Xt2, [Xn], #imm (post) */
 static inline uint32_t a64_stp_pre(int rt, int rt2, int rn, int imm)
 {

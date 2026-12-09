@@ -1539,7 +1539,14 @@ static bool may_leave(const XtdInsn *in)
 {
     return in->op == XTD_DIV || in->op == XTD_IDIV ||
            in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ ||
-           in->op == XTD_LDMXCSR;
+           in->op == XTD_LDMXCSR || in->op == XTD_STOS;
+}
+
+/* Whether IN is a REP string instruction (REP and REPNZ alike for STOS). */
+static bool is_rep(const XtdInsn *in)
+{
+    return in->op == XTD_STOS &&
+           (in->ds.prefix & (PREFIX_REPZ | PREFIX_REPNZ));
 }
 
 /* The guest registers IN writes other than its destination operand. */
@@ -1555,6 +1562,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return 1u << R_EAX | 1u << R_EDX;
     case XTD_INT:
         return 1u << R_EAX;
+    case XTD_STOS:
+        return 1u << R_EDI | (is_rep(in) ? 1u << R_ECX : 0);
     default:
         return 0;
     }
@@ -1739,6 +1748,7 @@ static bool vroot(const XtdInsn *in)
     switch (in->op) {
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_JMPM: case XTD_DIV: case XTD_IDIV:
+    case XTD_STOS:
         return true;
     default:
         return false;
@@ -4745,6 +4755,61 @@ static bool xtd_sf_ok(void)
              !memcmp((uint8_t *)&a + 2, z, sizeof(a) - 2);
     }
     return ok;
+}
+
+/*
+ * STOS and REP STOS (REP and REPNZ alike), 64-bit addressing: rAX's low
+ * bytes to [RDI], RDI advanced; under REP, RCX times, RCX counted down.
+ * DF set leaves for TCG to run the instruction (XTD_RIP_TCG).  A lone
+ * STOS is an ordered store, as a MOV's.  REP:
+ *   ldr w11, [x28, #df]; tbnz w11, #31, <TCG>
+ *   cbz x0, done; dmb ishst
+ *   loop: <poll: RIP the instruction>
+ *         <record> str rAX, [x26], #n; sub x0, x0, #1; cbnz x0, loop
+ *   done:
+ * Every completed iteration is a commit point: a fault at the store, or
+ * the poll, leaves with RCX and RDI past the iterations done and RIP the
+ * instruction, which continues the rest (CH-105-design §8's REP).  The
+ * barrier keeps earlier stores before the string's; the string's stores
+ * are unordered among themselves, as fast-string operation allows; later
+ * ordered stores (STLR) follow them all.
+ */
+static bool lower_stos(XtdUnit *u, XtdInsn *in)
+{
+    int size = in->d.op[1].ot;          /* rAX, read: operand 1 */
+    int ax = xtd_gpr[R_EAX], cx = xtd_gpr[R_ECX], di = xtd_gpr[R_EDI];
+    int top, done, s;
+
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, df) % 4 ||
+                      offsetof(CPUX86State, df) >= 4096 * 4);
+    if (in->ds.aflag != MO_64 || in->d.op[1].unit != X86_OP_INT) {
+        return NO(u);
+    }
+    emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, df)));
+    self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
+    if (!is_rep(in)) {
+        record(u);
+        emit(u, a64_stlr(size, ax, di));
+        emit(u, a64_addsub_i(0, true, di, di, 1 << size, false));
+        return true;
+    }
+    done = u->nc;
+    emit(u, a64_cb(false, true, cx, 0));
+    emit(u, 0xd5033abf);                        /* DMB ISHST */
+    top = u->nc;
+    s = add_stub(in->pc, u->c_normal, true);
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                     (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                           sizeof(CPUState))));
+    add_fix(u, 2, -1, s, -1);
+    emit(u, a64_tbnz(XTD_T1, 31, 0));
+    record(u);
+    emit(u, a64_str_post_sz(size, ax, di, 1 << size));
+    emit(u, a64_addsub_i(2, true, cx, cx, 1, false));
+    emit(u, a64_cb(true, true, cx, 4 * (top - u->nc)));
+    u->code[done] = a64_cb(false, true, cx, 4 * (u->nc - done));
+    return true;
 }
 
 /*
@@ -9452,6 +9517,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_shd(u, in);
     case XTD_STMXCSR: case XTD_LDMXCSR:
         return lower_mxcsr(u, in);
+    case XTD_STOS:
+        return lower_stos(u, in);
     default:
         return is_vec(in) ? lower_vec(u, in, i) : NO(u);
     }
@@ -11223,6 +11290,25 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
     uint64_t a;
     int i;
 
+    if (in->op == XTD_STOS) {
+        /*
+         * Every store left, from RDI: TCG may run a REP's iterations in
+         * one step.  None when REP's RCX is 0.
+         */
+        uint64_t n = is_rep(in) ? env->regs[R_ECX] : 1;
+
+        a = env->regs[R_EDI];
+        if (!n) {
+            return RUN_OK;
+        }
+        if (n > XTD_SCR_SIZE || a < XTD_SCR ||
+            a + (n << in->d.op[1].ot) > XTD_SCR + XTD_SCR_SIZE - 16) {
+            return RUN_OOB;
+        }
+        return !is_rep(in) && (a & 15) + (1u << in->d.op[1].ot) > 16
+               ? RUN_CROSS : RUN_OK;
+    }
+
     if (stack_ea(env, in, &a) &&
         (a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16)) {
         return RUN_OOB;
@@ -11279,6 +11365,9 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
             }
         }
         return false;
+    }
+    if (in->op == XTD_STOS) {
+        return env->df < 0;     /* DF set (lower_stos) */
     }
     if (in->op == XTD_LDMXCSR) {
         /* A change of the control bits (lower_mxcsr). */
@@ -11392,6 +11481,10 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
     XtdSrc acc = { 0 };
     uint64_t a;
 
+    if (in->op == XTD_STOS) {
+        return;         /* RDI still the pointer it was; nothing loaded */
+    }
+
     if (in->op == XTD_PUSH || in->op == XTD_CALL || in->op == XTD_CALLM) {
         int k = xtd_nstored < ARRAY_SIZE(xtd_stored) ? xtd_nstored++
                 : ARRAY_SIZE(xtd_stored) - 1;
@@ -11495,6 +11588,11 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
     bool done = false;
     int base = m->base, index = is_gather(in) ? -1 : m->index;
     uint64_t sa;
+
+    if (in->op == XTD_STOS) {
+        base = R_EDI;       /* its implicit pointer */
+        index = -1;
+    }
 
     if (stack_ea(env, in, &sa) &&
         (sa < XTD_SCR || sa > XTD_SCR + XTD_SCR_SIZE - 16)) {
@@ -11603,13 +11701,18 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
          * reached from inside the run (its poll fires in the poll run,
          * NBACK 1).
          */
+        /* A REP's next iteration is no back edge: the unit loops inside. */
         if (last >= 0 &&
-            (idx <= last ||
+            (idx < last || (idx == last && !is_rep(&u->insn[idx])) ||
              (nback == 1 && poll_all() && u->insn[idx].landing)) &&
             ++backs == nback) {
             break;
         }
         last = idx;
+        if (nback == 1 && is_rep(&u->insn[idx]) && env->regs[R_ECX] &&
+            env->df > 0) {
+            break;          /* the poll run: a REP polls before iterating */
+        }
         r = ea_ok(env, &u->insn[idx]);
         if (r != RUN_OK) {
             *fail = idx;
@@ -11620,12 +11723,14 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
             break;
         }
         if (stop_pc && env->eip == stop_pc &&
-            (stop_elem < 0 || maskmov_active(env, &u->insn[idx], stop_elem))) {
+            (stop_elem < 0 || maskmov_active(env, &u->insn[idx], stop_elem)) &&
+            (!is_rep(&u->insn[idx]) || env->regs[R_ECX])) {
             /*
              * The record's instruction, not executed: its accesses before
              * the record's are the direct side's, checked above.  A masked
              * move's record is reached where its element's mask is set,
-             * a store's earlier elements stored.
+             * a store's earlier elements stored.  A REP's, where it
+             * iterates (RCX not 0).
              */
             if (stop_elem > 0 && u->insn[idx].op == XTD_MASKMOV_ST) {
                 maskmov_before(env, &u->insn[idx], stop_elem);
@@ -11991,11 +12096,12 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
     uint32_t *code = link_unit(u);
     vaddr pg = u->base & TARGET_PAGE_MASK;
     size_t span = TARGET_PAGE_ALIGN(u->base + u->size) - pg;
-    bool fp = false;
+    bool fp = false, stos = false;
 
     memset(&rs, 0, sizeof(rs));
     for (int i = 0; i < u->n; i++) {
         fp |= u->insn[i].op >= XTD_FPMOV_FIRST;
+        stos |= u->insn[i].op == XTD_STOS;
     }
     if (target_mmap(pg, span, PROT_READ | PROT_WRITE | PROT_EXEC,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == -1) {
@@ -12087,6 +12193,18 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             ring[i + 1] = (uintptr_t)xtd_glue;
         }
         in.ring = (uintptr_t)ring + (1 << 15);
+        if (stos) {
+            /*
+             * DF set a quarter of the time: TCG reads env's (cpu_exec
+             * takes it from EFLAGS), units fenv's.
+             */
+            int df = rnd() % 4 ? 1 : -1;
+
+            cpu_env(cs)->df = df;
+            cpu_env(cs)->eflags = (cpu_env(cs)->eflags & ~DF_MASK) |
+                                  (df < 0 ? DF_MASK : 0);
+            ((CPUX86State *)(fenv + XTD_FENV_AT))->df = df;
+        }
 
         if (poll_all()) {
             /* The entry poll fires: nothing runs, the state comes back. */
