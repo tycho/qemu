@@ -86,6 +86,10 @@ void xt_mem_forget(int kind, ULONG prot, vaddr start, vaddr len)
     if (!len || start > guest_addr_max) {
         return;
     }
+    /* The module's own heap, never the guest's (runtime/heap.c). */
+    if (xt_tls_ready() && xt_heap_own_op()) {
+        return;
+    }
     from = start & TARGET_PAGE_MASK;
     last = MIN(start + len - 1, (vaddr)guest_addr_max) | ~TARGET_PAGE_MASK;
     began = xt_adapter_begin();
