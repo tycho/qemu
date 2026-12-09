@@ -71,6 +71,7 @@ typedef enum XtdOp {
     XTD_MFENCE,
     XTD_STMXCSR,    /* STMXCSR, VSTMXCSR m32 */
     XTD_LDMXCSR,    /* LDMXCSR, VLDMXCSR m32 */
+    XTD_STOS,       /* STOS and REP STOS */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
      * some, 128 or 256 bits (the YMM upper halves in env).
