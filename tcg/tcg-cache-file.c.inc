@@ -1675,11 +1675,19 @@ void tcg_cache_snap_fork_child(void)
  * at most one), queued (full, or handed over), or being written.  All of
  * it under sink_lock, held only to copy.  With no free buffer, captures
  * are dropped and counted.
+ *
+ * The buffers' size follows the rate of capture, so that a burst (a
+ * program's start) is published as a few large segments, not many small
+ * ones, while a quiet process keeps small buffers: the size wanted
+ * is sink_max once a buffer fills, and halves, down to sink_min, when
+ * the age publishes one less than a quarter full.  Only the
+ * writer resizes them (tcg_cache_sink_resize), while free.
  */
 enum { BUF_FREE, BUF_FILLING, BUF_QUEUED, BUF_WRITING };
 
 typedef struct SinkBuf {
     uint8_t *data;
+    size_t cap;
     size_t len;
     int64_t first_ns;
     int state;
@@ -1691,12 +1699,15 @@ unsigned tcg_cache_sink_pause_ms;
 static QemuMutex sink_lock;
 static SinkBuf sink[TCG_CACHE_BUFS];
 static int sink_cur = -1;
+static size_t sink_min = TCG_CACHE_BUF_MIN, sink_max = TCG_CACHE_BUF_MAX;
+static size_t sink_want;
 
 void tcg_cache_sink_init(void)
 {
     qemu_mutex_init(&sink_lock);
+    sink_want = sink_min;
     for (int i = 0; i < TCG_CACHE_BUFS; i++) {
-        sink[i] = (SinkBuf){ .data = g_malloc(TCG_CACHE_BUF_SIZE) };
+        sink[i] = (SinkBuf){ .data = g_malloc(sink_min), .cap = sink_min };
     }
     sink_cur = -1;
     qatomic_set(&tcg_cache_sink_on, true);
@@ -1721,7 +1732,7 @@ void tcg_cache_sink_put(uint64_t id, uint64_t rva, uint32_t born,
     if (tcg_cache_no_write) {
         return;
     }
-    if (!qatomic_read(&tcg_cache_sink_on) || need > TCG_CACHE_BUF_SIZE) {
+    if (!qatomic_read(&tcg_cache_sink_on) || need > sink_min) {
         tcg_cache_stats.sink_dropped++;
         return;
     }
@@ -1735,7 +1746,7 @@ void tcg_cache_sink_put(uint64_t id, uint64_t rva, uint32_t born,
         tcg_cache_stats.sink_dropped++;
         return;
     }
-    if (sink_cur >= 0 && sink[sink_cur].len + need > TCG_CACHE_BUF_SIZE) {
+    if (sink_cur >= 0 && sink[sink_cur].len + need > sink[sink_cur].cap) {
         sink[sink_cur].state = BUF_QUEUED;
         sink_cur = -1;
         queued = true;
@@ -1785,14 +1796,20 @@ void *tcg_cache_sink_take(int64_t now, int64_t age_ns, bool force,
             sink[i].state = BUF_WRITING;
             d = sink[i].data;
             *lenp = sink[i].len;
+            sink_want = sink_max;
         }
     }
     if (!d && sink_cur >= 0 && sink[sink_cur].len
         && (force || now - sink[sink_cur].first_ns >= age_ns)) {
-        sink[sink_cur].state = BUF_WRITING;
-        d = sink[sink_cur].data;
-        *lenp = sink[sink_cur].len;
+        SinkBuf *b = &sink[sink_cur];
+
+        b->state = BUF_WRITING;
+        d = b->data;
+        *lenp = b->len;
         sink_cur = -1;
+        if (!force && b->len < b->cap / 4) {
+            sink_want = MAX(MIN(sink_want, b->cap / 2), sink_min);
+        }
     }
     qemu_mutex_unlock(&sink_lock);
     return d;
@@ -1816,6 +1833,55 @@ void tcg_cache_sink_give(void *data)
         }
     }
     qemu_mutex_unlock(&sink_lock);
+}
+
+/* The size the writer is to give the buffers (tcg_cache_sink_resize). */
+size_t tcg_cache_sink_want(void)
+{
+    size_t want;
+
+    qemu_mutex_lock(&sink_lock);
+    want = sink_want;
+    qemu_mutex_unlock(&sink_lock);
+    return want;
+}
+
+/*
+ * The writer's: reallocate the free buffers that are not of the size
+ * wanted, at most @limit, outside the sink's lock (a buffer being resized
+ * is held as if written).  One that can't be allocated stays as it is.
+ * Returns the largest buffer's size.
+ */
+size_t tcg_cache_sink_resize(size_t limit)
+{
+    size_t largest = 0;
+
+    for (int i = 0; i < TCG_CACHE_BUFS; i++) {
+        size_t want;
+        void *old = NULL, *fresh;
+
+        qemu_mutex_lock(&sink_lock);
+        want = MIN(sink_want, limit);
+        if (sink[i].state != BUF_FREE || sink[i].cap == want) {
+            largest = MAX(largest, sink[i].cap);
+            qemu_mutex_unlock(&sink_lock);
+            continue;
+        }
+        sink[i].state = BUF_WRITING;
+        qemu_mutex_unlock(&sink_lock);
+        fresh = g_try_malloc(want);
+        qemu_mutex_lock(&sink_lock);
+        if (fresh) {
+            old = sink[i].data;
+            sink[i].data = fresh;
+            sink[i].cap = want;
+        }
+        sink[i].state = BUF_FREE;
+        largest = MAX(largest, sink[i].cap);
+        qemu_mutex_unlock(&sink_lock);
+        g_free(old);
+    }
+    return largest;
 }
 
 /*

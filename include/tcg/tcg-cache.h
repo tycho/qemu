@@ -700,8 +700,12 @@ extern bool tcg_cache_file_missed;
 /* The day captures are born, set by the back end. */
 extern uint32_t tcg_cache_born;
 
-/* Capture buffers for the back end's writer (see tcg-cache-file.c.inc). */
-#define TCG_CACHE_BUF_SIZE  (256 * 1024)
+/*
+ * Capture buffers for the back end's writer (see tcg-cache-file.c.inc),
+ * each between the two sizes.
+ */
+#define TCG_CACHE_BUF_MIN   (256 * 1024)
+#define TCG_CACHE_BUF_MAX   (4 * 1024 * 1024)
 #define TCG_CACHE_BUFS      4
 
 extern bool tcg_cache_sink_on;
@@ -713,6 +717,8 @@ void tcg_cache_sink_put(uint64_t id, uint64_t rva, uint32_t born,
 void *tcg_cache_sink_take(int64_t now, int64_t age_ns, bool force,
                           bool trylock, size_t *lenp);
 void tcg_cache_sink_give(void *data);
+size_t tcg_cache_sink_want(void);
+size_t tcg_cache_sink_resize(size_t limit);
 void tcg_cache_sink_hold(unsigned ms);
 int tcg_cache_sink_close(void **data, size_t *lens);
 void tcg_cache_sink_fork_start(void);
