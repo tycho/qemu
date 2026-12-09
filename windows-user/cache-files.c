@@ -4,7 +4,8 @@
  * directory back end (TCGCacheDirOps, tcg/tcg-cache-dir.c.inc).  The
  * setting cachefiles turns them on, with cache.
  *
- * The directory is XTCG_CACHE_DIR, or %LOCALAPPDATA%\xtcg\cache, then a
+ * The directory is XTCG_CACHE_DIR, or %LOCALAPPDATA%\xtcg\cache (both
+ * found in a reduced environment as env.c finds them), then a
  * directory named by the fingerprint: a hash of everything that changes
  * the code a translation gives (the module's build, its resolved
  * settings, the guest CPU, the host's features), so that another build or
@@ -720,23 +721,6 @@ static bool fingerprint(CPUState *first, WCHAR *hex)
     return true;
 }
 
-/* An environment variable's value, wide, in @buf; its length or 0. */
-static size_t env_wide(const WCHAR *name, WCHAR *buf, size_t size)
-{
-    UNICODE_STRING us;
-    SIZE_T n = 0;
-
-    for (us.Length = 0; name[us.Length / sizeof(WCHAR)]; us.Length += 2) {
-    }
-    if (RtlQueryEnvironmentVariable(NULL, (PWSTR)name,
-                                    us.Length / sizeof(WCHAR), buf, size - 1,
-                                    &n) < 0) {
-        return 0;
-    }
-    buf[n] = 0;
-    return n;
-}
-
 /* Open the absolute (Win32) path @path as a directory: \??\ before it. */
 static HANDLE open_abs(const WCHAR *path, size_t len, bool checked)
 {
@@ -803,11 +787,13 @@ void xt_cache_files_init(CPUState *first)
         fprintf(stderr, "xtcg-cache: no build ID: files off\n");
         return;
     }
-    n = env_wide(L"XTCG_CACHE_DIR", base, ARRAY_SIZE(base));
+    if (!xt_env(L"XTCG_CACHE_DIR", base, ARRAY_SIZE(base), &n)) {
+        n = 0;
+    }
     if (n) {
         b = open_abs(base, n, true);
     }
-    n = n ? 0 : env_wide(L"LOCALAPPDATA", base, ARRAY_SIZE(base));
+    n = n ? 0 : xt_local_appdata(base, ARRAY_SIZE(base));
     if (n) {
         HANDLE root = open_abs(base, n, false);
 
