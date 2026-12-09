@@ -2114,8 +2114,10 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
     target_long disp = m->disp;
     int base;
 
-    if (in->ds.aflag != MO_64 || (in->ds.override >= 0 &&
-        in->ds.override != R_FS && in->ds.override != R_GS)) {
+    /* 32-bit addressing: a LEA's alone, which truncates the address. */
+    if ((in->ds.aflag != MO_64 && in->op != XTD_LEA) ||
+        (in->ds.override >= 0 && in->ds.override != R_FS &&
+         in->ds.override != R_GS)) {
         return NO(u);
     }
     *ordered = !(m->base == R_ESP && m->index < 0);
@@ -3780,12 +3782,21 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
 static bool lower_lea(XtdUnit *u, XtdInsn *in)
 {
     const AddressParts *m = &in->d.mem;
-    MemOp ot = in->d.op[0].ot;
+    /*
+     * 32-bit addressing: the address's low 32 bits, zero-extended into a
+     * 64-bit destination, which a 32-bit LEA of the 64-bit address gives.
+     */
+    MemOp ot = in->ds.aflag == MO_32 ? MO_32 : in->d.op[0].ot;
     int r = greg(u, in, in->d.op[0].n, ot);
     int base, off;
     bool ordered;
 
-    if (r < 0 || ot < MO_32) {
+    /*
+     * Declined: 16-bit addressing; a segment override, whose base address()
+     * would add, which LEA doesn't.
+     */
+    if (r < 0 || in->d.op[0].ot < MO_32 || in->ds.aflag == MO_16 ||
+        in->ds.override >= 0) {
         return NO(u);
     }
     if (m->base >= 0 && m->index >= 0 && m->disp == 0) {
@@ -3806,8 +3817,7 @@ static bool lower_lea(XtdUnit *u, XtdInsn *in)
         }
         return true;
     }
-    if (m->base >= 0 && m->index < 0 && in->ds.aflag == MO_64 &&
-        m->disp > -4096 && m->disp < 4096) {
+    if (m->base >= 0 && m->index < 0 && m->disp > -4096 && m->disp < 4096) {
         /* base + disp: one ADD or SUB (a LEA ignores segments). */
         emit(u, a64_addsub_i(m->disp < 0 ? 2 : 0, ot == MO_64, r,
                              xtd_gpr[m->base],
