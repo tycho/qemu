@@ -1128,20 +1128,279 @@ static void unlink_unit(XtdUnitInfo *ui, XtdSync *y)
     }
 }
 
+/*
+ * A unit to publish, as compiled: its code before placement, the words
+ * placing it patches (its branches to the dispatcher and the fault exit,
+ * the lookup table's literal), its links, instructions, records, landings
+ * and joins.  From the builder (view_built) or a unit record.
+ */
+typedef struct XtdUnitView {
+    vaddr pc, lo, hi;
+    uint32_t hflags;
+    int words, insns, nrec, nland, njoin, nlink, ndisp, nflt, lut_at;
+    int nstop_unit, nkept;
+    const uint32_t *code;
+    const int32_t *disp_at, *flt_at, *link_word, *rec_at, *rec_stub;
+    const int32_t *land_word, *join_word;
+    const uint64_t *link_rip, *insn, *land_rip, *join_rip;
+    const uint8_t *insn_len, *rec_live;
+} XtdUnitView;
+
+/* A view of the unit just built for PC under HFLAGS (B). */
+static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
+                       uint32_t hflags)
+{
+    static int32_t *i32;
+    static uint64_t *u64;
+    static uint8_t *u8;
+    static size_t n32, n64, n8;
+    size_t need32 = b->nlink + 2 * b->nrec + b->nland + b->njoin;
+    size_t need64 = b->nlink + b->insns + b->nland + b->njoin;
+    size_t need8 = b->insns + b->nrec;
+    int32_t *w32;
+    uint64_t *w64;
+    uint8_t *w8;
+
+    if (need32 > n32) {
+        n32 = MAX(need32, 2 * n32);
+        i32 = g_renew(int32_t, i32, n32);
+    }
+    if (need64 > n64) {
+        n64 = MAX(need64, 2 * n64);
+        u64 = g_renew(uint64_t, u64, n64);
+    }
+    if (need8 > n8) {
+        n8 = MAX(need8, 2 * n8);
+        u8 = g_renew(uint8_t, u8, n8);
+    }
+    v->pc = pc;
+    v->lo = b->lo;
+    v->hi = b->hi;
+    v->hflags = hflags;
+    v->words = b->words;
+    v->insns = b->insns;
+    v->nrec = b->nrec;
+    v->nland = b->nland;
+    v->njoin = b->njoin;
+    v->nlink = b->nlink;
+    v->nstop_unit = b->nstop_unit;
+    v->nkept = b->nkept;
+    v->code = xtd_build_code(&v->disp_at, &v->ndisp, &v->flt_at, &v->nflt,
+                             &v->lut_at);
+    w32 = i32;
+    w64 = u64;
+    w8 = u8;
+    v->link_word = w32;
+    v->link_rip = w64;
+    for (int k = 0; k < b->nlink; k++) {
+        int word;
+        vaddr rip;
+
+        xtd_build_link(k, &word, &rip);
+        *w32++ = word;
+        *w64++ = rip;
+    }
+    v->insn = w64;
+    v->insn_len = w8;
+    for (int k = 0; k < b->insns; k++) {
+        *w64++ = xtd_build_insn(k);
+        *w8++ = xtd_build_insn_len(k);
+    }
+    v->rec_at = w32;
+    v->rec_stub = w32 + b->nrec;
+    v->rec_live = w8;
+    for (int k = 0; k < b->nrec; k++) {
+        int at, stub;
+        vaddr rip;
+
+        xtd_build_record(k, &at, &stub, &rip, w8++);
+        w32[k] = at;
+        w32[b->nrec + k] = stub;
+    }
+    w32 += 2 * b->nrec;
+    v->land_rip = w64;
+    v->land_word = w32;
+    for (int k = 0; k < b->nland; k++) {
+        int word;
+        vaddr rip;
+
+        xtd_build_landing(k, &rip, &word);
+        *w64++ = rip;
+        *w32++ = word;
+    }
+    v->join_rip = w64;
+    v->join_word = w32;
+    for (int k = 0; k < b->njoin; k++) {
+        int word;
+        vaddr rip;
+
+        xtd_build_join(k, &rip, &word);
+        *w64++ = rip;
+        *w32++ = word;
+    }
+}
+
+/* Copy V's code to DST, placed: false if a branch can't reach. */
+static bool view_emit(uint32_t *dst, const XtdUnitView *v)
+{
+    intptr_t reach = 128 * MiB - 4;
+
+    memcpy(dst, v->code, 4 * (size_t)v->words);
+    for (int i = 0; i < v->ndisp + v->nflt; i++) {
+        int at = i < v->ndisp ? v->disp_at[i] : v->flt_at[i - v->ndisp];
+        intptr_t d = (intptr_t)(i < v->ndisp ? xtd_disp : xtd_out) -
+                     (intptr_t)(dst + at);
+
+        if (d < -reach || d > reach) {
+            return false;
+        }
+        dst[at] = a64_b(d);
+    }
+    if (v->lut_at >= 0) {
+        dst[v->lut_at] = (uint32_t)xtd_lut_base;
+        dst[v->lut_at + 1] = (uint32_t)(xtd_lut_base >> 32);
+    }
+    return true;
+}
+
+/*
+ * Publish unit V for route R (the mmap lock held): placed, linked, its
+ * records, landings and joins listed.  Its entry, or XTD_TCG if there is
+ * no room.  B, a build's, for the map.
+ */
+static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
+{
+    size_t need = ROUND_UP(4 * (size_t)v->words, 16);
+    vaddr pc = v->pc;
+    XtdSync y = { 0 };
+    XtdUnitInfo *ui;
+    uint32_t *dst;
+    uintptr_t host;
+
+    /* Every page it covers eligible (counted: none should not be). */
+    for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi; p += TARGET_PAGE_SIZE) {
+        xtd_stats.bad_pages += !page_eligible(p);
+    }
+    if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits == XTD_UNITS ||
+        !recs_room(v->nrec) ||
+        xtd_npcs + 1 + v->nland + v->njoin > XTD_PCS) {
+        xtd_stats.full++;
+        route_tcg(r, XTD_END_FULL);
+        return XTD_TCG;
+    }
+    dst = (uint32_t *)(xtd_code + xtd_code_used);
+    if (!view_emit(dst, v)) {
+        xtd_stats.full++;
+        route_tcg(r, XTD_END_FULL);
+        return XTD_TCG;
+    }
+    xtd_code_used += need;
+    /* Its exits to published units linked before its code is visible. */
+    for (int k = 0; xtd_link && k < v->nlink; k++) {
+        vaddr rip = v->link_rip[k];
+        int word = v->link_word[k];
+        uintptr_t to = link_host(rip, v->hflags, &y);
+
+        if (to) {
+            dst[word] = a64_b((intptr_t)to - (intptr_t)(dst + word));
+            link_add(dst + word, xtd_nunits, rip, unit_at(to) - xtd_units);
+            xtd_stats.links_built++;
+        } else {
+            link_add(dst + word, xtd_nunits, rip, XTD_UNLINKED);
+        }
+    }
+    FlushInstructionCache(GetCurrentProcess(), dst, 4 * v->words);
+
+    ui = &xtd_units[xtd_nunits];
+    ui->start = (uintptr_t)dst;
+    ui->end = (uintptr_t)(dst + v->words);
+    ui->lo = v->lo;
+    ui->hi = v->hi;
+    ui->rec = xtd_nrecs;
+    ui->nrec = v->nrec;
+    ui->pcs = xtd_npcs;
+    ui->npcs = 1;
+    ui->ins = xtd_nins;
+    ui->nins = 0;
+    if (xtd_nins + v->insns <= XTD_INS && v->hi - v->lo <= UINT16_MAX) {
+        for (int k = 0; k < v->insns; k++) {
+            xtd_ins[xtd_nins + k] = v->insn[k] - v->lo;
+        }
+        ui->nins = v->insns;
+        xtd_nins += v->insns;
+    }
+    ui->hflags = v->hflags;
+    ui->retired = false;
+    ui->in = 0;
+    for (int k = 0; k < v->nrec; k++) {
+        XtdRec *rc = &xtd_recs[xtd_nrecs + k];
+
+        rc->at = (uintptr_t)(dst + v->rec_at[k]);
+        rc->stub = (uintptr_t)(dst + v->rec_stub[k]);
+        rc->live = v->rec_live[k];
+    }
+    xtd_nrecs += v->nrec;
+    if (xtd_map && b) {
+        map_unit(dst, b, pc);
+    }
+    xtd_pcs[xtd_npcs++] = pc;
+    qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
+
+    host = (uintptr_t)dst;
+    qatomic_store_release(&r->host, host);
+    lut_set(pc, host);
+    if (xtd_link) {
+        link_pending(pc, host, &y);
+    }
+    for (int k = 0; k < v->nland; k++) {
+        vaddr rip = v->land_rip[k];
+        int word = v->land_word[k];
+        XtdRoute *lr = route_find(rip, true);
+
+        if (lr && !qatomic_read(&lr->host)) {
+            qatomic_store_release(&lr->host, (uintptr_t)(dst + word));
+            lut_set(rip, (uintptr_t)(dst + word));
+            xtd_pcs[xtd_npcs++] = rip;
+            ui->npcs++;
+            if (xtd_link) {
+                link_pending(rip, (uintptr_t)(dst + word), &y);
+            }
+        }
+    }
+    link_sync(&y);
+    xtd_stats.landings += ui->npcs - 1;
+    for (int k = 0; k < v->njoin; k++) {
+        vaddr rip = v->join_rip[k];
+
+        join_add(rip, ui - xtd_units, v->join_word[k]);
+        if (rip != pc) {
+            /* Listed for retirement: a route made to it later. */
+            xtd_pcs[xtd_npcs++] = rip;
+            ui->npcs++;
+        }
+    }
+    xtd_stats.stops_unit += v->nstop_unit;
+    xtd_stats.kept += v->nkept;
+    xtd_stats.builds++;
+    xtd_stats.insns += v->insns;
+    xtd_stats.words += v->words;
+    xtd_stats.recs += v->nrec;
+    return host;
+}
+
 static uintptr_t build_unit(XtThread *t, vaddr pc)
 {
     static uint8_t bytes[2 * TARGET_PAGE_SIZE];
     static vaddr excl[64];
     CPUX86State *env = t->env;
     vaddr base = pc & TARGET_PAGE_MASK;
-    size_t size = TARGET_PAGE_SIZE, need;
+    size_t size = TARGET_PAGE_SIZE;
     uint32_t hflags;
     unsigned nexcl = 0;
-    XtdUnitInfo *ui;
+    XtdUnitView v;
     XtdRoute *r;
     XtdBuild b;
     XtdJoin *j;
-    uint32_t *dst;
     uintptr_t host;
     XtdSync y = { 0 };
 
@@ -1203,124 +1462,8 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
                   !strcmp(b.why, "size") ? XTD_END_SIZE : XTD_END_OTHER);
         return XTD_TCG;
     }
-    need = ROUND_UP(4 * (size_t)b.words, 16);
-    /* Every page it covers eligible (counted: none should not be). */
-    for (vaddr p = b.lo & TARGET_PAGE_MASK; p < b.hi; p += TARGET_PAGE_SIZE) {
-        xtd_stats.bad_pages += !page_eligible(p);
-    }
-    if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits == XTD_UNITS ||
-        !recs_room(b.nrec) ||
-        xtd_npcs + 1 + b.nland + b.njoin > XTD_PCS) {
-        xtd_stats.full++;
-        route_tcg(r, XTD_END_FULL);
-        return XTD_TCG;
-    }
-    dst = (uint32_t *)(xtd_code + xtd_code_used);
-    if (!xtd_build_emit(dst, xtd_disp, xtd_out)) {
-        xtd_stats.full++;
-        route_tcg(r, XTD_END_FULL);
-        return XTD_TCG;
-    }
-    xtd_code_used += need;
-    /* Its exits to published units linked before its code is visible. */
-    for (int k = 0; xtd_link && k < b.nlink; k++) {
-        uintptr_t to;
-        vaddr rip;
-        int word;
-
-        xtd_build_link(k, &word, &rip);
-        to = link_host(rip, hflags, &y);
-        if (to) {
-            dst[word] = a64_b((intptr_t)to - (intptr_t)(dst + word));
-            link_add(dst + word, xtd_nunits, rip, unit_at(to) - xtd_units);
-            xtd_stats.links_built++;
-        } else {
-            link_add(dst + word, xtd_nunits, rip, XTD_UNLINKED);
-        }
-    }
-    FlushInstructionCache(GetCurrentProcess(), dst, 4 * b.words);
-
-    ui = &xtd_units[xtd_nunits];
-    ui->start = (uintptr_t)dst;
-    ui->end = (uintptr_t)(dst + b.words);
-    ui->lo = b.lo;
-    ui->hi = b.hi;
-    ui->rec = xtd_nrecs;
-    ui->nrec = b.nrec;
-    ui->pcs = xtd_npcs;
-    ui->npcs = 1;
-    ui->ins = xtd_nins;
-    ui->nins = 0;
-    if (xtd_nins + b.insns <= XTD_INS && b.hi - b.lo <= UINT16_MAX) {
-        for (int k = 0; k < b.insns; k++) {
-            xtd_ins[xtd_nins + k] = xtd_build_insn(k) - b.lo;
-        }
-        ui->nins = b.insns;
-        xtd_nins += b.insns;
-    }
-    ui->hflags = hflags;
-    ui->retired = false;
-    ui->in = 0;
-    for (int k = 0; k < b.nrec; k++) {
-        XtdRec *rc = &xtd_recs[xtd_nrecs + k];
-        int at, stub;
-        vaddr rip;
-
-        xtd_build_record(k, &at, &stub, &rip, &rc->live);
-        rc->at = (uintptr_t)(dst + at);
-        rc->stub = (uintptr_t)(dst + stub);
-    }
-    xtd_nrecs += b.nrec;
-    if (xtd_map) {
-        map_unit(dst, &b, pc);
-    }
-    xtd_pcs[xtd_npcs++] = pc;
-    qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
-
-    host = (uintptr_t)dst;
-    qatomic_store_release(&r->host, host);
-    lut_set(pc, host);
-    if (xtd_link) {
-        link_pending(pc, host, &y);
-    }
-    for (int k = 0; k < b.nland; k++) {
-        XtdRoute *lr;
-        vaddr rip;
-        int word;
-
-        xtd_build_landing(k, &rip, &word);
-        lr = route_find(rip, true);
-        if (lr && !qatomic_read(&lr->host)) {
-            qatomic_store_release(&lr->host, (uintptr_t)(dst + word));
-            lut_set(rip, (uintptr_t)(dst + word));
-            xtd_pcs[xtd_npcs++] = rip;
-            ui->npcs++;
-            if (xtd_link) {
-                link_pending(rip, (uintptr_t)(dst + word), &y);
-            }
-        }
-    }
-    link_sync(&y);
-    xtd_stats.landings += ui->npcs - 1;
-    for (int k = 0; k < b.njoin; k++) {
-        vaddr rip;
-        int word;
-
-        xtd_build_join(k, &rip, &word);
-        join_add(rip, ui - xtd_units, word);
-        if (rip != pc) {
-            /* Listed for retirement: a route made to it later. */
-            xtd_pcs[xtd_npcs++] = rip;
-            ui->npcs++;
-        }
-    }
-    xtd_stats.stops_unit += b.nstop_unit;
-    xtd_stats.kept += b.nkept;
-    xtd_stats.builds++;
-    xtd_stats.insns += b.insns;
-    xtd_stats.words += b.words;
-    xtd_stats.recs += b.nrec;
-    return host;
+    view_built(&v, &b, pc, hflags);
+    return publish(r, &v, &b);
 }
 
 /*
