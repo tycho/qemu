@@ -1302,9 +1302,12 @@ static bool dir_compact_read(DirCompact *c, uint32_t src)
                 c->cap = MAX(c->cap * 2, 1024);
                 c->arts = g_renew(DirArt, c->arts, c->cap);
             }
+            /* Another kind's base is in its key: a guest address. */
             c->arts[c->n++] = (DirArt){
                 .key = *env, .idx = tcg_cache_env_idx(env, off),
-                .pc = a->pc, .src = src,
+                .pc = env->kind == TCG_CACHE_KIND_TB ? a->pc
+                                                     : env->cs_base + env->rva,
+                .src = src,
             };
         }
         off += ROUND_UP(hdr.len, 8);
@@ -1314,6 +1317,9 @@ static bool dir_compact_read(DirCompact *c, uint32_t src)
 
 static int dir_key_cmp(const TCGCacheEnv *x, const TCGCacheEnv *y)
 {
+    if (x->kind != y->kind) {
+        return x->kind < y->kind ? -1 : 1;
+    }
     if (x->id != y->id) {
         return x->id < y->id ? -1 : 1;
     }
@@ -1577,8 +1583,8 @@ static TCGCacheIdx *dir_compact_table(DirArt *a, size_t n, uint64_t data,
             return NULL;
         }
         id[i] = k->id;
-        kh[i] = tcg_cache_key_hash(k->id, k->rva, k->flags, k->cs_base,
-                                   k->cflags);
+        kh[i] = tcg_cache_key_hash(k->kind, k->id, k->rva, k->flags,
+                                   k->cs_base, k->cflags);
         rel[i] = at;
         len[i] = k->len;
         at += ROUND_UP(k->len, 8);
