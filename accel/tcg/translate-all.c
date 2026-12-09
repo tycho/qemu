@@ -987,7 +987,8 @@ static TranslationBlock *tb_cache_lookup(CPUState *cpu, TCGTBCPUState s,
                 tcg_ctx->cache_sbuf = sbuf;
             }
             st->file_lookups++;
-            tcg_cache_snap_select(snap, img->id, s.pc - img->base, s.flags,
+            tcg_cache_snap_select(snap, TCG_CACHE_KIND_TB, img->id,
+                                  s.pc - img->base, s.flags,
                                   s.cs_base, s.cflags, sbuf,
                                   sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
                                   tb_cache_use, &u,
@@ -1012,7 +1013,8 @@ static TranslationBlock *tb_cache_lookup(CPUState *cpu, TCGTBCPUState s,
             tcg_ctx->cache_fbuf = fbuf;
         }
         st->file_lookups++;
-        tcg_cache_file_select(&tcg_cache_loaded, img->id, s.pc - img->base,
+        tcg_cache_file_select(&tcg_cache_loaded, TCG_CACHE_KIND_TB, img->id,
+                              s.pc - img->base,
                               s.flags, s.cs_base, s.cflags, fbuf,
                               sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
                               tb_cache_use, &u, st->file_reject);

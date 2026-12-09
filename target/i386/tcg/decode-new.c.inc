@@ -295,6 +295,18 @@
 
 #define X86_MAX_INSN_LENGTH 15
 
+/* A fetch through s->fetch; leaves through s->jmpbuf if it fails. */
+static uint64_t fetch_hook(CPUX86State *env, DisasContext *s, vaddr pc,
+                           int len)
+{
+    uint64_t val;
+
+    if (!s->fetch->load(s->fetch_opaque, env, pc, len, &val)) {
+        siglongjmp(s->jmpbuf, X86_FETCH_FAULT);
+    }
+    return val;
+}
+
 static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
 {
     uint64_t pc = s->pc;
@@ -313,8 +325,12 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
          * This can happen even if the operand is only one byte long!
          */
         if (((s->pc - 1) ^ (pc - 1)) & TARGET_PAGE_MASK) {
-            (void)translator_ldub(env, &s->base,
-                                  (s->pc - 1) & TARGET_PAGE_MASK);
+            if (unlikely(s->fetch)) {
+                (void)fetch_hook(env, s, (s->pc - 1) & TARGET_PAGE_MASK, 1);
+            } else {
+                (void)translator_ldub(env, &s->base,
+                                      (s->pc - 1) & TARGET_PAGE_MASK);
+            }
         }
         siglongjmp(s->jmpbuf, 1);
     }
@@ -324,23 +340,43 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
 
 static inline uint8_t x86_ldub_code(CPUX86State *env, DisasContext *s)
 {
-    return translator_ldub(env, &s->base, advance_pc(env, s, 1));
+    uint64_t pc = advance_pc(env, s, 1);
+
+    if (unlikely(s->fetch)) {
+        return fetch_hook(env, s, pc, 1);
+    }
+    return translator_ldub(env, &s->base, pc);
 }
 
 static inline uint16_t x86_lduw_code(CPUX86State *env, DisasContext *s)
 {
-    return translator_lduw_end(env, &s->base, advance_pc(env, s, 2), MO_LE);
+    uint64_t pc = advance_pc(env, s, 2);
+
+    if (unlikely(s->fetch)) {
+        return fetch_hook(env, s, pc, 2);
+    }
+    return translator_lduw_end(env, &s->base, pc, MO_LE);
 }
 
 static inline uint32_t x86_ldl_code(CPUX86State *env, DisasContext *s)
 {
-    return translator_ldl_end(env, &s->base, advance_pc(env, s, 4), MO_LE);
+    uint64_t pc = advance_pc(env, s, 4);
+
+    if (unlikely(s->fetch)) {
+        return fetch_hook(env, s, pc, 4);
+    }
+    return translator_ldl_end(env, &s->base, pc, MO_LE);
 }
 
 #ifdef TARGET_X86_64
 static inline uint64_t x86_ldq_code(CPUX86State *env, DisasContext *s)
 {
-    return translator_ldq_end(env, &s->base, advance_pc(env, s, 8), MO_LE);
+    uint64_t pc = advance_pc(env, s, 8);
+
+    if (unlikely(s->fetch)) {
+        return fetch_hook(env, s, pc, 8);
+    }
+    return translator_ldq_end(env, &s->base, pc, MO_LE);
 }
 #endif
 
@@ -3082,7 +3118,6 @@ static bool validate_evex_apx(DisasContext *s, X86DecodedInsn *decode)
     return true;
 
 illegal:
-    gen_illegal_opcode(s);
     return false;
 }
 
@@ -3227,12 +3262,12 @@ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
     return true;
 
 illegal:
-    gen_illegal_opcode(s);
     return false;
 }
 
 /* Called after decode_ops, so that #UD for invalid encodings has priority over #NM.  */
-static bool validate_cr0_exceptions(DisasContext *s, X86DecodedInsn *decode)
+static X86DecodeResult validate_cr0_exceptions(DisasContext *s,
+                                               X86DecodedInsn *decode)
 {
     switch (decode->e.vex_class) {
     case 0:
@@ -3241,22 +3276,20 @@ static bool validate_cr0_exceptions(DisasContext *s, X86DecodedInsn *decode)
     case X86_EVEX_APX_cmp:
     case X86_EVEX_APX_pp2:
     case X86_EVEX_APX_zu:
-        return true;
+        return X86_DECODE_OK;
     default:
         break;
     }
 
     /* EM comes first, and does not apply to VEX instructions. */
     if (!(s->prefix & PREFIX_VEX) && (s->flags & HF_EM_MASK)) {
-        gen_illegal_opcode(s);
-        return false;
+        return X86_DECODE_ILLEGAL;
     }
     if (s->flags & HF_TS_MASK) {
-        gen_NM_exception(s);
-        return false;
+        return X86_DECODE_NM;
     }
     decode->cr0_check = true;
-    return true;
+    return X86_DECODE_OK;
 }
 
 static void dump_unknown_opcode(CPUX86State *env, DisasContext *s)
@@ -3307,17 +3340,20 @@ static bool op_is_vector(X86DecodedOp *op)
     return op->unit == X86_OP_SSE || op->unit == X86_OP_MMX;
 }
 
-static void disas_insn(DisasContext *s, CPUState *cpu)
+/*
+ * Decode the instruction at s->base.pc_next into DECODE, without emitting
+ * anything: the decoder state in s->ds, the operands in DECODE, and in
+ * ACCEPT_LOCK whether a LOCK prefix is valid on it.  The bytes are read
+ * through s->fetch if set, else through the translator.
+ */
+static X86DecodeResult x86_decode(DisasContext *s, CPUX86State *env,
+                                  X86DecodedInsn *decode, bool *accept_lock)
 {
-    CPUX86State *env = cpu_env(cpu);
-    X86DecodedInsn decode;
     X86DecodeFunc decode_func = decode_root;
-    bool accept_lock = false;
-    uint8_t cc_live, b;
-#ifdef TARGET_X86_64
-    int reg32 = -1;     /* a 32-bit result written to this register */
-#endif
+    X86DecodeResult ret;
+    uint8_t b;
 
+    *accept_lock = false;
     s->pc = s->base.pc_next;
     s->override = -1;
 #ifdef TARGET_X86_64
@@ -3408,7 +3444,7 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         if (CODE64(s) && (s->flags & HF_APX_EN_MASK)) {
             int rex2 = x86_ldub_code(env, s);
             if (rex != -1) {
-                goto illegal_op;
+                return X86_DECODE_ILLEGAL;
             }
             s->prefix |= PREFIX_REX2;
             s->rex_b = collapse_two_bits(rex2, 0x11);
@@ -3429,12 +3465,12 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
             }
 #ifdef TARGET_X86_64
             if (rex != -1) {
-                goto illegal_op;
+                return X86_DECODE_ILLEGAL;
             }
 #endif
             if (s->prefix & (PREFIX_REPZ | PREFIX_REPNZ
                              | PREFIX_LOCK | PREFIX_DATA)) {
-                goto illegal_op;
+                return X86_DECODE_ILLEGAL;
             }
             /*
              * Store them because the exact correspondence between EVEX
@@ -3468,7 +3504,7 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
                 break;
 #endif
             default:   /* Reserved for future use.  */
-                goto unknown_op;
+                return X86_DECODE_UNKNOWN;
             }
         }
         break;
@@ -3489,11 +3525,11 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
             /* 4.1.1-4.1.3: No preceding lock, 66, f2, f3, or rex prefixes. */
             if (s->prefix & (PREFIX_REPZ | PREFIX_REPNZ
                              | PREFIX_LOCK | PREFIX_DATA)) {
-                goto illegal_op;
+                return X86_DECODE_ILLEGAL;
             }
 #ifdef TARGET_X86_64
             if (rex != -1) {
-                goto illegal_op;
+                return X86_DECODE_ILLEGAL;
             }
             s->rex_r = (~vex2 >> 4) & 8;
 #endif
@@ -3520,7 +3556,7 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
                     decode_func = decode_0F3A;
                     break;
                 default:   /* Reserved for future use.  */
-                    goto unknown_op;
+                    return X86_DECODE_UNKNOWN;
                 }
             }
             s->vex_v = (~vex3 >> 3) & (CODE64(s) ? 15 : 7);
@@ -3567,125 +3603,127 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         }
     }
 
-    memset(&decode, 0, sizeof(decode));
-    decode.cc_op = -1;
-    decode.b = b;
-    if (!decode_insn(s, env, decode_func, &decode)) {
-        goto unknown_op;
+    memset(decode, 0, sizeof(*decode));
+    decode->cc_op = -1;
+    decode->b = b;
+    if (!decode_insn(s, env, decode_func, decode)) {
+        return X86_DECODE_UNKNOWN;
     }
-    if (!validate_sse_prefix(s, &decode.e)) {
-        goto illegal_op;
+    if (!validate_sse_prefix(s, &decode->e)) {
+        return X86_DECODE_ILLEGAL;
     }
-    if (!has_cpuid_feature(s, decode.e.cpuid)) {
-        goto illegal_op;
+    if (!has_cpuid_feature(s, decode->e.cpuid)) {
+        return X86_DECODE_ILLEGAL;
     }
 
     /* Checks that result in #UD come first.  */
-    if (decode.e.check) {
+    if (decode->e.check) {
         if (CODE64(s)) {
-            if (decode.e.check & X86_CHECK_i64) {
-                goto illegal_op;
+            if (decode->e.check & X86_CHECK_i64) {
+                return X86_DECODE_ILLEGAL;
             }
-            if ((decode.e.check & X86_CHECK_i64_amd) && !IS_INTEL_CPU(env)) {
-                goto illegal_op;
+            if ((decode->e.check & X86_CHECK_i64_amd) && !IS_INTEL_CPU(env)) {
+                return X86_DECODE_ILLEGAL;
             }
         } else {
-            if (decode.e.check & X86_CHECK_o64) {
-                goto illegal_op;
+            if (decode->e.check & X86_CHECK_o64) {
+                return X86_DECODE_ILLEGAL;
             }
-            if ((decode.e.check & X86_CHECK_o64_intel) && IS_INTEL_CPU(env)) {
-                goto illegal_op;
+            if ((decode->e.check & X86_CHECK_o64_intel) && IS_INTEL_CPU(env)) {
+                return X86_DECODE_ILLEGAL;
             }
         }
-        if ((decode.e.check & X86_CHECK_prot_or_vm86) && !PE(s)) {
-            goto illegal_op;
+        if ((decode->e.check & X86_CHECK_prot_or_vm86) && !PE(s)) {
+            return X86_DECODE_ILLEGAL;
         }
-        if ((decode.e.check & X86_CHECK_no_vm86) && VM86(s)) {
-            goto illegal_op;
+        if ((decode->e.check & X86_CHECK_no_vm86) && VM86(s)) {
+            return X86_DECODE_ILLEGAL;
         }
-        if ((decode.e.check & X86_CHECK_no_rex2) && (s->prefix & PREFIX_REX2)) {
-            goto illegal_op;
+        if ((decode->e.check & X86_CHECK_no_rex2) &&
+            (s->prefix & PREFIX_REX2)) {
+            return X86_DECODE_ILLEGAL;
         }
-        if ((decode.e.check & X86_CHECK_no_adr) && (s->prefix & PREFIX_ADR)) {
-            goto illegal_op;
+        if ((decode->e.check & X86_CHECK_no_adr) && (s->prefix & PREFIX_ADR)) {
+            return X86_DECODE_ILLEGAL;
         }
-        if ((decode.e.check & X86_CHECK_VEX128) && s->vex_l) {
-            goto illegal_op;
+        if ((decode->e.check & X86_CHECK_VEX128) && s->vex_l) {
+            return X86_DECODE_ILLEGAL;
         }
-        if ((decode.e.check & X86_CHECK_W0) && s->vex_w) {
-            goto illegal_op;
+        if ((decode->e.check & X86_CHECK_W0) && s->vex_w) {
+            return X86_DECODE_ILLEGAL;
         }
-        if ((decode.e.check & X86_CHECK_W1) && !s->vex_w) {
-            goto illegal_op;
+        if ((decode->e.check & X86_CHECK_W1) && !s->vex_w) {
+            return X86_DECODE_ILLEGAL;
         }
-        if ((decode.e.check & X86_CHECK_nf0) && EVEX_APX_NF(s)) {
-            goto illegal_op;
+        if ((decode->e.check & X86_CHECK_nf0) && EVEX_APX_NF(s)) {
+            return X86_DECODE_ILLEGAL;
         }
     }
 
-    if (op_has_modrm(decode.e.op0) || op_has_modrm(decode.e.op1) ||
-        op_has_modrm(decode.e.op2)) {
+    if (op_has_modrm(decode->e.op0) || op_has_modrm(decode->e.op1) ||
+        op_has_modrm(decode->e.op2)) {
         get_modrm(s, env);
     }
 
-    decode.cr0_check = false;
-    if (decode.e.vex_class == 0) {
+    decode->cr0_check = false;
+    if (decode->e.vex_class == 0) {
         if (s->prefix & (PREFIX_VEX | PREFIX_EVEX)) {
-            goto illegal_op;
+            return X86_DECODE_ILLEGAL;
         }
     } else {
-        if (!validate_vex(s, &decode)) {
-            return;
+        if (!validate_vex(s, decode)) {
+            return X86_DECODE_ILLEGAL;
         }
     }
 
-    if (!decode_ops(s, env, decode_func, &decode)) {
-        goto illegal_op;
+    if (!decode_ops(s, env, decode_func, decode)) {
+        return X86_DECODE_ILLEGAL;
     }
-    if (!validate_cr0_exceptions(s, &decode)) {
-        return;
+    ret = validate_cr0_exceptions(s, decode);
+    if (ret != X86_DECODE_OK) {
+        return ret;
     }
 
-    switch (decode.e.special) {
+    switch (decode->e.special) {
     case X86_SPECIAL_None:
         break;
 
     case X86_SPECIAL_Locked:
-        if (decode.op[0].has_ea) {
+        if (decode->op[0].has_ea) {
             s->prefix |= PREFIX_LOCK;
         }
         /* fallthrough */
     case X86_SPECIAL_HasLock:
     case X86_SPECIAL_BitTest:
-        accept_lock = decode.op[0].has_ea;
+        *accept_lock = decode->op[0].has_ea;
         break;
 
     case X86_SPECIAL_Op0_Rd:
-        assert(decode.op[0].unit == X86_OP_INT);
-        if (!decode.op[0].has_ea) {
-            decode.op[0].ot = MO_32;
+        assert(decode->op[0].unit == X86_OP_INT);
+        if (!decode->op[0].has_ea) {
+            decode->op[0].ot = MO_32;
         }
         break;
 
     case X86_SPECIAL_Op2_Ry:
-        assert(decode.op[2].unit == X86_OP_INT);
-        if (!decode.op[2].has_ea) {
-            decode.op[2].ot = s->dflag == MO_16 ? MO_32 : s->dflag;
+        assert(decode->op[2].unit == X86_OP_INT);
+        if (!decode->op[2].has_ea) {
+            decode->op[2].ot = s->dflag == MO_16 ? MO_32 : s->dflag;
         }
         break;
 
     case X86_SPECIAL_AVXExtMov:
-        if (!decode.op[2].has_ea) {
-            decode.op[2].ot = s->vex_l ? MO_256 : MO_128;
+        if (!decode->op[2].has_ea) {
+            decode->op[2].ot = s->vex_l ? MO_256 : MO_128;
         } else if (s->vex_l) {
-            decode.op[2].ot++;
+            decode->op[2].ot++;
         }
         break;
 
     case X86_SPECIAL_Op0_Mw:
-        assert(decode.op[0].unit == X86_OP_INT);
-        if (decode.op[0].has_ea) {
-            decode.op[0].ot = MO_16;
+        assert(decode->op[0].unit == X86_OP_INT);
+        if (decode->op[0].has_ea) {
+            decode->op[0].ot = MO_16;
         }
         break;
 
@@ -3693,8 +3731,36 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         break;
     }
 
-    if ((s->prefix & PREFIX_LOCK) && !accept_lock) {
+    if ((s->prefix & PREFIX_LOCK) && !*accept_lock) {
+        return X86_DECODE_ILLEGAL;
+    }
+    return X86_DECODE_OK;
+}
+
+static void disas_insn(DisasContext *s, CPUState *cpu)
+{
+    CPUX86State *env = cpu_env(cpu);
+    X86DecodedInsn decode;
+    bool accept_lock;
+    uint8_t cc_live;
+#ifdef TARGET_X86_64
+    int reg32 = -1;     /* a 32-bit result written to this register */
+#endif
+
+    switch (x86_decode(s, env, &decode, &accept_lock)) {
+    case X86_DECODE_OK:
+        break;
+    case X86_DECODE_ILLEGAL:
         goto illegal_op;
+    case X86_DECODE_UNKNOWN:
+        goto unknown_op;
+    case X86_DECODE_NM:
+        gen_NM_exception(s);
+        return;
+    case X86_DECODE_FETCH_FAULT:
+    case X86_DECODE_TOO_LONG:
+        /* Through s->jmpbuf here, not as results. */
+        g_assert_not_reached();
     }
 
     /*

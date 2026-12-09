@@ -24,6 +24,7 @@
 #define CPUINFO_FRINTTS         (1u << 15)
 #define CPUINFO_CRC32           (1u << 16)
 #define CPUINFO_SHA2            (1u << 17)
+#define CPUINFO_FPTRAP          (1u << 18)  /* FPCR keeps its trap enables */
 
 /* Initialized with a constructor. */
 extern unsigned cpuinfo;

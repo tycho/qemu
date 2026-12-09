@@ -1094,6 +1094,31 @@ static void tcg_set_retalign(Object *obj, bool value, Error **errp)
     tcg_retalign = value;
 }
 
+static bool tcg_get_direct(Object *obj, Error **errp)
+{
+    return tcg_direct;
+}
+
+static void tcg_set_direct(Object *obj, bool value, Error **errp)
+{
+    if (value && !(tcg_direct_ok && tcg_direct_ok())) {
+        error_setg(errp, "x-direct: the x64 Windows module only, on a host "
+                   "with FlagM2, LRCPC2 and LSE2");
+        return;
+    }
+    tcg_direct = value;
+}
+
+static bool tcg_get_direct_cache(Object *obj, Error **errp)
+{
+    return tcg_direct_cache;
+}
+
+static void tcg_set_direct_cache(Object *obj, bool value, Error **errp)
+{
+    tcg_direct_cache = value;
+}
+
 static bool tcg_get_ecinline(Object *obj, Error **errp)
 {
     return tcg_ecinline;
@@ -1170,6 +1195,33 @@ static void tcg_set_ecfast(Object *obj, bool value, Error **errp)
         return;
     }
     tcg_ecfast = value;
+}
+
+static const char *const ncfpcr_names[] = {
+    [TCG_NCFPCR_QEMU] = "qemu",
+    [TCG_NCFPCR_NATIVE] = "native",
+    [TCG_NCFPCR_GUEST] = "guest",
+};
+
+static char *tcg_get_ncfpcr(Object *obj, Error **errp)
+{
+    return g_strdup(ncfpcr_names[tcg_ncfpcr]);
+}
+
+static void tcg_set_ncfpcr(Object *obj, const char *value, Error **errp)
+{
+    for (int i = 0; i < ARRAY_SIZE(ncfpcr_names); i++) {
+        if (!strcmp(value, ncfpcr_names[i])) {
+            if (i != TCG_NCFPCR_QEMU && !tcg_ec_callout_fn) {
+                error_setg(errp, "x-ncfpcr=%s: the x64 Windows module only",
+                           value);
+                return;
+            }
+            tcg_ncfpcr = i;
+            return;
+        }
+    }
+    error_setg(errp, "Invalid 'x-ncfpcr' value: %s", value);
 }
 
 static bool tcg_get_sysret(Object *obj, Error **errp)
@@ -1827,6 +1879,20 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "code with its frame kept, and resume that frame when the call "
         "returns before anything else enters the engine");
 
+    object_class_property_add_bool(oc, "x-direct", tcg_get_direct,
+                                   tcg_set_direct);
+    object_class_property_set_description(oc, "x-direct",
+        "In the x64 Windows module: run guest code with the direct "
+        "translator where it can, TCG the rest");
+
+    object_class_property_add_bool(oc, "x-direct-cache",
+                                   tcg_get_direct_cache,
+                                   tcg_set_direct_cache);
+    object_class_property_set_description(oc, "x-direct-cache",
+        "With x-direct and x-cache=files: keep the direct translator's "
+        "units in the translation cache's files, and install them from "
+        "there");
+
     object_class_property_add_bool(oc, "x-ecfast", tcg_get_ecfast,
                                    tcg_set_ecfast);
     object_class_property_set_description(oc, "x-ecfast",
@@ -1834,6 +1900,15 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "with the default FP control keeps the flags lazy and the host FP "
         "state across the call, and its return takes the flags from the "
         "native code's");
+
+    object_class_property_add_str(oc, "x-ncfpcr", tcg_get_ncfpcr,
+                                  tcg_set_ncfpcr);
+    object_class_property_set_description(oc, "x-ncfpcr",
+        "In the x64 Windows module, with x-ssefp=native: the FP mode "
+        "native code called from guest code runs in: qemu (QEMU's own), "
+        "native (MXCSR's, as Windows maps it) or guest (the guest's own, "
+        "with no switch at a call); under native and guest the mode and "
+        "flags native code leaves come back into MXCSR");
 
     object_class_property_add_str(oc, "x-partrans", tcg_get_partrans,
                                   tcg_set_partrans);

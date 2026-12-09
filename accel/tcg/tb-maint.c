@@ -1523,6 +1523,9 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
     assert_memory_lock();
     assert_no_translation();
 
+    if (tcg_direct_invalidate) {
+        tcg_direct_invalidate(start, last);
+    }
     translator_region_forget(start, last);
     PAGE_FOR_EACH_TB(start, last, unused, tb, n) {
         do_tb_phys_invalidate(tb, true);
