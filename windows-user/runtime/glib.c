@@ -46,6 +46,11 @@ gpointer g_malloc(gsize n)
     return p;
 }
 
+gpointer g_try_malloc(gsize n)
+{
+    return n ? malloc(n) : NULL;
+}
+
 gpointer g_malloc0(gsize n)
 {
     gpointer p;
