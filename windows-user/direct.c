@@ -316,7 +316,18 @@ static struct {
     uint64_t kept_departs, kept_resumes, native_returns;
     uint64_t admit_changed, admit_forced, bad_pages;
     uint64_t rt_installed, rt_noncanon, rt_rejected[5];
+    /* The unit cache (x-direct-cache) */
+    uint64_t uc_lookups, uc_hits, uc_noimage, uc_nosnap, uc_declined;
+    uint64_t uc_stale_pages, uc_stale_bytes, uc_full;
+    uint64_t uc_rejects[TCG_CACHE_V_MAX];
+    uint64_t uc_put, uc_put_image, uc_put_big, uc_put_bytes;
+    /* Ticks: a hit's lookup and checks; a miss's lookup; capture */
+    uint64_t uc_hit_ticks, uc_check_ticks, uc_miss_ticks, uc_put_ticks;
+    /* publish's parts, [0] installs, [1] builds: emit, flush, the rest */
+    uint64_t pub_ticks[2][3], pub_n[2];
 } xtd_stats;
+/* Records the validator refused, by reason (any thread: compaction too). */
+static uint64_t xtd_uc_invalid[5];
 
 /*
  * Test: XTCG_DIRECT_TEST_ADMIT=N drops the entry page's flags (as another
@@ -325,6 +336,12 @@ static struct {
  */
 static unsigned xtd_test_admit, xtd_admit_n;
 static unsigned xtd_test_rt;          /* roundtrip() */
+/*
+ * Testing: XTCG_DIRECT_TEST_UC=1 changes a guest byte of every candidate
+ * the files give (so that none matches memory); 2 keeps units under their
+ * image's base plus 64 KiB (as if the image had moved since).
+ */
+static unsigned xtd_test_uc;
 
 /*
  * Development: XTCG_DIRECT_CALLS=0 leaves native calls to cpu_exec, both
@@ -519,6 +536,9 @@ static bool xtd_ok(void)
     }
     if (getenv("XTCG_DIRECT_TEST_RT")) {
         xtd_test_rt = atoi(getenv("XTCG_DIRECT_TEST_RT"));
+    }
+    if (getenv("XTCG_DIRECT_TEST_UC")) {
+        xtd_test_uc = atoi(getenv("XTCG_DIRECT_TEST_UC"));
     }
     if (getenv("XTCG_DIRECT_TEST_ADMIT")) {
         xtd_test_admit = atoi(getenv("XTCG_DIRECT_TEST_ADMIT"));
@@ -1276,6 +1296,7 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
 static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
 {
     size_t need = ROUND_UP(4 * (size_t)v->words, 16);
+    uint64_t *pt = xtd_stats.pub_ticks[b != NULL], t0 = ticks_now(), t1;
     vaddr pc = v->pc;
     XtdSync y = { 0 };
     XtdUnitInfo *ui;
@@ -1314,7 +1335,11 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
             link_add(dst + word, xtd_nunits, rip, XTD_UNLINKED);
         }
     }
+    t1 = ticks_now();
+    pt[0] += t1 - t0;
     FlushInstructionCache(GetCurrentProcess(), dst, 4 * v->words);
+    t0 = ticks_now();
+    pt[1] += t0 - t1;
 
     ui = &xtd_units[xtd_nunits];
     ui->start = (uintptr_t)dst;
@@ -1390,6 +1415,8 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     xtd_stats.insns += v->insns;
     xtd_stats.words += v->words;
     xtd_stats.recs += v->nrec;
+    pt[2] += ticks_now() - t0;
+    xtd_stats.pub_n[b != NULL]++;
     return host;
 }
 
@@ -1466,21 +1493,25 @@ static size_t urec_layout(const XtdURecHdr *h, const uint8_t *rec,
     return at;
 }
 
-static uint64_t xtd_urec_fp;
-
 /*
  * What a build depends on besides its bytes, hflags and other units: the
- * disk cache's fingerprint (the module, the settings, the host, the guest
- * CPU), the record's format and the builder's own options.
+ * disk cache's fingerprint (the module's build, its settings, the host,
+ * the guest CPU) and the record's format.  The builder's development
+ * variables, which the fingerprint doesn't see, turn the cache off
+ * (ucache_on), so that every process validates records alike.
  */
-static uint64_t urec_fp(CPUX86State *env)
+static uint64_t urec_fp(void)
 {
-    uint64_t f = tcg_cache_hash64(XTD_UREC_MAGIC, tcg_cache_fingerprint,
-                                  sizeof(tcg_cache_fingerprint));
+    static uint64_t fp;
 
-    f = tcg_cache_hash64(f, env->features, sizeof(env->features));
-    return f ^ (xtd_build_linkable | xtd_build_counter << 1 |
-                tcg_ssefp_native << 2 | (uint64_t)XTD_LUT_BITS << 8);
+    if (!fp) {
+        uint64_t f = tcg_cache_hash64(XTD_UREC_MAGIC, tcg_cache_fingerprint,
+                                      sizeof(tcg_cache_fingerprint));
+
+        f ^= (uint64_t)XTD_LUT_BITS << 8 | 1 << 1 | 1;
+        qatomic_set(&fp, f ? f : 1);
+    }
+    return qatomic_read(&fp);
 }
 
 static void urec_seal(uint8_t *rec)
@@ -1498,7 +1529,7 @@ static size_t urec_write(const XtdUnitView *v, const uint8_t *bytes,
                          uint8_t **buf, size_t *cap)
 {
     XtdURecHdr h = {
-        .magic = XTD_UREC_MAGIC, .fp = xtd_urec_fp, .pc = v->pc,
+        .magic = XTD_UREC_MAGIC, .fp = urec_fp(), .pc = v->pc,
         .lo = v->lo, .hi = v->hi, .hflags = v->hflags, .words = v->words,
         .insns = v->insns, .nrec = v->nrec, .nland = v->nland,
         .njoin = v->njoin, .nlink = v->nlink, .ndisp = v->ndisp,
@@ -1572,10 +1603,12 @@ static bool urec_b(const XtdUnitView *v, int32_t w, bool nop_ok)
 /*
  * Whether REC (ROOM bytes on) is a whole, undamaged record of a unit
  * built under fingerprint FP, internally consistent: *V viewing it,
- * *BYTES its guest bytes.  Else false, *WHY the reason.
+ * *BYTES its guest bytes.  Else false, *WHY the reason.  Its checksum
+ * only if SUM (an envelope's covers a record in a file).
  */
 static bool urec_valid(const uint8_t *rec, size_t room, uint64_t fp,
-                       XtdUnitView *v, const uint8_t **bytes, int *why)
+                       bool sum, XtdUnitView *v, const uint8_t **bytes,
+                       int *why)
 {
     const XtdURecHdr *h = (const XtdURecHdr *)rec;
     uint32_t lim;
@@ -1599,7 +1632,7 @@ static bool urec_valid(const uint8_t *rec, size_t room, uint64_t fp,
         return false;
     }
     *why = XTD_UREC_CHECK;
-    if (h->check != tcg_cache_hash64(0, rec + 16, h->size - 16)) {
+    if (sum && h->check != tcg_cache_hash64(0, rec + 16, h->size - 16)) {
         return false;
     }
     urec_layout(h, rec, v, bytes);
@@ -1670,7 +1703,7 @@ static uintptr_t urec_install(XtdRoute *r, const uint8_t *rec, size_t room,
     const uint8_t *bytes;
     XtdUnitView v;
 
-    if (!urec_valid(rec, room, xtd_urec_fp, &v, &bytes, why)) {
+    if (!urec_valid(rec, room, urec_fp(), true, &v, &bytes, why)) {
         return 0;
     }
     *why = XTD_UREC_STALE;
@@ -1742,6 +1775,263 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v,
     return host;
 }
 
+/*
+ * The unit cache (x-direct-cache): records of units kept in the
+ * translation cache's files as their own kind (TCG_CACHE_KIND_UNIT),
+ * keyed by the entry's image, its RVA, the image's base (records hold
+ * guest addresses: another base is another key) and hflags.  A unit is
+ * kept only if every page it covers is in that image (the cache's
+ * page_image) and no instruction was left out of it.  A build first asks
+ * the files; a record is installed only if, under the mmap lock, every
+ * page it covers is eligible and in the same image, and its guest bytes
+ * are what memory holds.  Installed, it is an ordinary unit.
+ */
+static int xtd_uc_state;                /* 0 unknown, 1 on, 2 off */
+static uint8_t *xtd_uc_buf, *xtd_uc_wbuf;
+static size_t xtd_uc_wcap;
+
+/* Environment variables that don't change what the builder emits. */
+static bool ucache_env_ok(const char *name)
+{
+    static const char *const ok[] = {
+        "XTCG_DIRECT_STATS", "XTCG_DIRECT_PROF", "XTCG_DIRECT_COUNT",
+        "XTCG_DIRECT_MAP",
+    };
+
+    if (!g_str_has_prefix(name, "XTCG_DIRECT_") &&
+        !g_str_has_prefix(name, "XTCG_DT_")) {
+        return true;
+    }
+    if (g_str_has_prefix(name, "XTCG_DIRECT_TEST_")) {
+        return true;
+    }
+    for (int i = 0; i < ARRAY_SIZE(ok); i++) {
+        if (!strcmp(name, ok[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Whether units are kept and installed: x-direct-cache with the files,
+ * and none of the builder's development variables set.  Decided at the
+ * first build (under the mmap lock), once the settings and the files are.
+ */
+static bool ucache_on(void)
+{
+    if (!xtd_uc_state) {
+        bool on = tcg_direct_cache && tcg_cache_files &&
+                  tcg_cache_mode == TCG_CACHE_ON;
+        /*
+         * The process's environment block, under the PEB's lock: Environment
+         * and EnvironmentSize (bytes) at 0x80 and 0x3f0 of the 64-bit
+         * RTL_USER_PROCESS_PARAMETERS.  Each NAME=VALUE, its name in ASCII
+         * (others aren't ours).
+         */
+        if (on) {
+            RTL_USER_PROCESS_PARAMETERS *pp =
+                NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters;
+            const WCHAR *w;
+            size_t n, k = 0;
+
+            RtlAcquirePebLock();
+            w = *(const WCHAR **)((char *)pp + 0x80);
+            n = *(SIZE_T *)((char *)pp + 0x3f0) / sizeof(WCHAR);
+            while (w && k < n && w[k]) {
+                char name[64];
+                int i = 0;
+
+                while (k + i < n && w[k + i] && w[k + i] != '=' &&
+                       i < sizeof(name) - 1) {
+                    name[i] = w[k + i] < 0x80 ? (char)w[k + i] : '?';
+                    i++;
+                }
+                name[i] = 0;
+                if (i && !ucache_env_ok(name)) {
+                    on = false;
+                }
+                while (k < n && w[k]) {
+                    k++;
+                }
+                k++;
+            }
+            RtlReleasePebLock();
+        }
+        if (on) {
+            xtd_uc_buf = g_malloc(sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX);
+        }
+        xtd_uc_state = on ? 1 : 2;
+    }
+    return xtd_uc_state == 1;
+}
+
+/*
+ * The validator of the files' unit records (tcg_cache_kind_validate), in
+ * any process and thread (compaction's too): the record whole and
+ * consistent, and agreeing with its envelope's key.
+ */
+static int ucache_valid(const void *e)
+{
+    static const int v_of[] = {
+        [XTD_UREC_FORMAT] = TCG_CACHE_V_HEADER,
+        [XTD_UREC_FP] = TCG_CACHE_V_HEADER,
+        [XTD_UREC_CHECK] = TCG_CACHE_V_CHECK,
+        [XTD_UREC_SHAPE] = TCG_CACHE_V_EXTENT,
+        [XTD_UREC_STALE] = TCG_CACHE_V_EXTENT,
+    };
+    const TCGCacheEnv *env = e;
+    const XtdURecHdr *h = (const void *)(env + 1);
+    size_t alen = env->len - sizeof(*env);
+    const uint8_t *bytes;
+    XtdUnitView v;
+    int why;
+
+    if (!urec_valid((const uint8_t *)h, alen, urec_fp(), false, &v, &bytes,
+                    &why)) {
+        qatomic_inc(&xtd_uc_invalid[why]);
+        return v_of[why];
+    }
+    if (h->size != alen || h->hflags != env->flags || env->cflags ||
+        h->pc != env->cs_base + env->rva) {
+        return TCG_CACHE_V_KEY;
+    }
+    return TCG_CACHE_V_OK;
+}
+
+/* Whether page P is eligible, and in image IMG. */
+static bool ucache_page(vaddr p, const TCGCacheImage *img)
+{
+    TCGCacheImage im;
+
+    return page_eligible(p) && tcg_cache_host->page_image(p, &im) &&
+           im.id == img->id && im.base == img->base;
+}
+
+typedef struct XtdUcUse {
+    XtdRoute *r;
+    const TCGCacheImage *img;
+    vaddr pc;
+    uintptr_t host;
+    uint64_t t_use;
+} XtdUcUse;
+
+/* A validated candidate (tcg_cache_snap_select): installed if it applies. */
+static bool ucache_use(const TCGCacheEnv *env, void *opaque)
+{
+    XtdUcUse *u = opaque;
+    const uint8_t *rec = (const uint8_t *)(env + 1), *bytes;
+    vaddr base = u->pc & TARGET_PAGE_MASK;
+    uint64_t t0 = ticks_now();
+    XtdUnitView v;
+    int64_t d;
+
+    urec_layout((const XtdURecHdr *)rec, rec, &v, &bytes);
+    if (xtd_test_uc == 1) {
+        *(uint8_t *)bytes ^= 1;
+    }
+    for (vaddr p = v.lo & TARGET_PAGE_MASK; p < v.hi; p += TARGET_PAGE_SIZE) {
+        if (v.lo < base || v.hi > base + 2 * TARGET_PAGE_SIZE ||
+            !ucache_page(p, u->img)) {
+            xtd_stats.uc_stale_pages++;
+            u->t_use += ticks_now() - t0;
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < xtd_ndeclined; i++) {
+        if (xtd_declined[i] >= v.lo && xtd_declined[i] < v.hi) {
+            xtd_stats.uc_declined++;
+            u->t_use += ticks_now() - t0;
+            return false;
+        }
+    }
+    d = tcg_cache_gcmp(bytes, (const void *)(uintptr_t)v.lo, v.hi - v.lo);
+    if (d) {
+        if (d & TCG_CACHE_GFAULT) {
+            tcg_cache_host->fault(d);
+        }
+        xtd_stats.uc_stale_bytes++;
+        u->t_use += ticks_now() - t0;
+        return false;
+    }
+    xtd_stats.uc_check_ticks += ticks_now() - t0;
+    u->t_use += ticks_now() - t0;
+    u->host = publish(u->r, &v, NULL);
+    return true;
+}
+
+/* Route R's unit for PC and HFLAGS from the files, or 0. */
+static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
+{
+    TCGCacheImage img;
+    TCGCacheSnap *snap;
+    XtdUcUse u = { .r = r, .img = &img, .pc = pc };
+    uint64_t t0 = ticks_now();
+
+    xtd_stats.uc_lookups++;
+    if (!tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &img)) {
+        xtd_stats.uc_noimage++;
+        return 0;
+    }
+    RCU_READ_LOCK_GUARD();
+    snap = qatomic_rcu_read(&tcg_cache_snap);
+    if (!snap || !snap->n) {
+        xtd_stats.uc_nosnap++;
+        qatomic_set(&tcg_cache_file_missed, true);
+        return 0;
+    }
+    tcg_cache_snap_select(snap, TCG_CACHE_KIND_UNIT, img.id, pc - img.base,
+                          hflags, img.base, 0, xtd_uc_buf,
+                          sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
+                          ucache_use, &u, xtd_stats.uc_rejects);
+    if (u.host) {
+        /* Published, or refused for want of room (routed to TCG). */
+        xtd_stats.uc_hits += u.host != XTD_TCG;
+        xtd_stats.uc_full += u.host == XTD_TCG;
+        xtd_stats.uc_hit_ticks += ticks_now() - t0 - u.t_use;
+        return u.host;
+    }
+    qatomic_set(&tcg_cache_file_missed, true);
+    xtd_stats.uc_miss_ticks += ticks_now() - t0;
+    return 0;
+}
+
+/* A unit just built (V, from guest BYTES) kept in the files, if it can be. */
+static void ucache_put(const XtdUnitView *v, const uint8_t *bytes)
+{
+    uint64_t t0 = ticks_now();
+    TCGCacheImage img;
+    TCGCacheEnv key;
+    size_t n;
+
+    if (!tcg_cache_host->page_image(v->pc & TARGET_PAGE_MASK, &img)) {
+        return;
+    }
+    for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi; p += TARGET_PAGE_SIZE) {
+        if (!ucache_page(p, &img)) {
+            xtd_stats.uc_put_image++;
+            return;
+        }
+    }
+    n = urec_write(v, bytes, &xtd_uc_wbuf, &xtd_uc_wcap);
+    if (n > TCG_CACHE_ART_MAX) {
+        xtd_stats.uc_put_big++;
+        return;
+    }
+    if (xtd_test_uc == 2) {
+        img.base += 0x10000;
+    }
+    key = (TCGCacheEnv){
+        .kind = TCG_CACHE_KIND_UNIT, .born = qatomic_read(&tcg_cache_born),
+        .id = img.id, .rva = v->pc - img.base, .cs_base = img.base,
+        .flags = v->hflags,
+    };
+    tcg_cache_sink_put_key(&key, xtd_uc_wbuf, n, get_clock());
+    xtd_stats.uc_put++;
+    xtd_stats.uc_put_bytes += n;
+    xtd_stats.uc_put_ticks += ticks_now() - t0;
+}
+
 static uintptr_t build_unit(XtThread *t, vaddr pc)
 {
     static uint8_t bytes[2 * TARGET_PAGE_SIZE];
@@ -1779,6 +2069,12 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
             link_sync(&y);
         }
         return host;
+    }
+    if (ucache_on()) {
+        host = ucache_get(r, pc, hflags);
+        if (host) {
+            return host;
+        }
     }
     if (page_eligible(base + TARGET_PAGE_SIZE)) {
         size *= 2;
@@ -1818,15 +2114,16 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
     }
     view_built(&v, &b, pc, hflags);
     if (xtd_test_rt) {
-        if (!xtd_urec_fp) {
-            xtd_urec_fp = urec_fp(env);
-        }
         host = roundtrip(r, &v, bytes + (b.lo - base));
         if (host) {
             return host;
         }
     }
-    return publish(r, &v, &b);
+    host = publish(r, &v, &b);
+    if (host != XTD_TCG && !nexcl && ucache_on()) {
+        ucache_put(&v, bytes + (b.lo - base));
+    }
+    return host;
 }
 
 /*
@@ -2973,6 +3270,56 @@ void xt_direct_print_stats(void)
                 xtd_stats.rt_rejected[1], xtd_stats.rt_rejected[2],
                 xtd_stats.rt_rejected[3], xtd_stats.rt_rejected[4]);
     }
+    if (xtd_uc_state == 1) {
+        typeof(xtd_stats) *x = &xtd_stats;
+        double us = 1e6 / xtd_cntfrq;
+        uint64_t rej = 0;
+
+        for (int i = 0; i < TCG_CACHE_V_MAX; i++) {
+            rej += x->uc_rejects[i];
+        }
+        fprintf(stderr, "direct: unit cache: lookups %" PRIu64 ", hits %"
+                PRIu64 " (%.2f us each; checks %.2f), misses %.2f us each; "
+                "no image %" PRIu64 ", no files %" PRIu64 "; candidates "
+                "refused %" PRIu64 " (stale pages %" PRIu64 ", bytes %" PRIu64
+                ", declined %" PRIu64 ", no room %" PRIu64 "); kept %"
+                PRIu64 " (%.1f MB, %.2f us each), not kept: pages %" PRIu64
+                ", too big %" PRIu64 "\n", x->uc_lookups, x->uc_hits,
+                x->uc_hits ? x->uc_hit_ticks * us / x->uc_hits : 0,
+                x->uc_hits ? x->uc_check_ticks * us / x->uc_hits : 0,
+                x->uc_lookups > x->uc_hits ?
+                x->uc_miss_ticks * us / (x->uc_lookups - x->uc_hits) : 0,
+                x->uc_noimage, x->uc_nosnap, rej, x->uc_stale_pages,
+                x->uc_stale_bytes, x->uc_declined, x->uc_full, x->uc_put,
+                x->uc_put_bytes / 1e6,
+                x->uc_put ? x->uc_put_ticks * us / x->uc_put : 0,
+                x->uc_put_image, x->uc_put_big);
+        fprintf(stderr, "direct: unit cache: refused by the files' checks:");
+        for (int i = 0; i < TCG_CACHE_V_MAX; i++) {
+            if (x->uc_rejects[i]) {
+                fprintf(stderr, " %s %" PRIu64, tcg_cache_v_name(i),
+                        x->uc_rejects[i]);
+            }
+        }
+        fprintf(stderr, "; by the record's: format %" PRIu64 ", fingerprint %"
+                PRIu64 ", shape %" PRIu64 "\n",
+                qatomic_read(&xtd_uc_invalid[XTD_UREC_FORMAT]),
+                qatomic_read(&xtd_uc_invalid[XTD_UREC_FP]),
+                qatomic_read(&xtd_uc_invalid[XTD_UREC_SHAPE]));
+    }
+    for (int i = 0; i < 2; i++) {
+        uint64_t n = xtd_stats.pub_n[i];
+        double us = n ? 1e6 / xtd_cntfrq / n : 0;
+
+        if (n) {
+            fprintf(stderr, "direct: publishing %s: %" PRIu64 ", each %.2f us "
+                    "placing and linking, %.2f us flushing, %.2f us the rest\n",
+                    i ? "builds" : "installs", n,
+                    xtd_stats.pub_ticks[i][0] * us,
+                    xtd_stats.pub_ticks[i][1] * us,
+                    xtd_stats.pub_ticks[i][2] * us);
+        }
+    }
     fprintf(stderr, "direct: building (declines included) %" PRIu64 " ms\n",
             xtd_cntfrq ? xtd_stats.build_ticks * 1000 / xtd_cntfrq : 0);
     fprintf(stderr, "direct: declined entries by opcode:");
@@ -2991,4 +3338,5 @@ void xt_direct_init(void)
     xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
     tcg_direct_ok = xtd_ok;
     tcg_direct_invalidate = direct_invalidate;
+    tcg_cache_kind_validate[TCG_CACHE_KIND_UNIT] = ucache_valid;
 }

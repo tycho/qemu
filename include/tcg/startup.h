@@ -861,6 +861,13 @@ extern const void *(*tcg_foreign_goto)(CPUState *cpu);
  * with the range (under the mmap lock), whose direct translations go too.
  */
 extern bool tcg_direct;
+/*
+ * x-direct-cache: with x-direct and x-cache=files, the direct translator's
+ * units kept in the translation cache's files and installed from them.  A
+ * setting of what is kept, not of what is emitted: outside the files'
+ * fingerprint.
+ */
+extern bool tcg_direct_cache;
 extern bool (*tcg_direct_ok)(void);
 extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 

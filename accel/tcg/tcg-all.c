@@ -1108,6 +1108,16 @@ static void tcg_set_direct(Object *obj, bool value, Error **errp)
     tcg_direct = value;
 }
 
+static bool tcg_get_direct_cache(Object *obj, Error **errp)
+{
+    return tcg_direct_cache;
+}
+
+static void tcg_set_direct_cache(Object *obj, bool value, Error **errp)
+{
+    tcg_direct_cache = value;
+}
+
 static bool tcg_get_ecinline(Object *obj, Error **errp)
 {
     return tcg_ecinline;
@@ -1863,6 +1873,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-direct",
         "In the x64 Windows module: run guest code with the direct "
         "translator where it can, TCG the rest");
+
+    object_class_property_add_bool(oc, "x-direct-cache",
+                                   tcg_get_direct_cache,
+                                   tcg_set_direct_cache);
+    object_class_property_set_description(oc, "x-direct-cache",
+        "With x-direct and x-cache=files: keep the direct translator's "
+        "units in the translation cache's files, and install them from "
+        "there");
 
     object_class_property_add_bool(oc, "x-ecfast", tcg_get_ecfast,
                                    tcg_set_ecfast);

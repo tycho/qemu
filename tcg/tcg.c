@@ -371,6 +371,7 @@ bool tcg_ecinline;
 bool tcg_ecfast;
 uint8_t tcg_ncfpcr;
 bool tcg_direct;
+bool tcg_direct_cache = true;
 bool (*tcg_direct_ok)(void);
 void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 TCGEcCallout (*tcg_ec_callout_fn)(uintptr_t sp, void *env);
