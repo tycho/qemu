@@ -392,6 +392,8 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
                bool (*is_join)(vaddr pc, vaddr entry, bool *holds),
                XtdBuild *b);
 bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault);
+const uint32_t *xtd_build_code(const int **disp, int *ndisp,
+                               const int **flt, int *nflt, int *lut_at);
 
 /*
  * Record K: the word of its access, the word of its recovery stub, the
@@ -422,6 +424,8 @@ void xtd_build_link(int k, int *word, vaddr *rip);
 void xtd_build_join(int k, vaddr *rip, int *word);
 /* The RIP of the unit's instruction K, of B->insns, in address order. */
 vaddr xtd_build_insn(int k);
+/* Its length in bytes. */
+int xtd_build_insn_len(int k);
 /*
  * Development maps: instruction K's word; the stubs (xtd_build_nexits),
  * each an exit (true) with its word, its RIP and its instruction's.

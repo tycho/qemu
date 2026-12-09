@@ -292,6 +292,8 @@ typedef struct XtdUnit {
     int8_t rec_elem[XTD_MAX_REC];   /* a masked move's element, or -1 */
     int flt_at[XTD_MAX_REC];        /* recovery stubs' fault-exit branches */
     int nflt;
+    int lut_lit;            /* the lookup table's literal, or -1 */
+    int lut_at;             /* its word, after emission, or -1 */
     bool overflow;          /* code, stubs, fixes or records past a limit */
 } XtdUnit;
 
@@ -329,7 +331,7 @@ static void emit(XtdUnit *u, uint32_t w)
 static int add_lit(XtdUnit *u, uint64_t v)
 {
     for (int i = 0; i < u->nlit; i++) {
-        if (u->lit[i] == v) {
+        if (u->lit[i] == v && i != u->lut_lit) {
             return i;
         }
     }
@@ -430,7 +432,8 @@ static int add_stub(vaddr rip, bool c_normal, bool poll)
 static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
 {
     for (int i = 0; i + 1 < u->nlit; i++) {
-        if (u->lit[i] == lo && u->lit[i + 1] == hi) {
+        if (u->lit[i] == lo && u->lit[i + 1] == hi && i != u->lut_lit &&
+            i + 1 != u->lut_lit) {
             return i;
         }
     }
@@ -5672,7 +5675,16 @@ static void lookup(XtdUnit *u)
     int st = add_stub(0, false, false);
 
     xtd_stub[st].x10 = true;
-    add_fix(u, 3, -1, -1, add_lit(u, xtd_lut_base));
+    if (u->lut_lit < 0) {
+        /* A slot of its own: no guest value shares it (relocation). */
+        if (u->nlit == XTD_MAX_LIT) {
+            u->overflow = true;
+        } else {
+            u->lut_lit = u->nlit;
+            u->lit[u->nlit++] = xtd_lut_base;
+        }
+    }
+    add_fix(u, 3, -1, -1, u->lut_lit < 0 ? 0 : u->lut_lit);
     emit(u, a64_ldr_lit(XTD_T2, 0));
     emit(u, a64_bitfield(1, true, XTD_T2, XTD_T0, 60, XTD_LUT_BITS - 1));
     emit(u, a64_ldp(XTD_T2, XTD_T3, XTD_T2));
@@ -9627,6 +9639,7 @@ static void compile(XtdUnit *u, vaddr entry)
     u->fuse_reg = u->fuse_src = -1;
     u->nc = u->nfix = u->nlit = u->records = 0;
     u->ndisp = u->nback = u->nflt = u->nlink = 0;
+    u->lut_lit = u->lut_at = -1;
     u->cur = NULL;
     u->overflow = false;
     u->fused = u->deferred_mat = u->ncf = 0;
@@ -9837,6 +9850,7 @@ static void compile(XtdUnit *u, vaddr entry)
         emit(u, 0xd503201f);        /* NOP, to align the pool */
     }
     lit_word = u->nc;
+    u->lut_at = u->lut_lit < 0 ? -1 : lit_word + 2 * u->lut_lit;
     for (int k = 0; k < u->nlit; k++) {
         emit(u, (uint32_t)u->lit[k]);
         emit(u, (uint32_t)(u->lit[k] >> 32));
@@ -10006,6 +10020,24 @@ bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault)
     return true;
 }
 
+/*
+ * The unit just built, as compiled (xtd_build_emit's source): its code, the
+ * words xtd_build_emit points at the dispatcher (*DISP) and at the fault
+ * exit (*FLT), and the word of the lookup table's 64-bit literal (or -1).
+ */
+const uint32_t *xtd_build_code(const int **disp, int *ndisp,
+                               const int **flt, int *nflt, int *lut_at)
+{
+    XtdUnit *u = &xtd_built;
+
+    *disp = u->disp_at;
+    *ndisp = u->ndisp;
+    *flt = u->flt_at;
+    *nflt = u->nflt;
+    *lut_at = u->lut_at;
+    return u->code;
+}
+
 /* Record K of the unit just built. */
 void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live)
 {
@@ -10049,6 +10081,11 @@ void xtd_build_landing(int k, vaddr *rip, int *word)
 vaddr xtd_build_insn(int k)
 {
     return xtd_built.insn[k].pc;
+}
+
+int xtd_build_insn_len(int k)
+{
+    return xtd_built.insn[k].len;
 }
 
 int xtd_build_insn_word(int k)
