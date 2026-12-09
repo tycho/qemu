@@ -367,9 +367,6 @@ static uint64_t cpuid_features(CPUX86State *env)
     (MODEL_FEATURES_AVX2 | 1ull << PF_3DNOW_INSTRUCTIONS_AVAILABLE)
 
 #ifdef TARGET_X86_64
-NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
-                                           SIZE_T, PSIZE_T);
-
 /*
  * XTAJIT_CPU selects the x64 module's model (a development switch): max
  * or unset, the max model; avx2, the AVX2 model; sse, the SSE model.
@@ -389,11 +386,10 @@ XtCpuModel xt_cpu_x64_model(void)
 
     if (model < 0) {
         WCHAR w[8];
-        SIZE_T n = 0;
+        size_t n = 0;
         int m = XT_CPU_MAX;
 
-        if (RtlQueryEnvironmentVariable(NULL, L"XTAJIT_CPU", 10, w,
-                                        ARRAY_SIZE(w) - 1, &n) >= 0) {
+        if (xt_env(L"XTAJIT_CPU", w, ARRAY_SIZE(w), &n)) {
             m = XT_CPU_SSE;
             for (int i = 0; i < ARRAY_SIZE(names); i++) {
                 if (n == names[i].len &&

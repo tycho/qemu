@@ -8,6 +8,7 @@ windows_user_ss.add(files(
   'cache.c',
   'cache-files.c',
   'engine.c',
+  'env.c',
   'exec.c',
   'fault.c',
   'memory.c',
