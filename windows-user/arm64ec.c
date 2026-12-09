@@ -553,6 +553,203 @@ static void ec_tp_publish(void);
 static HANDLE engine_starter;
 
 /*
+ * Testing (the setting keyword heapcycle=env or heapcycle=lock): a lock
+ * held across the module's heap allocations, against the same lock taken
+ * under the mmap lock, as a translation would take it.  Once the engine is
+ * up, one thread allocates under the lock:
+ * - env: reads environment variables it hasn't read before (getenv keeps
+ *   each one read);
+ * - lock: holds a lock of its own across an allocation large enough to be
+ *   mapped, committed and released each time.
+ * Another thread takes the same lock (env: reads a variable) under the
+ * mmap lock, until the first is done.  A watchdog ends the process if
+ * either makes no progress for 5 s; the process's end reports their
+ * rounds (ProcessTerm), or that they hadn't finished, also a failure.
+ */
+#define HEAP_CYCLE_ROUNDS_ENV (1 << 14)
+#define HEAP_CYCLE_ROUNDS_LOCK 4096
+
+static SRWLOCK heap_cycle_lock = SRWLOCK_INIT;
+static uint64_t heap_cycle_rounds[2];   /* the allocating side, the other */
+static bool heap_cycle_done[2];
+static bool heap_cycle_watching, heap_cycle_failed;
+
+static uint64_t heap_cycle_target(void)
+{
+    return xt_heap_cycle == XT_HEAP_CYCLE_ENV ? HEAP_CYCLE_ROUNDS_ENV
+                                              : HEAP_CYCLE_ROUNDS_LOCK;
+}
+
+static unsigned __stdcall heap_cycle_alloc(void *arg)
+{
+    uint64_t n = heap_cycle_target();
+    char name[48];
+
+    for (uint64_t i = 0; i < n; i++) {
+        if (xt_internal_stopping()) {
+            xt_internal_park();
+        }
+        if (xt_heap_cycle == XT_HEAP_CYCLE_ENV) {
+            snprintf(name, sizeof(name), "XTAJIT_HEAPCYCLE_%" PRIu64, i);
+            getenv(name);
+        } else {
+            char *p;
+
+            AcquireSRWLockExclusive(&heap_cycle_lock);
+            p = g_malloc(9 * MiB);
+            qatomic_set(p, 1);
+            g_free(p);
+            ReleaseSRWLockExclusive(&heap_cycle_lock);
+        }
+        qatomic_inc(&heap_cycle_rounds[0]);
+        NtYieldExecution();
+    }
+    qatomic_store_release(&heap_cycle_done[0], true);
+    return 0;
+}
+
+static unsigned __stdcall heap_cycle_mmap(void *arg)
+{
+    while (!qatomic_load_acquire(&heap_cycle_done[0])) {
+        if (xt_internal_stopping()) {
+            xt_internal_park();
+        }
+        mmap_lock();
+        if (xt_heap_cycle == XT_HEAP_CYCLE_ENV) {
+            getenv("XTAJIT_HEAPCYCLE");
+        } else {
+            AcquireSRWLockExclusive(&heap_cycle_lock);
+            ReleaseSRWLockExclusive(&heap_cycle_lock);
+        }
+        mmap_unlock();
+        qatomic_inc(&heap_cycle_rounds[1]);
+        NtYieldExecution();
+    }
+    qatomic_store_release(&heap_cycle_done[1], true);
+    return 0;
+}
+
+/*
+ * The failure, on standard error, once; the caller ends the process.
+ */
+static void heap_cycle_fail(const char *why)
+{
+    char line[160];
+
+    if (qatomic_xchg(&heap_cycle_failed, true)) {
+        return;
+    }
+    snprintf(line, sizeof(line), "heapcycle: %s; rounds %llu of %llu, "
+             "%llu under the mmap lock\n", why,
+             (unsigned long long)qatomic_read(&heap_cycle_rounds[0]),
+             (unsigned long long)heap_cycle_target(),
+             (unsigned long long)qatomic_read(&heap_cycle_rounds[1]));
+    fputs(line, stderr);
+    xt_log_text(line);
+}
+
+static bool heap_cycle_finished(void)
+{
+    return qatomic_load_acquire(&heap_cycle_done[0]) &&
+           qatomic_load_acquire(&heap_cycle_done[1]);
+}
+
+/*
+ * Called every 5 s with the rounds SEEN at the last call: fails the test
+ * if a side not yet done has made none since.
+ */
+static bool heap_cycle_stuck(uint64_t seen[2])
+{
+    bool stuck = false;
+
+    for (int i = 0; i < 2; i++) {
+        uint64_t now = qatomic_read(&heap_cycle_rounds[i]);
+
+        if (!qatomic_load_acquire(&heap_cycle_done[i]) && now == seen[i]) {
+            heap_cycle_fail(i ? "no progress under the mmap lock in 5 s"
+                              : "no allocation round in 5 s");
+            stuck = true;
+        }
+        seen[i] = now;
+    }
+    return stuck;
+}
+
+/*
+ * As rcu_stress_watchdog, in slices.  It starts before the test's other
+ * threads: a thread's start allocates its heap, which the deadlock the
+ * test looks for would hold up.
+ */
+static unsigned __stdcall heap_cycle_watchdog(void *arg)
+{
+    LARGE_INTEGER slice = { .QuadPart = -10 * 10000 };      /* 10 ms */
+    uint64_t seen[2] = { 0, 0 };
+
+    qatomic_store_release(&heap_cycle_watching, true);
+    for (;;) {
+        for (int i = 0; i < 500; i++) {
+            if (xt_internal_stopping()) {
+                xt_internal_park();
+            }
+            if (heap_cycle_finished() ||
+                qatomic_load_acquire(&heap_cycle_failed)) {
+                return 0;
+            }
+            NtDelayExecution(TRUE, &slice);
+        }
+        if (heap_cycle_stuck(seen)) {
+            NtTerminateProcess(GetCurrentProcess(),
+                               STATUS_ASSERTION_FAILURE);
+        }
+    }
+    return 0;
+}
+
+static void heap_cycle_start(void)
+{
+    if (!_beginthreadex(NULL, 0, heap_cycle_watchdog, NULL, 0, NULL)) {
+        heap_cycle_fail("a thread couldn't start");
+        return;
+    }
+    while (!qatomic_load_acquire(&heap_cycle_watching)) {
+        NtYieldExecution();
+    }
+    if (!_beginthreadex(NULL, 0, heap_cycle_alloc, NULL, 0, NULL) ||
+        !_beginthreadex(NULL, 0, heap_cycle_mmap, NULL, 0, NULL)) {
+        heap_cycle_fail("a thread couldn't start");
+    }
+}
+
+/*
+ * At the process's end: the rounds, or the failure.  Rounds unfinished
+ * there fail the test too (the program was too short for it): the end
+ * can't wait for them, since the exiting thread holds the PEB lock, which
+ * reading an environment variable takes.  A failure ends the process at
+ * once: the test's threads may hold locks that the rest of the end (the
+ * module's own, and the loader's, which translates DLLs' detach code)
+ * would wait for.
+ */
+static void heap_cycle_report(void)
+{
+    char line[160];
+
+    if (!heap_cycle_finished()) {
+        heap_cycle_fail("unfinished at the process's end");
+    }
+    if (qatomic_load_acquire(&heap_cycle_failed)) {
+        NtTerminateProcess(GetCurrentProcess(), STATUS_ASSERTION_FAILURE);
+    }
+    snprintf(line, sizeof(line), "heapcycle: %s, %llu of %llu rounds, "
+             "%llu under the mmap lock\n",
+             xt_heap_cycle == XT_HEAP_CYCLE_ENV ? "env" : "lock",
+             (unsigned long long)qatomic_read(&heap_cycle_rounds[0]),
+             (unsigned long long)heap_cycle_target(),
+             (unsigned long long)qatomic_read(&heap_cycle_rounds[1]));
+    fputs(line, stderr);
+    xt_log_text(line);
+}
+
+/*
  * The engine brought up, once per process, at a thread's first entry
  * (when the loader has set up the module's TLS): 2, or the failed state.
  * A thread that finds none yet offers to bring it up, by publishing its
@@ -580,6 +777,9 @@ static int ec_engine_up(void)
             XT_TP(XT_TP_ENGINE_STARTING, xt_gate_self(), 1);
             s = process_init() < 0 ? -1 : 2;
             qatomic_store_release(&engine_state, s);
+            if (s == 2 && xt_heap_cycle) {
+                heap_cycle_start();
+            }
             return s;
         }
         if (me) {
@@ -1801,6 +2001,9 @@ static void ec_process_term(HANDLE h, BOOL after, NTSTATUS status)
                      (unsigned long long)qatomic_read(&rcu_stress_done));
             fputs(line, stderr);
             xt_log_text(line);
+        }
+        if (xt_heap_cycle && qatomic_load_acquire(&engine_state) == 2) {
+            heap_cycle_report();
         }
         /* A failed bring-up (state below 0) has no engine to keep. */
         if (qatomic_load_acquire(&engine_state) > 0) {
