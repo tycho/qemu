@@ -301,6 +301,17 @@ extern int xt_heap_cycle;
 CPUState *xt_cpu_new(void);
 void xt_cpu_free(CPUState *cs);
 extern const char *xt_cpu_model;   /* -cpu syntax; set before init */
+/*
+ * The module's variable @name (env.c): the process's environment, else
+ * the user's and then the system's in the registry.  In @buf, wide and
+ * terminated, its length in @lenp; false if unset or too long.
+ */
+bool xt_env(const WCHAR *name, WCHAR *buf, size_t size, size_t *lenp);
+/*
+ * The user's local application data directory (env.c): LOCALAPPDATA, else
+ * the user's profile and AppData\Local.  Its length in @buf, or 0.
+ */
+size_t xt_local_appdata(WCHAR *buf, size_t size);
 /* The x64 module's CPU model (XTAJIT_CPU), decided once. */
 typedef enum XtCpuModel {
     XT_CPU_SSE,

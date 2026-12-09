@@ -392,13 +392,12 @@ static bool init_syscalls(void)
 static char *settings_string(void)
 {
     WCHAR w[1024];
-    SIZE_T n = 0;
+    size_t n = 0;
     GString *s = g_string_new(XT_SCAFFOLD);
 
-    if (RtlQueryEnvironmentVariable(NULL, L"XTAJIT_SETTINGS", 15, w,
-                                    ARRAY_SIZE(w) - 1, &n) >= 0 && n) {
+    if (xt_env(L"XTAJIT_SETTINGS", w, ARRAY_SIZE(w), &n) && n) {
         g_string_append_c(s, ',');
-        for (SIZE_T i = 0; i < n; i++) {
+        for (size_t i = 0; i < n; i++) {
             g_string_append_c(s, (char)w[i]);
         }
     }
