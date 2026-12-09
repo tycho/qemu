@@ -79,7 +79,7 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) != 0x100);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_src) != 0x118);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_op) != 0x128);
 QEMU_BUILD_BUG_ON(offsetof(X86CPU, eflags_in_tcg) -
-                  offsetof(X86CPU, env) != 0x3c50);
+                  offsetof(X86CPU, env) != 0x3c60);
 QEMU_BUILD_BUG_ON(CC_OP_EFLAGS != 0);
 QEMU_BUILD_BUG_ON(CC_C != 0x1 || CC_Z != 0x40 || CC_S != 0x80 ||
                   CC_O != 0x800);
@@ -93,6 +93,7 @@ QEMU_BUILD_BUG_ON(HOST_FP_CONTROL_QEMU != 6);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, dep_fpsr) != 0x3d8);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, fr_lo) != 0x428);
 QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, fr_hi) != 0x430);
+QEMU_BUILD_BUG_ON(offsetof(XtEcFrame, fr_adm) != 0x438);
 QEMU_BUILD_BUG_ON(offsetof(XtCpuArea, EmulatorData[0]) != 0x30);
 QEMU_BUILD_BUG_ON(offsetof(XtThread, cpu) != 0);
 QEMU_BUILD_BUG_ON(offsetof(XtThread, rcu_reader) != 0x10);
@@ -102,6 +103,8 @@ QEMU_BUILD_BUG_ON(offsetof(XtThread, fault.busy) != 0xb0);
 QEMU_BUILD_BUG_ON(sizeof(((XtThread *)0)->fault.busy) != 4);
 QEMU_BUILD_BUG_ON(offsetof(XtThread, co_rsp) != 0x6d0);
 QEMU_BUILD_BUG_ON(offsetof(XtThread, co_flush) != 0x6d8);
+QEMU_BUILD_BUG_ON(offsetof(XtThread, direct) != 0x6f0);
+QEMU_BUILD_BUG_ON(XT_ACT_DIRECT != 5);
 QEMU_BUILD_BUG_ON(XT_WINDOWS != 0 || XT_ACT_NONE != 0);
 QEMU_BUILD_BUG_ON(offsetof(CPUState, host_fp_guest) != 0x208);
 QEMU_BUILD_BUG_ON(offsetof(CPUState, host_fp_suspended) != 0x209);
@@ -117,6 +120,12 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, dr[6]) != 0x34d8);
 QEMU_BUILD_BUG_ON(sizeof(((CPUX86State *)0)->dr[6]) != 8);
 QEMU_BUILD_BUG_ON((DR6_BS | 0xf) != 0x400f);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, retsp) != 0x3c38);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_guest) != 0x3c48);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, sse_status) != 0x3b4);
+QEMU_BUILD_BUG_ON(sizeof(bool) != 1);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_native) != 0x3c4c);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_held) != 0x3c50);
+QEMU_BUILD_BUG_ON(X86_HOST_FPCR_NATIVE != 1);
 QEMU_BUILD_BUG_ON(offsetof(struct rcu_reader_data, waiting) != 4);
 QEMU_BUILD_BUG_ON(sizeof(((struct rcu_reader_data *)0)->waiting) != 1);
 QEMU_BUILD_BUG_ON(HOST_FPSR_FLAGS != 0x9f);
@@ -432,7 +441,21 @@ static bool ec_foreign_pc(CPUState *cs, vaddr pc, bool exit)
     if (!exit) {
         t->ec_seen = xt_is_ec_code(pc);
         t->ec_seen_pc = pc;
+        if (unlikely(xt_susp_native) && t->ec_seen) {
+            qatomic_set(&t->suspend_req, 1);
+            cpu_exit(cs);
+        }
+        /* x-direct: a RIP the direct engine runs leaves cpu_exec too. */
+        if (!t->ec_seen && tcg_direct && xt_direct_routes(t, pc)) {
+            t->direct_seen = pc;
+            return true;
+        }
         return t->ec_seen;
+    }
+    if (tcg_direct && t->direct_seen == pc && !t->ec_seen) {
+        t->direct_seen = 0;
+        cs->exception_index = XT_EXCP_DIRECT;
+        return true;
     }
     if (!(t->ec_seen && t->ec_seen_pc == pc) && !xt_is_ec_code(pc)) {
         if (cross_process_work) {
@@ -468,7 +491,8 @@ static const void *ec_foreign_goto(CPUState *cs)
     uint64_t pc = t->native_target;
     uint32_t insn;
 
-    if (!tcg_ecinline || !tcg_ec_callout_entry) {
+    if (!tcg_ecinline || !tcg_ec_callout_entry ||
+        cs->exception_index == XT_EXCP_DIRECT) {
         return NULL;
     }
     if (pc != t->fg_pc) {
@@ -650,6 +674,14 @@ static bool ec_fast_asm_ok(void);
  * at init; arm64ec.S reads it).
  */
 bool xt_ec_fast_asm;
+/*
+ * x-direct's departure in assembly can run (arm64ec.S's xtd_mod_out reads
+ * it, XTD_OUT_FAST): xtd_fast and xt_ec_fast_asm, and no test injection,
+ * all fixed at init; and whether the units leave by its lean form
+ * (XTD_OUT_LEAN).
+ */
+uint8_t xtd_out_fast;
+uint64_t xt_ec_windows[XT_EC_WINDOWS];
 /* Their rare ways through C, for exitreport: XT_EC_TAIL_*, XT_EC_FAST_* */
 static unsigned ec_fast_tails[4], ec_fast_slows[3];
 
@@ -667,8 +699,15 @@ static int process_init(void)
     tcg_ec_leave_fn = xt_stub_inject.point ?
                       (const void *)xt_ec_exit_native_env_inj :
                       (const void *)xt_ec_exit_native_env;
+    xt_direct_init();
     xt_engine_init(settings, &init_applied, &init_rejected);
     xt_ec_fast_asm = ec_fast_asm_ok();
+    if (xtd_fast && xt_ec_fast_asm && !xt_inject_point) {
+        xtd_out_fast = XTD_OUT_FAST | (xtd_lean ? XTD_OUT_LEAN : 0);
+        if (xtd_lean) {
+            xt_direct_exit_lean();
+        }
+    }
     tcg_foreign_pc = ec_foreign_pc;
     tcg_foreign_goto = ec_foreign_goto;
     tcg_foreign_code = ec_foreign_code;
@@ -1343,9 +1382,18 @@ static EcCert ec_certify(XtGate *g, GArray *reads)
         uint32_t state[XT_GATE_ROOTS];
         bool taken = false;
 
+        bool out;
+
         for (int i = 0; i < XT_GATE_ROOTS; i++) {
             state[i] = qatomic_load_acquire(&g->roots[i].state);
         }
+        /*
+         * One level, kept across a call to native code: out of the
+         * module, its next entry meeting the gate (arm64ec-gate.c).  A
+         * level below a kept one is the engine's own work, waiting.
+         */
+        out = XT_ADM_COUNT(w1) == 1 &&
+              qatomic_load_acquire(&g->checking[0]) == XT_ADM_OUT;
         XT_TP(XT_TP_FREEZE_CERT, g, tries);
         w2 = qatomic_load_acquire(&g->adm);
         if (w1 != w2) {
@@ -1354,7 +1402,7 @@ static EcCert ec_certify(XtGate *g, GArray *reads)
         if (w1 & XT_ADM_POISONED) {
             return EC_CERT_FAILED;
         }
-        if (XT_ADM_COUNT(w1) && !(w1 & XT_ADM_PARKED)) {
+        if (XT_ADM_COUNT(w1) && !out && !(w1 & XT_ADM_PARKED)) {
             return EC_CERT_ACTIVE;
         }
         for (int i = 0; i < XT_GATE_ROOTS; i++) {
@@ -2264,6 +2312,9 @@ static void ec_process_term(HANDLE h, BOOL after, NTSTATUS status)
             }
         }
         xt_ec_stub_inject_report();
+        if (xt_exit_report || getenv("XTCG_DIRECT_STATS")) {
+            xt_direct_print_stats();
+        }
         if (xt_exit_report && tcg_ecfast) {
             char line[160];
 
@@ -2380,8 +2431,8 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
     /*
      * The exit stub's trap at a rung doorbell (arm64ec.S), redirected to
      * its resume point, where the suspension completes: the stub has
-     * popped its level already, and this touches only the thread's own
-     * frame and doorbell.
+     * popped its level already (or kept it, XT_ADM_OUT), and this touches
+     * only the thread's own frame and doorbell.
      */
     if (native->Pc == (uintptr_t)xt_ec_exit_suspend_point) {
         ((XtEcFrame *)area->EmulatorData[1])->inj_armed = 1;
@@ -2785,10 +2836,32 @@ void leave_native(XtThread *t, vaddr target)
     CPUX86State *env = t->env;
 
     leave_native_prep(t);
+    x86_host_fp_depart(env);
     if (unlikely(xt_stub_inject.point)) {
         xt_ec_exit_native_env_inj(env, target, xt_ec_ymm(t));
     }
     xt_ec_exit_native_env(env, target, xt_ec_ymm(t));
+}
+
+/*
+ * x-direct's call-out (xt_direct_run's direct_callout): the departure to
+ * native code at t->native_target, as ec_callout's, with the activation's
+ * frame kept from SP up (XT_EC_KEPT_DIRECT), below which the entries run.
+ */
+void xt_ec_direct_depart(XtThread *t, uintptr_t sp)
+{
+    XtEcFrame *f = xt_cpu_area(NtCurrentTeb())->EmulatorData[1];
+    CPUState *cs = t->cpu;
+
+    t->ec_seen = false;
+    t->co_rsp = t->env->regs[R_ESP];
+    t->co_flush = qatomic_read(&tb_ctx.tb_flush_count);
+    cs->exception_index = -1;
+    f->resume_kind = XT_EC_KEPT_DIRECT;
+    f->fr_key = 0;
+    f->resume_sp = sp;
+    leave_native(t, t->native_target);
+    __builtin_unreachable();
 }
 
 static G_NORETURN void leave_syscall(XtThread *t)
@@ -2892,6 +2965,20 @@ void ec_leave(XtThread *t, XtEcFrame *f, int trapnr)
         xt_event(t, XT_EV_SYSCALL, x.nr, 0);
         leave_syscall(t);
     case XT_EXIT_SUSPEND:
+        if (xt_is_ec_code(t->env->eip)) {
+            /*
+             * The stop was seen on the way into native code: past an x64
+             * call's push, a jump or a return, with RIP the target.  Windows
+             * would run that context's RIP natively, with the x64 stack as
+             * it is (a call's return address still on it).  So the
+             * transfer is made instead, as any other: its exit stub finds
+             * the doorbell, if Windows rang it, and completes the
+             * suspension there, consistent; a stop not Windows' has
+             * nothing more to do.
+             */
+            t->native_target = t->env->eip;
+            leave_native(t, t->native_target);
+        }
         leave_suspend(t, f);
     default:
         leave_exception(t, &x);
@@ -3061,6 +3148,7 @@ void ec_dispatch_fallback(XtThread *t, XtEcFrame *f, EcFallback how,
 
     switch (how) {
     case EC_FB_TRAP:
+        trapnr = xt_run_direct(t, cs, trapnr);
         if (xt_run_complete(t, cs, trapnr, false)) {
             ec_exit(t, f, trapnr);
         }
@@ -3232,14 +3320,16 @@ miss:
  */
 /*
  * x-ecfast: the host FP state is the guest's, in QEMU's own mode (MXCSR's
- * default control: guest_fpcr's HOST_FP_CONTROL_QEMU); the live FPCR is
+ * default control: guest_fpcr's HOST_FP_CONTROL_QEMU), which is the mode
+ * native code is given too (not with x-ncfpcr=native); the live FPCR is
  * that mode; the live FPSR.
  */
 static inline QEMU_ALWAYS_INLINE bool ec_fp_default(CPUState *cs,
                                                     CPUX86State *env)
 {
     return cs->host_fp_guest && !cs->host_fp_suspended &&
-           !(env->mxcsr & 0xe040);
+           !(env->mxcsr & 0xe040) &&
+           env->host_fpcr_native == HOST_FP_CONTROL_QEMU;
 }
 
 static inline QEMU_ALWAYS_INLINE bool ec_fpcr_default(void)
@@ -3384,6 +3474,7 @@ static TCGEcCallout ec_callout(uintptr_t sp, void *envp)
      */
     if (tcg_ecfast && ec_fp_default(cs, env) && xt_ec_segs_loaded(t)) {
         f->dep_fpsr = host_fp_status_read();
+        x86_host_fp_depart_held(env);
         f->resume_kind = XT_EC_KEPT_FAST;
         ec_fast_frame(t, cs, f, rsp);
         ec_dispatch_end_how(t, cs, env, true);
@@ -3399,6 +3490,7 @@ static TCGEcCallout ec_callout(uintptr_t sp, void *envp)
     ec_dispatch_end(t, cs, env);
     f->resume_sp = sp;
     leave_native_prep(t);
+    x86_host_fp_depart(env);
     return (TCGEcCallout){ target, xt_ec_ymm(t) };
 }
 
@@ -3412,7 +3504,11 @@ static TCGEcCallout ec_callout(uintptr_t sp, void *envp)
  */
 static void ec_frame_normalize(XtThread *t, XtEcFrame *f, uint64_t fpsr)
 {
-    if (f->resume_kind == XT_EC_KEPT_FAST) {
+    if (f->resume_kind == XT_EC_KEPT_FAST ||
+        xt_ec_kept_direct_fast(f->resume_kind)) {
+        if (f->resume_kind == XT_EC_KEPT_DIRECT_LEAN) {
+            xt_direct_kept_top(t, (uintptr_t)(f->fr_next - 2));
+        }
         x86_host_fp_exit_fpsr(t->env, fpsr);
         f->resume_kind = XT_EC_KEPT_C;
         f->fr_key = 0;
@@ -3552,10 +3648,17 @@ uintptr_t xt_ec_fast_slow(XtEcFrame *f, int why)
     uintptr_t code;
 
     qatomic_inc(&ec_fast_slows[why]);
+    if (why == XT_EC_FAST_CLEAR &&
+        f->resume_kind == XT_EC_KEPT_DIRECT_LEAN) {
+        /* The lean resume takes no RCU read section; the decline drops one. */
+        rcu_read_lock_reader(t->rcu_reader);
+    }
     if (why == XT_EC_FAST_START) {
         cpu_exec_start_finish(t->cpu);
         rcu_read_lock_reader(t->rcu_reader);
-        if (likely(ec_resume_clear(t, t->cpu))) {
+        /* x-direct's frame resumes only in assembly: given back instead. */
+        if (!xt_ec_kept_direct_fast(f->resume_kind) &&
+            likely(ec_resume_clear(t, t->cpu))) {
             code = ec_resume_owned(t, f);
             host_fp_status_write(fpsr);
             return code;
@@ -3641,9 +3744,64 @@ static inline QEMU_ALWAYS_INLINE bool ec_fast_resume_ready(XtThread *t,
            qatomic_read(&tb_ctx.tb_flush_count) == t->co_flush;
 }
 
+/*
+ * x-direct's kept activation resumed at the call's return: ec_resume's
+ * acquisition and checks (a failure gives back what was taken and
+ * discards the frame), the frame consumed, the return's state imported as
+ * a C entry imports it (EFLAGS complete in env, as the activation keeps
+ * them; the selectors, TCG's return stack), the host FP state the guest's
+ * again, then into the activation (xt_direct_resume).
+ */
+static G_NORETURN __attribute__((noinline))
+void ec_resume_direct(XtThread *t, XtEcFrame *f)
+{
+    CPUState *cs = t->cpu;
+
+    t->ec_suspended = false;
+    t->state = XT_ACQUIRING;
+    xt_inject(t, XT_INJ_ACQUIRE);
+    t->active = XT_ACT_DIRECT;
+    cpu_exec_start(cs);
+    if (!tcg_cpu_bound) {
+        current_cpu = cs;
+    }
+    rcu_read_lock_reader(t->rcu_reader);
+    if (unlikely(!ec_resume_clear(t, cs))) {
+        ec_resume_decline(t, f);
+    }
+    f->resume_go = f->resume_sp;
+    f->resume_sp = 0;
+    f->resume_kind = XT_EC_KEPT_C;
+    f->fr_key = 0;
+    xt_ec_import_entry(t, f->pc, f->nzcv);
+    t->state = XT_ENGINE;
+    if (tcg_retalign) {
+        ec_retstack_entry(t, f);
+    }
+    t->after_suspend = false;
+    t->gfault.code = 0;
+    x86_host_fp_enter(t->env);
+    xt_direct_resume(t);
+}
+
 static __attribute__((noinline)) uintptr_t ec_enter_kept(XtThread *t,
                                                          XtEcFrame *f)
 {
+    /*
+     * x-direct's kept activation: resumed at its call's own return, else
+     * discarded.
+     */
+    if (f->resume_kind == XT_EC_KEPT_DIRECT) {
+        if (ec_resume_ready(t, f) && xt_direct_resumable(t)) {
+            ec_resume_direct(t, f);
+        }
+        ec_rebase(t, f);
+    }
+    /* Its assembly form resumes only there (xt_ec_fast_resume). */
+    if (xt_ec_kept_direct_fast(f->resume_kind)) {
+        ec_frame_normalize(t, f, host_fp_status_read());
+        ec_rebase(t, f);
+    }
     /*
      * x-ecfast's kept frame resumes as it was left (ec_fast_resume_ready);
      * else it is normalized first, so the resume or the discard finds it
@@ -3713,6 +3871,8 @@ uintptr_t xt_ec_enter(XtEcFrame *f)
 {
     XtThread *t = ec_thread();
 
+    /* Native code's FP mode and flags first (x-ncfpcr), as it left them. */
+    x86_host_fp_return(t->env);
     if (unlikely(f->resume_sp)) {
         return ec_enter_kept(t, f);
     }
@@ -3754,7 +3914,6 @@ static void ec_window_edits(const ARM64_NT_CONTEXT *kept, CONTEXT *c)
  * Windows fills from the packed form's places for them; their control,
  * status and tag words stay the engine's, as Windows carries none.
  */
-#define MXCSR_CARRIED 0xe03f
 void xt_ec_begin(void)
 {
     XtCpuArea *area = xt_cpu_area(NtCurrentTeb());
@@ -3773,6 +3932,18 @@ void xt_ec_begin(void)
          */
         ec_frame_normalize(t, f, f->dep_fpsr);
         ec_discard(t, f);
+    }
+    /*
+     * The continued context's MXCSR is the guest's (x-ncfpcr): FPCR here
+     * is the continuation's, not native code's own.  The engine's code
+     * runs in QEMU's own mode until the guest's is loaded: the
+     * continuation's can enable floating-point exception traps.
+     */
+    if (!t->cpu->host_fp_guest) {
+        t->env->host_fpcr_held = X86_HOST_FPCR_GUEST;
+        if (host_fp_control_read() != HOST_FP_CONTROL_QEMU) {
+            host_fp_control_write(HOST_FP_CONTROL_QEMU);
+        }
     }
     if (cross_process_work) {
         cross_process_work();
@@ -3807,19 +3978,31 @@ void xt_ec_begin(void)
     if ((w->ContextFlags & CONTEXT_FLOATING_POINT) ==
         CONTEXT_FLOATING_POINT) {
         /*
-         * MXCSR's rounding, flush-to-zero and flags travel (as FPCR and
-         * FPSR); changed there, they are an edit.  Its exception masks
-         * and DAZ don't, and stay the engine's.
+         * MXCSR travels as FPCR and FPSR (xt_ec_pack); changed there, it
+         * is an edit.  Its rounding, flush-to-zero and flags always: DAZ
+         * only where native code's mode has it (x-ncfpcr=native or
+         * guest), and the exception masks (FPCR's trap enables, where the
+         * host keeps them) only where it has those (native).  Otherwise a
+         * context captured in native code (an unwind's, a longjmp's) would
+         * take them from a mode without them.
          */
-        uint32_t edited = MXCSR_CARRIED & (w->MxCsr ^ c.MxCsr);
+        uint32_t carried = 0xe03f;
+        uint32_t edited;
+
+        if (tcg_ncfpcr != TCG_NCFPCR_QEMU) {
+            carried |= 0x0040;
+        }
+        if (tcg_ncfpcr == TCG_NCFPCR_NATIVE && (cpuinfo & CPUINFO_FPTRAP)) {
+            carried |= 0x1f80;
+        }
+        edited = carried & (w->MxCsr ^ c.MxCsr);
 
         memcpy(c.FltSave.FloatRegisters, w->FltSave.FloatRegisters,
                sizeof(c.FltSave.FloatRegisters));
         memcpy(c.FltSave.XmmRegisters, w->FltSave.XmmRegisters,
                sizeof(c.FltSave.XmmRegisters));
         if (edited) {
-            c.MxCsr = (c.MxCsr & ~MXCSR_CARRIED) |
-                      (w->MxCsr & MXCSR_CARRIED);
+            c.MxCsr = (c.MxCsr & ~carried) | (w->MxCsr & carried);
             c.FltSave.MxCsr = c.MxCsr;
         }
     }
@@ -4154,19 +4337,38 @@ static void ec_half_exit(XtGate *g, uint32_t level, int claimed,
 
 /*
  * Windows' calls into the module during a native call (the notifications,
- * the flush notices, termination): with x-ecfast's kept frame
- * (XT_EC_KEPT_FAST) the guest's host FP state is still held, and the
- * module's own exception flags mustn't join the guest's, so each gives
- * FPSR back as it found it.
+ * the flush notices, termination): each runs in QEMU's own FP mode and
+ * gives FPCR and FPSR back as it found them.  The caller's FPCR is native
+ * code's mode, which can enable floating-point exception traps; with
+ * x-ecfast's kept frame (XT_EC_KEPT_FAST) the guest's host FP state is
+ * still held, and the module's own exception flags mustn't join the
+ * guest's.
  */
-static inline void ec_fpsr_restore(uint64_t *fpsr)
+typedef struct EcFpSaved {
+    uint64_t fpcr, fpsr;
+} EcFpSaved;
+
+static inline EcFpSaved ec_fp_own(void)
 {
-    host_fp_status_write(*fpsr);
+    EcFpSaved s = { host_fp_control_read(), host_fp_status_read() };
+
+    if (s.fpcr != HOST_FP_CONTROL_QEMU) {
+        host_fp_control_write(HOST_FP_CONTROL_QEMU);
+    }
+    return s;
 }
 
-#define EC_FPSR_GUARD()                                                      \
-    uint64_t ec_fpsr_saved __attribute__((cleanup(ec_fpsr_restore))) =      \
-        host_fp_status_read()
+static inline void ec_fp_restore(EcFpSaved *s)
+{
+    if (host_fp_control_read() != s->fpcr) {
+        host_fp_control_write(s->fpcr);
+    }
+    host_fp_status_write(s->fpsr);
+}
+
+#define EC_FP_GUARD()                                                        \
+    EcFpSaved ec_fp_saved __attribute__((cleanup(ec_fp_restore))) =          \
+        ec_fp_own()
 
 /*
  * Windows' calls into the module: each runs inside a level of its own on
@@ -4234,7 +4436,7 @@ static void ec_term_answer(void)
 
 XTEXPORT NTSTATUS ThreadTerm(HANDLE thread, LONG code)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level = xt_adm_enter(g);
     bool popped = false, own_end = false;
@@ -4253,7 +4455,7 @@ XTEXPORT NTSTATUS ThreadTerm(HANDLE thread, LONG code)
 
 XTEXPORT void ProcessTerm(HANDLE h, BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
@@ -4264,7 +4466,7 @@ XTEXPORT void ProcessTerm(HANDLE h, BOOL after, NTSTATUS status)
 XTEXPORT void NotifyMemoryAlloc(void *addr, SIZE_T len, ULONG type, ULONG prot,
                                 BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4277,7 +4479,7 @@ XTEXPORT void NotifyMemoryAlloc(void *addr, SIZE_T len, ULONG type, ULONG prot,
 XTEXPORT void NotifyMemoryFree(void *addr, SIZE_T len, ULONG type, BOOL after,
                                NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4290,7 +4492,7 @@ XTEXPORT void NotifyMemoryFree(void *addr, SIZE_T len, ULONG type, BOOL after,
 XTEXPORT void NotifyMemoryProtect(void *addr, SIZE_T len, ULONG prot,
                                   BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4303,7 +4505,7 @@ XTEXPORT void NotifyMemoryProtect(void *addr, SIZE_T len, ULONG prot,
 XTEXPORT NTSTATUS NotifyMapViewOfSection(void *unk1, void *addr, void *unk2,
                                          SIZE_T len, ULONG type, ULONG prot)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     NTSTATUS r;
 
@@ -4315,7 +4517,7 @@ XTEXPORT NTSTATUS NotifyMapViewOfSection(void *unk1, void *addr, void *unk2,
 
 XTEXPORT void NotifyUnmapViewOfSection(void *addr, BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4327,7 +4529,7 @@ XTEXPORT void NotifyUnmapViewOfSection(void *addr, BOOL after, NTSTATUS status)
 
 XTEXPORT void FlushInstructionCacheHeavy(const void *addr, SIZE_T len)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
@@ -4337,7 +4539,7 @@ XTEXPORT void FlushInstructionCacheHeavy(const void *addr, SIZE_T len)
 
 XTEXPORT void BTCpu64FlushInstructionCache(const void *addr, SIZE_T len)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
@@ -4347,7 +4549,7 @@ XTEXPORT void BTCpu64FlushInstructionCache(const void *addr, SIZE_T len)
 
 XTEXPORT void BTCpu64NotifyMemoryDirty(void *addr, SIZE_T len)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);
@@ -4358,7 +4560,7 @@ XTEXPORT void BTCpu64NotifyMemoryDirty(void *addr, SIZE_T len)
 XTEXPORT void BTCpu64NotifyReadFile(HANDLE h, void *addr, SIZE_T len,
                                     BOOL after, NTSTATUS status)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     uint32_t level;
     int claimed;
@@ -4370,7 +4572,7 @@ XTEXPORT void BTCpu64NotifyReadFile(HANDLE h, void *addr, SIZE_T len,
 
 XTEXPORT BOOLEAN BTCpu64IsProcessorFeaturePresent(UINT feature)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
     BOOLEAN r;
 
@@ -4382,7 +4584,7 @@ XTEXPORT BOOLEAN BTCpu64IsProcessorFeaturePresent(UINT feature)
 
 XTEXPORT void UpdateProcessorInformation(void *info)
 {
-    EC_FPSR_GUARD();
+    EC_FP_GUARD();
     XtGate *g = xt_gate_self();
 
     xt_adm_enter(g);

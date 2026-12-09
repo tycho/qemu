@@ -19,6 +19,72 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/* The prefixes, as the decoder records them in X86DecodeState.prefix. */
+#define PREFIX_REPZ   0x01
+#define PREFIX_REPNZ  0x02
+#define PREFIX_LOCK   0x04
+#define PREFIX_DATA   0x08
+#define PREFIX_ADR    0x10
+#define PREFIX_VEX    0x20
+#define PREFIX_REX    0x40
+#define PREFIX_REX2   0x80
+#define PREFIX_EVEX   0x100
+
+/*
+ * The decode state of the current instruction: the prefixes, the operand
+ * and address sizes, and the ModRM, REX, VEX and EVEX fields, as decoding
+ * finds them.  Code generation reads them too: DisasContext lays the same
+ * fields over its X86DecodeState (translate.c).
+ */
+#define X86_DECODE_STATE_FIELDS                                             \
+    MemOp aflag;                                                            \
+    MemOp dflag;                                                            \
+    uint16_t prefix;                                                        \
+    int8_t override;    /* -1 if no override, else R_CS, R_DS, etc */       \
+    bool has_modrm;                                                         \
+    uint8_t modrm;                                                          \
+    uint8_t vex_l;      /* vex vector length */                             \
+    uint8_t vex_v;      /* vex vvvv register, without 1's complement */     \
+    bool vex_ndd;       /* is this a 3-operand instruction? */              \
+    bool vex_w;         /* used by AVX even on 32-bit processors */         \
+    uint8_t rip_offset; /* only used in x86_64 */                           \
+    uint8_t rex_r;      /* 0 for i386 */                                    \
+    uint8_t rex_x;                                                          \
+    uint8_t rex_b;                                                          \
+    uint8_t evex2;                                                          \
+    uint8_t evex3;                                                          \
+    uint8_t evex4;
+
+typedef struct X86DecodeState {
+    X86_DECODE_STATE_FIELDS
+} X86DecodeState;
+
+/*
+ * Instruction fetch for a decoder that runs without a translation block
+ * (x86_decode_insn; NULL in DisasContext reads through the translator).
+ * load stores the LEN (1, 2, 4 or 8) bytes at PC, little-endian, in *VAL
+ * and returns true, or returns false if they can't be read; OPAQUE is
+ * x86_decode_insn's.
+ */
+/* The decoder's siglongjmp code for a fetch the hook couldn't complete. */
+#define X86_FETCH_FAULT 3
+
+typedef struct X86FetchOps {
+    bool (*load)(void *opaque, CPUX86State *env, vaddr pc, int len,
+                 uint64_t *val);
+} X86FetchOps;
+
+/* What decoding an instruction found (x86_decode). */
+typedef enum X86DecodeResult {
+    X86_DECODE_OK,
+    X86_DECODE_ILLEGAL,     /* an invalid encoding: #UD */
+    X86_DECODE_UNKNOWN,     /* an opcode the decoder doesn't know: #UD */
+    X86_DECODE_NM,          /* x87, MMX or SSE with CR0.TS set: #NM */
+    /* x86_decode_insn only: */
+    X86_DECODE_FETCH_FAULT, /* a byte couldn't be fetched */
+    X86_DECODE_TOO_LONG,    /* longer than 15 bytes: #GP */
+} X86DecodeResult;
+
 typedef enum X86OpType {
     X86_TYPE_None,
 
@@ -391,4 +457,14 @@ struct X86DecodedInsn {
     bool cr0_check; /* CR0.EM and TS apply (gen_check_cr0_fp) */
 };
 
-static void gen_lea_modrm(struct DisasContext *s, X86DecodedInsn *decode);
+
+/*
+ * Decode the instruction at PC outside any translation block, as the
+ * translator would with hidden flags HFLAGS: its bytes through FETCH (with
+ * OPAQUE), the decode state into DS, the instruction into DECODE and its
+ * length into LEN.  Emits nothing.
+ */
+X86DecodeResult x86_decode_insn(CPUX86State *env, vaddr pc, uint32_t hflags,
+                                const X86FetchOps *fetch, void *opaque,
+                                X86DecodeState *ds, X86DecodedInsn *decode,
+                                int *len);

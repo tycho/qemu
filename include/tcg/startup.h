@@ -554,6 +554,21 @@ extern bool tcg_ecinline;
  * and its return takes the flags from the incoming state.
  */
 extern bool tcg_ecfast;
+/*
+ * tcg_ncfpcr (x-ncfpcr, the x64 Windows module, with x-ssefp=native): the
+ * host FP mode native code called from guest code runs in.
+ * TCG_NCFPCR_QEMU: QEMU's own.  TCG_NCFPCR_NATIVE: the one the guest's
+ * MXCSR maps to, as Windows gives it.  TCG_NCFPCR_GUEST: the guest's own,
+ * with DAZ also where Windows shows it, so that a call switches no mode.
+ * Under NATIVE and GUEST the mode and flags native code leaves come back
+ * into MXCSR.  A byte, which assembly reads.
+ */
+typedef enum TCGNcFpcr {
+    TCG_NCFPCR_QEMU,
+    TCG_NCFPCR_NATIVE,
+    TCG_NCFPCR_GUEST,
+} TCGNcFpcr;
+extern uint8_t tcg_ncfpcr;
 extern TCGEcCallout (*tcg_ec_callout_fn)(uintptr_t sp, void *env);
 extern const void *tcg_ec_leave_fn;
 extern const void *tcg_ec_callout_entry;
@@ -837,6 +852,24 @@ extern bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
  * exit through the epilogue.
  */
 extern const void *(*tcg_foreign_goto)(CPUState *cpu);
+
+/*
+ * tcg_direct (x-direct, user mode): the front end's direct translator runs
+ * guest code where it can, TCG the rest.  tcg_direct_ok: set by a front
+ * end that has one, whether the host can run it; x-direct=on needs it.
+ * tcg_direct_invalidate: set with it, called by tb_invalidate_phys_range
+ * with the range (under the mmap lock), whose direct translations go too.
+ */
+extern bool tcg_direct;
+/*
+ * x-direct-cache: with x-direct and x-cache=files, the direct translator's
+ * units kept in the translation cache's files and installed from them.  A
+ * setting of what is kept, not of what is emitted: outside the files'
+ * fingerprint.
+ */
+extern bool tcg_direct_cache;
+extern bool (*tcg_direct_ok)(void);
+extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 
 /*
  * tcg_foreign_code: whether @pc is code that isn't the guest's, with no

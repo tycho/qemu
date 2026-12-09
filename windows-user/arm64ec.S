@@ -136,6 +136,7 @@ xt_check_call:
 #define F_FR_READER 0x418
 #define F_FR_FLUSH  0x420
 #define F_FR_LO     0x428       /* then fr_hi */
+#define F_FR_ADM    0x438
 #define F_DEP_FPSR  0x3d8
 #define C_X(n)      (0x08 + 8 * (n))
 #define C_SP        0x100
@@ -154,10 +155,14 @@ xt_check_call:
 #define E_EIP       0x100
 #define E_CC_SRC    0x118
 #define E_CC_OP     0x128
-#define E_EFLAGS_IN_TCG 0x3c50  /* X86CPU's, from env */
+#define E_EFLAGS_IN_TCG 0x3c60  /* X86CPU's, from env */
 #define E_MXCSR     0x3c0
+#define E_SSE_FLAGS 0x3b4       /* sse_status's exception flags */
 #define E_DR6       0x34d8
 #define E_RETSP     0x3c38
+#define E_FPCR_GUEST    0x3c48  /* host_fpcr_guest */
+#define E_FPCR_NATIVE   0x3c4c  /* host_fpcr_native */
+#define E_FPCR_HELD     0x3c50  /* host_fpcr_held */
 #define E_SEGS      0x138       /* ES-GS: selector, then base at 8 */
 #define E_SEG       0x18
 
@@ -207,6 +212,15 @@ xt_check_call:
 #define XT_EC_FAST_CLEAR 2
 #define XT_EC_TAIL_RCU  1
 #define XT_EC_TAIL_EXCL 2
+#define XT_EC_KEPT_DIRECT_FAST 3
+#define XT_EC_KEPT_DIRECT_LEAN 4
+#define XT_ACT_DIRECT   5
+#define T_DIRECT        0x6f0   /* XtDirectThread, its ring's top at 8 */
+#define D_TOP           0x08
+#define D_LEAN          0x14    /* XtDirectThread.lean */
+#define XTD_LEAN_FLAGS_BIT 1    /* xtajit.h's XTD_LEAN_FLAGS */
+#define D_RING_BASE     0x00
+#define D_RING_SIZE     0x10000 /* XTD_RING_SIZE: guard, ring, guard */
 
 /*
  * The thread's gate (arm64ec.h's XtGate, EmulatorData[3]): its admission
@@ -217,6 +231,7 @@ xt_check_call:
 #define G_CLOSED        0x08
 #define G_INTERNAL      0x0c
 #define G_CHECKING      0x18
+#define XT_ADM_OUT      2       /* a checking byte: kept, out */
 
 #define TEB_TID         0x48
 #define TEB_PEB         0x60
@@ -426,14 +441,19 @@ xt_check_call:
  * CHECKING clear) it inherits, else its own byte is set before the push,
  * the gate read after it, the word re-read (parked or poisoned meanwhile,
  * or a level leaked above, it parks), and the byte cleared last: the store
- * that admits it.  Before the entry writes anything of the engine's, in
- * x10-x12, x16 and x17, with no instruction that sets flags, so NZCV is
- * still the guest's when entry_tail reads it.  The
- * push is relaxed: the owner's flush of every processor's writes is the
- * pair's other half.  A refusal, a parked or poisoned word, 32 levels, or a
- * SEQ that would wrap, goes to C, which never returns; x11 then holds the
- * COUNT the level was pushed over.  With TP (the inject copies), the
- * harness's test points TP + 1 to TP + 6 in its windows.
+ * that admits it.  Over a level a departure kept (XT_ADM_OUT) it adopts
+ * that level instead, without a push: its byte set, the gate read, the
+ * word re-read (the level gone, adopted and popped by an interruption
+ * before the byte's store: from the start), the byte cleared.  Before the
+ * entry writes anything of the engine's, in x10-x12, x16 and x17, with no
+ * instruction that sets flags, so NZCV is still the guest's when
+ * entry_tail reads it.  The push and the adoption are relaxed: the
+ * owner's flush of every processor's writes is the pair's other half.  A
+ * refusal, a parked or poisoned word, 32 levels, or a SEQ that would
+ * wrap, goes to C, which never returns; x11 then holds the COUNT below
+ * the entry's level.  With TP (the inject copies), the harness's test
+ * points TP + 1 to TP + 6 in its windows, and an adoption's TP + 8 after
+ * its byte's store and TP + 9 before its admission.
  */
 .macro adm_enter tp=0
     ldr     x16, [x18, #TEB_CPU_AREA]
@@ -460,6 +480,7 @@ xt_check_call:
     cbz     x11, .Ladm_mark\@
     ldrb    w10, [x12, #(G_CHECKING - 1)]
     cbz     w10, .Ladm_push\@
+    tbnz    w10, #1, .Ladm_adopt\@      /* XT_ADM_OUT */
 .Ladm_mark\@:
     strb    w10, [x12, #G_CHECKING]
 .Ladm_push\@:
@@ -501,6 +522,34 @@ xt_check_call:
     cbnz    x12, xt_ec_adm_poison_entry
 .if \tp
     tp_point (\tp + 5)
+.endif
+    b       .Ladm_admit\@
+.Ladm_adopt\@:
+    mov     w10, #1
+    strb    w10, [x12, #(G_CHECKING - 1)]
+    sub     x11, x11, #1
+.if \tp
+    tp_point (\tp + 8)
+.endif
+    ldr     w17, [x16, #G_CLOSED]
+    cbnz    w17, xt_ec_adm_reject_entry
+    adrp    x17, xt_gate_closed_by
+    ldr     x17, [x17, :lo12:xt_gate_closed_by]
+    cbz     x17, .Ladm_aread\@
+    sub     x17, x17, x16
+    cbz     x17, .Ladm_aread\@
+    ldr     w17, [x16, #G_INTERNAL]
+    cbz     w17, xt_ec_adm_reject_entry
+.Ladm_aread\@:
+    ldr     x17, [x16, #G_ADM]
+    tbnz    x17, #60, xt_ec_adm_park_entry
+    tbnz    x17, #61, xt_ec_adm_park_entry
+    ubfx    x12, x17, #32, #14
+    sub     x12, x12, x11
+    sub     x12, x12, #1
+    cbnz    x12, .Ladm_try\@
+.if \tp
+    tp_point (\tp + 9)
 .endif
 .Ladm_admit\@:
     add     x12, x16, x11
@@ -666,9 +715,72 @@ DispatchJump:
     mov     w15, #1             /* XT_EC_ENTRY_CALL */
     b       2f
 
+/*
+ * A units' lean call's own return (the frame kept XT_EC_KEPT_DIRECT_LEAN,
+ * its key lr, its RSP sp: the x64 return address the units pushed, not EC
+ * code) adopts the gate level the departure kept by the address the entry
+ * into units recorded (fr_adm, whose place in XtGate.checking gives the
+ * level's COUNT): its byte set, the word re-read, the gate read as
+ * adm_enter reads it, the byte cleared.  The word must
+ * hold that level innermost, neither parked nor poisoned; else an entry
+ * during the call (an interruption, a callback) adopted and popped it, or
+ * the departure popped it (a tail in C), and adm_enter takes the entry
+ * from the start (a byte left set above COUNT is the next push's to
+ * clear).  The word is checked before the gate, so that a refusal pops
+ * the level the return holds.  With the byte set, an entry interrupting
+ * pushes above it, so COUNT no longer moves under it.
+ * Then into simulation and the lean resume (.Lfrl), which finds the frame
+ * still kept.  As adm_enter: x10-x12, x16, x17 (outside simulation, an
+ * x64 context applied here keeps them), and nothing that sets flags
+ * before NZCV is read.
+ */
     .globl RetToEntryThunk
 RetToEntryThunk:
     cap_check 2
+    ldr     x17, [x18, #TEB_CPU_AREA]
+    ldr     x16, [x17, #AREA_FRAME]
+    ldr     w10, [x16, #F_KIND]
+    ldr     x11, [x16, #F_FR_KEY]
+    ldr     x12, [x16, #F_FR_RSP]
+    eor     x10, x10, #XT_EC_KEPT_DIRECT_LEAN
+    eor     x11, x11, lr
+    sub     x12, sp, x12
+    orr     x10, x10, x11
+    orr     x10, x10, x12
+    cbnz    x10, .Lret_entry
+    ldr     x12, [x16, #F_FR_ADM]
+    ldr     x16, [x17, #AREA_GATE]
+    mov     w10, #1
+    strb    w10, [x12]
+    /* The level's COUNT: its byte's index in checking, plus 1. */
+    sub     x11, x12, x16
+    sub     x11, x11, #(G_CHECKING - 1)
+    ldr     x10, [x16, #G_ADM]
+    eor     x10, x11, x10, lsr #32
+    cbnz    x10, .Lret_entry
+    ldr     w10, [x16, #G_CLOSED]
+    cbnz    w10, .Lret_closed
+    adrp    x10, xt_gate_closed_by
+    ldr     x10, [x10, :lo12:xt_gate_closed_by]
+    cbnz    x10, .Lret_closed_by
+.Lret_admit:
+    strb    wzr, [x12]
+    mov     w16, #1
+    strb    w16, [x17]
+    mrs     x24, nzcv
+    mov     x9, lr
+    mov     w15, #2             /* XT_EC_ENTRY_RETURN */
+    ldr     x16, [x17, #AREA_FRAME]
+    b       .Lfrl
+.Lret_closed_by:
+    sub     x10, x10, x16
+    cbz     x10, .Lret_admit
+    ldr     w10, [x16, #G_INTERNAL]
+    cbnz    w10, .Lret_admit
+.Lret_closed:
+    sub     x11, x11, #1
+    b       xt_ec_adm_reject_entry
+.Lret_entry:
     adm_enter
     mov     x9, lr
     mov     w15, #2             /* XT_EC_ENTRY_RETURN */
@@ -693,6 +805,37 @@ ExitToX64:
     mov     w15, #1             /* XT_EC_ENTRY_CALL */
 xt_ec_entry_tail:
     entry_tail 0
+
+/*
+ * The resumes' request checks (ec_resume_clear's), the record in x12 and
+ * the CPU in x13: any request, a one-shot cflags, an exception pending, the
+ * CPU's exit halfword, or the code buffer flushed since the departure.
+ */
+.macro fr_requests
+    ldr     w10, [x12, #T_SUSPEND_REQ]
+    ldr     w11, [x12, #T_TERMINATING]
+    orr     w10, w10, w11
+    ldrb    w11, [x13, #CS_EXIT_REQUEST]
+    orr     w10, w10, w11
+    ldr     w11, [x13, #CS_INTERRUPT_REQUEST]
+    orr     w10, w10, w11
+    ldr     w11, [x13, #CS_CFLAGS_NEXT]
+    add     w11, w11, #1                /* -1: none */
+    orr     w10, w10, w11
+    ldr     w11, [x13, #CS_EXCEPTION_INDEX]
+    mvn     w11, w11
+    orr     w10, w10, w11, lsr #31      /* none: below 0 */
+    add     x11, x13, #(CS_ICOUNT_HIGH & ~0xfff)
+    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
+    orr     w10, w10, w11
+    adrp    x11, tb_ctx
+    add     x11, x11, :lo12:tb_ctx
+    ldr     w11, [x11, #TBC_FLUSH_COUNT]
+    ldr     w23, [x16, #F_FR_FLUSH]
+    eor     w11, w11, w23
+    orr     w10, w10, w11
+    cbnz    w10, .Lfr_clear
+.endm
 
 /*
  * x-ecfast's resume (ec_fast_asm_ok, ec_fast_frame): the return of a call
@@ -728,6 +871,10 @@ xt_ec_fast_resume:
     ldr     x13, [x16, #F_RESUME]
     ldr     w11, [x16, #F_KIND]
     mov     x14, sp
+    cmp     w11, #XT_EC_KEPT_DIRECT_FAST
+    b.eq    .Lfrd
+    cmp     w11, #XT_EC_KEPT_DIRECT_LEAN
+    b.eq    .Lfrl_match
     cmp     x10, x9
     ccmp    x12, x14, #0, eq
     ccmp    w11, #1, #0, eq             /* XT_EC_KEPT_FAST */
@@ -764,29 +911,7 @@ xt_ec_fast_resume:
     ldr     w10, [x10, :lo12:rcu_gp_ctr]
     str     w10, [x14, #R_CTR]
 1:
-    ldr     w10, [x12, #T_SUSPEND_REQ]
-    ldr     w11, [x12, #T_TERMINATING]
-    orr     w10, w10, w11
-    ldrb    w11, [x13, #CS_EXIT_REQUEST]
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_INTERRUPT_REQUEST]
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_CFLAGS_NEXT]
-    add     w11, w11, #1                /* -1: none */
-    orr     w10, w10, w11
-    ldr     w11, [x13, #CS_EXCEPTION_INDEX]
-    mvn     w11, w11
-    orr     w10, w10, w11, lsr #31      /* none: below 0 */
-    add     x11, x13, #(CS_ICOUNT_HIGH & ~0xfff)
-    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
-    orr     w10, w10, w11
-    adrp    x11, tb_ctx
-    add     x11, x11, :lo12:tb_ctx
-    ldr     w11, [x11, #TBC_FLUSH_COUNT]
-    ldr     w23, [x16, #F_FR_FLUSH]
-    eor     w11, w11, w23
-    orr     w10, w10, w11
-    cbnz    w10, .Lfr_clear
+    fr_requests
     /* The frame consumed, its landing taken. */
     ldr     x10, [x16, #F_RESUME]
     str     xzr, [x16, #F_RESUME]
@@ -859,6 +984,173 @@ xt_ec_fast_resume:
     adrp    x17, tcg_ec_resume_fast_entry
     ldr     x17, [x17, :lo12:tcg_ec_resume_fast_entry]
     br      x17
+/*
+ * x-direct's resume (xtd_mod_out's frame, XT_EC_KEPT_DIRECT_FAST): as
+ * x-ecfast's above, with the engine's generation as at the departure too,
+ * the activation's state XT_ACT_DIRECT; native code's FPCR the mode it was
+ * given (env->host_fpcr_native), and the guest's loaded back once the
+ * resume can't decline (env->host_fpcr_held); then the import
+ * (EIP; the flags are undefined after a call: NZCV native code's, PF and
+ * AF clear), and into the ring's landing for the return address on the
+ * unit's frame: the x64 registers are where units keep them already, but
+ * RSP, from sp into x23; env into x28, the ring's top past the landing's
+ * entry into x17, x9 and x24 PF and AF's places.  The slow and failing
+ * ways are x-ecfast's (xt_ec_fast_slow gives this frame back rather than
+ * resuming it).
+ */
+.Lfrd:
+    cmp     x10, x9
+    ccmp    x12, x14, #0, eq
+    b.ne    .Lfr_decline
+    cbz     x10, .Lfr_decline
+    cbz     x13, .Lfr_decline
+    tbnz    w24, #21, .Lfr_decline
+    mrs     x10, fpcr
+    ldr     x11, [x16, #F_ENV]
+    ldr     w11, [x11, #E_FPCR_NATIVE]
+    cmp     x10, x11
+    b.ne    .Lfr_decline
+    adrp    x10, xt_inject_point
+    ldr     w10, [x10, :lo12:xt_inject_point]
+    cbnz    w10, .Lfr_decline
+    adrp    x10, xtd_gen
+    ldr     w10, [x10, :lo12:xtd_gen]
+    ldr     w11, [x16, #(F_FR_NEXT + 8)]
+    cmp     w10, w11
+    b.ne    .Lfr_decline
+    ldr     x12, [x16, #F_FR_T]         /* the record */
+    ldr     x13, [x16, #(F_FR_T + 8)]   /* the CPU */
+    ldr     x14, [x16, #F_FR_READER]
+    ldr     w10, [x12, #T_ACTIVATION]
+    add     w10, w10, #1
+    str     w10, [x12, #T_ACTIVATION]
+    strb    wzr, [x12, #T_EC_SUSPENDED]
+    mov     w10, #XT_ACQUIRING
+    mov     w11, #XT_ACT_DIRECT
+    stp     w10, w11, [x12, #T_STATE]
+    mov     w10, #1
+    strb    w10, [x13, #CS_RUNNING]
+    adrp    x10, pending_cpus
+    ldr     w10, [x10, :lo12:pending_cpus]
+    cbnz    w10, .Lfr_start
+    ldr     w10, [x14, #R_DEPTH]
+    add     w11, w10, #1
+    str     w11, [x14, #R_DEPTH]
+    cbnz    w10, 1f
+    adrp    x10, rcu_gp_ctr
+    ldr     w10, [x10, :lo12:rcu_gp_ctr]
+    str     w10, [x14, #R_CTR]
+1:
+    fr_requests
+    /* The guest's FP mode back, where native code's is held. */
+    ldr     x11, [x16, #F_ENV]
+    ldr     w10, [x11, #E_FPCR_HELD]
+    tbz     w10, #0, 2f                 /* X86_HOST_FPCR_NATIVE */
+    ldr     w10, [x11, #E_FPCR_GUEST]
+    msr     fpcr, x10
+    str     wzr, [x11, #E_FPCR_HELD]    /* X86_HOST_FPCR_GUEST */
+2:
+    /* The frame consumed. */
+    ldr     x7, [x16, #F_RESUME]
+    str     xzr, [x16, #F_RESUME]
+    str     x7, [x16, #F_RESUME_GO]
+    str     wzr, [x16, #F_KIND]
+    str     xzr, [x16, #F_FR_KEY]
+    /* The import, the record's state. */
+    ldr     x11, [x16, #F_ENV]
+    str     x9, [x11, #E_EIP]
+    strb    wzr, [x12, #T_BP_SKIP]
+    str     xzr, [x12, #T_BP_HIT]
+    mov     w10, #XT_ENGINE
+    str     w10, [x12, #T_STATE]
+    strb    wzr, [x12, #T_AFTER_SUSPEND]
+    str     wzr, [x12, #T_GFAULT_CODE]
+    /* Into the unit, at its landing. */
+    mov     x23, sp
+    mov     x28, x11
+    ldr     x17, [x16, #F_FR_NEXT]
+    ldr     x13, [x16, #F_FR_LAND]
+    mov     x10, x9
+    msr     nzcv, x24
+    mov     x9, #1
+    mov     x24, #1
+    mov     sp, x7
+    br      x13
+/*
+ * The lean resume (xtd_mod_out_lean's frame, XT_EC_KEPT_DIRECT_LEAN): as
+ * x-direct's above, but what the entry into units found (direct_lean) and
+ * native code can't change without an entry, which discards the frame,
+ * isn't checked again, and what a C path sets for itself isn't written:
+ * the requests are the CPU's exit halfword alone, which every request in
+ * this module raises (cpu_exit) until cpu_exec takes it, and the code is
+ * the engine's generation's (units aren't in the code buffer); the
+ * activation isn't counted, and the record's suspension, breakpoint and
+ * fault marks are idle already.  The gate's level is the entry's, pushed
+ * or adopted.
+ */
+.Lfrl_match:
+    cmp     x10, x9
+    ccmp    x12, x14, #0, eq
+    b.ne    .Lfr_decline
+.Lfrl:
+    /*
+     * Matched (its key and RSP), in simulation: still kept (an entry
+     * before InSimulation's store gives it up), and no single step coming
+     * in; then from the CPU state in x11.
+     */
+    ldr     w10, [x16, #F_KIND]
+    cmp     w10, #XT_EC_KEPT_DIRECT_LEAN
+    b.ne    .Lfr_decline
+    tbnz    w24, #21, .Lfr_decline
+    ldr     x11, [x16, #F_ENV]
+    mrs     x10, fpcr
+    ldr     w12, [x11, #E_FPCR_NATIVE]
+    cmp     x10, x12
+    b.ne    .Lfr_decline
+    adrp    x10, xtd_gen
+    ldr     w10, [x10, :lo12:xtd_gen]
+    ldr     w12, [x16, #(F_FR_NEXT + 8)]
+    cmp     w10, w12
+    b.ne    .Lfr_decline
+    ldr     x12, [x16, #F_FR_T]         /* the record */
+    ldr     x13, [x16, #(F_FR_T + 8)]   /* the CPU */
+    /* cpu_exec_start; no RCU read section (xt_direct_run). */
+    mov     w10, #XT_ACQUIRING
+    mov     w7, #XT_ACT_DIRECT
+    stp     w10, w7, [x12, #T_STATE]
+    mov     w10, #1
+    strb    w10, [x13, #CS_RUNNING]
+    adrp    x10, pending_cpus
+    ldr     w10, [x10, :lo12:pending_cpus]
+    cbnz    w10, .Lfr_start
+    add     x10, x13, #(CS_ICOUNT_HIGH & ~0xfff)
+    ldrh    w10, [x10, #(CS_ICOUNT_HIGH & 0xfff)]
+    cbnz    w10, .Lfr_clear
+    /* The guest's FP mode back, where native code's is held. */
+    ldr     w10, [x11, #E_FPCR_HELD]
+    tbz     w10, #0, 4f                 /* X86_HOST_FPCR_NATIVE */
+    ldr     w10, [x11, #E_FPCR_GUEST]
+    msr     fpcr, x10
+    str     wzr, [x11, #E_FPCR_HELD]    /* X86_HOST_FPCR_GUEST */
+4:
+    /* The frame consumed (its kind and resume: the key is then dead). */
+    ldr     x7, [x16, #F_RESUME]
+    str     xzr, [x16, #F_RESUME]
+    str     wzr, [x16, #F_KIND]
+    str     x9, [x11, #E_EIP]
+    mov     w10, #XT_ENGINE
+    str     w10, [x12, #T_STATE]
+    /* Into the unit, at its landing, as x-direct's resume. */
+    mov     x23, sp
+    mov     x28, x11
+    ldr     x17, [x16, #F_FR_NEXT]
+    ldur    x13, [x17, #-8]
+    mov     x10, x9
+    msr     nzcv, x24
+    mov     x9, #1
+    mov     x24, #1
+    mov     sp, x7
+    br      x13
 .Lfr_decline:
     msr     nzcv, x24
     b       xt_ec_entry_tail
@@ -882,7 +1174,8 @@ xt_ec_fast_resume:
  * not ready (xt_ec_fast_asm), a test injection, a target that isn't EC
  * code (the EC bitmap), any of ec_callout's declines (a kept frame, a
  * fault continuation, one-shot cflags, a request), the FP state not the
- * default (held, MXCSR's control default), the segments not as an
+ * default (held, MXCSR's control default, native code's mode QEMU's
+ * too: env->host_fpcr_native), the segments not as an
  * entry loads them, single stepping or a breakpoint, or no landing on
  * the return stack's top (x28, in the ring the C departure found, fr_lo
  * and fr_hi: 0 before).  Scratch: x0-x7, x16, x17 and x30.  Then
@@ -935,6 +1228,9 @@ xt_ec_fast_depart:
     ldr     w17, [x19, #E_MXCSR]
     mov     w30, #0xe040                /* RC, FTZ, DAZ */
     and     w17, w17, w30
+    orr     x16, x16, x17
+    ldr     w17, [x19, #E_FPCR_NATIVE]  /* native code's mode QEMU's too */
+    eor     w17, w17, #FPCR_QEMU
     orr     x16, x16, x17
     ldr     w17, [x5, #CS_SSTEP]
     and     w17, w17, #1                /* SSTEP_ENABLE */
@@ -1001,6 +1297,19 @@ xt_ec_fast_depart:
     mov     w30, #0x9f                  /* HOST_FPSR_FLAGS */
     and     x17, x17, x30
     str     x17, [x3, #F_DEP_FPSR]
+    /*
+     * x-ncfpcr=guest (native declines above): FPSR the only copy of the
+     * guest's flags while native code runs, as the units' departure
+     * leaves it (x86_host_fp_depart_held).
+     */
+    adrp    x17, tcg_ncfpcr
+    ldrb    w17, [x17, :lo12:tcg_ncfpcr]
+    cbz     w17, 1f                     /* TCG_NCFPCR_QEMU */
+    strh    wzr, [x19, #E_SSE_FLAGS]
+    ldr     w17, [x19, #E_MXCSR]
+    and     w17, w17, #~0x3f
+    str     w17, [x19, #E_MXCSR]
+1:
     mov     w17, #1                     /* XT_EC_KEPT_FAST */
     str     w17, [x3, #F_KIND]
     /* The return's, for the resume. */
@@ -1100,6 +1409,412 @@ xt_ec_fast_depart:
     b       "#xt_ec_exit_native_env"
 .Lfd_decline:
     br      x0
+
+/*
+ * Out of simulation, then, if the doorbell rang, a trap that
+ * ResetToConsistentState continues at xt_ec_exit_resume_point (the thread
+ * is consistent there, so the suspension completes).  In x17.
+ */
+.macro exit_withdraw
+    ldr     x17, [x18, #TEB_CPU_AREA]
+    strb    wzr, [x17]
+    ldr     x17, [x17, #AREA_DOORBELL]
+    cbz     x17, .Lew_out\@
+    ldr     w17, [x17]
+    cbnz    w17, xt_ec_exit_suspend_point
+.Lew_out\@:
+.endm
+
+/*
+ * xtd_mod_out's checks, as macros its lean form shares: the target's (in
+ * x11-x13; to 9f, xtd_mod_exit, if one fails; with KEEP, the word before
+ * the target sign-extended into x6 too), and the rest, with the frame in
+ * x13, the record in x14 and its CPU in x15 (in x7, x11, x12, x16 and
+ * x30).
+ */
+.macro mo_target keep=0
+    /*
+     * The bitmap read as ntdll's RtlpIsEcCode reads it, only where
+     * Windows keeps one: 64 KiB up to the top 64 KiB below 2^47; and only
+     * in a window found to hold EC code (xt_ec_windows), whose bitmap page
+     * is committed.  No NZCV: the guest's flags may be in it.
+     */
+    lsr     x11, x10, #16
+    cbz     x11, 9f
+    add     x11, x11, #1
+    lsr     x11, x11, #31
+    cbnz    x11, 9f
+    lsr     x11, x10, #27               /* XT_EC_WINDOW_SHIFT */
+    add     x11, x11, #1
+    and     x12, x11, #7                /* XT_EC_WINDOWS - 1 */
+    adrp    x13, xt_ec_windows
+    add     x13, x13, :lo12:xt_ec_windows
+    ldr     x12, [x13, x12, lsl #3]
+    eor     x12, x12, x11
+    cbnz    x12, 9f
+    ldr     x11, [x18, #TEB_PEB]
+    ldr     x11, [x11, #PEB_EC_BITMAP]
+    lsr     x12, x10, #18
+    ldr     x11, [x11, x12, lsl #3]
+    lsr     x12, x10, #12
+    lsr     x11, x11, x12
+    tbz     x11, #0, 9f
+    and     x11, x10, #0xfff
+    cbz     x11, 9f
+.if \keep
+    ldursw  x6, [x10, #-4]
+    mov     w12, #0x0200
+    movk    w12, #0xd63f, lsl #16       /* blr x16 */
+    eor     w11, w6, w12
+.else
+    ldur    w11, [x10, #-4]
+    mov     w12, #0x0200
+    movk    w12, #0xd63f, lsl #16       /* blr x16 */
+    eor     w11, w11, w12
+.endif
+    cbz     w11, 9f
+.endm
+
+.macro mo_checks
+    ldr     x16, [x13, #F_RESUME]
+    ldr     w11, [x14, #T_FAULT_BUSY]
+    orr     x16, x16, x11
+    ldr     w11, [x14, #T_SUSPEND_REQ]
+    orr     x16, x16, x11
+    ldr     w11, [x15, #CS_CFLAGS_NEXT]
+    add     w11, w11, #1                /* -1: none */
+    orr     x16, x16, x11
+    ldrb    w11, [x15, #CS_EXIT_REQUEST]
+    orr     x16, x16, x11
+    add     x11, x15, #(CS_ICOUNT_HIGH & ~0xfff)
+    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
+    orr     x16, x16, x11
+    ldrh    w11, [x15, #CS_HOST_FP]
+    eor     w11, w11, #1                /* held, not suspended */
+    orr     x16, x16, x11
+    ldr     w11, [x28, #E_MXCSR]
+    adrp    x12, xtd_mx_off             /* XTCG_DT_OFF=mxfast */
+    ldr     w12, [x12, :lo12:xtd_mx_off]
+    and     w11, w11, w12
+    orr     x16, x16, x11
+    ldr     w11, [x15, #CS_SSTEP]
+    and     w11, w11, #1                /* SSTEP_ENABLE */
+    orr     x16, x16, x11
+    ldr     x11, [x15, #CS_BREAKPOINTS]
+    orr     x16, x16, x11
+    /* The segments as an entry loads them (xt_ec_segs_loaded). */
+    add     x12, x28, #E_SEGS
+    ldr     w11, [x12, #(0 * E_SEG)]    /* ES */
+    ldr     x7, [x12, #(0 * E_SEG + 8)]
+    sub     w11, w11, #0x2b
+    orr     x11, x11, x7
+    orr     x16, x16, x11
+    ldr     w11, [x12, #(1 * E_SEG)]    /* CS */
+    ldr     x7, [x12, #(1 * E_SEG + 8)]
+    sub     w11, w11, #0x33
+    orr     x11, x11, x7
+    orr     x16, x16, x11
+    ldr     w11, [x12, #(2 * E_SEG)]    /* SS */
+    ldr     x7, [x12, #(2 * E_SEG + 8)]
+    sub     w11, w11, #0x2b
+    orr     x11, x11, x7
+    orr     x16, x16, x11
+    ldr     w11, [x12, #(3 * E_SEG)]    /* DS */
+    ldr     x7, [x12, #(3 * E_SEG + 8)]
+    sub     w11, w11, #0x2b
+    orr     x11, x11, x7
+    orr     x16, x16, x11
+    ldr     w11, [x12, #(4 * E_SEG)]    /* FS */
+    ldr     x7, [x12, #(4 * E_SEG + 8)]
+    sub     w11, w11, #0x53
+    orr     x11, x11, x7
+    orr     x16, x16, x11
+    ldr     w11, [x12, #(5 * E_SEG)]    /* GS, its base the TEB */
+    ldr     x7, [x12, #(5 * E_SEG + 8)]
+    ldr     x30, [x14, #T_TEB]
+    sub     w11, w11, #0x2b
+    eor     x7, x7, x30
+    orr     x11, x11, x7
+    orr     x16, x16, x11
+    cbnz    x16, 9f
+.endm
+
+/*
+ * x-direct's departure in assembly: the units' way out (the dispatcher's
+ * miss path, x10 the next RIP; direct.c builds it), for a call to native
+ * code that it can make as x-ecfast's departure makes a TB's: the target
+ * EC code (the PEB's bitmap), and not a return into native code (the word
+ * before it a "blr x16", or the target at a page's start, where that word
+ * isn't read); xtd_out_fast (xtd_fast and xt_ec_fast_asm, no test
+ * injection); none of ec_callout's declines (a frame kept, a fault
+ * continuation, a one-shot cflags, a request); the host FP state held;
+ * no single step or breakpoint; the segments as an entry loads them; the
+ * thread's RCU reader registered; the ring's top a call's entry (a key).
+ * Else
+ * xtd_mod_exit, nothing changed: the checks leave NZCV, x9 and x24 alone,
+ * using only what an exit leaves dead (x6, x7, x11-x16, x30).  Then
+ * ec_callout's bookkeeping, the thread's ring top for a discard, the
+ * frame kept XT_EC_KEPT_DIRECT_FAST from the unit's sp with the resume's
+ * checks and landing (the ring's top), native code's FP mode in FPCR
+ * (env->host_fpcr_native: the C departure's), the release as
+ * x-ecfast's (any tail owed in C, the registers through env), and out:
+ * the x64 registers are in their ARM64EC places already, but RSP, x23
+ * into sp; the target in x9; xt_ec_exit_dispatch.
+ */
+    .globl xtd_mod_out
+xtd_mod_out:
+    adrp    x11, xtd_out_fast
+    ldrb    w11, [x11, :lo12:xtd_out_fast]
+    cbz     w11, 9f
+    mo_target
+.Lmo_full:
+    ldr     x12, [x18, #TEB_CPU_AREA]
+    ldr     x13, [x12, #AREA_FRAME]
+    ldr     x14, [x12, #AREA_RECORD]
+    ldr     x15, [x14]                  /* the record's CPU */
+    mo_checks
+    ldr     x7, [x14, #T_READER]
+    cbz     x7, 9f
+    /*
+     * The ring's top read only inside the ring (a top at its guard is a
+     * unit's RET's to recentre): ring_base + 64 KiB up to 16 bytes below
+     * ring_base + 128 KiB.
+     */
+    ldr     x6, [x14, #T_DIRECT]
+    ldr     x6, [x6, #D_RING_BASE]
+    sub     x6, x17, x6
+    sub     x6, x6, #(D_RING_SIZE >> 12), lsl #12
+    add     x6, x6, #16
+    lsr     x6, x6, #16
+    cbnz    x6, 9f
+    ldp     x11, x12, [x17]             /* the ring's top: key, landing */
+    cbz     x11, 9f
+    /* ec_callout's bookkeeping; the thread's ring top, for a discard. */
+    strb    wzr, [x14, #T_EC_SEEN]
+    str     x10, [x14, #T_NATIVE_TARGET]
+    str     x23, [x14, #T_CO_RSP]       /* RSP */
+    adrp    x16, tb_ctx
+    add     x16, x16, :lo12:tb_ctx
+    ldr     w16, [x16, #TBC_FLUSH_COUNT]
+    str     w16, [x14, #T_CO_FLUSH]
+    mov     w6, #-1
+    str     w6, [x15, #CS_EXCEPTION_INDEX]
+    add     x6, x15, #(CS_CAN_DO_IO & ~0xfff)
+    mov     w30, #1
+    strb    w30, [x6, #(CS_CAN_DO_IO & 0xfff)]
+    ldr     x6, [x14, #T_DIRECT]
+    str     x17, [x6, #D_TOP]
+    /*
+     * Native code's FP mode into FPCR where the guest's is held
+     * (X86_HOST_FPCR_GUEST); else it is there already.  The host FP state
+     * stays held: the resume loads the guest's mode back.  Then the frame,
+     * for the resume.
+     */
+    ldr     w6, [x28, #E_FPCR_HELD]
+    cbnz    w6, 5f
+    ldr     w6, [x28, #E_FPCR_NATIVE]
+    msr     fpcr, x6
+    mov     w6, #1                      /* X86_HOST_FPCR_NATIVE */
+    str     w6, [x28, #E_FPCR_HELD]
+5:
+    /*
+     * x-ncfpcr=native or guest: FPSR the only copy of the guest's flags
+     * while native code runs, as on Windows, where MXCSR's flags are
+     * FPSR's.
+     * Softfloat's and MXCSR's copies, which FPSR holds too while the
+     * state is held, are cleared (softfloat's in float_status's first 16
+     * bits, as the ABI lays out its first bitfield); the entry from native
+     * code takes the flags back from FPSR (x86_host_fp_return).
+     */
+    adrp    x6, tcg_ncfpcr
+    ldrb    w6, [x6, :lo12:tcg_ncfpcr]
+    cbz     w6, 6f                      /* TCG_NCFPCR_QEMU */
+    strh    wzr, [x28, #E_SSE_FLAGS]
+    ldr     w6, [x28, #E_MXCSR]
+    and     w6, w6, #~0x3f
+    str     w6, [x28, #E_MXCSR]
+6:
+    mrs     x6, fpsr
+    mov     w30, #0x9f                  /* HOST_FPSR_FLAGS */
+    and     x6, x6, x30
+    str     x6, [x13, #F_DEP_FPSR]
+    mov     w6, #XT_EC_KEPT_DIRECT_FAST
+    str     w6, [x13, #F_KIND]
+    str     x11, [x13, #F_FR_KEY]
+    str     x12, [x13, #F_FR_LAND]
+    add     x6, x23, #8
+    str     x6, [x13, #F_FR_RSP]
+    add     x6, x17, #16
+    str     x6, [x13, #F_FR_NEXT]
+    str     w16, [x13, #F_FR_FLUSH]
+    adrp    x6, xtd_gen
+    ldr     w6, [x6, :lo12:xtd_gen]
+    str     x6, [x13, #(F_FR_NEXT + 8)] /* fr_slot: the generation */
+    str     x14, [x13, #F_FR_T]
+    str     x15, [x13, #(F_FR_T + 8)]   /* fr_cs */
+    str     x7, [x13, #F_FR_READER]
+    /* The release: rcu_read_unlock_reader, cpu_exec_end. */
+    mov     w12, #0
+    ldr     w16, [x7, #R_DEPTH]
+    sub     w16, w16, #1
+    str     w16, [x7, #R_DEPTH]
+    cbnz    w16, 1f
+    stlr    wzr, [x7]                   /* ctr */
+    ldrb    w16, [x7, #R_WAITING]
+    cbz     w16, 1f
+    orr     w12, w12, #XT_EC_TAIL_RCU
+1:
+    strb    wzr, [x15, #CS_RUNNING]
+    adrp    x16, pending_cpus
+    ldr     w16, [x16, :lo12:pending_cpus]
+    cbz     w16, 2f
+    orr     w12, w12, #XT_EC_TAIL_EXCL
+2:
+    str     wzr, [x14, #T_ACTIVE]       /* XT_ACT_NONE */
+    mov     x16, sp
+    str     x16, [x13, #F_RESUME]
+    str     wzr, [x14, #T_STATE]        /* XT_WINDOWS */
+    add     x16, x28, #(E_DR6 & ~0xfff)
+    ldr     x6, [x16, #(E_DR6 & 0xfff)]
+    mov     w30, #0x400f                /* DR6_BS | B0-B3 */
+    tst     x6, x30
+    b.eq    3f
+    str     xzr, [x16, #(E_DR6 & 0xfff)]
+3:
+    cbnz    w12, .Lmo_tail
+    mov     sp, x23
+    mov     x9, x10
+    b       xt_ec_exit_dispatch
+.Lmo_tail:
+    /*
+     * A tail owed: the registers into env, the tail in C (FPSR, the
+     * guest's, kept in x20 across it once R13 is in env), then out from
+     * env as the C departure goes.
+     */
+    stp     x8, x0, [x28, #0x00]        /* RAX, RCX */
+    stp     x1, x27, [x28, #0x10]       /* RDX, RBX */
+    stp     x23, x29, [x28, #0x20]      /* RSP, RBP */
+    stp     x25, x26, [x28, #0x30]      /* RSI, RDI */
+    stp     x2, x3, [x28, #0x40]        /* R8-R11 */
+    stp     x4, x5, [x28, #0x50]
+    stp     x19, x20, [x28, #0x60]      /* R12-R15 */
+    stp     x21, x22, [x28, #0x70]
+    str     x10, [x28, #E_EIP]
+    .irp    r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    str     q\r, [x28, #(E_XMM + \r * 64)]
+    .endr
+    mrs     x20, fpsr
+    mov     x0, x14
+    mov     w1, w12
+    bl      "#xt_ec_fast_depart_tail"
+    msr     fpsr, x20
+    mov     x0, x28
+    ldr     x1, [x28, #E_EIP]
+    mov     w2, #2                      /* no YMM, no MMX */
+    b       "#xt_ec_exit_native_env"
+9:
+    b       xtd_mod_exit
+
+/*
+ * xtd_mod_out's lean form, the units' way out instead under XTD_OUT_LEAN
+ * (xt_direct_exit_lean): the same departure where the entry into units
+ * found what only C changes as the fast way needs it (XtDirectThread.lean,
+ * direct_lean; 0 sends it to xtd_mod_out's own checks).  The frame's
+ * per-thread fields are the entry's, and none of ec_callout's bookkeeping
+ * is written: a C path that meets the frame (XT_EC_KEPT_DIRECT_LEAN)
+ * normalizes and discards it without them.  The call's checks are the
+ * target's, the ring's and a request's (the CPU's exit halfword, which
+ * every request in this module raises), and the resume reads the
+ * engine's generation alone.  DR6 is idle at the entry: not cleared.  The
+ * thread's innermost gate level stays across the call, marked XT_ADM_OUT
+ * by a release store after the engine's last access, rather than popped
+ * by a compare-and-swap: the next entry adopts it (adm_enter).  It is the
+ * entry's level, whose byte the entry found (fr_adm): units run in
+ * simulation, where nothing enters, and a return into them leaves the
+ * level at the same index, adopted or pushed again.  The word before the
+ * target, which says it isn't a return into native code, stays in x6 for
+ * the entry thunk's offset (xt_ec_exit_entry_thunk).
+ */
+    .globl xtd_mod_out_lean
+xtd_mod_out_lean:
+    mo_target 1
+    ldr     x12, [x18, #TEB_CPU_AREA]
+    ldr     x13, [x12, #AREA_FRAME]
+    ldr     x14, [x12, #AREA_RECORD]
+    ldr     x15, [x14]                  /* the record's CPU */
+    ldr     x16, [x14, #T_DIRECT]
+    ldrb    w30, [x16, #D_LEAN]
+    cbz     w30, .Lmo_full
+    add     x11, x15, #(CS_ICOUNT_HIGH & ~0xfff)
+    ldrh    w11, [x11, #(CS_ICOUNT_HIGH & 0xfff)]
+    cbnz    w11, 9f
+    /* The ring's top read only inside the ring, as xtd_mod_out reads it. */
+    ldr     x16, [x16, #D_RING_BASE]
+    sub     x16, x17, x16
+    sub     x16, x16, #(D_RING_SIZE >> 12), lsl #12
+    add     x16, x16, #16
+    lsr     x16, x16, #16
+    cbnz    x16, 9f
+    ldr     x11, [x17]                  /* the ring's top's key */
+    cbz     x11, 9f
+    /*
+     * Native code's FP mode and FPSR's flags, as xtd_mod_out leaves them,
+     * x-ncfpcr's part decided at the entry (XTD_LEAN_FLAGS: units' STMXCSR
+     * and LDMXCSR write the copies).  FPSR is kept whole: its reader takes
+     * the flags alone (x86_host_fp_exit_fpsr).
+     */
+    ldr     w16, [x28, #E_FPCR_HELD]
+    cbnz    w16, 5f
+    ldr     w16, [x28, #E_FPCR_NATIVE]
+    msr     fpcr, x16
+    mov     w16, #1                     /* X86_HOST_FPCR_NATIVE */
+    str     w16, [x28, #E_FPCR_HELD]
+5:
+    tbz     w30, #XTD_LEAN_FLAGS_BIT, 6f
+    strh    wzr, [x28, #E_SSE_FLAGS]
+    ldr     w16, [x28, #E_MXCSR]
+    and     w16, w16, #~0x3f
+    str     w16, [x28, #E_MXCSR]
+6:
+    mrs     x16, fpsr
+    str     x16, [x13, #F_DEP_FPSR]
+    /*
+     * The frame: its key, RSP past it, and the ring's top past the
+     * landing's entry (the landing read there, the thread's ring top for
+     * a discard); the generation is the entry's.
+     */
+    mov     w16, #XT_EC_KEPT_DIRECT_LEAN
+    str     w16, [x13, #F_KIND]
+    str     x11, [x13, #F_FR_KEY]
+    add     x16, x23, #8
+    str     x16, [x13, #F_FR_RSP]
+    add     x16, x17, #16
+    str     x16, [x13, #F_FR_NEXT]
+    /*
+     * The release: cpu_exec_end as xtd_mod_out's (the lean form's units
+     * run outside RCU's read section: xt_direct_run).
+     */
+    strb    wzr, [x15, #CS_RUNNING]
+    adrp    x16, pending_cpus
+    ldr     w12, [x16, :lo12:pending_cpus]
+    mov     x16, sp
+    str     x16, [x13, #F_RESUME]
+    str     xzr, [x14, #T_STATE]        /* XT_WINDOWS, XT_ACT_NONE */
+    cbnz    w12, .Lmol_tail
+    mov     sp, x23
+    mov     x9, x10
+    ldr     x16, [x13, #F_FR_ADM]
+    mov     w17, #XT_ADM_OUT
+    stlrb   w17, [x16]
+    exit_withdraw
+    and     x16, x6, #-4
+    add     x17, x9, x16
+    b       xt_ec_exit_entry_thunk
+.Lmol_tail:
+    mov     w12, #XT_EC_TAIL_EXCL
+    b       .Lmo_tail
+9:
+    b       xtd_mod_exit
 
 /*
  * The entries' copies with XTAJIT_INJECT's test points, reached from
@@ -1227,13 +1942,7 @@ xt_ec_inj_begin:
 xt_ec_exit_dispatch:
     adm_exit
 xt_ec_exit_withdrawn:
-    ldr     x17, [x18, #TEB_CPU_AREA]
-    strb    wzr, [x17]
-    ldr     x17, [x17, #AREA_DOORBELL]
-    cbz     x17, 4f
-    ldr     w17, [x17]
-    cbnz    w17, xt_ec_exit_suspend_point
-4:
+    exit_withdraw
     .globl xt_ec_exit_resume_point
 xt_ec_exit_resume_point:
     ldursw  x16, [x9, #-4]
@@ -1244,6 +1953,8 @@ xt_ec_exit_resume_point:
     b.eq    6f
     and     x16, x16, #-4
     add     x17, x9, x16
+    /* A call, through its entry thunk in x17 (the units' lean departure). */
+xt_ec_exit_entry_thunk:
     /* An entry thunk finds the stack arguments at x4 + 0x20. */
     mov     x4, sp
     tbz     x4, #3, 5f
