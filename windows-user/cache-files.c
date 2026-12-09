@@ -803,7 +803,9 @@ void xt_cache_files_init(CPUState *first)
         fprintf(stderr, "xtcg-cache: no build ID: files off\n");
         return;
     }
-    n = env_wide(L"XTCG_CACHE_DIR", base, ARRAY_SIZE(base));
+    if (!xt_env(L"XTCG_CACHE_DIR", base, ARRAY_SIZE(base), &n)) {
+        n = 0;
+    }
     if (n) {
         b = open_abs(base, n, true);
     }
