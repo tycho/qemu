@@ -87,11 +87,12 @@ uint64_t tcg_cache_hash64(uint64_t seed, const void *data, size_t len)
 }
 
 /* A key's hash in an index: never 0, which marks an empty pack slot. */
-uint64_t tcg_cache_key_hash(uint64_t id, uint64_t rva, uint32_t flags,
-                            uint64_t cs_base, uint32_t cflags)
+uint64_t tcg_cache_key_hash(uint32_t kind, uint64_t id, uint64_t rva,
+                            uint32_t flags, uint64_t cs_base, uint32_t cflags)
 {
-    uint64_t k[4] = { id, rva, cs_base, (uint64_t)flags << 32 | cflags };
-    uint64_t h = qemu_xxh3_64(k, sizeof(k));
+    uint64_t k[5] = { id, rva, cs_base, (uint64_t)flags << 32 | cflags, kind };
+    /* A TB's hash leaves the kind out. */
+    uint64_t h = qemu_xxh3_64(k, kind ? sizeof(k) : 4 * sizeof(k[0]));
 
     return h ? h : 1;
 }
@@ -899,10 +900,37 @@ bool tcg_cache_unwind_damage(uint8_t *search, uint32_t len, uint32_t icount,
  */
 static uint64_t env_content(const TCGCacheEnv *e, uint64_t ah)
 {
-    uint64_t k[5] = { e->id, e->rva, e->cs_base,
-                      (uint64_t)e->flags << 32 | e->cflags, ah };
+    uint64_t k[6] = { e->id, e->rva, e->cs_base,
+                      (uint64_t)e->flags << 32 | e->cflags, ah, e->kind };
 
-    return qemu_xxh3_64(k, sizeof(k));
+    /* A TB's leaves the kind out. */
+    return qemu_xxh3_64(k, e->kind ? sizeof(k) : 5 * sizeof(k[0]));
+}
+
+int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env);
+
+/*
+ * An envelope's artifact against its key and validated, the envelope's
+ * checksum already checked: a TB's as a hit (@hit) or in full, another
+ * kind's by its owner.
+ */
+static int env_art_check(const TCGCacheEnv *env, bool hit)
+{
+    const TCGCacheArt *h = (const void *)(env + 1);
+    size_t alen = env->len - sizeof(*env);
+
+    if (env->kind != TCG_CACHE_KIND_TB) {
+        if (env->kind >= TCG_CACHE_KINDS ||
+            !tcg_cache_kind_validate[env->kind]) {
+            return TCG_CACHE_V_HEADER;
+        }
+        return tcg_cache_kind_validate[env->kind](env);
+    }
+    if (alen < sizeof(TCGCacheArt) || h->tb_flags != env->flags
+        || h->cflags != env->cflags || h->cs_base != env->cs_base) {
+        return TCG_CACHE_V_KEY;
+    }
+    return hit ? tcg_cache_validate_hit(h, alen) : tcg_cache_validate(h, alen);
 }
 
 static uint64_t env_check(const TCGCacheEnv *e, uint64_t ah)
@@ -919,13 +947,24 @@ size_t tcg_cache_envelope(void *out, uint64_t id, uint64_t rva,
                           uint32_t born, const void *art, size_t len)
 {
     const TCGCacheArt *h = art;
+    TCGCacheEnv key = {
+        .kind = TCG_CACHE_KIND_TB, .born = born, .id = id, .rva = rva,
+        .cs_base = h->cs_base, .flags = h->tb_flags, .cflags = h->cflags,
+    };
+
+    return tcg_cache_envelope_key(out, &key, art, len);
+}
+
+size_t tcg_cache_envelope_key(void *out, const TCGCacheEnv *key,
+                              const void *art, size_t len)
+{
     TCGCacheEnv *e = out;
     uint64_t ah;
 
     *e = (TCGCacheEnv){
-        .magic = TCG_CACHE_ENV_MAGIC, .len = sizeof(*e) + len, .born = born,
-        .id = id, .rva = rva, .cs_base = h->cs_base, .flags = h->tb_flags,
-        .cflags = h->cflags,
+        .magic = TCG_CACHE_ENV_MAGIC, .len = sizeof(*e) + len,
+        .born = key->born, .kind = key->kind, .id = key->id, .rva = key->rva,
+        .cs_base = key->cs_base, .flags = key->flags, .cflags = key->cflags,
     };
     memcpy(e + 1, art, len);
     memset((uint8_t *)(e + 1) + len, 0,
@@ -1402,7 +1441,8 @@ int tcg_cache_file_find(const TCGCacheFile *f, uint64_t id, uint64_t kh,
 }
 
 int tcg_cache_file_get(const TCGCacheFile *f, const TCGCacheIdx *e,
-                       uint64_t id, uint64_t rva, uint32_t flags,
+                       uint32_t kind, uint64_t id, uint64_t rva,
+                       uint32_t flags,
                        uint64_t cs_base, uint32_t cflags, void *buf,
                        size_t buf_size, const TCGCacheEnv **envp)
 {
@@ -1416,8 +1456,9 @@ int tcg_cache_file_get(const TCGCacheFile *f, const TCGCacheIdx *e,
     if (hdr.magic != TCG_CACHE_ENV_MAGIC || hdr.len != e->len) {
         return TCG_CACHE_V_HEADER;
     }
-    if (hdr.id != id || hdr.rva != rva || hdr.flags != flags
-        || hdr.cs_base != cs_base || hdr.cflags != cflags) {
+    if (hdr.kind != kind || hdr.id != id || hdr.rva != rva
+        || hdr.flags != flags || hdr.cs_base != cs_base
+        || hdr.cflags != cflags) {
         return TCG_CACHE_V_KEY;
     }
     if (!file_read(f, e->off, buf, e->len)) {
@@ -1431,11 +1472,12 @@ int tcg_cache_file_get(const TCGCacheFile *f, const TCGCacheIdx *e,
         || env_check(env, qemu_xxh3_64(env + 1, alen)) != env->check) {
         return TCG_CACHE_V_CHECK;
     }
-    /* The artifact's own key agrees with its envelope's. */
-    if (env->pad || alen < sizeof(TCGCacheArt)
+    /* A TB's own key agrees with its envelope's. */
+    if (kind == TCG_CACHE_KIND_TB
+        && (alen < sizeof(TCGCacheArt)
         || ((const TCGCacheArt *)(env + 1))->tb_flags != env->flags
         || ((const TCGCacheArt *)(env + 1))->cflags != env->cflags
-        || ((const TCGCacheArt *)(env + 1))->cs_base != env->cs_base) {
+        || ((const TCGCacheArt *)(env + 1))->cs_base != env->cs_base)) {
         return TCG_CACHE_V_KEY;
     }
     *envp = env;
@@ -1463,8 +1505,9 @@ typedef struct SelSeen {
 } SelSeen;
 
 /* One file's candidates for a key; true if @use stopped the lookup. */
-static bool file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
-                        uint32_t flags, uint64_t cs_base, uint32_t cflags,
+static bool file_select(const TCGCacheFile *f, uint32_t kind, uint64_t id,
+                        uint64_t rva, uint32_t flags, uint64_t cs_base,
+                        uint32_t cflags,
                         uint64_t kh, void *buf, size_t bufsz,
                         bool (*use)(const TCGCacheEnv *env, void *opaque),
                         void *opaque, uint64_t *rejects, SelSeen *seen)
@@ -1485,8 +1528,8 @@ static bool file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
         bool dup = false;
         int r;
 
-        r = tcg_cache_file_get(f, &fe[i], id, rva, flags, cs_base, cflags,
-                               buf, bufsz, &env);
+        r = tcg_cache_file_get(f, &fe[i], kind, id, rva, flags, cs_base,
+                               cflags, buf, bufsz, &env);
         st->sel_gets++;
         tcg_cache_part(&st->sel_get_ns, &tp);
         if (r == TCG_CACHE_V_KEY) {
@@ -1506,9 +1549,9 @@ static bool file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
                 }
                 /* Changed since: not known to be a copy. */
                 dup = !tcg_cache_test_reget_fail
-                      && !tcg_cache_file_get(seen->f[k], &seen->e[k], id, rva,
-                                          flags, cs_base, cflags, seen->buf2,
-                                          bufsz, &o)
+                      && !tcg_cache_file_get(seen->f[k], &seen->e[k], kind,
+                                             id, rva, flags, cs_base, cflags,
+                                             seen->buf2, bufsz, &o)
                       && o->len == env->len
                       && !memcmp(o + 1, env + 1, env->len - sizeof(*env));
             }
@@ -1517,7 +1560,7 @@ static bool file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
                 st->sel_dups++;
                 continue;
             }
-            r = tcg_cache_validate_hit(env + 1, env->len - sizeof(*env));
+            r = env_art_check(env, true);
             st->sel_vals++;
             tcg_cache_part(&st->sel_val_ns, &tp);
         }
@@ -1555,8 +1598,9 @@ static void sel_seen_free(SelSeen *seen)
  * bytes compared), don't count.  @buf holds the one being passed.  The
  * number passed.
  */
-int tcg_cache_file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
-                          uint32_t flags, uint64_t cs_base, uint32_t cflags,
+int tcg_cache_file_select(const TCGCacheFile *f, uint32_t kind, uint64_t id,
+                          uint64_t rva, uint32_t flags, uint64_t cs_base,
+                          uint32_t cflags,
                           void *buf, size_t bufsz,
                           bool (*use)(const TCGCacheEnv *env, void *opaque),
                           void *opaque, uint64_t *rejects)
@@ -1564,9 +1608,9 @@ int tcg_cache_file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
     SelSeen seen = { .limit = TCG_CACHE_CANDS };
     int n;
 
-    file_select(f, id, rva, flags, cs_base, cflags,
-                tcg_cache_key_hash(id, rva, flags, cs_base, cflags), buf, bufsz,
-                use, opaque, rejects, &seen);
+    file_select(f, kind, id, rva, flags, cs_base, cflags,
+                tcg_cache_key_hash(kind, id, rva, flags, cs_base, cflags), buf,
+                bufsz, use, opaque, rejects, &seen);
     n = seen.n;
     sel_seen_free(&seen);
     return n;
@@ -1580,15 +1624,16 @@ int tcg_cache_file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
  * captured, so each level has its own budget.  Newer files of a level
  * can use its budget up before an older usable candidate: a bounded miss.
  */
-int tcg_cache_snap_select(const TCGCacheSnap *snap, uint64_t id, uint64_t rva,
-                          uint32_t flags, uint64_t cs_base, uint32_t cflags,
+int tcg_cache_snap_select(const TCGCacheSnap *snap, uint32_t kind,
+                          uint64_t id, uint64_t rva, uint32_t flags,
+                          uint64_t cs_base, uint32_t cflags,
                           void *buf, size_t bufsz,
                           bool (*use)(const TCGCacheEnv *env, void *opaque),
                           void *opaque, uint64_t *rejects)
 {
     SelSeen seen = { .limit = TCG_CACHE_CANDS };
     int level = TCG_CACHE_LEVEL_PACK;
-    uint64_t kh = tcg_cache_key_hash(id, rva, flags, cs_base, cflags);
+    uint64_t kh = tcg_cache_key_hash(kind, id, rva, flags, cs_base, cflags);
     int n;
 
     for (int i = 0; i < snap->n; i++) {
@@ -1599,8 +1644,8 @@ int tcg_cache_snap_select(const TCGCacheSnap *snap, uint64_t id, uint64_t rva,
         if (seen.n >= seen.limit) {
             continue;
         }
-        if (file_select(&snap->f[i], id, rva, flags, cs_base, cflags, kh,
-                        buf, bufsz, use, opaque, rejects, &seen)) {
+        if (file_select(&snap->f[i], kind, id, rva, flags, cs_base, cflags,
+                        kh, buf, bufsz, use, opaque, rejects, &seen)) {
             break;
         }
     }
@@ -1726,6 +1771,18 @@ static int sink_free_buf(void)
 void tcg_cache_sink_put(uint64_t id, uint64_t rva, uint32_t born,
                         const void *art, size_t len, int64_t now)
 {
+    const TCGCacheArt *h = art;
+    TCGCacheEnv key = {
+        .kind = TCG_CACHE_KIND_TB, .born = born, .id = id, .rva = rva,
+        .cs_base = h->cs_base, .flags = h->tb_flags, .cflags = h->cflags,
+    };
+
+    tcg_cache_sink_put_key(&key, art, len, now);
+}
+
+void tcg_cache_sink_put_key(const TCGCacheEnv *key, const void *art,
+                            size_t len, int64_t now)
+{
     size_t need = ROUND_UP(sizeof(TCGCacheEnv) + len, 8);
     bool queued = false;
 
@@ -1767,9 +1824,9 @@ void tcg_cache_sink_put(uint64_t id, uint64_t rva, uint32_t born,
         }
         return;
     }
-    sink[sink_cur].len += tcg_cache_envelope(sink[sink_cur].data
-                                             + sink[sink_cur].len, id, rva,
-                                             born, art, len);
+    sink[sink_cur].len += tcg_cache_envelope_key(sink[sink_cur].data
+                                                 + sink[sink_cur].len, key,
+                                                 art, len);
     tcg_cache_stats.sink_put++;
     qemu_mutex_unlock(&sink_lock);
     if (queued && tcg_cache_sink_wake) {
@@ -1978,8 +2035,8 @@ static void idx_sort(TCGCacheIdx *a, uint32_t n)
 static TCGCacheIdx env_idx(const TCGCacheEnv *e, uint32_t off)
 {
     return (TCGCacheIdx){
-        .khash = tcg_cache_key_hash(e->id, e->rva, e->flags, e->cs_base,
-                                    e->cflags),
+        .khash = tcg_cache_key_hash(e->kind, e->id, e->rva, e->flags,
+                                    e->cs_base, e->cflags),
         .off = off, .len = e->len,
     };
 }
@@ -2238,8 +2295,8 @@ static size_t write_file(void **outp, size_t cap, bool pack, uint64_t tick,
             const TCGCacheEnv *e = (const void *)((const uint8_t *)data + o);
 
             ids[at] = e->id;
-            khs[at] = tcg_cache_key_hash(e->id, e->rva, e->flags, e->cs_base,
-                                         e->cflags);
+            khs[at] = tcg_cache_key_hash(e->kind, e->id, e->rva, e->flags,
+                                         e->cs_base, e->cflags);
             rel[at] = o;
             lens[at] = e->len;
             o += ROUND_UP(e->len, 8);
@@ -2324,7 +2381,6 @@ TCGCacheIdx tcg_cache_env_idx(const TCGCacheEnv *e, uint32_t off)
 
 int tcg_cache_env_verify(const TCGCacheEnv *env, size_t len)
 {
-    const TCGCacheArt *h = (const void *)(env + 1);
     uint64_t ah;
     size_t alen;
 
@@ -2338,11 +2394,7 @@ int tcg_cache_env_verify(const TCGCacheEnv *env, size_t len)
         || env_content(env, ah) != env->content) {
         return TCG_CACHE_V_CHECK;
     }
-    if (env->pad || alen < sizeof(TCGCacheArt) || h->tb_flags != env->flags
-        || h->cflags != env->cflags || h->cs_base != env->cs_base) {
-        return TCG_CACHE_V_KEY;
-    }
-    return tcg_cache_validate(env + 1, alen);
+    return env_art_check(env, false);
 }
 
 size_t tcg_cache_pack_layout(TCGCacheFileHdr *h, uint64_t generation,
@@ -2404,12 +2456,12 @@ static int check_one(const TCGCacheFile *f, const TCGCacheIdx *e,
     if (!file_read(f, e->off, &hdr, sizeof(hdr))) {
         return TCG_CACHE_V_FAULT;
     }
-    r = tcg_cache_file_get(f, e, hdr.id, hdr.rva, hdr.flags, hdr.cs_base,
-                           hdr.cflags, buf, bufsz, &env);
+    r = tcg_cache_file_get(f, e, hdr.kind, hdr.id, hdr.rva, hdr.flags,
+                           hdr.cs_base, hdr.cflags, buf, bufsz, &env);
     if (r) {
         return r;
     }
-    return tcg_cache_validate(env + 1, env->len - sizeof(*env));
+    return env_art_check(env, false);
 }
 
 static int off_cmp(const void *a, const void *b)
@@ -2463,8 +2515,8 @@ static uint64_t check_index(const TCGCacheFile *f)
         at = bsearch(&x.off, offs, m, sizeof(*offs), off_cmp);
         if (!at || test_and_set_bit(at - offs, seen)
             || !file_read(f, x.off, &e, sizeof(e)) || e.len != x.len
-            || tcg_cache_key_hash(e.id, e.rva, e.flags, e.cs_base, e.cflags)
-               != x.khash) {
+            || tcg_cache_key_hash(e.kind, e.id, e.rva, e.flags, e.cs_base,
+                                  e.cflags) != x.khash) {
             bad++;
             continue;
         }
@@ -3458,7 +3510,8 @@ static int fuzz_known(void)
     }
     fails += xxh3_known_answers();
     /* The key's serialization: xxHash's XXH3_64bits of the four words. */
-    if (tcg_cache_key_hash(0x0123456789abcdefull, 0x1000, 0x40, 0x23, 0x7)
+    if (tcg_cache_key_hash(TCG_CACHE_KIND_TB, 0x0123456789abcdefull, 0x1000,
+                           0x40, 0x23, 0x7)
         != 0x653c9bea24377034ull) {
         fprintf(stderr, "xtcg-cache fuzz: key hash wrong\n");
         fails++;
@@ -3516,8 +3569,8 @@ static int fuzz_select(const TCGCacheEnv *e, const TCGCacheEnv *other)
     TCGCacheIdx *idx;
     FuzzSel u = { };
     void *file, *buf = g_malloc(sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX);
-    uint64_t kh = tcg_cache_key_hash(e->id, e->rva, e->flags, e->cs_base,
-                                     e->cflags);
+    uint64_t kh = tcg_cache_key_hash(e->kind, e->id, e->rva, e->flags,
+                                     e->cs_base, e->cflags);
     int fails = 0;
 
     for (int i = 0; i < 5; i++) {
@@ -3554,8 +3607,9 @@ static int fuzz_select(const TCGCacheEnv *e, const TCGCacheEnv *other)
     fuzz_sel_base = file;
     fuzz_sel_other_rva = other->rva;
     qsort(idx, f.hdr.n_index, sizeof(*idx), fuzz_sel_cmp);
-    tcg_cache_file_select(&f, e->id, e->rva, e->flags, e->cs_base, e->cflags,
-                          buf, sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
+    tcg_cache_file_select(&f, e->kind, e->id, e->rva, e->flags, e->cs_base,
+                          e->cflags, buf,
+                          sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
                           fuzz_sel_use, &u, NULL);
     if (u.n != 2 || u.content[0] == u.content[1]) {
         fprintf(stderr, "xtcg-cache fuzz: select passed %d candidates\n",
@@ -3598,6 +3652,9 @@ static int fuzz_envelopes(const TCGCacheFile *f, const uint8_t *snap,
             continue;
         }
         memcpy(&env, snap + e.off, sizeof(env));
+        if (env.kind != TCG_CACHE_KIND_TB) {
+            continue;
+        }
         ah = qemu_xxh3_64(snap + e.off + sizeof(env), e.len - sizeof(env));
         memcpy(hdr, &env, sizeof(hdr));
         memcpy(hdr + offsetof(TCGCacheEnv, check), &ah, sizeof(ah));
@@ -4110,8 +4167,9 @@ int tcg_cache_fuzz_file(const void *map, size_t size, uint64_t seed,
             continue;
         }
         k = tcg_cache_file_find(&f, hdr.id,
-                                tcg_cache_key_hash(hdr.id, hdr.rva, hdr.flags,
-                                                   hdr.cs_base, hdr.cflags),
+                                tcg_cache_key_hash(hdr.kind, hdr.id, hdr.rva,
+                                                   hdr.flags, hdr.cs_base,
+                                                   hdr.cflags),
                                 got, TCG_CACHE_PROBES);
         for (int j = 0; j < k; j++) {
             found |= got[j].off == e.off;
@@ -4134,9 +4192,9 @@ int tcg_cache_fuzz_file(const void *map, size_t size, uint64_t seed,
 
             if (!file_entry(&f, i, &e) || !e.khash
                 || !file_read(&f, e.off, &hdr, sizeof(hdr))
-                || tcg_cache_file_get(&f, &e, hdr.id, hdr.rva, hdr.flags,
-                                      hdr.cs_base, hdr.cflags, buf, bufsz,
-                                      &env)
+                || tcg_cache_file_get(&f, &e, TCG_CACHE_KIND_TB, hdr.id,
+                                      hdr.rva, hdr.flags, hdr.cs_base,
+                                      hdr.cflags, buf, bufsz, &env)
                 || (got && two[0]->rva == env->rva)) {
                 continue;
             }
@@ -4197,9 +4255,9 @@ int tcg_cache_fuzz_file(const void *map, size_t size, uint64_t seed,
 
         if (!file_entry(&f, i, &e) || !e.khash
             || !file_read(&f, e.off, &hdr, sizeof(hdr))
-            || tcg_cache_file_get(&f, &e, hdr.id, hdr.rva, hdr.flags,
-                                  hdr.cs_base, hdr.cflags, buf, bufsz,
-                                  &env)) {
+            || tcg_cache_file_get(&f, &e, TCG_CACHE_KIND_TB, hdr.id, hdr.rva,
+                                  hdr.flags, hdr.cs_base, hdr.cflags, buf,
+                                  bufsz, &env)) {
             continue;
         }
         done++;

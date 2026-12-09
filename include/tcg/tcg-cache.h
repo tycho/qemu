@@ -403,7 +403,26 @@ int tcg_cache_dump_line(char *buf, size_t size, uint64_t id, uint64_t rva,
 #define TCG_CACHE_ENV_MAGIC     0x45435458      /* "XTCE" */
 #define TCG_CACHE_SEG_MAGIC     0x53435458      /* "XTCS" */
 #define TCG_CACHE_PACK_MAGIC    0x50435458      /* "XTCP" */
-#define TCG_CACHE_FILE_VERSION  4
+#define TCG_CACHE_FILE_VERSION  5
+
+/*
+ * What an envelope holds.  Keys, content identities and lookups are each
+ * kind's own.  A TB's artifact is this file's; other kinds are validated
+ * by their owner (tcg_cache_kind_validate), and an unknown kind, or one
+ * without its validator, is refused.
+ */
+enum {
+    TCG_CACHE_KIND_TB,
+    TCG_CACHE_KIND_UNIT,    /* a unit of the x64 module's x-direct */
+    TCG_CACHE_KINDS
+};
+
+/*
+ * A kind's validation of an envelope's artifact (env + 1, env->len less
+ * the envelope's header), against the envelope's key: TCG_CACHE_V_*.  Set
+ * by the kind's owner before any lookup.
+ */
+extern int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env);
 
 /* The readers' hard limits. */
 #define TCG_CACHE_ART_MAX           (64 * 1024)
@@ -424,7 +443,7 @@ typedef struct TCGCacheEnv {
     uint32_t magic;
     uint32_t len;           /* this envelope and its artifact */
     uint32_t born;          /* days since the epoch, at first capture */
-    uint32_t pad;
+    uint32_t kind;          /* TCG_CACHE_KIND_* */
     uint64_t id, rva, cs_base;
     uint32_t flags, cflags;
     /* XXH3_64 of the key and the artifact's XXH3_64, not born */
@@ -634,6 +653,12 @@ enum {
 size_t tcg_cache_envelope(void *out, uint64_t id, uint64_t rva,
                           uint32_t born, const void *art, size_t len);
 /*
+ * The same for an artifact of any kind: @key's kind, key fields and born
+ * (its other fields ignored).
+ */
+size_t tcg_cache_envelope_key(void *out, const TCGCacheEnv *key,
+                              const void *art, size_t len);
+/*
  * A file of the envelopes in @data (a pack if @pack), g_malloc'd; NULL if
  * the envelopes aren't back to back and bounded, or a reader would refuse
  * the file.
@@ -654,8 +679,8 @@ int tcg_cache_file_open(TCGCacheFile *f, const void *map, size_t size,
                         void (*fault)(int64_t));
 void tcg_cache_file_close(TCGCacheFile *f);
 /* The hash a key's index entries carry (tcg_cache_file_find's @kh). */
-uint64_t tcg_cache_key_hash(uint64_t id, uint64_t rva, uint32_t flags,
-                            uint64_t cs_base, uint32_t cflags);
+uint64_t tcg_cache_key_hash(uint32_t kind, uint64_t id, uint64_t rva,
+                            uint32_t flags, uint64_t cs_base, uint32_t cflags);
 /*
  * Up to @max index entries with key hash @kh in image @id, or -1 if the
  * index is damaged.
@@ -664,7 +689,8 @@ int tcg_cache_file_find(const TCGCacheFile *f, uint64_t id, uint64_t kh,
                         TCGCacheIdx *out, int max);
 /* An entry's envelope copied into @buf and checked against the key. */
 int tcg_cache_file_get(const TCGCacheFile *f, const TCGCacheIdx *e,
-                       uint64_t id, uint64_t rva, uint32_t flags,
+                       uint32_t kind, uint64_t id, uint64_t rva,
+                       uint32_t flags,
                        uint64_t cs_base, uint32_t cflags, void *buf,
                        size_t buf_size, const TCGCacheEnv **envp);
 void tcg_cache_nofault(int64_t code);
@@ -714,6 +740,9 @@ extern void (*tcg_cache_sink_wake)(void);
 void tcg_cache_sink_init(void);
 void tcg_cache_sink_put(uint64_t id, uint64_t rva, uint32_t born,
                         const void *art, size_t len, int64_t now);
+/* The same for an artifact of any kind (tcg_cache_envelope_key's @key). */
+void tcg_cache_sink_put_key(const TCGCacheEnv *key, const void *art,
+                            size_t len, int64_t now);
 void *tcg_cache_sink_take(int64_t now, int64_t age_ns, bool force,
                           bool trylock, size_t *lenp);
 void tcg_cache_sink_give(void *data);
@@ -795,13 +824,15 @@ void tcg_cache_dir_fork_end(bool child);
  * The distinct, validated candidates for a key, each passed to @use until
  * it returns true; why others were refused counted in @rejects.
  */
-int tcg_cache_file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
-                          uint32_t flags, uint64_t cs_base, uint32_t cflags,
+int tcg_cache_file_select(const TCGCacheFile *f, uint32_t kind, uint64_t id,
+                          uint64_t rva, uint32_t flags, uint64_t cs_base,
+                          uint32_t cflags,
                           void *buf, size_t bufsz,
                           bool (*use)(const TCGCacheEnv *env, void *opaque),
                           void *opaque, uint64_t *rejects);
-int tcg_cache_snap_select(const TCGCacheSnap *snap, uint64_t id, uint64_t rva,
-                          uint32_t flags, uint64_t cs_base, uint32_t cflags,
+int tcg_cache_snap_select(const TCGCacheSnap *snap, uint32_t kind,
+                          uint64_t id, uint64_t rva, uint32_t flags,
+                          uint64_t cs_base, uint32_t cflags,
                           void *buf, size_t bufsz,
                           bool (*use)(const TCGCacheEnv *env, void *opaque),
                           void *opaque, uint64_t *rejects);
