@@ -138,6 +138,12 @@ static void tcg_follow_settings(void)
 {
     bool acqrel = tcg_tso_mode == TCG_TSO_ACQREL;
 
+    /*
+     * x-tso=acqrel: promoted crossing loads ordered by an address dependency
+     * where that is cheaper
+     */
+    tcg_tso_chain = acqrel && tcg_tso_chain_auto();
+
     /* x-tso=acqrel: 16-byte crossings found by the host's fault */
     tcg_tso_fault = acqrel && tcg_tso_fault_supported();
 

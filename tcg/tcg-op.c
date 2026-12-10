@@ -660,6 +660,14 @@ void tcg_gen_clzi(TCGType type, TCGTemp *dst, TCGTemp *src1, int64_t src2)
     tcg_gen_clz(type, dst, src1, tcg_constant_internal(type, src2));
 }
 
+void tcg_gen_addr_dep(TCGType type, TCGTemp *ret, TCGTemp *addr,
+                      TCGTemp *dep)
+{
+    tcg_debug_assert(tcg_op_supported(INDEX_op_addr_dep, type, 0));
+    tcg_gen_op3(INDEX_op_addr_dep, type, temp_arg(ret), temp_arg(addr),
+                temp_arg(dep));
+}
+
 /*
  * The CRC-32C of the low 8 << size bits of val, continuing from the low
  * 32 bits of acc (reflected, no inversion in or out), zero-extended; size
