@@ -1185,6 +1185,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op == XTD_DPPS && dt_off("dpps")) {
         return XTD_NONE;
     }
+    if (op == XTD_CVTPD2PS && dt_off("pd2ps")) {
+        return XTD_NONE;
+    }
     if (op == XTD_VTESTP && dt_off("vtestp")) {
         return XTD_NONE;
     }
@@ -1891,7 +1894,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *def = xbit(d);
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
-    case XTD_CVTDQ2PS ... XTD_CVTPS2PD:
+    case XTD_CVTDQ2PS ... XTD_CVTPS2PD: case XTD_CVTPD2PS:
         *def = xbit(d);
         *use = xbit(xreg(&o[2]));
         break;
@@ -6505,6 +6508,22 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         }
         r = vdest(u, d);
         emit(u, a64_fcvtl(false, r, l));
+        vwrite(u, d, r, VF_X);
+        return true;
+    case XTD_CVTPD2PS:
+        /*
+         * FCVTN: the two doubles narrowed under the guest's FP mode, as
+         * CVTSD2SS's FCVT; the upper half zeroed.
+         */
+        if (d < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
+            return NO(u);
+        }
+        l = vsrc(u, in, 2, 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        emit(u, a64_fcvtn(r, l));
         vwrite(u, d, r, VF_X);
         return true;
     case XTD_DPPS:

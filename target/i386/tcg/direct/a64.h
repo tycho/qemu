@@ -1058,6 +1058,12 @@ static inline uint32_t a64_vfneg(bool dbl, int rd, int rn)
     return 0x6ea0f800 | ((uint32_t)dbl << 22) | (rn << 5) | rd;
 }
 
+/* FCVTN Vd.2s, Vn.2d: the upper half zeroed */
+static inline uint32_t a64_fcvtn(int rd, int rn)
+{
+    return 0x0e616800 | (rn << 5) | rd;
+}
+
 /* FCVTL Vd.2d, Vn.2s; TWO: FCVTL2, from Vn's upper half (.4s) */
 static inline uint32_t a64_fcvtl(bool two, int rd, int rn)
 {
