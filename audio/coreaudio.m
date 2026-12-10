@@ -49,6 +49,7 @@ typedef struct coreaudioVoiceOut {
     UInt32 device_frame_size;
     AudioDeviceIOProcID ioprocid;
     bool enabled;
+    bool primed;
 } CoreaudioVoiceOut;
 
 static const AudioObjectPropertyAddress voice_out_addr = {
@@ -328,8 +329,22 @@ static OSStatus out_device_ioproc(
     frame_size = core->device_frame_size;
     pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
 
+    /*
+     * Jitter buffer: start playing only once half of the ring is queued, and
+     * prime again after an underrun. Without the cushion, playback runs with
+     * about one buffer queued, and every late audio timer (the main loop also
+     * runs the vCPUs' I/O and virgl) costs a whole buffer of silence.
+     */
+    if (!core->primed && pending_frames < hw->samples / 2) {
+        inInputTime = 0;
+        coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(priming)");
+        return 0;
+    }
+    core->primed = true;
+
     /* if there are not enough samples, set signal and return */
     if (pending_frames < frame_size) {
+        core->primed = false;
         inInputTime = 0;
         coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(empty)");
         return 0;
@@ -647,6 +662,9 @@ static void coreaudio_enable_out(HWVoiceOut *hw, bool enable)
     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
 
     core->enabled = enable;
+    if (enable) {
+        core->primed = false;
+    }
     update_out_device_playback_state(core);
 }
 

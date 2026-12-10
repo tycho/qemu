@@ -2739,6 +2739,33 @@ static void hvf_inject_data_abort(CPUState *cpu, uint64_t far, bool iswrite)
                         target_el);
 }
 
+/*
+ * Whether to retry a read of @ipa that faulted: RAM, or a ROM device in
+ * romd mode, is mapped into the guest unless a memory topology update had
+ * it unmapped for a while.  Retry an address only once in a row, so that
+ * RAM that hvf cannot map (not aligned to the IPA granule) is still
+ * emulated.
+ */
+static bool hvf_retry_read(AddressSpace *as, hwaddr ipa)
+{
+    static __thread hwaddr last_retry = -1;
+    MemoryRegionSection section;
+    bool retry = false;
+
+    if (ipa == last_retry) {
+        last_retry = -1;
+        return false;
+    }
+    section = memory_region_find(as->root, ipa, 1);
+    if (section.mr) {
+        retry = memory_region_is_ram(section.mr) ||
+                memory_region_is_romd(section.mr);
+        memory_region_unref(section.mr);
+    }
+    last_retry = retry ? ipa : -1;
+    return retry;
+}
+
 static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
 {
     CPUARMState *env = cpu_env(cpu);
@@ -2838,6 +2865,17 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
                 /* Retry with page writes enabled. */
                 break;
             }
+        }
+
+        /*
+         * A memory topology update unmaps and maps again every range it
+         * touches.  A vCPU that reads such a range in between only gets
+         * here once the update is done and the RAM is mapped again, so
+         * retry the access instead of emulating it: it may well have no
+         * valid syndrome (a load pair or SIMD access from memcpy).
+         */
+        if (!iswrite && hvf_retry_read(as, ipa)) {
+            break;
         }
 
         /* The guest's stage 1 translation tables aren't in RAM. */
