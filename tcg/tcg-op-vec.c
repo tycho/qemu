@@ -409,6 +409,16 @@ void tcg_gen_sha1m_vec(TCGv_vec r, TCGv_vec a, TCGv_vec e, TCGv_vec w)
     do_crypto(INDEX_op_sha1m_vec, MO_32, 3, r, a, e, w);
 }
 
+void tcg_gen_sha1h_vec(TCGv_vec r, TCGv_vec a)
+{
+    do_crypto(INDEX_op_sha1h_vec, MO_32, 1, r, a, NULL, NULL);
+}
+
+void tcg_gen_sha1su1_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b)
+{
+    do_crypto(INDEX_op_sha1su1_vec, MO_32, 2, r, a, b, NULL);
+}
+
 void tcg_gen_aese_vec(TCGv_vec r, TCGv_vec a, TCGv_vec k)
 {
     do_crypto(INDEX_op_aese_vec, MO_8, 2, r, a, k, NULL);
