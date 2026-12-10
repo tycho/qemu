@@ -226,6 +226,12 @@ static inline uint32_t a64_bic(bool sf, int rd, int rn, int rm)
     return 0x0a200000 | a64_sf(sf) | (rm << 16) | (rn << 5) | rd;
 }
 
+/* BICS rd, rn, rm: N and Z of the result, C and V 0 */
+static inline uint32_t a64_bics(bool sf, int rd, int rn, int rm)
+{
+    return 0x6a200000 | a64_sf(sf) | (rm << 16) | (rn << 5) | rd;
+}
+
 /* SMULH xd, xn, xm and SMULL xd, wn, wm */
 static inline uint32_t a64_smulh(int rd, int rn, int rm)
 {
