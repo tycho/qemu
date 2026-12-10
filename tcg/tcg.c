@@ -337,6 +337,24 @@ bool tcg_can_ldst_acqrel(void)
     return TCG_TARGET_HAS_qemu_ldst_acqrel;
 }
 
+/*
+ * Whether an op after @mark is a sync point, where the globals' values must
+ * be in memory for something outside the op stream to see: a call, an op
+ * with side effects (a guest memory access may fault, and the fault sees
+ * the guest's registers), a branch, label or exit.  Ops that read a global
+ * explicitly are not sync points.
+ */
+bool tcg_sync_point_since(TCGOp *mark)
+{
+    for (TCGOp *op = QTAILQ_NEXT(mark, link); op; op = QTAILQ_NEXT(op, link)) {
+        if (tcg_op_defs[op->opc].flags &
+            (TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool tcg_can_tso_chain(void)
 {
     return tcg_op_supported(INDEX_op_addr_dep, TCG_TYPE_REG, 0);

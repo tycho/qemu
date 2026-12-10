@@ -744,6 +744,15 @@ QEMU_ARG_NONNULL
 void tcg_gen_ld_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset);
 QEMU_ARG_NONNULL
 void tcg_gen_st_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset);
+/*
+ * Whether the global at @base + @offset is a copy of @val as it was after
+ * op @mark (a tcg_last_op(); if @mark moved @val from another temp, that
+ * one too), as far as the ops since show: false means "not shown".  For a
+ * front end that keeps another form of a value it stored or loaded.  @val
+ * must be a temp, not a global, and @mark still in the current op stream.
+ */
+bool tcg_vec_global_is_copy(TCGOp *mark, TCGv_vec val, TCGv_ptr base,
+                            TCGArg offset);
 QEMU_ARG_NONNULL
 void tcg_gen_stl_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset, TCGType t);
 
