@@ -28,6 +28,11 @@
  * (they must not cross 16 bytes; the backend checks).
  */
 #define TCG_TARGET_HAS_qemu_ldst_acqrel (have_lrcpc && have_lse2)
+/*
+ * Chains of promoted loads pay where barriers cost more than the address
+ * dependencies that replace them: on Apple's cores, not on Oryon.
+ */
+#define TCG_TARGET_TSO_CHAIN_AUTO (cpuinfo & CPUINFO_APPLE)
 /* 16-byte aligned, single-copy atomic acquire/release: LDIAPP/STILP */
 #define TCG_TARGET_HAS_qemu_ldst_i128_acqrel \
     (TCG_TARGET_HAS_qemu_ldst_acqrel && have_lrcpc3)

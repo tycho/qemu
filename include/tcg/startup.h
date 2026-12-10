@@ -89,6 +89,14 @@ extern bool tcg_tso_vec_atomic;
 extern bool tcg_tso_stack;
 
 /*
+ * With TCG_TSO_ACQREL, a promoted load (MO_ACQ_REL_CROSS) is a plain load
+ * ordered before the next ordered load by an address dependency, and the
+ * barrier a load-acquire stands for is shared by a chain of them
+ * (accel property x-tso-chain; tcg_gen_qemu_ld_int).
+ */
+extern bool tcg_tso_chain;
+
+/*
  * With TCG_TSO_ACQREL, a guest insn whose MO_ACQ_REL accesses have crossed
  * a 16-byte boundary is promoted: retranslated with MO_ACQ_REL_CROSS, a
  * form that handles any alignment without a data-dependent branch.
@@ -123,6 +131,13 @@ bool tcg_tso_fault_resume(void *puc);
 
 /* True if the host backend can emit MO_ACQ_REL accesses. */
 bool tcg_can_ldst_acqrel(void);
+
+/*
+ * Whether the backend can chain promoted loads (x-tso-chain), and whether
+ * it pays on this host ("auto").
+ */
+bool tcg_can_tso_chain(void);
+bool tcg_tso_chain_auto(void);
 
 /*
  * tcg_atomic: guest atomic read-modify-write accesses (xchg, add, and, or,

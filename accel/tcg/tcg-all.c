@@ -734,6 +734,28 @@ static void tcg_set_tso_stack(Object *obj, bool value, Error **errp)
     tcg_tso_stack = value;
 }
 
+static char *tcg_get_tso_chain(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_tso_chain ? "on" : "off");
+}
+
+static void tcg_set_tso_chain(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "auto")) {
+        tcg_tso_chain = tcg_tso_chain_auto();
+    } else if (!strcmp(value, "on")) {
+        if (!tcg_can_tso_chain()) {
+            error_setg(errp, "x-tso-chain=on is not supported on this host");
+            return;
+        }
+        tcg_tso_chain = true;
+    } else if (!strcmp(value, "off")) {
+        tcg_tso_chain = false;
+    } else {
+        error_setg(errp, "Invalid 'x-tso-chain' value: %s", value);
+    }
+}
+
 static char *tcg_get_tso_vec(Object *obj, Error **errp)
 {
     return g_strdup(tcg_tso_vec_atomic ? "atomic" :
@@ -1718,6 +1740,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-tso-stack",
         "qemu-user: guest accesses to the thread's own stack (x86: RSP-based, "
         "push/pop/call/ret) get no memory-order constraint");
+
+    object_class_property_add_str(oc, "x-tso-chain",
+                                  tcg_get_tso_chain, tcg_set_tso_chain);
+    object_class_property_set_description(oc, "x-tso-chain",
+        "with x-tso=acqrel, loads promoted for crossing 16 bytes are ordered "
+        "by address dependencies, with one barrier per chain of them "
+        "(off, on, auto: on where it pays, Apple's cores)");
 
     object_class_property_add_bool(oc, "x-simd", tcg_get_simd, tcg_set_simd);
     object_class_property_set_description(oc, "x-simd",

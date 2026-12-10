@@ -285,6 +285,7 @@ bool tcg_iopl_runtime;
 TCGTsoMode tcg_tso_mode;
 bool tcg_reserial;
 bool tcg_tso_stack;
+bool tcg_tso_chain;
 bool tcg_tso_vec_group;
 bool tcg_tso_vec_none;
 bool tcg_tso_vec_atomic;
@@ -334,6 +335,20 @@ bool tcg_tso_cross_promoted(uint64_t pc)
 bool tcg_can_ldst_acqrel(void)
 {
     return TCG_TARGET_HAS_qemu_ldst_acqrel;
+}
+
+bool tcg_can_tso_chain(void)
+{
+    return tcg_op_supported(INDEX_op_addr_dep, TCG_TYPE_REG, 0);
+}
+
+bool tcg_tso_chain_auto(void)
+{
+#ifdef TCG_TARGET_TSO_CHAIN_AUTO
+    return tcg_can_tso_chain() && TCG_TARGET_TSO_CHAIN_AUTO;
+#else
+    return false;
+#endif
 }
 
 bool tcg_vecld;
@@ -1787,6 +1802,7 @@ static const TCGOutOpLoad outop_ld = {
 /* Register allocation descriptions for every TCGOpcode. */
 static const TCGOutOp * const all_outop[NB_OPS] = {
     OUTOP(INDEX_op_add, TCGOutOpBinary, outop_add),
+    OUTOP(INDEX_op_addr_dep, TCGOutOpBinary, outop_addr_dep),
     /* addc1o is implemented with set_carry + addcio */
     OUTOP(INDEX_op_addc1o, TCGOutOpBinary, outop_addcio),
     OUTOP(INDEX_op_addci, TCGOutOpAddSubCarry, outop_addci),
@@ -3004,6 +3020,7 @@ void tcg_func_start(TCGContext *s)
     s->tso_run_ld = false;
     s->tso_run_st = false;
     s->tso_run_emit = false;
+    s->tso_dep = NULL;
     s->chain_dead_used = false;
     tcg_pool_reset(s);
     s->boundary_in = false;
@@ -3814,6 +3831,18 @@ static void tcg_gen_callN(void *func, TCGHelperInfo *info,
     if (unlikely(g_once_init_enter(HELPER_INFO_INIT(info)))) {
         init_call_layout(info);
         g_once_init_leave(HELPER_INFO_INIT(info), HELPER_INFO_INIT_VAL(info));
+    }
+
+    /*
+     * A helper may access guest memory: a run of grouped guest accesses
+     * ends before it, as before the ops tcg_emit_op checks.  A helper
+     * without side effects doesn't (a guest access may fault).
+     */
+    if (unlikely(tcg_ctx->tso_run_ld || tcg_ctx->tso_run_st) &&
+        !tcg_ctx->tso_run_emit && !tcg_ctx->ldst_unordered &&
+        !tcg_ctx->emit_before_op &&
+        !(info->flags & TCG_CALL_NO_SIDE_EFFECTS)) {
+        tcg_tso_run_end();
     }
 
     total_args = info->nr_out + info->nr_in + 2;
@@ -9965,6 +9994,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     case INDEX_op_add:
     case INDEX_op_addcio:
     case INDEX_op_addco:
+    case INDEX_op_addr_dep:
     case INDEX_op_and:
     case INDEX_op_andc:
     case INDEX_op_clz:

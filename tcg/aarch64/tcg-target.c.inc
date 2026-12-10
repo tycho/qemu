@@ -4309,6 +4309,23 @@ static void tcg_out_set_carry(TCGContext *s)
                  TCG_REG_XZR, TCG_REG_XZR, TCG_REG_XZR);
 }
 
+/*
+ * a0 = a1, with an address dependency on a2: a load from a0 is ordered
+ * after the load that produced a2.  EOR of a register with itself carries
+ * the dependency, though its value is always zero.
+ */
+static void tgen_addr_dep(TCGContext *s, TCGType type,
+                          TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I64, TCG_REG_TMP0, a2, a2);
+    tcg_out_insn(s, addsub_shift, ADD, type, a0, a1, TCG_REG_TMP0);
+}
+
+static const TCGOutOpBinary outop_addr_dep = {
+    .base.static_constraint = C_O1_I2(r, r, r),
+    .out_rrr = tgen_addr_dep,
+};
+
 static void tgen_and(TCGContext *s, TCGType type,
                      TCGReg a0, TCGReg a1, TCGReg a2)
 {
