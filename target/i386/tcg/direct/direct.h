@@ -268,6 +268,7 @@ typedef enum XtdOp {
     XTD_UCOMI,      /* UCOMISS/UCOMISD */
     XTD_COMI,       /* COMISS/COMISD */
     XTD_FCMP,       /* CMPPS/PD/SS/SD, predicates 0-7 */
+    XTD_DPPS,       /* DPPS, VDPPS (128 bits) */
     /*
      * The FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB), by kind then form: 231,
      * 213, 132; scalar (SS/SD) by an odd opcode, else packed (PS/PD).

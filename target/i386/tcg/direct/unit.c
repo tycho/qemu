@@ -1182,6 +1182,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op == XTD_INSERTPS && dt_off("insertps")) {
         return XTD_NONE;
     }
+    if (op == XTD_DPPS && dt_off("dpps")) {
+        return XTD_NONE;
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -1900,7 +1903,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
     case XTD_MOVSS_RR ... XTD_MOVHLPS:
-    case XTD_FADD ... XTD_FMAX: case XTD_FCMP:
+    case XTD_FADD ... XTD_FMAX: case XTD_FCMP: case XTD_DPPS:
     case XTD_CVTSI2SX: case XTD_CVTSS2SD: case XTD_CVTSD2SS:
         /* d's other elements are kept (packed: d an operand). */
         *def = xbit(d);
@@ -6173,6 +6176,65 @@ static int vbase(XtdUnit *u, int d, int a, int l)
 }
 
 /*
+ * DPPS/VDPPS, 128 bits, as TCG's native form: the elements IMM[7:4] leaves
+ * out +0.0 in both sources (by AND, so they raise nothing), the products,
+ * then x86's order of additions, (p0 + p1) + (p2 + p3), by FADDP twice
+ * (every element computes one of the same sums, so the same flags); the
+ * sum to the elements IMM[3:0] selects, +0.0 elsewhere.
+ */
+static bool fp_dpps(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), a = xreg(&o[1]), ki = -1, ko = -1, l, al, p, t, r;
+    unsigned imm = in->d.immediate & 0xff;
+    uint64_t m[2][2] = { { 0, 0 }, { 0, 0 } };
+
+    if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
+        return NO(u);
+    }
+    for (int j = 0; j < 4; j++) {
+        uint64_t e = 0xffffffffull << (32 * (j & 1));
+
+        if (imm & (16u << j)) {
+            m[0][j / 2] |= e;
+        }
+        if (imm & (1u << j)) {
+            m[1][j / 2] |= e;
+        }
+    }
+    if ((imm >> 4) != 15) {
+        ki = vcache_lit(u, m[0][0], m[0][1]);
+    }
+    if ((imm & 15) != 15) {
+        ko = vcache_lit(u, m[1][0], m[1][1]);
+    }
+    vconv(u, a, VF_X);
+    l = vsrc(u, in, 2, 4);
+    if (l < 0 || u->vfail) {
+        return NO(u);
+    }
+    al = u->vs.x[a].loc;
+    p = vtemp(u, -1);
+    if (ki >= 0) {
+        t = vtemp(u, p);
+        emit(u, a64_v3(0, p, al, ki));
+        emit(u, a64_v3(0, t, l, ki));
+        emit(u, a64_vfp3(2, false, p, p, t));
+    } else {
+        emit(u, a64_vfp3(2, false, p, al, l));
+    }
+    emit(u, a64_faddp(false, p, p, p));
+    emit(u, a64_faddp(false, p, p, p));
+    r = vdest(u, d);
+    emit(u, a64_dupv(2, r, p, 0));
+    if (ko >= 0) {
+        emit(u, a64_v3(0, r, r, ko));
+    }
+    vwrite(u, d, r, VF_X);
+    return !u->vfail;
+}
+
+/*
  * The SSE floating point moves and operations (legacy encodings).  The
  * arithmetic runs under the guest's FP mode (the engine holds it while
  * units run), as TCG's native forms do: one host instruction each, whose
@@ -6438,6 +6500,8 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         emit(u, a64_fcvtl(false, r, l));
         vwrite(u, d, r, VF_X);
         return true;
+    case XTD_DPPS:
+        return fp_dpps(u, in);
     case XTD_FMA_FIRST ... XTD_FMA_LAST: {
         /*
          * As TCG's native form (gen_fma_native_s): operands A * B + C in
