@@ -1007,8 +1007,8 @@ static void flag_effects(XtdInsn *in)
         in->fdef = F_ALL & ~F_Z;        /* ZF kept; all but CF undefined */
         break;
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
-    case XTD_MUL: case XTD_IMUL1:
-    case XTD_UCOMI: case XTD_COMI: case XTD_PTEST:
+    case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR:
+    case XTD_UCOMI: case XTD_COMI: case XTD_PTEST: case XTD_VTESTP:
         in->fdef = F_ALL;
         break;
     case XTD_ROL: case XTD_ROR:
@@ -1178,6 +1178,25 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     }
     if ((op == XTD_MASKMOV_LD || op == XTD_MASKMOV_ST) && dt_off("maskmov")) {
         return XTD_NONE;
+    }
+    if (op == XTD_INSERTPS && dt_off("insertps")) {
+        return XTD_NONE;
+    }
+    if (op == XTD_DPPS && dt_off("dpps")) {
+        return XTD_NONE;
+    }
+    if (op == XTD_CVTPD2PS && dt_off("pd2ps")) {
+        return XTD_NONE;
+    }
+    if (op == XTD_HADDP && dt_off("hadd")) {
+        return XTD_NONE;
+    }
+    if (op == XTD_VTESTP && dt_off("vtestp")) {
+        return XTD_NONE;
+    }
+    if (((op == XTD_PSHUFD && in->d.b == 0x04) || op == XTD_PERMILPS) &&
+        dt_off("permil")) {
+        return XTD_NONE;    /* VPERMILPS: immediate (as VPSHUFD), register */
     }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
@@ -1814,6 +1833,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         }
         break;
     case XTD_PSHUFB: case XTD_PADDD: case XTD_SHA1MSG1: case XTD_SHA1MSG2:
+    case XTD_INSERTPS:
         *def = xbit(d);
         *use = xbit(d) | xbit(xreg(&o[2]));
         break;
@@ -1877,7 +1897,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *def = xbit(d);
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
-    case XTD_CVTDQ2PS ... XTD_CVTPS2PD:
+    case XTD_CVTDQ2PS ... XTD_CVTPS2PD: case XTD_CVTPD2PS:
         *def = xbit(d);
         *use = xbit(xreg(&o[2]));
         break;
@@ -1896,7 +1916,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
     case XTD_MOVSS_RR ... XTD_MOVHLPS:
-    case XTD_FADD ... XTD_FMAX: case XTD_FCMP:
+    case XTD_FADD ... XTD_FMAX: case XTD_FCMP: case XTD_DPPS: case XTD_HADDP:
     case XTD_CVTSI2SX: case XTD_CVTSS2SD: case XTD_CVTSD2SS:
         /* d's other elements are kept (packed: d an operand). */
         *def = xbit(d);
@@ -4541,6 +4561,50 @@ static bool lower_bitscan(XtdUnit *u, XtdInsn *in)
     return true;
 }
 
+/*
+ * BEXTR: the source shifted right by the control's START (bits 7:0) and
+ * masked to its LEN low bits (15:8); a START of the width or more gives 0,
+ * a LEN of the width or more the whole.  The flags as a logic result's (as
+ * gen_BEXTR's: CF and OF 0, AF undefined), set by BICS.
+ */
+static bool lower_bextr(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    uint8_t live = in->flive & in->fdef;
+    int r = greg(u, in, in->d.op[0].n, ot), s, c;
+    bool simm;
+    uint64_t sval;
+    uint32_t enc = 0;
+
+    if (ot < MO_32 || r < 0 || in->d.op[0].has_ea ||
+        !operand(u, in, 1, XTD_T1, &s, &simm, &sval) || simm ||
+        !operand(u, in, 2, XTD_T2, &c, &simm, &sval) || simm || c == XTD_T2) {
+        return NO(u);
+    }
+    u->a_valid = false;     /* T0 is a temporary from here */
+    a64_limm(0xff, false, &enc);
+    emit(u, a64_logic_i(0, false, XTD_T3, c, enc));
+    emit(u, a64_shiftv(1, sf, XTD_T2, s, XTD_T3));
+    emit(u, a64_addsub_i(3, false, A64_ZR, XTD_T3, sf ? 63 : 31, false));
+    emit(u, a64_csel(sf, XTD_T2, XTD_T2, A64_ZR, A64_LS));
+    emit(u, a64_bitfield(2, false, XTD_T3, c, 8, 15));
+    emit(u, a64_movw(0, sf, XTD_T0, 0, 0));
+    emit(u, a64_shiftv(0, sf, XTD_T0, XTD_T0, XTD_T3));
+    emit(u, a64_addsub_i(3, false, A64_ZR, XTD_T3, sf ? 63 : 31, false));
+    emit(u, a64_csel(sf, XTD_T0, XTD_T0, A64_ZR, A64_LS));
+    if (live & F_NZCV) {
+        emit(u, a64_bics(sf, r, XTD_T2, XTD_T0));
+        u->c_normal = true;
+    } else {
+        emit(u, a64_bic(sf, r, XTD_T2, XTD_T0));
+    }
+    if (live & F_P) {
+        emit(u, a64_mov_r(false, XTD_PF, r));
+    }
+    return true;
+}
+
 /* BSWAP r32/r64 (MOVBE, gen_MOVBE's other forms, declined). */
 static bool lower_bswap(XtdUnit *u, XtdInsn *in)
 {
@@ -6169,6 +6233,65 @@ static int vbase(XtdUnit *u, int d, int a, int l)
 }
 
 /*
+ * DPPS/VDPPS, 128 bits, as TCG's native form: the elements IMM[7:4] leaves
+ * out +0.0 in both sources (by AND, so they raise nothing), the products,
+ * then x86's order of additions, (p0 + p1) + (p2 + p3), by FADDP twice
+ * (every element computes one of the same sums, so the same flags); the
+ * sum to the elements IMM[3:0] selects, +0.0 elsewhere.
+ */
+static bool fp_dpps(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), a = xreg(&o[1]), ki = -1, ko = -1, l, al, p, t, r;
+    unsigned imm = in->d.immediate & 0xff;
+    uint64_t m[2][2] = { { 0, 0 }, { 0, 0 } };
+
+    if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
+        return NO(u);
+    }
+    for (int j = 0; j < 4; j++) {
+        uint64_t e = 0xffffffffull << (32 * (j & 1));
+
+        if (imm & (16u << j)) {
+            m[0][j / 2] |= e;
+        }
+        if (imm & (1u << j)) {
+            m[1][j / 2] |= e;
+        }
+    }
+    if ((imm >> 4) != 15) {
+        ki = vcache_lit(u, m[0][0], m[0][1]);
+    }
+    if ((imm & 15) != 15) {
+        ko = vcache_lit(u, m[1][0], m[1][1]);
+    }
+    vconv(u, a, VF_X);
+    l = vsrc(u, in, 2, 4);
+    if (l < 0 || u->vfail) {
+        return NO(u);
+    }
+    al = u->vs.x[a].loc;
+    p = vtemp(u, -1);
+    if (ki >= 0) {
+        t = vtemp(u, p);
+        emit(u, a64_v3(0, p, al, ki));
+        emit(u, a64_v3(0, t, l, ki));
+        emit(u, a64_vfp3(2, false, p, p, t));
+    } else {
+        emit(u, a64_vfp3(2, false, p, al, l));
+    }
+    emit(u, a64_faddp(false, p, p, p));
+    emit(u, a64_faddp(false, p, p, p));
+    r = vdest(u, d);
+    emit(u, a64_dupv(2, r, p, 0));
+    if (ko >= 0) {
+        emit(u, a64_v3(0, r, r, ko));
+    }
+    vwrite(u, d, r, VF_X);
+    return !u->vfail;
+}
+
+/*
  * The SSE floating point moves and operations (legacy encodings).  The
  * arithmetic runs under the guest's FP mode (the engine holds it while
  * units run), as TCG's native forms do: one host instruction each, whose
@@ -6432,6 +6555,43 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         }
         r = vdest(u, d);
         emit(u, a64_fcvtl(false, r, l));
+        vwrite(u, d, r, VF_X);
+        return true;
+    case XTD_CVTPD2PS:
+        /*
+         * FCVTN: the two doubles narrowed under the guest's FP mode, as
+         * CVTSD2SS's FCVT; the upper half zeroed.
+         */
+        if (d < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
+            return NO(u);
+        }
+        l = vsrc(u, in, 2, 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        r = vdest(u, d);
+        emit(u, a64_fcvtn(r, l));
+        vwrite(u, d, r, VF_X);
+        return true;
+    case XTD_DPPS:
+        return fp_dpps(u, in);
+    case XTD_HADDP:
+        /*
+         * FADDP: the sums of a's adjacent pairs, then the source's, each
+         * the even element plus the odd one, as x86 adds them.
+         */
+        dbl = in->ds.prefix & PREFIX_DATA;
+        if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        l = vsrc(u, in, 2, 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        dl = u->vs.x[a].loc;
+        r = vdest(u, d);
+        emit(u, a64_faddp(dbl, r, dl, l));
         vwrite(u, d, r, VF_X);
         return true;
     case XTD_FMA_FIRST ... XTD_FMA_LAST: {
@@ -6786,6 +6946,37 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_pinsrw(XtdUnit *u, XtdInsn *in, bool vex);
+
+/*
+ * INSERTPS/VINSERTPS: d = a with one element replaced, by the element of
+ * a register IMM[7:6] selects or a dword from memory, at the place
+ * IMM[5:4] selects; then the elements IMM[3:0] selects zeroed.
+ */
+static bool sse_insertps(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), a = xreg(&o[1]), r, l;
+    unsigned imm = in->d.immediate & 0xff;
+    int from = o[2].has_ea ? 0 : (imm >> 6) & 3;
+
+    if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != MO_32)) {
+        return NO(u);
+    }
+    vconv(u, a, VF_X);
+    l = vsrc(u, in, 2, 2);
+    if (l < 0 || u->vfail) {
+        return NO(u);
+    }
+    r = vbase(u, d, a, l);
+    emit(u, a64_ins_s(r, (imm >> 4) & 3, l, from));
+    for (int j = 0; j < 4; j++) {
+        if (imm & (1u << j)) {
+            emit(u, a64_ins_g(2, r, j, A64_ZR));
+        }
+    }
+    vwrite(u, d, r, VF_X);
+    return !u->vfail;
+}
 
 static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
 {
@@ -7388,6 +7579,8 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         return avx_pinsrw(u, in, false);
     case XTD_PTEST:
         return avx_ptest(u, in, false);
+    case XTD_INSERTPS:
+        return sse_insertps(u, in);
     default:
         return NO(u);
     }
@@ -8594,7 +8787,9 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
 }
 
 /*
- * PTEST/VPTEST: ZF = (a & b) == 0, CF = (b & ~a) == 0, the others 0.  Both
+ * PTEST/VPTEST: ZF = (a & b) == 0, CF = (b & ~a) == 0, the others 0;
+ * VTESTPS/VTESTPD the same of the elements' sign bits alone, each element
+ * of a & b and b & ~a made all-ones or zero by its sign (CMLT).  Both
  * reduced to their largest dword (UMAXP twice; a 256-bit form's upper
  * halves ORed in first): T3's low word a & b's, its high b & ~a's.  In the
  * convention (C = !CF): ANDS of the low word for N, Z, C and V clear, then
@@ -8650,6 +8845,12 @@ static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex)
         emit(u, a64_v3(1, p, p, t));
         emit(u, a64_vbic(t, bh, ah));
         emit(u, a64_v3(1, q, q, t));
+    }
+    if (in->op == XTD_VTESTP) {
+        int sz = in->d.b & 1 ? 3 : 2;
+
+        emit(u, a64_cmlt0(sz, p, p));
+        emit(u, a64_cmlt0(sz, q, q));
     }
     emit(u, a64_umaxp_4s(p, p, q));
     emit(u, a64_umaxp_4s(p, p, p));
@@ -9234,6 +9435,75 @@ static bool avx_maskmov(XtdUnit *u, XtdInsn *in)
     return !u->vfail;
 }
 
+/*
+ * VPERMILPS by a register's controls, a lane of RD from RN's by RM's: each
+ * element's TBL bytes 4 * (control & 3) + 0, 1, 2, 3, as the product of the
+ * control's two bits and 0x04040404 plus 0x03020100 (K3, KM, KB); T2 a
+ * scratch.
+ */
+static void permil_lane(XtdUnit *u, int rd, int rn, int rm, int t2, int k3,
+                        int km, int kb)
+{
+    emit(u, a64_v3(0, t2, rm, k3));
+    emit(u, a64_vmul(2, t2, t2, km));
+    emit(u, a64_v3(1, t2, t2, kb));
+    emit(u, a64_tbl(rd, rn, t2));
+}
+
+/* VPERMILPS by a register's controls, 128 or 256 bits (lane by lane). */
+static bool avx_permilps(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int k3, km, kb, base, off, bl, r, t2;
+
+    if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
+        o[2].ot != (y ? MO_256 : MO_128)) {
+        return NO(u);
+    }
+    k3 = vcache_lit(u, 0x0000000300000003ull, 0x0000000300000003ull);
+    km = vcache_lit(u, 0x0404040404040404ull, 0x0404040404040404ull);
+    kb = vcache_lit(u, 0x0302010003020100ull, 0x0302010003020100ull);
+    vconv(u, a, VF_X);
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        bl = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        if (y) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        bl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    r = vdest(u, d);
+    t2 = vtemp(u, r);
+    if (u->vfail) {
+        return NO(u);
+    }
+    permil_lane(u, r, u->vs.x[a].loc, bl, t2, k3, km, kb);
+    vwrite(u, d, r, VF_X);
+    if (y) {
+        int ah = yr(u, a, XTD_VT0), dh;
+        int bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
+
+        dh = yw(u, d, XTD_VT0);
+        permil_lane(u, dh, ah, bh, t2, k3, km, kb);
+        ydone(u, d, dh);
+    } else {
+        yzero(u, d);
+    }
+    return !u->vfail;
+}
+
 static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o = in->d.op;
@@ -9257,8 +9527,10 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         break;
     case XTD_PDPBUSD: case XTD_PDPBUSDS:
         return avx_vnni(u, in);
-    case XTD_PTEST:
+    case XTD_PTEST: case XTD_VTESTP:
         return avx_ptest(u, in, true);
+    case XTD_PERMILPS:
+        return avx_permilps(u, in);
     case XTD_VPGATHERD: case XTD_VPGATHERQ:
         return avx_gather(u, in);
     case XTD_FMA_FIRST ... XTD_FMA_LAST:
@@ -9401,6 +9673,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_LZCNT] = "bitscan", [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
+        [XTD_BEXTR] = "bextr",
     };
 
     if (in->op < ARRAY_SIZE(off_name) && off_name[in->op] &&
@@ -9519,6 +9792,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_bitscan(u, in);
     case XTD_BSWAP:
         return lower_bswap(u, in);
+    case XTD_BEXTR:
+        return lower_bextr(u, in);
     case XTD_MUL: case XTD_IMUL1:
         return lower_mul(u, in);
     case XTD_DIV: case XTD_IDIV:
@@ -9737,7 +10012,7 @@ static void compile(XtdUnit *u, vaddr entry)
         u->vres = 0;
         if (in->fdef & F_P) {
             u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
-                         in->op == XTD_PTEST;
+                         in->op == XTD_PTEST || in->op == XTD_VTESTP;
         }
         address_after(u, in, mark);
         if (!u->zx_set) {
@@ -11140,7 +11415,7 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
               : (in->d.op[2].unit == X86_OP_INT ? rcx : in->d.immediate) &
                 (ot == MO_64 ? 63 : 31);
         return cnt ? undef & ~(F_C | F_O) : undef;
-    case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST:
+    case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST: case XTD_BEXTR:
         return F_A;
     case XTD_INC: case XTD_DEC:
         return undef & F_C;
