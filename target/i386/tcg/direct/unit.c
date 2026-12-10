@@ -10185,7 +10185,7 @@ static void compile(XtdUnit *u, vaddr entry)
 }
 
 
-/* Compile, excluding each instruction that isn't lowered, until none is. */
+#if defined(CONFIG_USER_ONLY) || defined(CONFIG_LINUX)
 /*
  * A build's fresh state: U zeroed, but for the arrays a build writes
  * before it reads them, which are most of U's size: the instructions
@@ -10216,7 +10216,9 @@ static void unit_reset(XtdUnit *u)
     }
     memset((char *)u + at, 0, sizeof(*u) - at);
 }
+#endif
 
+/* Compile, excluding each instruction that isn't lowered, until none is. */
 static void compile_unit(XtdUnit *u, vaddr entry)
 {
     u->nexcl = 0;
