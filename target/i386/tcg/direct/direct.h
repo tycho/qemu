@@ -62,6 +62,7 @@ typedef enum XtdOp {
     XTD_BTR,
     XTD_SHLD,       /* SHLD/SHRD r/m, r, imm */
     XTD_SHRD,
+    XTD_BEXTR,      /* BEXTR r32/64, r/m, r */
     XTD_XADD,       /* LOCK XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_XCHG,       /* XCHG r/m, r (with memory, locked) */
@@ -217,6 +218,9 @@ typedef enum XtdOp {
     XTD_PDPBUSD,        /* AVX-VNNI: VPDPBUSD, VPDPBUSDS */
     XTD_PDPBUSDS,
     XTD_PTEST,          /* PTEST, VPTEST */
+    XTD_INSERTPS,       /* INSERTPS, VINSERTPS */
+    XTD_VTESTP,         /* VTESTPS, VTESTPD (an odd opcode) */
+    XTD_PERMILPS,       /* VPERMILPS by a register's controls */
     XTD_VPGATHERD,      /* VPGATHERDD/DQ, VGATHERDPS/DPD: 32-bit indices */
     XTD_VPGATHERQ,      /* VPGATHERQD/QQ, VGATHERQPS/QPD: 64-bit indices */
     XTD_MASKMOV_LD,     /* VPMASKMOVD/Q, VMASKMOVPS/PD: load, store */
@@ -267,6 +271,9 @@ typedef enum XtdOp {
     XTD_UCOMI,      /* UCOMISS/UCOMISD */
     XTD_COMI,       /* COMISS/COMISD */
     XTD_FCMP,       /* CMPPS/PD/SS/SD, predicates 0-7 */
+    XTD_DPPS,       /* DPPS, VDPPS (128 bits) */
+    XTD_CVTPD2PS,   /* CVTPD2PS, VCVTPD2PS (128 bits) */
+    XTD_HADDP,      /* HADDPS, HADDPD, VEX's 128 bits */
     /*
      * The FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB), by kind then form: 231,
      * 213, 132; scalar (SS/SD) by an odd opcode, else packed (PS/PD).

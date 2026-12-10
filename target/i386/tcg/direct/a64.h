@@ -226,6 +226,12 @@ static inline uint32_t a64_bic(bool sf, int rd, int rn, int rm)
     return 0x0a200000 | a64_sf(sf) | (rm << 16) | (rn << 5) | rd;
 }
 
+/* BICS rd, rn, rm: N and Z of the result, C and V 0 */
+static inline uint32_t a64_bics(bool sf, int rd, int rn, int rm)
+{
+    return 0x6a200000 | a64_sf(sf) | (rm << 16) | (rn << 5) | rd;
+}
+
 /* SMULH xd, xn, xm and SMULL xd, wn, wm */
 static inline uint32_t a64_smulh(int rd, int rn, int rm)
 {
@@ -760,6 +766,15 @@ static inline uint32_t a64_vfp3(int op, bool dbl, int rd, int rn, int rm)
 }
 
 /*
+ * FADDP Vd, Vn, Vm, .4s or .2d (DBL): the sums of adjacent pairs, Vn's then
+ * Vm's, each the even element plus the odd one
+ */
+static inline uint32_t a64_faddp(bool dbl, int rd, int rn, int rm)
+{
+    return 0x6e20d400 | ((uint32_t)dbl << 22) | (rm << 16) | (rn << 5) | rd;
+}
+
+/*
  * FCMEQ / FCMGE / FCMGT (OP 0, 1, 2) Vd, Vn, Vm, .4s or .2d (DBL); SCALAR:
  * the scalar form, Sd or Dd, the rest of Vd zeroed
  */
@@ -1047,6 +1062,12 @@ static inline uint32_t a64_vfmla(bool sub, bool dbl, int rd, int rn, int rm)
 static inline uint32_t a64_vfneg(bool dbl, int rd, int rn)
 {
     return 0x6ea0f800 | ((uint32_t)dbl << 22) | (rn << 5) | rd;
+}
+
+/* FCVTN Vd.2s, Vn.2d: the upper half zeroed */
+static inline uint32_t a64_fcvtn(int rd, int rn)
+{
+    return 0x0e616800 | (rn << 5) | rd;
 }
 
 /* FCVTL Vd.2d, Vn.2s; TWO: FCVTL2, from Vn's upper half (.4s) */
