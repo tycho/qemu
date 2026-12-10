@@ -102,7 +102,7 @@ enum {
 
 extern const char *const tcg_cache_x_names[TCG_CACHE_X_MAX];
 /* Why the last capture returned NULL. */
-extern unsigned tcg_cache_last_reason;
+extern __thread unsigned tcg_cache_last_reason;
 
 /* Provenance: what the value at a site is. */
 enum {
@@ -157,7 +157,7 @@ enum {
  * every multi-byte field is in host order.
  */
 #define TCG_CACHE_MAGIC     0x41435458      /* "XTCA" */
-#define TCG_CACHE_VERSION   1
+#define TCG_CACHE_VERSION   2
 
 /* TCGCacheArt.flags */
 #define TCG_CACHE_ART_SPLIT     1   /* hot and cold parts (tcg_tblayout) */
@@ -203,7 +203,8 @@ typedef struct TCGCacheArtSlot {
     uint32_t insn;          /* a place, or TB_JMP_OFFSET_INVALID */
     uint32_t cond;          /* 0, or 1 + a place */
     uint8_t dead;
-    uint8_t pad[3];
+    uint8_t key;            /* the slot's entry key (TBJmpSlot.key) */
+    uint8_t pad[2];
 } TCGCacheArtSlot;
 
 typedef struct TCGCacheArtRel {
@@ -338,16 +339,33 @@ int tcg_cache_selftest(uint8_t *p, size_t page);
  */
 extern bool tcg_cache_trace;
 extern void (*tcg_cache_out)(const char *line);
+/*
+ * Testing (cachetrace): the TBs installed from artifacts, with their key,
+ * and a line for each link from one (and its slot), unlink, invalidation,
+ * and for a flush ("flush", @tb NULL).
+ */
+void tcg_cache_trace_installed(const TranslationBlock *tb, uint64_t id,
+                               uint64_t rva);
+void tcg_cache_trace_event(const char *what, const TranslationBlock *tb,
+                           int n, const TranslationBlock *dest);
+/* Testing (XTCG_CACHE_TEST_RELOCFAIL): a relocation form that never fits. */
+extern int tcg_cache_test_reloc_fail;
 
 /*
  * The store: artifacts by image, rva, flags, cs_base and cflags, newest
- * first.  Under mmap_lock in user mode.
+ * first.  Under its own lock: tcg_cache_store_find's caller holds it while
+ * it uses the candidates' artifacts (tcg_cache_store_lock); the other
+ * functions take it.
  */
 typedef struct TCGCacheCand {
     const void *art;
     size_t len;
     uint64_t base;
+    int64_t fault;          /* for the caller: copying it out faulted */
 } TCGCacheCand;
+
+void tcg_cache_store_lock(void);
+void tcg_cache_store_unlock(void);
 
 #define TCG_CACHE_CANDS 4
 
@@ -385,7 +403,26 @@ int tcg_cache_dump_line(char *buf, size_t size, uint64_t id, uint64_t rva,
 #define TCG_CACHE_ENV_MAGIC     0x45435458      /* "XTCE" */
 #define TCG_CACHE_SEG_MAGIC     0x53435458      /* "XTCS" */
 #define TCG_CACHE_PACK_MAGIC    0x50435458      /* "XTCP" */
-#define TCG_CACHE_FILE_VERSION  4
+#define TCG_CACHE_FILE_VERSION  5
+
+/*
+ * What an envelope holds.  Keys, content identities and lookups are each
+ * kind's own.  A TB's artifact is this file's; other kinds are validated
+ * by their owner (tcg_cache_kind_validate), and an unknown kind, or one
+ * without its validator, is refused.
+ */
+enum {
+    TCG_CACHE_KIND_TB,
+    TCG_CACHE_KIND_UNIT,    /* a unit of the x64 module's x-direct */
+    TCG_CACHE_KINDS
+};
+
+/*
+ * A kind's validation of an envelope's artifact (env + 1, env->len less
+ * the envelope's header), against the envelope's key: TCG_CACHE_V_*.  Set
+ * by the kind's owner before any lookup.
+ */
+extern int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env);
 
 /* The readers' hard limits. */
 #define TCG_CACHE_ART_MAX           (64 * 1024)
@@ -406,7 +443,7 @@ typedef struct TCGCacheEnv {
     uint32_t magic;
     uint32_t len;           /* this envelope and its artifact */
     uint32_t born;          /* days since the epoch, at first capture */
-    uint32_t pad;
+    uint32_t kind;          /* TCG_CACHE_KIND_* */
     uint64_t id, rva, cs_base;
     uint32_t flags, cflags;
     /* XXH3_64 of the key and the artifact's XXH3_64, not born */
@@ -616,6 +653,12 @@ enum {
 size_t tcg_cache_envelope(void *out, uint64_t id, uint64_t rva,
                           uint32_t born, const void *art, size_t len);
 /*
+ * The same for an artifact of any kind: @key's kind, key fields and born
+ * (its other fields ignored).
+ */
+size_t tcg_cache_envelope_key(void *out, const TCGCacheEnv *key,
+                              const void *art, size_t len);
+/*
  * A file of the envelopes in @data (a pack if @pack), g_malloc'd; NULL if
  * the envelopes aren't back to back and bounded, or a reader would refuse
  * the file.
@@ -636,8 +679,8 @@ int tcg_cache_file_open(TCGCacheFile *f, const void *map, size_t size,
                         void (*fault)(int64_t));
 void tcg_cache_file_close(TCGCacheFile *f);
 /* The hash a key's index entries carry (tcg_cache_file_find's @kh). */
-uint64_t tcg_cache_key_hash(uint64_t id, uint64_t rva, uint32_t flags,
-                            uint64_t cs_base, uint32_t cflags);
+uint64_t tcg_cache_key_hash(uint32_t kind, uint64_t id, uint64_t rva,
+                            uint32_t flags, uint64_t cs_base, uint32_t cflags);
 /*
  * Up to @max index entries with key hash @kh in image @id, or -1 if the
  * index is damaged.
@@ -646,7 +689,8 @@ int tcg_cache_file_find(const TCGCacheFile *f, uint64_t id, uint64_t kh,
                         TCGCacheIdx *out, int max);
 /* An entry's envelope copied into @buf and checked against the key. */
 int tcg_cache_file_get(const TCGCacheFile *f, const TCGCacheIdx *e,
-                       uint64_t id, uint64_t rva, uint32_t flags,
+                       uint32_t kind, uint64_t id, uint64_t rva,
+                       uint32_t flags,
                        uint64_t cs_base, uint32_t cflags, void *buf,
                        size_t buf_size, const TCGCacheEnv **envp);
 void tcg_cache_nofault(int64_t code);
@@ -682,8 +726,12 @@ extern bool tcg_cache_file_missed;
 /* The day captures are born, set by the back end. */
 extern uint32_t tcg_cache_born;
 
-/* Capture buffers for the back end's writer (see tcg-cache-file.c.inc). */
-#define TCG_CACHE_BUF_SIZE  (256 * 1024)
+/*
+ * Capture buffers for the back end's writer (see tcg-cache-file.c.inc),
+ * each between the two sizes.
+ */
+#define TCG_CACHE_BUF_MIN   (256 * 1024)
+#define TCG_CACHE_BUF_MAX   (4 * 1024 * 1024)
 #define TCG_CACHE_BUFS      4
 
 extern bool tcg_cache_sink_on;
@@ -692,9 +740,14 @@ extern void (*tcg_cache_sink_wake)(void);
 void tcg_cache_sink_init(void);
 void tcg_cache_sink_put(uint64_t id, uint64_t rva, uint32_t born,
                         const void *art, size_t len, int64_t now);
+/* The same for an artifact of any kind (tcg_cache_envelope_key's @key). */
+void tcg_cache_sink_put_key(const TCGCacheEnv *key, const void *art,
+                            size_t len, int64_t now);
 void *tcg_cache_sink_take(int64_t now, int64_t age_ns, bool force,
                           bool trylock, size_t *lenp);
 void tcg_cache_sink_give(void *data);
+size_t tcg_cache_sink_want(void);
+size_t tcg_cache_sink_resize(size_t limit);
 void tcg_cache_sink_hold(unsigned ms);
 int tcg_cache_sink_close(void **data, size_t *lens);
 void tcg_cache_sink_fork_start(void);
@@ -755,6 +808,13 @@ void tcg_cache_dir_start(const TCGCacheDirOps *ops, int64_t t0);
  * writer is stopped after its round, and what the sink holds published.
  */
 void tcg_cache_dir_quiesce(void);
+/*
+ * After a quiesce, or for an end that can't have one (abandon: no
+ * publication begins), whether the writer holds nothing and never will;
+ * its thread id in @tid.
+ */
+bool tcg_cache_dir_writer_settled(int *tid);
+void tcg_cache_dir_abandon(void);
 /* A clean exit: captures stop, and what is left is published, at best. */
 void tcg_cache_dir_exit(void);
 void tcg_cache_dir_fork_start(void);
@@ -764,13 +824,15 @@ void tcg_cache_dir_fork_end(bool child);
  * The distinct, validated candidates for a key, each passed to @use until
  * it returns true; why others were refused counted in @rejects.
  */
-int tcg_cache_file_select(const TCGCacheFile *f, uint64_t id, uint64_t rva,
-                          uint32_t flags, uint64_t cs_base, uint32_t cflags,
+int tcg_cache_file_select(const TCGCacheFile *f, uint32_t kind, uint64_t id,
+                          uint64_t rva, uint32_t flags, uint64_t cs_base,
+                          uint32_t cflags,
                           void *buf, size_t bufsz,
                           bool (*use)(const TCGCacheEnv *env, void *opaque),
                           void *opaque, uint64_t *rejects);
-int tcg_cache_snap_select(const TCGCacheSnap *snap, uint64_t id, uint64_t rva,
-                          uint32_t flags, uint64_t cs_base, uint32_t cflags,
+int tcg_cache_snap_select(const TCGCacheSnap *snap, uint32_t kind,
+                          uint64_t id, uint64_t rva, uint32_t flags,
+                          uint64_t cs_base, uint32_t cflags,
                           void *buf, size_t bufsz,
                           bool (*use)(const TCGCacheEnv *env, void *opaque),
                           void *opaque, uint64_t *rejects);
@@ -862,7 +924,7 @@ enum {
 };
 
 /* Why tcg_cache_place last returned NULL: the relocation's kind and form. */
-extern unsigned tcg_cache_fail_kind, tcg_cache_fail_form;
+extern __thread unsigned tcg_cache_fail_kind, tcg_cache_fail_form;
 
 /* Counters, printed at exit with XTCG_CACHE_STATS. */
 typedef struct TCGCacheStats {
@@ -897,6 +959,8 @@ typedef struct TCGCacheStats {
     uint64_t compact_dups, compact_skip, compact_regrow;
     uint64_t merge_refused_index[TCG_CACHE_PLAN_MAX];
     uint64_t compact_exit, compact_collide;
+    /* Files deleted over the disk budget, and their bytes. */
+    uint64_t evicted, evict_bytes;
     /* Merges by kind: minor, parts, major, first (tcg-cache-dir.c.inc). */
     uint64_t merge_done[4], merge_fail[4], merge_exit[4];
     uint64_t merge_est_ns[4], merge_act_ns[4], merge_age_ns[4];
@@ -918,7 +982,15 @@ typedef struct TCGCacheStats {
     uint64_t gen[TCG_CACHE_W_MAX], gen_ns[TCG_CACHE_W_MAX];
 } TCGCacheStats;
 
-extern TCGCacheStats tcg_cache_stats;
+/*
+ * Each translation context counts its own translations' (x-partrans), and
+ * everything else counts in tcg_cache_stats_shared; tcg_cache_stats is
+ * the set the caller counts in, and tcg_cache_stats_sum adds them up.
+ */
+extern TCGCacheStats tcg_cache_stats_shared;
+TCGCacheStats *tcg_cache_stats_here(void);
+void tcg_cache_stats_sum(TCGCacheStats *sum);
+#define tcg_cache_stats (*tcg_cache_stats_here())
 void tcg_cache_print_stats(void);
 
 #endif

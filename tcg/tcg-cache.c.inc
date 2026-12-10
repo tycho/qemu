@@ -55,7 +55,128 @@ static void tcg_cache_out_stderr(const char *line)
 }
 
 void (*tcg_cache_out)(const char *line) = tcg_cache_out_stderr;
-TCGCacheStats tcg_cache_stats;
+TCGCacheStats tcg_cache_stats_shared;
+
+TCGCacheStats *tcg_cache_stats_here(void)
+{
+    TCGContext *s = tcg_ctx;
+
+    return s && s->cache_stats ? s->cache_stats : &tcg_cache_stats_shared;
+}
+
+/* The shared counters and every context's: added, or for peaks the most. */
+void tcg_cache_stats_sum(TCGCacheStats *sum)
+{
+    static const size_t peaks[] = {
+        offsetof(TCGCacheStats, find_slots_max),
+        offsetof(TCGCacheStats, pt_pending_peak),
+        offsetof(TCGCacheStats, pt_pages_peak),
+        offsetof(TCGCacheStats, scan_mem_max),
+    };
+    unsigned n_ctxs = qatomic_read(&tcg_cur_ctxs);
+
+    QEMU_BUILD_BUG_ON(sizeof(TCGCacheStats) % sizeof(uint64_t));
+    *sum = tcg_cache_stats_shared;
+    for (unsigned i = 0; i < n_ctxs; i++) {
+        const TCGContext *s = qatomic_read(&tcg_ctxs[i]);
+        const uint64_t *c = (const uint64_t *)s->cache_stats;
+        uint64_t *t = (uint64_t *)sum;
+
+        if (!c) {
+            continue;
+        }
+        for (size_t k = 0; k < sizeof(*sum) / sizeof(uint64_t); k++) {
+            bool peak = false;
+
+            for (size_t j = 0; j < ARRAY_SIZE(peaks); j++) {
+                peak |= k * sizeof(uint64_t) == peaks[j];
+            }
+            t[k] = peak ? MAX(t[k], c[k]) : t[k] + c[k];
+        }
+    }
+}
+int tcg_cache_test_reloc_fail;
+
+/*
+ * Testing (cachetrace): the TBs installed from artifacts, by address, with
+ * their key, so that their links, unlinks and invalidations can be told
+ * apart from translated TBs' (tcg_cache_trace_event).
+ */
+typedef struct TraceKey {
+    uint64_t id, rva;
+} TraceKey;
+
+static GHashTable *trace_installed;
+static QemuSpin trace_lock;
+
+void tcg_cache_trace_installed(const TranslationBlock *tb, uint64_t id,
+                               uint64_t rva)
+{
+    TraceKey *k = g_new(TraceKey, 1);
+
+    k->id = id;
+    k->rva = rva;
+    qemu_spin_lock(&trace_lock);
+    if (!trace_installed) {
+        trace_installed = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    }
+    g_hash_table_insert(trace_installed, (gpointer)tb, k);
+    qemu_spin_unlock(&trace_lock);
+}
+
+static bool trace_key(const TranslationBlock *tb, TraceKey *out, bool drop)
+{
+    TraceKey *k;
+
+    qemu_spin_lock(&trace_lock);
+    k = trace_installed ? g_hash_table_lookup(trace_installed, tb) : NULL;
+    if (k) {
+        *out = *k;
+        if (drop) {
+            g_hash_table_remove(trace_installed, tb);
+        }
+    }
+    qemu_spin_unlock(&trace_lock);
+    return k != NULL;
+}
+
+/*
+ * A line for @what (link, unlink, inval) done to the installed TB @tb, its
+ * slot @n and, for a link, the TB @dest (installed: its key; else its pc).
+ * An invalidated TB leaves the set; a flush empties it.
+ */
+void tcg_cache_trace_event(const char *what, const TranslationBlock *tb,
+                           int n, const TranslationBlock *dest)
+{
+    char line[160];
+    TraceKey k, d;
+
+    if (!strcmp(what, "flush")) {
+        qemu_spin_lock(&trace_lock);
+        if (trace_installed) {
+            g_hash_table_remove_all(trace_installed);
+        }
+        qemu_spin_unlock(&trace_lock);
+        tcg_cache_out("flush\n");
+        return;
+    }
+    if (!trace_key(tb, &k, !strcmp(what, "inval"))) {
+        return;
+    }
+    if (dest && trace_key(dest, &d, false)) {
+        snprintf(line, sizeof(line), "%s %016" PRIx64 " %" PRIx64
+                 " %d -> %016" PRIx64 " %" PRIx64 "\n", what, k.id, k.rva,
+                 n, d.id, d.rva);
+    } else if (dest) {
+        snprintf(line, sizeof(line), "%s %016" PRIx64 " %" PRIx64
+                 " %d -> pc %" PRIx64 "\n", what, k.id, k.rva, n,
+                 (uint64_t)dest->pc);
+    } else {
+        snprintf(line, sizeof(line), "%s %016" PRIx64 " %" PRIx64 " %d\n",
+                 what, k.id, k.rva, n);
+    }
+    tcg_cache_out(line);
+}
 
 const char *const tcg_cache_x_names[TCG_CACHE_X_MAX] = {
     [TCG_CACHE_X_NONE] = "none",
@@ -88,11 +209,15 @@ const char *const tcg_cache_x_names[TCG_CACHE_X_MAX] = {
  * XTCG_CACHE_MAX=n bounds the store at n MiB; XTCG_CACHE_INJPROMOTE
  * promotes an install's first acquire/release site after its check.
  */
+/* The store's lock (tcg_cache_store_lock). */
+static QemuMutex cache_lock;
+
 static void tcg_cache_init(void)
 {
     const char *m = getenv("XTCG_CACHE");
     const char *k = getenv("XTCG_CACHE_SKEW");
 
+    qemu_mutex_init(&cache_lock);
     if (tcg_cache_mode == TCG_CACHE_OFF && m && !strcmp(m, "capture")) {
         tcg_cache_mode = TCG_CACHE_CAPTURE;
     } else if (tcg_cache_mode == TCG_CACHE_OFF && m && !strcmp(m, "stress")) {
@@ -108,6 +233,14 @@ static void tcg_cache_init(void)
     }
     m = getenv("XTCG_CACHE_VALIDATE");
     tcg_cache_validate_always = m && !strcmp(m, "always");
+    /*
+     * Testing (XTCG_CACHE_TEST_RELOCFAIL=FORM, TCG_CAPF_*'s number): every
+     * relocation of that form fails to apply, as if out of reach.
+     */
+    m = getenv("XTCG_CACHE_TEST_RELOCFAIL");
+    if (m && atoi(m) > 0) {
+        tcg_cache_test_reloc_fail = atoi(m);
+    }
     m = getenv("XTCG_CACHE_TEST_UNWIND_DAMAGE");
     if (m && atoi(m) > 0 && atoi(m) < TCG_CACHE_DAMAGE_MAX) {
         tcg_cache_test_unwind_damage = atoi(m);
@@ -278,10 +411,10 @@ static uintptr_t tcg_cache_anchor(void)
 }
 
 /* The last capture's exclusion (statistics). */
-unsigned tcg_cache_last_reason;
+__thread unsigned tcg_cache_last_reason;
 
 /* The last failed install's relocation (statistics). */
-unsigned tcg_cache_fail_kind, tcg_cache_fail_form;
+__thread unsigned tcg_cache_fail_kind, tcg_cache_fail_form;
 
 #ifdef TCG_TARGET_HAS_CACHE
 
@@ -389,8 +522,9 @@ static bool cap_form_adrp(int form)
 /*
  * A value whose meaning depends on placement: in QEMU's image, in this
  * TB's struct or code, a stub or the chunk's thunk.  Not the rest of the
- * code buffer: the Windows modules put it below 4 GiB, among the values
- * a 32-bit guest uses.
+ * code buffer, where a guest's own constants can fall: the WOW64 module
+ * puts it below 4 GiB, among the values a 32-bit guest uses, and an x64
+ * guest's can be any address.
  */
 static bool cap_addr_suspect(TCGContext *s, const CapParts *p, uintptr_t v,
                              uintptr_t img_lo, uintptr_t img_hi)
@@ -832,6 +966,7 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         }
         slots[i].cond += cond ? 1 : 0;
         slots[i].dead = tb->jmp[i].dead;
+        slots[i].key = tb->jmp[i].key;
     }
 
     cap_buf_size(a, 0);
@@ -1176,6 +1311,7 @@ TranslationBlock *tcg_cache_place(TCGContext *s, const TCGCacheArtView *v,
             }
         }
         tb->jmp[n].dead = sl->dead;
+        tb->jmp[n].key = sl->key;
         tb->jmp[n].target_addr = 0;
         tb->jmp[n].list_next = 0;
         tb->jmp[n].dest = 0;
@@ -1223,7 +1359,8 @@ TranslationBlock *tcg_cache_place(TCGContext *s, const TCGCacheArtView *v,
             tcg_cache_fail_form = rel->form;
             return NULL;
         }
-        if (!tcg_cache_apply(rw, rx, rel->form, rel->aux, val)) {
+        if (unlikely(tcg_cache_test_reloc_fail == rel->form) ||
+            !tcg_cache_apply(rw, rx, rel->form, rel->aux, val)) {
             tcg_cache_fail_kind = rel->kind;
             tcg_cache_fail_form = rel->form;
             if (tcg_cache_debug) {
@@ -1306,8 +1443,18 @@ void tcg_cache_commit(TCGContext *s, const TCGCacheRes *r)
 
 /*
  * The store (TCG_CACHE_ON): an open-addressed table of keys, each with its
- * candidates newest first.  The caller holds mmap_lock.
+ * candidates newest first, under cache_lock.
  */
+void tcg_cache_store_lock(void)
+{
+    qemu_mutex_lock(&cache_lock);
+}
+
+void tcg_cache_store_unlock(void)
+{
+    qemu_mutex_unlock(&cache_lock);
+}
+
 typedef struct CacheEnt {
     struct CacheEnt *older;
     uint64_t id, rva, cs_base, base;
@@ -1369,7 +1516,9 @@ const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
     CacheEnt **slot, *e, **pp;
     int n;
 
+    qemu_mutex_lock(&cache_lock);
     if (cache_bytes + len + sizeof(CacheEnt) > tcg_cache_max) {
+        qemu_mutex_unlock(&cache_lock);
         tcg_cache_stats.store_full++;
         g_free(art);
         return "full";
@@ -1381,6 +1530,7 @@ const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
     for (e = *slot; e; e = e->older) {
         if (e->base == img->base && e->len == len &&
             !memcmp(e->art, art, len)) {
+            qemu_mutex_unlock(&cache_lock);
             tcg_cache_stats.store_dup++;
             g_free(art);
             return "dup";
@@ -1398,7 +1548,7 @@ const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
     *slot = e;
     cache_bytes += len + sizeof(CacheEnt);
     tcg_cache_stats.stored++;
-    tcg_cache_stats.store_bytes = cache_bytes;
+    tcg_cache_stats_shared.store_bytes = cache_bytes;
 
     /* The oldest candidate past the limit goes. */
     for (n = 1, pp = &e->older; *pp; pp = &(*pp)->older, n++) {
@@ -1417,6 +1567,7 @@ const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
             break;
         }
     }
+    qemu_mutex_unlock(&cache_lock);
     return "stored";
 }
 
@@ -1442,11 +1593,13 @@ void tcg_cache_store_foreach(void (*fn)(void *opaque, uint64_t id,
                                         const void *art, size_t len),
                              void *opaque)
 {
+    qemu_mutex_lock(&cache_lock);
     for (size_t i = 0; i < cache_size; i++) {
         for (CacheEnt *e = cache_tab[i]; e; e = e->older) {
             fn(opaque, e->id, e->rva, e->base, e->art, e->len);
         }
     }
+    qemu_mutex_unlock(&cache_lock);
 }
 
 static uint64_t fnv64(uint64_t h, const void *p, size_t n)
@@ -1491,7 +1644,7 @@ void tcg_cache_print_stats(void)
     static const char *const why[] = {
         "none", "helper", "stub", "thunk", "reloc", "key-pc", "key", "other",
     };
-    TCGCacheStats *t = &tcg_cache_stats;
+    TCGCacheStats sum, *t = &sum;
     static const char *const kinds[] = {
         "none", "abs", "helper", "stub", "own-tb", "thunk", "hot", "cold",
         "unsupported",
@@ -1501,6 +1654,7 @@ void tcg_cache_print_stats(void)
         "adrp+add", "adrp+ldr", "raw-adrp", "movw", "pool64", "rel32",
     };
 
+    tcg_cache_stats_sum(&sum);
     fprintf(stderr, "xtcg-cache: tried %" PRIu64 " captured %" PRIu64
             " bytes %" PRIu64 " (hot %" PRIu64 " cold %" PRIu64
             " search %" PRIu64 " guest %" PRIu64 ") capture %.3f ms\n",
@@ -1597,13 +1751,14 @@ void tcg_cache_print_stats(void)
                 " kept, %" PRIu64 " aged out, %" PRIu64 " damaged, %" PRIu64
                 " copies; %" PRIu64 " bytes; skipped %" PRIu64
                 ", tables regrown %" PRIu64 ", collisions %" PRIu64
-                "; removed %" PRIu64 " (failed %" PRIu64 ")\n",
+                "; removed %" PRIu64 " (failed %" PRIu64 "); evicted %"
+                PRIu64 " (%" PRIu64 " bytes)\n",
                 t->compactions, t->compact_fail, t->compact_exit,
                 t->compact_busy, t->compact_ns / 1e6, t->compact_in,
                 t->compact_arts, t->compact_kept, t->compact_aged,
                 t->compact_damaged, t->compact_dups, t->compact_bytes,
                 t->compact_skip, t->compact_regrow, t->compact_collide,
-                t->removed, t->remove_fail);
+                t->removed, t->remove_fail, t->evicted, t->evict_bytes);
         fprintf(stderr, "xtcg-cache: dir: merges");
         for (int k = 0; k < 4; k++) {
             static const char *const kn[4] = {

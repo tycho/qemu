@@ -33,11 +33,31 @@ static QemuThread dir_writer;
 static QemuMutex dir_wlock;
 static QemuCond dir_wcond;
 static bool dir_writer_on;
+static bool dir_abandoned;          /* an end where no publication begins */
+/*
+ * The writer at a process's end (tcg_cache_dir_writer_settled): blocked
+ * on dir_wwork, which a quiesce holds for good, from just after its last
+ * release of dir_wlock until it has dir_wwork; or parked for good once its
+ * loop is over, holding nothing, rather than return into the thread's
+ * teardown.  Its thread id once it runs.
+ */
+enum {
+    DIR_WRITER_NONE,
+    DIR_WRITER_STARTING,
+    DIR_WRITER_ACTIVE,
+    DIR_WRITER_BLOCKED,
+    DIR_WRITER_PARKED,
+};
+static int dir_writer_state;
+static int dir_writer_id;
 static uint64_t dir_seg_counter;
 static int64_t dir_last_refresh;
-/* The exit's segment, written without allocating. */
+/*
+ * The exit's segment, written without allocating: room for the largest
+ * buffer's (dir_resize), changed only by the writer, under dir_wwork.
+ */
 static void *dir_exit_buf;
-static size_t dir_exit_cap;
+static size_t dir_exit_cap, dir_exit_data;
 
 /*
  * The writer's work (publishing, building and publishing snapshots) is
@@ -937,9 +957,15 @@ static bool dir_over_budget(void)
     return dir_seen_bytes + dir_pub_bytes_since > dir_disk_max;
 }
 
-/* Publication allowed: the last scan complete, and under budget. */
+/*
+ * Publication allowed: the back end not abandoned (checked before a
+ * publication begins), the last scan complete, and under budget.
+ */
 static bool dir_may_publish(void)
 {
+    if (qatomic_read(&dir_abandoned)) {
+        return false;
+    }
     if (!dir_seen_complete) {
         tcg_cache_stats.publish_blind++;
         return false;
@@ -1021,6 +1047,38 @@ static void dir_drain_bufs(bool force, bool scan)
     }
 }
 
+/* The exit's buffer, for a buffer of @data bytes; as it was on failure. */
+static void dir_exit_realloc(size_t data)
+{
+    size_t cap = tcg_cache_segment_bound(data);
+    void *fresh = g_try_malloc(cap);
+
+    if (fresh) {
+        g_free(dir_exit_buf);
+        dir_exit_buf = fresh;
+        dir_exit_cap = cap;
+        dir_exit_data = data;
+    }
+}
+
+/*
+ * The writer's, after its round: the free buffers to the size the sink
+ * wants.  The exit's buffer grows before them and shrinks after them, so
+ * that it always holds any buffer's segment.
+ */
+static void dir_resize(void)
+{
+    size_t want = tcg_cache_sink_want(), largest;
+
+    if (want > dir_exit_data) {
+        dir_exit_realloc(want);
+    }
+    largest = tcg_cache_sink_resize(dir_exit_data);
+    if (largest < dir_exit_data) {
+        dir_exit_realloc(largest);
+    }
+}
+
 /*
  * The writer's round of the buffers (dir_drain_bufs).  The writer's own
  * rounds (not @force, the quiesce's) scan first once enough
@@ -1090,7 +1148,8 @@ static void dir_refresh(void)
  * Cleanup, after a merge or without one: invalid packs (their headers
  * fail), valid packs older than the newest, segments the newest covers
  * exactly (name and header), old temporaries.  A file that couldn't be
- * opened is never deleted on that account.
+ * opened is never deleted on that account.  Over the disk budget,
+ * eviction then deletes whole files, oldest first (dir_evict).
  */
 typedef struct DirArt {
     TCGCacheEnv key;        /* the envelope's header: key, born, content */
@@ -1111,7 +1170,7 @@ typedef struct DirCompact {
     uint32_t nin;
     DirArt *arts;
     size_t n, cap;
-    void *buf, *buf2;
+    void *buf;
     /* Reads go through one window of an input's data, in order. */
     uint8_t *win;
     uint32_t win_src;
@@ -1123,7 +1182,7 @@ typedef struct DirCompact {
 #define DIR_WIN_SIZE        (1u << 20)
 
 #define DIR_BUF_SIZE        (sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX)
-/* The distinct contents of one key and content identity a merge takes. */
+/* The distinct artifacts of one key and content identity a merge takes. */
 #define DIR_DUP_CMP         16
 #define DIR_COMPACT_ARTS    (1u << 20)
 
@@ -1243,9 +1302,12 @@ static bool dir_compact_read(DirCompact *c, uint32_t src)
                 c->cap = MAX(c->cap * 2, 1024);
                 c->arts = g_renew(DirArt, c->arts, c->cap);
             }
+            /* Another kind's base is in its key: a guest address. */
             c->arts[c->n++] = (DirArt){
                 .key = *env, .idx = tcg_cache_env_idx(env, off),
-                .pc = a->pc, .src = src,
+                .pc = env->kind == TCG_CACHE_KIND_TB ? a->pc
+                                                     : env->cs_base + env->rva,
+                .src = src,
             };
         }
         off += ROUND_UP(hdr.len, 8);
@@ -1255,6 +1317,9 @@ static bool dir_compact_read(DirCompact *c, uint32_t src)
 
 static int dir_key_cmp(const TCGCacheEnv *x, const TCGCacheEnv *y)
 {
+    if (x->kind != y->kind) {
+        return x->kind < y->kind ? -1 : 1;
+    }
     if (x->id != y->id) {
         return x->id < y->id ? -1 : 1;
     }
@@ -1355,13 +1420,15 @@ static const TCGCacheEnv *dir_reget(DirCompact *c, const DirArt *x, void *buf)
 }
 
 /*
- * Copies merged: artifacts of one key and content identity whose bytes
- * compare equal, into the earliest born.  Each is compared with every
- * distinct one before it in its group; a group of more than DIR_DUP_CMP
- * distinct ones (contents whose identities collide) gives the merge up,
+ * Copies merged: artifacts of one key, content identity and length, into
+ * the earliest born.  The content identity hashes the key and the
+ * artifact's bytes, and each entry's was checked against both when it was
+ * read, so entries that agree are taken as one artifact without reading
+ * them again.  A group of one key and content identity with more than
+ * DIR_DUP_CMP distinct ones (identities that collide) gives the merge up,
  * since a copy left unmerged could displace one of them in the selection.
  * In place; the number left, or 0 with *@giveup if the merge is given up
- * (that, an input changed under the reads, or the process is ending).
+ * (that, or the process is ending).
  */
 static size_t dir_compact_dedup(DirCompact *c, bool *giveup)
 {
@@ -1384,19 +1451,9 @@ static size_t dir_compact_dedup(DirCompact *c, bool *giveup)
             g = m;
         }
         for (size_t k = g; !dup && k < m; k++) {
-            const DirArt *r = &a[k];
-            const TCGCacheEnv *x, *y;
-
-            if (r->key.len != a[i].key.len) {
-                continue;
-            }
-            x = dir_reget(c, r, c->buf);
-            y = dir_reget(c, &a[i], c->buf2);
-            if (!x || !y) {
-                *giveup = true;
-                return 0;
-            }
-            dup = !memcmp(x + 1, y + 1, x->len - sizeof(*x));
+            dup = a[k].key.content == a[i].key.content
+                  && a[k].key.len == a[i].key.len
+                  && !dir_key_cmp(&a[k].key, &a[i].key);
         }
         if (dup) {
             tcg_cache_stats.compact_dups++;
@@ -1518,8 +1575,8 @@ static TCGCacheIdx *dir_compact_table(DirArt *a, size_t n, uint64_t data,
             return NULL;
         }
         id[i] = k->id;
-        kh[i] = tcg_cache_key_hash(k->id, k->rva, k->flags, k->cs_base,
-                                   k->cflags);
+        kh[i] = tcg_cache_key_hash(k->kind, k->id, k->rva, k->flags,
+                                   k->cs_base, k->cflags);
         rel[i] = at;
         len[i] = k->len;
         at += ROUND_UP(k->len, 8);
@@ -2106,9 +2163,57 @@ static int dir_parts_oldest(const DirScan *sc, int *out)
 }
 
 /*
+ * Eviction, over the disk budget: whole files deleted, oldest first, until
+ * the directory is down to DIR_EVICT_LOW of the budget.  A merge frees only
+ * what its output drops, and the one that would free enough, a major that
+ * takes the parts, needs room for P's rewrite (P alone may be half the
+ * budget, and the slack is only as large as a file) and time to rewrite
+ * it, which a short process never has.  Without eviction a directory of
+ * short processes stays over budget: nothing is published, so code that
+ * moved (an image placed elsewhere) is never captured again.  The live
+ * parts go first, oldest generation first, then the oldest loose
+ * segments; never P, at most TCG_CACHE_FILE_MAX by itself.  Whether any
+ * file was deleted; the scan's view is stale after that.
+ */
+/* Seven eighths: room to publish again before the next eviction. */
+#define DIR_EVICT_LOW(max)  ((max) - (max) / 8)
+
+static bool dir_evict(DirScan *sc)
+{
+    uint64_t low = DIR_EVICT_LOW(dir_disk_max), bytes = sc->bytes;
+    uint64_t n0 = tcg_cache_stats.evicted;
+
+    for (int i = sc->nparts - 1; i >= 0 && bytes > low; i--) {
+        DirPart *pt = &sc->parts[i];
+
+        if (pt->state == DIR_PACK_VALID && !pt->covered && !pt->deleted
+            && dir_remove(pt->c.name)) {
+            pt->deleted = true;
+            bytes -= MIN(bytes, pt->c.size);
+            tcg_cache_stats.evicted++;
+            tcg_cache_stats.evict_bytes += pt->c.size;
+        }
+    }
+    for (int i = 0; i < sc->noldest && bytes > low; i++) {
+        if (dir_remove(sc->oldest[i].name)) {
+            bytes -= MIN(bytes, sc->oldest[i].size);
+            tcg_cache_stats.evicted++;
+            tcg_cache_stats.evict_bytes += sc->oldest[i].size;
+        }
+    }
+    if (tcg_cache_debug && tcg_cache_stats.evicted != n0) {
+        fprintf(stderr, "xtcg-cache dir: evicted %" PRIu64 " files, %" PRIu64
+                " of %" PRIu64 " bytes left\n", tcg_cache_stats.evicted - n0,
+                bytes, sc->bytes);
+    }
+    return tcg_cache_stats.evicted != n0;
+}
+
+/*
  * One round of maintenance: cleanup, then at most one merge, the first
  * admissible of the kinds the directory's state calls for:
- *  - over the disk budget: a major, a parts merge, the first pack;
+ *  - over the disk budget: eviction first (dir_evict), then, if still
+ *    over, a major, a parts merge, the first pack;
  *  - at the bound (live and unresolved parts): a parts merge, then a
  *    major that takes a part; never a minor;
  *  - otherwise: a major when due (the live parts' bytes at least half of
@@ -2137,25 +2242,39 @@ static bool dir_compact(bool loose)
     }
     dir_cost_need = 0;
     dir_cost_retry_at = 0;
-    dir_scan(sc);
-    /* Only a complete scan establishes what is there, and what isn't. */
-    if (dir_ending() || !sc->complete) {
-        progress = dir_ending();
-        goto out;
-    }
-    for (int i = 0; i < (sc->p >= 0 ? sc->p : sc->npacks); i++) {
-        if (sc->pack_state[i] != DIR_PACK_INVALID) {
+    for (int pass = 0;; pass++) {
+        uint64_t removed = tcg_cache_stats.removed;
+
+        dir_scan(sc);
+        /* Only a complete scan establishes what is there, and what isn't. */
+        if (dir_ending() || !sc->complete) {
+            progress = dir_ending();
+            goto out;
+        }
+        pack_ok = true;
+        for (int i = 0; i < (sc->p >= 0 ? sc->p : sc->npacks); i++) {
+            if (sc->pack_state[i] != DIR_PACK_INVALID) {
+                pack_ok = false;
+            }
+        }
+        if (sc->packs_seen > sc->npacks && sc->p < 0) {
             pack_ok = false;
         }
+        /*
+         * Cleanup first, which needs no merge and is cheap, so that a
+         * process too short to finish a merge still does it; eviction
+         * too.  Still over the budget, the round scans again to see what
+         * cleanup left, or evicts from a scan that saw it and then scans
+         * again; three scans at most.
+         */
+        dir_compact_clean(sc, sc->p >= 0 ? sc->p : sc->npacks);
+        if (pass == 2 || sc->bytes <= dir_disk_max
+            || (tcg_cache_stats.removed == removed && !dir_evict(sc))) {
+            break;
+        }
+        dir_scan_done(sc);
+        memset(sc, 0, sizeof(*sc));
     }
-    if (sc->packs_seen > sc->npacks && sc->p < 0) {
-        pack_ok = false;
-    }
-    /*
-     * Cleanup first, which needs no merge and is cheap, so that a process
-     * too short to finish a merge still does it.
-     */
-    dir_compact_clean(sc, sc->p >= 0 ? sc->p : sc->npacks);
     if (sc->max_gen == UINT64_MAX) {
         tcg_cache_stats.compact_skip++;
         goto out;
@@ -2194,7 +2313,6 @@ static bool dir_compact(bool loose)
     }
     wanted = nk > 0;
     c->buf = g_malloc(DIR_BUF_SIZE);
-    c->buf2 = g_malloc(DIR_BUF_SIZE);
     c->win = g_malloc(DIR_WIN_SIZE);
     for (int i = 0; i < nk && r == DIR_M_NONE; i++) {
         kind = kinds[i];
@@ -2268,7 +2386,6 @@ out:
     dir_scan_done(sc);
     g_free(c->arts);
     g_free(c->buf);
-    g_free(c->buf2);
     g_free(c->win);
     dir_ops->unlock(lh);
     tcg_cache_stats.compact_ns += get_clock() - t0;
@@ -2284,8 +2401,10 @@ static void *dir_writer_main(void *arg)
 {
     bool first = true;
 
+    qatomic_set(&dir_writer_id, qemu_get_thread_id());
+    qatomic_store_release(&dir_writer_state, DIR_WRITER_ACTIVE);
     qemu_mutex_lock(&dir_wlock);
-    while (dir_writer_on) {
+    while (qatomic_read(&dir_writer_on)) {
         int64_t now;
 
         /*
@@ -2297,12 +2416,15 @@ static void *dir_writer_main(void *arg)
             qemu_cond_timedwait(&dir_wcond, &dir_wlock, 100);
         }
         first = false;
-        if (!dir_writer_on) {
+        if (!qatomic_read(&dir_writer_on)) {
             break;
         }
         qemu_mutex_unlock(&dir_wlock);
+        qatomic_store_release(&dir_writer_state, DIR_WRITER_BLOCKED);
         qemu_mutex_lock(&dir_wwork);
+        qatomic_set(&dir_writer_state, DIR_WRITER_ACTIVE);
         dir_drain(false);
+        dir_resize();
         if (dir_hold_ms) {
             tcg_cache_sink_hold(dir_hold_ms);
             qemu_mutex_lock(&dir_wlock);
@@ -2352,6 +2474,11 @@ static void *dir_writer_main(void *arg)
         qemu_mutex_lock(&dir_wlock);
     }
     qemu_mutex_unlock(&dir_wlock);
+    /* Only a process's end stops the writer. */
+    qatomic_store_release(&dir_writer_state, DIR_WRITER_PARKED);
+    for (;;) {
+        g_usleep(G_USEC_PER_SEC);
+    }
     return NULL;
 }
 
@@ -2541,8 +2668,6 @@ void tcg_cache_dir_start(const TCGCacheDirOps *ops, int64_t t0)
                              TCG_CACHE_SLOTS_MAX);
     dir_test_samehash = getenv("XTCG_CACHE_TEST_SAMEHASH");
     dir_pause_plan_ms = dir_env_ms("XTCG_CACHE_PAUSE_PLAN_MS");
-    dir_exit_cap = tcg_cache_segment_bound(TCG_CACHE_BUF_SIZE);
-    dir_exit_buf = g_malloc(dir_exit_cap);
     if (getenv("XTCG_CACHE_CHECKALL")) {
         dir_test_check();
     }
@@ -2558,7 +2683,22 @@ void tcg_cache_dir_start(const TCGCacheDirOps *ops, int64_t t0)
     qemu_cond_init(&dir_wcond);
     tcg_cache_sink_wake = dir_writer_wake;
     tcg_cache_sink_init();
+    dir_exit_data = tcg_cache_sink_want();
+    dir_exit_cap = tcg_cache_segment_bound(dir_exit_data);
+    dir_exit_buf = g_malloc(dir_exit_cap);
     dir_writer_on = true;
+    /*
+     * Against an abandonment meanwhile (tcg_cache_dir_abandon): either it
+     * sees the writer starting, its objects ready, and stops it, or this
+     * sees it and starts nothing, captures closed.
+     */
+    qatomic_store_release(&dir_writer_state, DIR_WRITER_STARTING);
+    smp_mb(); /* pairs with tcg_cache_dir_abandon's */
+    if (qatomic_read(&dir_abandoned)) {
+        qatomic_set(&tcg_cache_sink_on, false);
+        qatomic_set(&dir_writer_state, DIR_WRITER_NONE);
+        return;
+    }
     dir_last_refresh = get_clock();
     /* The first maintenance may come at once: a process may be short. */
     dir_last_compact = dir_last_refresh - dir_compact_ns;
@@ -2588,7 +2728,8 @@ void tcg_cache_dir_quiesce(void)
     int64_t t0;
     int was;
 
-    if (!dir_ops || dir_child) {
+    if (qatomic_load_acquire(&dir_writer_state) == DIR_WRITER_NONE ||
+        !dir_ops || dir_child) {
         return;
     }
     if (qatomic_read(&dir_quiet)) {
@@ -2610,7 +2751,7 @@ void tcg_cache_dir_quiesce(void)
         qatomic_set(&tcg_cache_sink_on, false);
     }
     qemu_mutex_lock(&dir_wlock);
-    dir_writer_on = false;
+    qatomic_set(&dir_writer_on, false);
     qemu_cond_signal(&dir_wcond);
     qemu_mutex_unlock(&dir_wlock);
     if (tcg_cache_debug) {
@@ -2631,6 +2772,45 @@ void tcg_cache_dir_quiesce(void)
 }
 
 /*
+ * Whether the writer, if there is one, holds nothing and never will:
+ * parked, or blocked on the work that a complete quiesce holds for good.
+ * Its thread id in @tid, 0 before it runs.  For a process's end, after
+ * a quiesce or an abandonment.
+ */
+bool tcg_cache_dir_writer_settled(int *tid)
+{
+    int state = qatomic_load_acquire(&dir_writer_state);
+
+    *tid = qatomic_read(&dir_writer_id);
+    return state == DIR_WRITER_NONE || state == DIR_WRITER_PARKED ||
+           (state == DIR_WRITER_BLOCKED && qatomic_read(&dir_quiet));
+}
+
+/*
+ * A process's end that can't quiesce, as another thread may hold what a
+ * quiesce needs: captures stop and no publication begins, the exit's
+ * included (one already begun completes, or, its thread killed, leaves
+ * only a temporary).  It holds from any point of the back end's start,
+ * which then starts no writer.  A writer already started is asked without
+ * a lock to stop after its round, then parks
+ * (tcg_cache_dir_writer_settled); its round may wait on what that thread
+ * holds.
+ */
+void tcg_cache_dir_abandon(void)
+{
+    qatomic_set(&dir_abandoned, true);
+    smp_mb(); /* pairs with tcg_cache_dir_start's */
+    qatomic_set(&tcg_cache_sink_on, false);
+    if (qatomic_load_acquire(&dir_writer_state) == DIR_WRITER_NONE ||
+        dir_child) {
+        return;
+    }
+    qatomic_cmpxchg(&dir_shutdown, DIR_RUNNING, DIR_QUIESCED);
+    qatomic_set(&dir_writer_on, false);
+    qemu_cond_signal(&dir_wcond);
+}
+
+/*
  * A clean exit: captures stop here, and what the buffers hold is
  * published from this thread, allocating nothing and waiting for no lock:
  * by the thread that quiesced the back end, or else by the first to end
@@ -2643,7 +2823,16 @@ void tcg_cache_dir_exit(void)
     bool locked = false;
     int n;
 
-    if (!dir_ops || dir_child) {
+    /*
+     * Not before the back end's start has published its locks and the
+     * sink (the writer's state past DIR_WRITER_NONE).
+     */
+    if (qatomic_load_acquire(&dir_writer_state) == DIR_WRITER_NONE ||
+        !dir_ops || dir_child) {
+        return;
+    }
+    if (qatomic_read(&dir_abandoned)) {
+        qatomic_set(&tcg_cache_sink_on, false);
         return;
     }
     if (qatomic_read(&dir_shutdown) == DIR_QUIESCED) {
@@ -2724,6 +2913,7 @@ void tcg_cache_dir_fork_end(bool child)
         qemu_mutex_init(&dir_wwork);
         qemu_cond_init(&dir_wcond);
         dir_writer_on = false;
+        dir_writer_state = DIR_WRITER_NONE;
         dir_child = true;
     } else {
         qemu_mutex_unlock(&dir_wlock);

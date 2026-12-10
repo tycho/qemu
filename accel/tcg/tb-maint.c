@@ -1197,6 +1197,9 @@ void tb_flush__exclusive_or_serial(void)
 
     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
     tb_remove_all();
+    if (unlikely(tcg_cache_trace)) {
+        tcg_cache_trace_event("flush", NULL, -1, NULL);
+    }
 
     tcg_region_reset_all();
     /* XXX: flush processor icache at this point if cache flush is expensive */
@@ -1285,6 +1288,9 @@ void tb_reset_jump(TranslationBlock *tb, int n)
 {
     uintptr_t addr = (uintptr_t)(tb->tc.ptr + tb->jmp[n].reset_offset);
     tb_set_jmp_target(tb, n, addr);
+    if (unlikely(tcg_cache_trace)) {
+        tcg_cache_trace_event("unlink", tb, n, NULL);
+    }
 }
 
 /* remove any jumps to the TB */
@@ -1325,7 +1331,18 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
     CPU_FOREACH(cpu) {
         CPUJumpCache *jc = cpu->tb_jmp_cache;
 
-        if (qatomic_read(&jc->array[h].tb) == tb) {
+        if (tb_jmp_cache_tb(jc, h) != tb) {
+            continue;
+        }
+        /*
+         * x-ijlean: the generated probe doesn't check CF_INVALID (set by
+         * now, under jmp_lock; an entry made after sees it).  Only the
+         * key changes: the vCPU owns the rest, and may be refilling the
+         * slot with another TB, which this then merely misses once.
+         */
+        if (tcg_jc_code) {
+            qatomic_set(&jc->array[h].pc, tb_jmp_cache_poison(h));
+        } else {
             qatomic_set(&jc->array[h].tb, NULL);
         }
     }
@@ -1349,6 +1366,9 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     qemu_spin_lock(&tb->jmp_lock);
     qatomic_set(&tb->cflags, tb->cflags | CF_INVALID);
     qemu_spin_unlock(&tb->jmp_lock);
+    if (unlikely(tcg_cache_trace)) {
+        tcg_cache_trace_event("inval", tb, -1, NULL);
+    }
     /* Testing: an invalidated TB stays found for unwinding. */
     if (unlikely(tcg_tb_lookup_verify)) {
         g_assert(tcg_tb_lookup((uintptr_t)tb->tc.ptr) == tb);
@@ -1498,7 +1518,11 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
     PageForEachNext n;
 
     assert_memory_lock();
+    assert_no_translation();
 
+    if (tcg_direct_invalidate) {
+        tcg_direct_invalidate(start, last);
+    }
     translator_region_forget(start, last);
     PAGE_FOR_EACH_TB(start, last, unused, tb, n) {
         do_tb_phys_invalidate(tb, true);
@@ -1543,6 +1567,7 @@ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
     }
 
     assert_memory_lock();
+    assert_no_translation();
     current_tb = tcg_tb_lookup(pc);
 
     last = addr | ~TARGET_PAGE_MASK;

@@ -53,6 +53,7 @@
 #include "accel/accel-cpu-ops.h"
 #include "accel/tcg/cpu-ops.h"
 #include "internal-common.h"
+#include "tb-jmp-cache.h"
 #include "qapi/visitor.h"
 #include "tcg-accel-ops-mttcg.h"
 
@@ -115,12 +116,15 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-pinpc", "on" },
         { "x-ccregs", "on" },
         { "x-lazyinc", "on" },
+        /* Rotates keep a known flags state for the flags they keep. */
+        { "x-lazyrot", "on" },
         { "x-flags", "dead" },
         { "x-repstr", "on" },
         { "x-vexzero", "on" },
         { "x-crypto", "on" },
         { "x-alignfold", "on" },
         { "x-region", "on" },
+        { "x-nzcv", "on" },
 #ifdef CONFIG_USER_ONLY
         /* Sampled loops cost more than they give next to units (user only). */
         { "x-superblock", "units-only" },
@@ -131,8 +135,23 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-tblookup", "on" },
 #ifdef CONFIG_USER_ONLY
         { "x-ijguard", "on" },
+        /* Recovery-only copies described in the writeback lists. */
+        { "x-flagdesc", "on" },
+        /* Jump-cache entries that hold their TB's host code. */
+        { "x-ijlean", "on" },
+        /* A conditional jump back checks first, then takes its condition. */
+        { "x-backedge", "on" },
+        /* Boundary globals placed before a branch to a goto_tb slot. */
+        { "x-slotplace", "on" },
         /* Inactive but for i386 guests with no guest base. */
         { "x-zext32", "on" },
+#ifndef _WIN32
+        /*
+         * Keyed TBs hold one block each: more installs for the Windows
+         * modules' cache than the keys save there.
+         */
+        { "x-ccentry", "on" },
+#endif
 #endif
         { "x-sysret", "on" },
         { "x-xpage", "stub" },
@@ -418,6 +437,12 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
                     tcg_cr3_flush == TCG_CR3_FLUSH_NONGLOBAL;
 #else
     tcg_jc_ctx = tcg_jcgen && tcg_ijmp_inline;
+    tcg_jc_code = tcg_ijlean && tcg_jc_ctx;
+#endif
+#ifdef CONFIG_USER_ONLY
+    if (tcg_partrans) {
+        max_threads = tcg_partrans;
+    }
 #endif
     page_init();
     tb_htable_init();
@@ -579,6 +604,8 @@ TCGXPage tcg_xpage;
 bool tcg_jcgen;
 bool tcg_jc_ctx;
 bool tcg_jc_global;
+bool tcg_ijlean;
+bool tcg_jc_code;
 
 bool tcg_iolast;
 bool tcg_iolazy;
@@ -860,6 +887,26 @@ static void tcg_set_regcache(Object *obj, bool value, Error **errp)
     tcg_vregs_all = value;
 }
 
+static bool tcg_get_flagdesc(Object *obj, Error **errp)
+{
+    return tcg_flagdesc;
+}
+
+static void tcg_set_flagdesc(Object *obj, bool value, Error **errp)
+{
+    tcg_flagdesc = value;
+}
+
+static bool tcg_get_ijlean(Object *obj, Error **errp)
+{
+    return tcg_ijlean;
+}
+
+static void tcg_set_ijlean(Object *obj, bool value, Error **errp)
+{
+    tcg_ijlean = value;
+}
+
 static bool tcg_get_pin(Object *obj, Error **errp)
 {
     return tcg_pin;
@@ -890,6 +937,26 @@ static void tcg_set_pinpc(Object *obj, bool value, Error **errp)
     tcg_pin_pc = value;
 }
 
+static bool tcg_get_backedge(Object *obj, Error **errp)
+{
+    return tcg_backedge;
+}
+
+static void tcg_set_backedge(Object *obj, bool value, Error **errp)
+{
+    tcg_backedge = value;
+}
+
+static bool tcg_get_slotplace(Object *obj, Error **errp)
+{
+    return tcg_slotplace;
+}
+
+static void tcg_set_slotplace(Object *obj, bool value, Error **errp)
+{
+    tcg_slotplace = value;
+}
+
 static bool tcg_get_edgesys(Object *obj, Error **errp)
 {
     return tcg_edge_sys;
@@ -905,6 +972,20 @@ static void tcg_set_edgesys(Object *obj, bool value, Error **errp)
     tcg_edge_sys = value;
 }
 
+static bool tcg_get_nzcv(Object *obj, Error **errp)
+{
+    return tcg_nzcv;
+}
+
+static void tcg_set_nzcv(Object *obj, bool value, Error **errp)
+{
+    if (value && !tcg_nzcv_host()) {
+        error_setg(errp, "x-nzcv: the host's flags aren't supported here");
+        return;
+    }
+    tcg_nzcv = value;
+}
+
 static bool tcg_get_ccregs(Object *obj, Error **errp)
 {
     return tcg_cc_regs;
@@ -913,6 +994,16 @@ static bool tcg_get_ccregs(Object *obj, Error **errp)
 static void tcg_set_ccregs(Object *obj, bool value, Error **errp)
 {
     tcg_cc_regs = value;
+}
+
+static bool tcg_get_ccopreg(Object *obj, Error **errp)
+{
+    return tcg_cc_op_reg;
+}
+
+static void tcg_set_ccopreg(Object *obj, bool value, Error **errp)
+{
+    tcg_cc_op_reg = value;
 }
 
 static bool tcg_get_pinvec(Object *obj, Error **errp)
@@ -1000,6 +1091,136 @@ static void tcg_set_retalign(Object *obj, bool value, Error **errp)
     }
 #endif
     tcg_retalign = value;
+}
+
+static bool tcg_get_direct(Object *obj, Error **errp)
+{
+    return tcg_direct;
+}
+
+static void tcg_set_direct(Object *obj, bool value, Error **errp)
+{
+    if (value && !(tcg_direct_ok && tcg_direct_ok())) {
+        error_setg(errp, "x-direct: the x64 Windows module only, on a host "
+                   "with FlagM2, LRCPC2 and LSE2");
+        return;
+    }
+    tcg_direct = value;
+}
+
+static bool tcg_get_direct_cache(Object *obj, Error **errp)
+{
+    return tcg_direct_cache;
+}
+
+static void tcg_set_direct_cache(Object *obj, bool value, Error **errp)
+{
+    tcg_direct_cache = value;
+}
+
+static bool tcg_get_ecinline(Object *obj, Error **errp)
+{
+    return tcg_ecinline;
+}
+
+static void tcg_set_ecinline(Object *obj, bool value, Error **errp)
+{
+    if (value && !tcg_ec_callout_fn) {
+        error_setg(errp, "x-ecinline: the x64 Windows module only");
+        return;
+    }
+    tcg_ecinline = value;
+}
+
+#if defined(CONFIG_USER_ONLY) && defined(_WIN32)
+static unsigned partrans_host_cpus(void)
+{
+    SYSTEM_INFO si;
+
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors;
+}
+#endif
+
+static char *tcg_get_partrans(Object *obj, Error **errp)
+{
+#ifdef CONFIG_USER_ONLY
+    if (tcg_partrans) {
+        return g_strdup_printf("%u", tcg_partrans);
+    }
+#endif
+    return g_strdup("off");
+}
+
+/*
+ * x-partrans: "off", "on" (a translation context per host CPU, up to 8),
+ * or a number of contexts, 2 to 64.
+ */
+static void tcg_set_partrans(Object *obj, const char *value, Error **errp)
+{
+#if defined(CONFIG_USER_ONLY) && defined(_WIN32)
+    unsigned n;
+
+    if (!strcmp(value, "off")) {
+        n = 0;
+    } else if (!strcmp(value, "on")) {
+        n = MIN(partrans_host_cpus(), 8);
+        n = n < 2 ? 0 : n;
+    } else if (qemu_strtoui(value, NULL, 10, &n) || n < 2 || n > 64) {
+        error_setg(errp, "x-partrans: off, on, or 2 to 64 contexts");
+        return;
+    }
+    if (tcg_machine_inited && n != tcg_partrans) {
+        error_setg(errp, "x-partrans: cannot be changed at run time");
+        return;
+    }
+    tcg_partrans = n;
+#else
+    if (strcmp(value, "off")) {
+        error_setg(errp, "x-partrans: the Windows modules only");
+    }
+#endif
+}
+
+static bool tcg_get_ecfast(Object *obj, Error **errp)
+{
+    return tcg_ecfast;
+}
+
+static void tcg_set_ecfast(Object *obj, bool value, Error **errp)
+{
+    if (value && !tcg_ec_callout_fn) {
+        error_setg(errp, "x-ecfast: the x64 Windows module only");
+        return;
+    }
+    tcg_ecfast = value;
+}
+
+static const char *const ncfpcr_names[] = {
+    [TCG_NCFPCR_QEMU] = "qemu",
+    [TCG_NCFPCR_NATIVE] = "native",
+    [TCG_NCFPCR_GUEST] = "guest",
+};
+
+static char *tcg_get_ncfpcr(Object *obj, Error **errp)
+{
+    return g_strdup(ncfpcr_names[tcg_ncfpcr]);
+}
+
+static void tcg_set_ncfpcr(Object *obj, const char *value, Error **errp)
+{
+    for (int i = 0; i < ARRAY_SIZE(ncfpcr_names); i++) {
+        if (!strcmp(value, ncfpcr_names[i])) {
+            if (i != TCG_NCFPCR_QEMU && !tcg_ec_callout_fn) {
+                error_setg(errp, "x-ncfpcr=%s: the x64 Windows module only",
+                           value);
+                return;
+            }
+            tcg_ncfpcr = i;
+            return;
+        }
+    }
+    error_setg(errp, "Invalid 'x-ncfpcr' value: %s", value);
 }
 
 static bool tcg_get_sysret(Object *obj, Error **errp)
@@ -1144,6 +1365,26 @@ static bool tcg_get_lazy_incdec(Object *obj, Error **errp)
 static void tcg_set_lazy_incdec(Object *obj, bool value, Error **errp)
 {
     tcg_lazy_incdec = value;
+}
+
+static bool tcg_get_ccentry(Object *obj, Error **errp)
+{
+    return tcg_ccentry;
+}
+
+static void tcg_set_ccentry(Object *obj, bool value, Error **errp)
+{
+    tcg_ccentry = value;
+}
+
+static bool tcg_get_lazy_rot(Object *obj, Error **errp)
+{
+    return tcg_lazy_rot;
+}
+
+static void tcg_set_lazy_rot(Object *obj, bool value, Error **errp)
+{
+    tcg_lazy_rot = value;
 }
 
 static bool tcg_get_region_entry(Object *obj, Error **errp)
@@ -1513,6 +1754,22 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "state, keep dirty and vector values in registers across guest "
         "memory accesses, and the x86 vector registers as TCG globals");
 
+    object_class_property_add_bool(oc, "x-flagdesc",
+                                   tcg_get_flagdesc, tcg_set_flagdesc);
+    object_class_property_set_description(oc, "x-flagdesc",
+        "In user mode, with x-regcache and x-pin: defer a scalar copy "
+        "from a constant or a pinned register whose value only guest "
+        "accesses' recovery reads before it is written again (mostly the "
+        "flags' operands); the accesses' writeback records name the "
+        "constant or register instead");
+
+    object_class_property_add_bool(oc, "x-ijlean",
+                                   tcg_get_ijlean, tcg_set_ijlean);
+    object_class_property_set_description(oc, "x-ijlean",
+        "In user mode, with the inline jump-cache probe and its TB state per "
+        "salt: each entry holds its TB's host code, so an indirect jump's "
+        "probe compares the key and branches without reading the TB");
+
     object_class_property_add_bool(oc, "x-pin", tcg_get_pin, tcg_set_pin);
     object_class_property_set_description(oc, "x-pin",
         "Keep the guest's most used registers in host registers across "
@@ -1536,11 +1793,30 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-pinpc",
         "With x-pin, in system mode, keep the guest PC in a host register "
         "across TBs, ahead of the guest's general registers");
+    object_class_property_add_bool(oc, "x-backedge", tcg_get_backedge,
+                                   tcg_set_backedge);
+    object_class_property_set_description(oc, "x-backedge",
+        "With x-region's exit checks: a conditional jump back checks the "
+        "exit request before it branches, and then branches back on its "
+        "own condition rather than its inverse followed by a jump");
+    object_class_property_add_bool(oc, "x-slotplace", tcg_get_slotplace,
+                                   tcg_set_slotplace);
+    object_class_property_set_description(oc, "x-slotplace",
+        "With boundary globals: put them in their registers before a "
+        "conditional branch whose label opens with a goto_tb slot, rather "
+        "than at the label, so the branch can be linked straight to the "
+        "slot's TB");
     object_class_property_add_bool(oc, "x-edgesys", tcg_get_edgesys,
                                    tcg_set_edgesys);
     object_class_property_set_description(oc, "x-edgesys",
         "With x-region, in system mode: check the exit request on the exits "
         "that may close a cycle instead of at every TB entry");
+
+    object_class_property_add_bool(oc, "x-nzcv", tcg_get_nzcv,
+                                   tcg_set_nzcv);
+    object_class_property_set_description(oc, "x-nzcv",
+        "Keep a flag result in the host's condition flags for the "
+        "instructions in its block that read it (aarch64)");
 
     object_class_property_add_bool(oc, "x-ccregs", tcg_get_ccregs,
                                    tcg_set_ccregs);
@@ -1548,6 +1824,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "With x-pin and x-regcache, keep the guest's condition-code "
         "operands in host registers between TBs, where the host has "
         "registers for them");
+
+    object_class_property_add_bool(oc, "x-ccopreg", tcg_get_ccopreg,
+                                   tcg_set_ccopreg);
+    object_class_property_set_description(oc, "x-ccopreg",
+        "With x-ccregs, keep the guest's condition-code operation in a "
+        "host register between TBs too, where x-pincc doesn't pin it and "
+        "the host has a register for it");
 
     object_class_property_add_bool(oc, "x-region",
                                    tcg_get_region, tcg_set_region);
@@ -1577,6 +1860,50 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-retalign",
         "With x-tblookup, in user mode: keep the return stack in step with "
         "the host's calls where guest code is entered from outside it");
+
+    object_class_property_add_bool(oc, "x-ecinline", tcg_get_ecinline,
+                                   tcg_set_ecinline);
+    object_class_property_set_description(oc, "x-ecinline",
+        "In the x64 Windows module: leave for native code from generated "
+        "code with its frame kept, and resume that frame when the call "
+        "returns before anything else enters the engine");
+
+    object_class_property_add_bool(oc, "x-direct", tcg_get_direct,
+                                   tcg_set_direct);
+    object_class_property_set_description(oc, "x-direct",
+        "In the x64 Windows module: run guest code with the direct "
+        "translator where it can, TCG the rest");
+
+    object_class_property_add_bool(oc, "x-direct-cache",
+                                   tcg_get_direct_cache,
+                                   tcg_set_direct_cache);
+    object_class_property_set_description(oc, "x-direct-cache",
+        "With x-direct and x-cache=files: keep the direct translator's "
+        "units in the translation cache's files, and install them from "
+        "there");
+
+    object_class_property_add_bool(oc, "x-ecfast", tcg_get_ecfast,
+                                   tcg_set_ecfast);
+    object_class_property_set_description(oc, "x-ecfast",
+        "In the x64 Windows module, with x-ecinline: a native call made "
+        "with the default FP control keeps the flags lazy and the host FP "
+        "state across the call, and its return takes the flags from the "
+        "native code's");
+
+    object_class_property_add_str(oc, "x-ncfpcr", tcg_get_ncfpcr,
+                                  tcg_set_ncfpcr);
+    object_class_property_set_description(oc, "x-ncfpcr",
+        "In the x64 Windows module, with x-ssefp=native: the FP mode "
+        "native code called from guest code runs in: qemu (QEMU's own), "
+        "native (MXCSR's, as Windows maps it) or guest (the guest's own, "
+        "with no switch at a call); under native and guest the mode and "
+        "flags native code leaves come back into MXCSR");
+
+    object_class_property_add_str(oc, "x-partrans", tcg_get_partrans,
+                                  tcg_set_partrans);
+    object_class_property_set_description(oc, "x-partrans",
+        "In the Windows modules: translate in parallel, with off, on (a "
+        "context per host CPU, up to 8) or 2 to 64 translation contexts");
 
     object_class_property_add_bool(oc, "x-sysret", tcg_get_sysret,
                                    tcg_set_sysret);
@@ -1665,6 +1992,19 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-lazyinc",
         "x86: INC and DEC after an unknown flags state keep that state "
         "for CF rather than computing it");
+
+    object_class_property_add_bool(oc, "x-ccentry",
+                                   tcg_get_ccentry, tcg_set_ccentry);
+    object_class_property_set_description(oc, "x-ccentry",
+        "x86 user mode: a direct jump with its flags state known at "
+        "translation links to a TB translated for that state, and stores "
+        "the state only when unlinked");
+
+    object_class_property_add_bool(oc, "x-lazyrot",
+                                   tcg_get_lazy_rot, tcg_set_lazy_rot);
+    object_class_property_set_description(oc, "x-lazyrot",
+        "x86: ROL and ROR by a nonzero count after a known flags state keep "
+        "that state for SF, ZF, AF and PF rather than computing them");
 
     object_class_property_add_str(oc, "x-superblock",
                                   tcg_get_superblock, tcg_set_superblock);

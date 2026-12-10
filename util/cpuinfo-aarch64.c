@@ -146,6 +146,23 @@ uint64_t cpuinfo_win32_ctr_el0(void)
 }
 #endif
 
+/*
+ * Whether FPCR keeps its floating-point exception trap enables (IOE, DZE,
+ * OFE, UFE, IXE, IDE): a core that doesn't trap these exceptions has them
+ * RAZ/WI, and no ID register says which.  FPCR is put back as it was.
+ */
+static bool fpcr_keeps_traps(void)
+{
+    const uint64_t traps = 0x9f00;
+    uint64_t old, got;
+
+    asm volatile("mrs %0, fpcr" : "=r"(old));
+    asm volatile("msr fpcr, %0" : : "r"(old | traps));
+    asm volatile("mrs %0, fpcr" : "=r"(got));
+    asm volatile("msr fpcr, %0" : : "r"(old));
+    return (got & traps) == traps;
+}
+
 /* Called both as constructor and (possibly) via other constructors. */
 unsigned __attribute__((constructor)) cpuinfo_init(void)
 {
@@ -281,6 +298,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
     }
 #endif
 
+    info |= fpcr_keeps_traps() ? CPUINFO_FPTRAP : 0;
     cpuinfo = info;
     return info;
 }

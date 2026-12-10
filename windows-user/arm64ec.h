@@ -89,13 +89,34 @@ static inline uint64_t xt_ec_bitmap_word(uint64_t addr)
 }
 
 /*
+ * The 128 MiB windows of the address space (one 4 KiB page of the bitmap)
+ * found to hold EC code: their bitmap page is committed, so assembly may
+ * read it directly.  The rest of the bitmap is reserved but not committed,
+ * and a read there faults.  Entry (addr >> 27) + 1 at its low three bits;
+ * 0 empty.  Written racily: an entry is a window's number or another's.
+ */
+#define XT_EC_WINDOW_SHIFT 27
+#define XT_EC_WINDOWS 8
+extern uint64_t xt_ec_windows[XT_EC_WINDOWS];
+
+/*
  * Whether ADDR is EC code (native), by the PEB's bitmap.  ntdll's test
  * checks the address against the bitmap's range and reads the bitmap
  * directly, with no system call: it runs on every transfer to native code.
  */
 static inline bool xt_is_ec_code(uint64_t addr)
 {
-    return RtlIsEcCode(addr);
+    bool ec = RtlIsEcCode(addr);
+
+    if (ec) {
+        uint64_t w = (addr >> XT_EC_WINDOW_SHIFT) + 1;
+        uint64_t *e = &xt_ec_windows[w % XT_EC_WINDOWS];
+
+        if (qatomic_read(e) != w) {
+            qatomic_set(e, w);
+        }
+    }
+    return ec;
 }
 
 /* arm64ec.S */
@@ -119,7 +140,89 @@ typedef struct XtEcFrame {
     CPUArchState *env;
     uint32_t inj_armed;         /* XTAJIT_INJECT=sN: suspended before */
     ARM64_NT_CONTEXT ctx;
+    /*
+     * x-ecinline: the sp of a TB's frame left for native code (0: none);
+     * the entries run below it until it is resumed or discarded.
+     */
+    uint64_t resume_sp;
+    uint64_t resume_go;         /* the resume's sp, for entry_tail */
+    /*
+     * x-ecfast: what the departure that kept the frame left (read only
+     * while resume_sp is set): XT_EC_KEPT_C, the flags materialized and
+     * the host FP state released (ec_callout's way); XT_EC_KEPT_FAST, the
+     * flags lazy and the host FP state held, with FPSR as it was at the
+     * departure in dep_fpsr.  x-direct's departure in assembly
+     * (XT_EC_KEPT_DIRECT_FAST) also leaves native code's mode in FPCR
+     * (env->host_fpcr_held).
+     */
+    uint32_t resume_kind;
+    uint32_t resume_pad;
+    uint64_t dep_fpsr;
+    /*
+     * x-ecfast's resume in assembly (arm64ec.S), from a departure that
+     * kept the frame XT_EC_KEPT_FAST and found it can (else fr_key 0,
+     * which is also what consuming, discarding or normalizing the frame
+     * leaves): the return it takes, by its address (the return stack's
+     * top entry's key) and RSP past it; the entry's landing, and the top
+     * once it is popped, with the env slot that holds the top; the code
+     * buffer's flush count; and the records the resume takes ownership
+     * of.  The departure in assembly (xt_ec_fast_depart) writes them all
+     * but the ring's bounds (fr_lo, fr_hi), which the departure in C that
+     * finds a landing sets for it, and a record's making or end clears.
+     */
+    uint64_t fr_key;
+    uint64_t fr_land;
+    uint64_t fr_rsp;
+    uint64_t *fr_next;
+    uint64_t **fr_slot;
+    struct XtThread *fr_t;
+    CPUState *fr_cs;
+    struct rcu_reader_data *fr_reader;
+    uint32_t fr_flush;
+    uint32_t fr_pad;
+    uint64_t *fr_lo, *fr_hi;
+    /*
+     * x-direct's lean form (XT_EC_KEPT_DIRECT_LEAN), from the entry into
+     * units (direct_lean): the units' gate level, the innermost, as its
+     * byte in XtGate.checking.  Nothing changes it while units run, in
+     * simulation; a lean call to native code keeps it.
+     */
+    uint8_t *fr_adm;
 } XtEcFrame;
+
+#define XT_EC_KEPT_C        0
+#define XT_EC_KEPT_FAST     1
+/*
+ * x-direct: a direct activation's frame (xt_direct_run), its state in env,
+ * the host FP state released; resumed into the activation, not a TB
+ * (xt_direct_resume).
+ */
+#define XT_EC_KEPT_DIRECT   2
+/*
+ * x-direct's departure in assembly (xtd_mod_out): a unit's frame, its
+ * registers in their ARM64EC places, the host FP state held, as
+ * XT_EC_KEPT_FAST keeps a TB's; the resume in assembly takes the ring's
+ * landing (fr_key, fr_land, fr_next the ring's top past it) and checks
+ * the engine's generation (in fr_slot's place).
+ */
+#define XT_EC_KEPT_DIRECT_FAST 3
+/*
+ * Its lean form (xtd_mod_out_lean): the same frame, with what C keeps per
+ * thread (fr_t, fr_cs) and the ring's generation (fr_slot's place)
+ * written at the entry into units (direct_lean), and ec_callout's
+ * bookkeeping not written: a C path that meets the frame normalizes and
+ * discards it without them.  The ring's top isn't copied: fr_next is past
+ * it, the landing read there, and the thread's ring top set from it when
+ * the frame is given up (ec_frame_normalize).  Its units run outside
+ * RCU's read section, so neither the departure nor the resume takes or
+ * leaves it.
+ */
+#define XT_EC_KEPT_DIRECT_LEAN 4
+
+static inline bool xt_ec_kept_direct_fast(uint32_t kind)
+{
+    return kind == XT_EC_KEPT_DIRECT_FAST || kind == XT_EC_KEPT_DIRECT_LEAN;
+}
 
 /*
  * The operation a notification's two halves surround (XtGateRoot.kind).
@@ -138,7 +241,16 @@ typedef struct XtEcFrame {
 #define XT_EC_ENTRY_RETURN  2
 
 /* arm64ec.c: the entries' C halves, on the emulator stack */
-void xt_ec_enter(XtEcFrame *f);
+uintptr_t xt_ec_enter(XtEcFrame *f);
+/* x-ecfast's resume in assembly, where it can't finish (XT_EC_FAST_*) */
+uintptr_t xt_ec_fast_slow(XtEcFrame *f, int why);
+#define XT_EC_FAST_START    1   /* cpu_exec_start found an exclusive */
+#define XT_EC_FAST_CLEAR    2   /* a request or a flush, under ownership */
+/* x-ecfast's departure in assembly: its C tails (XT_EC_TAIL_*) */
+extern const char xt_ec_fast_depart[];
+void xt_ec_fast_depart_tail(struct XtThread *t, unsigned tails);
+#define XT_EC_TAIL_RCU      1   /* a writer waits for the reader */
+#define XT_EC_TAIL_EXCL     2   /* an exclusive section is pending */
 void xt_ec_begin(void);
 
 /* arm64ec.S: transfers out of the engine; neither returns */
@@ -308,7 +420,9 @@ XTEXPORT uint64_t xt_tp_leak(uint64_t flags);
  * ADM is the admission word (XT_ADM_*): the levels of the module's code
  * the thread is in, a sequence number every change moves, and two sticky
  * states.  CHECKING, the thread's own, has a byte a level, set from the
- * level's push until its entry has read the gate (adm_enter).
+ * level's push until its entry has read the gate (adm_enter), or
+ * XT_ADM_OUT on the innermost level while a units' call to native code
+ * keeps it, until the next entry adopts it.
  * ROOTS are the operations a notification's first half left for its
  * second.  CLOSED is the thread's own closure, set by a thread ending it;
  * INTERNAL marks one of the engine's internal threads until it parks or
@@ -331,7 +445,7 @@ typedef struct XtGate {
     uint32_t internal;
     uint32_t ret;
     uint32_t published;         /* registered: readable by a scan */
-    uint8_t checking[32];       /* [I]: level I + 1 not yet admitted */
+    uint8_t checking[32];       /* [I]: level I + 1's state (XT_ADM_OUT) */
     uint64_t root_gen;
     XtGateRoot roots[XT_GATE_ROOTS];
     uint32_t tid;
@@ -354,6 +468,11 @@ typedef struct XtGate {
 #define XT_ADM_PARKED       (1ull << 60)
 #define XT_ADM_POISONED     (1ull << 61)
 #define XT_ADM_COUNT(w)     (((w) >> XT_ADM_COUNT_SHIFT) & XT_ADM_FIELD_MASK)
+/*
+ * XtGate.checking's values: 0, admitted; 1, its entry's window; OUT, kept
+ * across a call to native code, holding nothing (arm64ec-gate.c).
+ */
+#define XT_ADM_OUT          2
 
 /*
  * The gate every thread's fresh entry checks: NULL while open, the exit

@@ -7,6 +7,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/atomic.h"
+#include "qemu/rcu.h"
 #include "hw/core/cpu.h"
 #include "cpu.h"
 #include "tcg/tcg.h"
@@ -101,6 +102,47 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
         f->busy = 0;
         siglongjmp(t->adapter_jmp, 1);
     }
+#ifdef TARGET_X86_64
+    /*
+     * A direct unit's access: a write to a page QEMU protected for its
+     * translations is unprotected and retried; anything else resumes the
+     * unit at the access's recovery stub, which leaves with the state at
+     * the instruction's start for the engine to raise the fault from.
+     */
+    if (f->kind == XT_FK_DIRECT) {
+        uintptr_t stub = 0;
+        bool unprotected;
+
+        /*
+         * Units may run outside RCU's read section (xt_direct_run's lean
+         * form): the invalidation and the page flags' lookup read under it.
+         */
+        rcu_read_lock();
+        unprotected = f->is_write && f->code == STATUS_ACCESS_VIOLATION &&
+                      !xt_mem_stale_write(f->addr) &&
+                      page_unprotect(NULL, f->addr, 0);  /* not in a TB */
+        if (!unprotected) {
+            stub = xt_direct_fault(t, f);
+        }
+        rcu_read_unlock();
+        if (unprotected) {
+            t->active = prev;
+            f->busy = 0;
+            xt_continue_native(&f->ctx);
+        }
+        if (!stub) {
+            fprintf(stderr, "xtajit: a fault in direct code at %" PRIx64
+                    " with no record (address %" VADDR_PRIx ")\n",
+                    (uint64_t)f->ctx.Pc, f->addr);
+            xt_log_flush(t);
+            abort();
+        }
+        t->active = prev;
+        f->busy = 0;
+        f->ctx.Pc = stub;
+        xt_continue_native(&f->ctx);
+    }
+#endif
     /*
      * The check a TB emits of its own code, at its entry, read a page gone
      * since: resume at the TB's path that discards it, with the registers
@@ -111,6 +153,9 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
         uintptr_t stale = tb_smc_inline_fault(f->ctx.Pc, f->addr);
 
         if (stale) {
+            if (f->code == STATUS_GUARD_PAGE_VIOLATION) {
+                qatomic_inc(&tcg_xlate_epoch);
+            }
             if (f->code == STATUS_GUARD_PAGE_VIOLATION &&
                 !xt_guard_restore(f->addr)) {
                 xt_event(t, XT_EV_CHECK, 1, f->addr);
@@ -215,6 +260,35 @@ static void G_NORETURN zext32_trap(XtNativeContext *ctx, int reg)
 }
 
 /*
+ * A read by one of the translation cache's guarded routines
+ * (tcg-cache.h), wherever it reads: back to its caller with a fault
+ * code.  Only a read access at one of the routines' loads, by its exact
+ * PC; a fault anywhere else in them, a store into the destination
+ * included, is not theirs to contain.
+ */
+bool xt_cache_guard_fault(EXCEPTION_RECORD *er, XtNativeContext *ctx)
+{
+    if ((er->ExceptionCode == STATUS_ACCESS_VIOLATION ||
+         er->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ||
+         er->ExceptionCode == STATUS_IN_PAGE_ERROR) &&
+        er->NumberParameters >= 2 && er->ExceptionInformation[0] == 0 &&
+        tcg_cache_guard_pc(ctx->Pc)) {
+        if (er->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
+            /* Translations in flight may have read the page unguarded. */
+            qatomic_inc(&tcg_xlate_epoch);
+        }
+        ctx->X0 = TCG_CACHE_GFAULT |
+                  (er->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ?
+                   TCG_CACHE_GFAULT_GUARD : 0) |
+                  (er->ExceptionInformation[1] &
+                   (TCG_CACHE_GFAULT_GUARD - 1));
+        ctx->Pc = ctx->Lr;
+        return true;
+    }
+    return false;
+}
+
+/*
  * Classify a host exception (from BTCpuResetToConsistentState, inside
  * Windows' exception dispatch, or the native harness's vectored handler),
  * and if it is the engine's, redirect CTX to the continuation and return
@@ -249,22 +323,8 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
     vaddr addr;
     bool is_write, cross = false;
 
-    /*
-     * A read by one of the translation cache's guarded routines
-     * (tcg-cache.h), wherever it reads: back to its caller with a fault
-     * code.  Before anything else, the thread's own state included.
-     */
-    if ((er->ExceptionCode == STATUS_ACCESS_VIOLATION ||
-         er->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ||
-         er->ExceptionCode == STATUS_IN_PAGE_ERROR) &&
-        er->NumberParameters >= 2 && er->ExceptionInformation[0] == 0 &&
-        tcg_cache_guard_pc(ctx->Pc)) {
-        ctx->X0 = TCG_CACHE_GFAULT |
-                  (er->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ?
-                   TCG_CACHE_GFAULT_GUARD : 0) |
-                  (er->ExceptionInformation[1] &
-                   (TCG_CACHE_GFAULT_GUARD - 1));
-        ctx->Pc = ctx->Lr;
+    /* Before anything else, the thread's own state included. */
+    if (xt_cache_guard_fault(er, ctx)) {
         return true;
     }
     if (er->ExceptionCode == STATUS_BREAKPOINT ||
@@ -289,7 +349,7 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
         break;
     case STATUS_DATATYPE_MISALIGNMENT:
     case STATUS_ILLEGAL_INSTRUCTION:
-        if (!tcg_tso_cross_faults) {
+        if (!tcg_tso_cross_faults && t->active != XT_ACT_DIRECT) {
             return false;
         }
         cross = true;
@@ -350,7 +410,7 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
         }
         if (helper_retaddr == 0 &&
             !in_code_gen_buffer((void *)(pc - tcg_splitwx_diff))) {
-            if (have_mmap_lock() && tcg_ctx->gen_tb &&
+            if (tb_gen_active() && tcg_ctx->gen_tb &&
                 on_tb_pages(tcg_ctx->gen_tb, addr)) {
                 kind = XT_FK_TRANSLATE;
                 hpc = 0;
@@ -364,6 +424,23 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
         hpc = pc;
         access = adjust_signal_pc(&hpc, is_write);
         break;
+#ifdef TARGET_X86_64
+    case XT_ACT_DIRECT:
+        /*
+         * A direct unit's guest access; a ring push or pop into the ring's
+         * guard is recentred and retried here.
+         */
+        if (!xt_direct_pc(pc)) {
+            return false;
+        }
+        if (!cross && xt_direct_ring_fault(t, addr, ctx)) {
+            return true;
+        }
+        kind = XT_FK_DIRECT;
+        hpc = pc;
+        access = is_write ? MMU_DATA_STORE : MMU_DATA_LOAD;
+        break;
+#endif
     default:
         return false;
     }

@@ -19,10 +19,13 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
 
 /*
  * Put back the guard on ADDR's page, which a read by the engine itself
- * took (Windows removes it as it raises the fault).  Not atomic: a
- * protection change by another thread or process between the query and
- * the change is overwritten, and another access in between finds no
- * guard.  False if the guard couldn't be put back.
+ * took (Windows removes it as it raises the fault).  Under mmap_lock, as
+ * every protection change the engine makes (a translation's, with
+ * x-partrans, under its mutex alone), so none of those comes between the
+ * query and the change.  Not atomic otherwise: a change by another thread
+ * natively or by another process between the two is overwritten, and
+ * another access in between finds no guard.  False if the guard couldn't
+ * be put back.
  */
 bool xt_guard_restore(vaddr addr)
 {
@@ -30,12 +33,16 @@ bool xt_guard_restore(vaddr addr)
     PVOID base = (PVOID)(uintptr_t)(addr & TARGET_PAGE_MASK);
     SIZE_T size = TARGET_PAGE_SIZE;
     ULONG old;
+    bool ok;
 
-    return NtQueryVirtualMemory(GetCurrentProcess(), base, 0, &mbi,
-                                sizeof(mbi), NULL) >= 0 &&
-           mbi.State == MEM_COMMIT &&
-           NtProtectVirtualMemory(GetCurrentProcess(), &base, &size,
-                                  mbi.Protect | PAGE_GUARD, &old) >= 0;
+    mmap_lock();
+    ok = NtQueryVirtualMemory(GetCurrentProcess(), base, 0, &mbi,
+                              sizeof(mbi), NULL) >= 0 &&
+         mbi.State == MEM_COMMIT &&
+         NtProtectVirtualMemory(GetCurrentProcess(), &base, &size,
+                                mbi.Protect | PAGE_GUARD, &old) >= 0;
+    mmap_unlock();
+    return ok;
 }
 
 /* The first page in the range that QEMU write-protected. */
@@ -84,6 +91,10 @@ void xt_mem_forget(int kind, ULONG prot, vaddr start, vaddr len)
                  start);
     }
     if (!len || start > guest_addr_max) {
+        return;
+    }
+    /* The module's own heap, never the guest's (runtime/heap.c). */
+    if (xt_tls_ready() && xt_heap_own_op()) {
         return;
     }
     from = start & TARGET_PAGE_MASK;
@@ -356,9 +367,6 @@ static uint64_t cpuid_features(CPUX86State *env)
     (MODEL_FEATURES_AVX2 | 1ull << PF_3DNOW_INSTRUCTIONS_AVAILABLE)
 
 #ifdef TARGET_X86_64
-NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
-                                           SIZE_T, PSIZE_T);
-
 /*
  * XTAJIT_CPU selects the x64 module's model (a development switch): max
  * or unset, the max model; avx2, the AVX2 model; sse, the SSE model.
@@ -378,11 +386,10 @@ XtCpuModel xt_cpu_x64_model(void)
 
     if (model < 0) {
         WCHAR w[8];
-        SIZE_T n = 0;
+        size_t n = 0;
         int m = XT_CPU_MAX;
 
-        if (RtlQueryEnvironmentVariable(NULL, L"XTAJIT_CPU", 10, w,
-                                        ARRAY_SIZE(w) - 1, &n) >= 0) {
+        if (xt_env(L"XTAJIT_CPU", w, ARRAY_SIZE(w), &n)) {
             m = XT_CPU_SSE;
             for (int i = 0; i < ARRAY_SIZE(names); i++) {
                 if (n == names[i].len &&

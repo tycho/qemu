@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/sys_membarrier.h"
 #include "qemu/main-loop.h"
 #include "exec/cpu-common.h"
 #include "hw/core/cpu.h"
@@ -32,7 +33,7 @@ static QemuCond qemu_work_cond;
 /* >= 1 if a thread is inside start_exclusive/end_exclusive.  Written
  * under qemu_cpu_list_lock, read with atomic operations.
  */
-static int pending_cpus;
+int pending_cpus;
 
 void qemu_init_cpu_list(void)
 {
@@ -208,8 +209,12 @@ void start_exclusive(void)
     /* Make all other cpus stop executing.  */
     qatomic_set(&pending_cpus, 1);
 
-    /* Write pending_cpus before reading other_cpu->running.  */
-    smp_mb();
+    /*
+     * Write pending_cpus before reading other_cpu->running.  Pairs with
+     * smp_mb_placeholder() in cpu_exec_start and cpu_exec_end: the rare
+     * exclusive section pays for the frequent entries and exits.
+     */
+    smp_mb_global();
     running_cpus = 0;
     CPU_FOREACH(other_cpu) {
         if (qatomic_read(&other_cpu->running)) {
@@ -253,8 +258,11 @@ void cpu_exec_start(CPUState *cpu)
 
     qatomic_set(&cpu->running, true);
 
-    /* Write cpu->running before reading pending_cpus.  */
-    smp_mb();
+    /*
+     * Write cpu->running before reading pending_cpus.  Pairs with
+     * smp_mb_global() in start_exclusive.
+     */
+    smp_mb_placeholder();
 
     /* 1. start_exclusive saw cpu->running == true and pending_cpus >= 1.
      * After taking the lock we'll see cpu->has_waiter == true and run---not
@@ -270,21 +278,28 @@ void cpu_exec_start(CPUState *cpu)
      * see cpu->running == true, and it will kick the CPU.
      */
     if (unlikely(qatomic_read(&pending_cpus))) {
-        QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
-        if (!cpu->has_waiter) {
-            /* Not counted in pending_cpus, let the exclusive item
-             * run.  Since we have the lock, just set cpu->running to true
-             * while holding it; no need to check pending_cpus again.
-             */
-            qatomic_set(&cpu->running, false);
-            exclusive_idle();
-            /* Now pending_cpus is zero.  */
-            qatomic_set(&cpu->running, true);
-        } else {
-            /* Counted in pending_cpus, go ahead and release the
-             * waiter at cpu_exec_end.
-             */
-        }
+        cpu_exec_start_finish(cpu);
+    }
+}
+
+void cpu_exec_start_finish(CPUState *cpu)
+{
+    QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
+    if (!cpu->has_waiter) {
+        /*
+         * Not counted in pending_cpus, let the exclusive item
+         * run.  Since we have the lock, just set cpu->running to true
+         * while holding it; no need to check pending_cpus again.
+         */
+        qatomic_set(&cpu->running, false);
+        exclusive_idle();
+        /* Now pending_cpus is zero.  */
+        qatomic_set(&cpu->running, true);
+    } else {
+        /*
+         * Counted in pending_cpus, go ahead and release the
+         * waiter at cpu_exec_end.
+         */
     }
 }
 
@@ -293,8 +308,11 @@ void cpu_exec_end(CPUState *cpu)
 {
     qatomic_set(&cpu->running, false);
 
-    /* Write cpu->running before reading pending_cpus.  */
-    smp_mb();
+    /*
+     * Write cpu->running before reading pending_cpus.  Pairs with
+     * smp_mb_global() in start_exclusive.
+     */
+    smp_mb_placeholder();
 
     /* 1. start_exclusive saw cpu->running == true.  Then it will increment
      * pending_cpus and wait for exclusive_cond.  After taking the lock
@@ -312,16 +330,21 @@ void cpu_exec_end(CPUState *cpu)
      * next cpu_exec_start.
      */
     if (unlikely(qatomic_read(&pending_cpus))) {
-        QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
-        if (cpu->has_waiter) {
-            cpu->has_waiter = false;
-            qatomic_set(&pending_cpus, pending_cpus - 1);
-            if (pending_cpus == 1) {
-                qemu_cond_signal(&exclusive_cond);
-            }
-        }
+        cpu_exec_end_finish(cpu);
     }
     trace_cpu_exec_end(cpu->cpu_index);
+}
+
+void cpu_exec_end_finish(CPUState *cpu)
+{
+    QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
+    if (cpu->has_waiter) {
+        cpu->has_waiter = false;
+        qatomic_set(&pending_cpus, pending_cpus - 1);
+        if (pending_cpus == 1) {
+            qemu_cond_signal(&exclusive_cond);
+        }
+    }
 }
 
 void async_safe_run_on_cpu(CPUState *cpu, run_on_cpu_func func,

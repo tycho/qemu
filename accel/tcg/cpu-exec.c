@@ -50,6 +50,7 @@
 #include "exec/helper-proto-common.h"
 #include "tcg-accel-ops.h"
 #include "tb-jmp-cache.h"
+#include "tcg/tcg-cache.h"
 #include "tb-hash.h"
 #include "tb-context.h"
 #include "tb-internal.h"
@@ -243,7 +244,7 @@ static TranslationBlock *tb_htable_lookup_stale(CPUState *cpu,
     return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
 }
 
-static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
+TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
 {
     return tb_htable_lookup_stale(cpu, s, NULL);
 }
@@ -278,7 +279,7 @@ static inline bool tb_jmp_cache_hit(CPUJumpCache *jc, const vaddr *key,
                                     const TCGTBCPUState *s)
 {
     return tb &&
-           tb_jmp_cache_key_match(jc, *key, s->pc) &&
+           tb_jmp_cache_key_match(jc, qatomic_read(key), s->pc) &&
            tb->cs_base == s->cs_base &&
            tb->flags == s->flags &&
            tb_cflags(tb) == s->cflags;
@@ -323,7 +324,44 @@ static bool tb_jmp_cache_global(CPUState *cpu, TranslationBlock *tb, vaddr pc)
  * Returns: an existing translation block or NULL.
  */
 bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
+const void *(*tcg_foreign_goto)(CPUState *cpu);
+bool (*tcg_foreign_code)(vaddr pc);
 bool tcg_cpu_bound;
+
+/* Make entry @h the one for @tb under @key. */
+static void tb_jmp_cache_set(CPUJumpCache *jc, uint32_t h, vaddr key,
+                             TranslationBlock *tb)
+{
+#ifdef CONFIG_USER_ONLY
+    if (tcg_jc_code) {
+        /*
+         * The generated probe enters the code without looking at the TB.
+         * Invalidation can't find a CF_PCREL TB's entry: leave it out.
+         */
+        if (tb_cflags(tb) & CF_PCREL) {
+            tb_jmp_cache_clear(jc, h);
+            return;
+        }
+        /*
+         * Invalidation sets CF_INVALID under jmp_lock, then poisons the
+         * entries naming the TB (tb_jmp_cache_inval_tb): an entry made
+         * under the lock before is found, and none is made after.
+         */
+        qemu_spin_lock(&tb->jmp_lock);
+        if (tb_cflags(tb) & CF_INVALID) {
+            tb_jmp_cache_clear(jc, h);
+        } else {
+            qatomic_set(&jc->tbs[h], tb);
+            qatomic_set(&jc->array[h].code, tb->tc.ptr);
+            qatomic_set(&jc->array[h].pc, key);
+        }
+        qemu_spin_unlock(&tb->jmp_lock);
+        return;
+    }
+#endif
+    jc->array[h].pc = key;
+    qatomic_set(&jc->array[h].tb, tb);
+}
 
 static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
@@ -338,7 +376,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     hash = tb_jmp_cache_hash_func(s.pc);
     jc = cpu->tb_jmp_cache;
 
-    tb = qatomic_read(&jc->array[hash].tb);
+    tb = tb_jmp_cache_tb(jc, hash);
     if (likely(tb_jmp_cache_hit(jc, &jc->array[hash].pc, tb, &s))) {
         goto hit;
     }
@@ -372,7 +410,8 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
      * state and pages, as the hash table's would.
      */
     if (tcg_ijmp_inline && tb && tcg_jcgen &&
-        !((jc->array[hash].pc ^ s.pc) & (jc->salt_step - 1))) {
+        !((qatomic_read(&jc->array[hash].pc) ^ s.pc) &
+          (jc->salt_step - 1))) {
         tb = tb_htable_lookup_stale(cpu, s, tb);
     } else {
         tb = tb_htable_lookup(cpu, s);
@@ -382,8 +421,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     }
 
     key = tb_jmp_cache_key(jc, s.pc, tb_jmp_cache_global(cpu, tb, s.pc));
-    jc->array[hash].pc = key;
-    qatomic_set(&jc->array[hash].tb, tb);
+    tb_jmp_cache_set(jc, hash, key, tb);
 #ifndef CONFIG_USER_ONLY
     set_bit(tb_jmp_cache_filter_bit(s.pc), jc->filter);
 #endif
@@ -402,7 +440,7 @@ TranslationBlock *cpu_exec_tb_cached(CPUState *cpu, TCGTBCPUState s)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     uint32_t hash = tb_jmp_cache_hash_func(s.pc);
-    TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
+    TranslationBlock *tb = tb_jmp_cache_tb(jc, hash);
 
     if (unlikely(jc->region_sample_next)) {
         return NULL;
@@ -753,12 +791,16 @@ static void region_sample(CPUState *cpu, TranslationBlock *tb)
     for (int i = 0; i < nv; i++) {
         region_invalidate(v[i].head, v[i].cs_base, v[i].flags, v[i].cflags);
     }
+    /* A keyed TB (tcg_ccentry) is never sampled nor a region's head. */
+    if (tcg_ccentry && tb_entry_key(tb)) {
+        return;
+    }
     is_head = translator_region_try_is_head(tb_page_addr0(tb));
     if (is_head < 0) {
         return;
     }
     head_tb = region_sample_head(tb, is_head);
-    if (!head_tb) {
+    if (!head_tb || (tcg_ccentry && tb_entry_key(head_tb))) {
         return;
     }
     head = tb_page_addr0(head_tb);
@@ -832,8 +874,13 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
          * where the lookup has just classified it, and cpu_exec_loop
          * leaves after the epilogue without looking it up again.
          */
-        if (unlikely(tcg_foreign_pc)) {
-            tcg_foreign_pc(cpu, s.pc, true);
+        if (unlikely(tcg_foreign_pc) && tcg_foreign_pc(cpu, s.pc, true) &&
+            tcg_foreign_goto) {
+            const void *p = tcg_foreign_goto(cpu);
+
+            if (p) {
+                return p;
+            }
         }
         return tcg_code_gen_epilogue;
     }
@@ -915,10 +962,11 @@ const void *HELPER(lookup_tb_ptr_jcp)(CPUArchState *env, uint64_t pc,
     CPUState *cpu = env_cpu(env);
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     uint32_t hash = tb_jmp_cache_hash_func(pc);
-    TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
+    TranslationBlock *tb = tb_jmp_cache_tb(jc, hash);
 
     if (likely(tb &&
-               tb_jmp_cache_key_match(jc, jc->array[hash].pc, pc) &&
+               tb_jmp_cache_key_match(jc, qatomic_read(&jc->array[hash].pc),
+                                      pc) &&
                QTAILQ_EMPTY(&cpu->breakpoints) &&
                tb->cs_base == cs_base &&
                tb->flags == flags &&
@@ -1063,9 +1111,8 @@ void cpu_exec_longjmp_cleanup(CPUState *cpu)
 #ifdef CONFIG_USER_ONLY
     clear_helper_retaddr();
     cpu->smc_check_tb = NULL;
-    if (have_mmap_lock()) {
-        mmap_unlock();
-    }
+    tb_gen_abort();
+    mmap_lock_reset();
 #else
     /*
      * For softmmu, a tlb_fill fault during translation will land here,
@@ -1125,9 +1172,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
 
         tb = tb_lookup(cpu, s);
         if (tb == NULL) {
-            mmap_lock();
             tb = tb_gen_code(cpu, s);
-            mmap_unlock();
         }
 
         cpu_exec_enter(cpu);
@@ -1207,10 +1252,54 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
 
     qemu_log_mask(CPU_LOG_EXEC, "Linking TBs %p index %d -> %p\n",
                   tb->tc.ptr, n, tb_next->tc.ptr);
+    if (unlikely(tcg_cache_trace)) {
+        tcg_cache_trace_event("link", tb, n, tb_next);
+    }
     return;
 
  out_unlock_next:
     qemu_spin_unlock(&tb_next->jmp_lock);
+}
+
+/*
+ * tcg_ccentry: the entry key @last_tb's exit @tb_exit requires of the TB
+ * it links to (TBJmpSlot.key), or 0.
+ */
+static inline unsigned tb_slot_key(const TranslationBlock *last_tb,
+                                   int tb_exit)
+{
+    if (tb_exit < 0 || tb_exit == TB_EXIT_REQUESTED ||
+        tb_exit >= last_tb->nb_slots) {
+        return 0;
+    }
+    return last_tb->jmp[tb_exit].key;
+}
+
+/*
+ * tcg_ccentry: after an unlinked exit through a keyed slot, the TB with
+ * that key at @s, from the hash table (the jump cache holds TBs for the
+ * CPU state alone), translated if missing; NULL for an unkeyed exit, or a
+ * destination that isn't guest code (the ordinary lookup classifies and
+ * leaves for it).  The exit's path stored the state the key names, so
+ * running the TB unlinked is right too.
+ */
+static TranslationBlock *tb_keyed(CPUState *cpu, TranslationBlock *last_tb,
+                                  int tb_exit, TCGTBCPUState s)
+{
+    unsigned key;
+    TranslationBlock *tb;
+
+    if (!tcg_ccentry || !last_tb) {
+        return NULL;
+    }
+    key = tb_slot_key(last_tb, tb_exit);
+    if (!key ||
+        (unlikely(tcg_foreign_pc) && tcg_foreign_pc(cpu, s.pc, false))) {
+        return NULL;
+    }
+    s.cs_base |= (uint64_t)key << TB_ENTRY_KEY_SHIFT;
+    tb = tb_htable_lookup(cpu, s);
+    return tb ? tb : tb_gen_code(cpu, s);
 }
 
 /* Link @last_tb's exit *@tb_exit to @tb, and its dead slot's too. */
@@ -1218,6 +1307,16 @@ static inline QEMU_ALWAYS_INLINE
 void tb_link(TranslationBlock *last_tb, const int *tb_exit,
              TranslationBlock *tb)
 {
+    /* A keyed slot links only to a TB with its key, others to none. */
+    if (unlikely(tcg_ccentry)) {
+        if (tb_slot_key(last_tb, *tb_exit) != tb_entry_key(tb)) {
+            return;
+        }
+        if (tb_entry_key(tb)) {
+            tb_add_jump(last_tb, *tb_exit, tb);
+            return;
+        }
+    }
     tb_add_jump(last_tb, *tb_exit, tb);
     /* Its goto_tb_dead too, if tb writes them first. */
     if (last_tb->jmp[*tb_exit].dead && tb->chain_dead_in) {
@@ -1226,6 +1325,12 @@ void tb_link(TranslationBlock *last_tb, const int *tb_exit,
 }
 
 #ifdef CONFIG_USER_ONLY
+TranslationBlock *cpu_exec_tb_keyed(CPUState *cpu, TranslationBlock *last_tb,
+                                    int tb_exit, TCGTBCPUState s)
+{
+    return tb_keyed(cpu, last_tb, tb_exit, s);
+}
+
 void cpu_exec_tb_link(TranslationBlock *last_tb, int tb_exit,
                       TranslationBlock *tb)
 {
@@ -1617,6 +1722,17 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 break;
             }
 
+            /*
+             * tcg_ccentry: after an unlinked exit through a keyed slot, the
+             * TB with that key, from the hash table only: the jump cache
+             * holds TBs for the CPU state alone.  The exit's path stored
+             * the state the key names, so running it unlinked is right too.
+             */
+            tb = tb_keyed(cpu, last_tb, tb_exit, s);
+            if (tb) {
+                goto have_tb;
+            }
+
             tb = tb_lookup(cpu, s);
             if (tb == NULL && unlikely(tcg_foreign_pc) &&
                 tcg_foreign_pc(cpu, s.pc, true)) {
@@ -1627,9 +1743,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 CPUJumpCache *jc;
                 uint32_t h;
 
-                mmap_lock();
                 tb = tb_gen_code(cpu, s);
-                mmap_unlock();
 
                 /*
                  * We add the TB in the virtual pc hash table
@@ -1638,15 +1752,17 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 h = tb_jmp_cache_hash_func(s.pc);
                 jc = cpu->tb_jmp_cache;
                 if (!tcg_jc_ctx || tb_jmp_cache_ctx_match(jc, s)) {
-                    jc->array[h].pc = tb_jmp_cache_key(jc, s.pc,
-                                        tb_jmp_cache_global(cpu, tb, s.pc));
-                    qatomic_set(&jc->array[h].tb, tb);
+                    tb_jmp_cache_set(jc, h,
+                                     tb_jmp_cache_key(jc, s.pc,
+                                        tb_jmp_cache_global(cpu, tb, s.pc)),
+                                     tb);
 #ifndef CONFIG_USER_ONLY
                     set_bit(tb_jmp_cache_filter_bit(s.pc), jc->filter);
 #endif
                 }
             }
 
+        have_tb:
 #ifndef CONFIG_USER_ONLY
             /*
              * We don't take care of direct jumps when address mapping
@@ -1782,6 +1898,19 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
                                       sizeof(CPUJumpCache));
     memset(cpu->tb_jmp_cache, 0, sizeof(CPUJumpCache));
     cpu->tb_jmp_cache->gsalt = TB_JMP_GSALT_BASE;
+#ifdef CONFIG_USER_ONLY
+    /*
+     * x-ijlean: the TBs beside the entries; an empty entry's key is the
+     * poison, not 0.
+     */
+    if (tcg_jc_code) {
+        cpu->tb_jmp_cache->tbs = g_new0(TranslationBlock *,
+                                        TB_JMP_CACHE_SIZE);
+        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+            tb_jmp_cache_clear(cpu->tb_jmp_cache, i);
+        }
+    }
+#endif
     if (tcg_retstack_env) {
         /* A ring aligned to its size, which wraps (tcg_out_push_ret). */
         cpu->tb_jmp_cache->retring = qemu_memalign(TCG_RETSTACK_SIZE,
@@ -1828,6 +1957,12 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
         cpu->tb_jmp_cache->salt_step =
             1ull << cpu->cc->tcg_ops->jmp_cache_salt_shift(cpu);
     }
+    /*
+     * x-ijlean's poison keys differ from the slot's in the low bits, which
+     * the salts must leave alone (tb_jmp_cache_poison).
+     */
+    assert(!tcg_jc_code ||
+           cpu->tb_jmp_cache->salt_step >= TB_JMP_CACHE_SIZE);
     tlb_init(cpu);
 #ifndef CONFIG_USER_ONLY
     tcg_iommu_init_notifier_list(cpu);
@@ -1840,6 +1975,9 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
 /* undo the initializations in reverse order */
 static void tb_jmp_cache_free(CPUJumpCache *jc)
 {
+#ifdef CONFIG_USER_ONLY
+    g_free(jc->tbs);
+#endif
     if (tcg_retstack_env) {
         qemu_vfree(jc->retring);
     } else if (jc->retring) {

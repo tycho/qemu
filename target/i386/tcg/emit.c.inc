@@ -3206,6 +3206,42 @@ static void gen_ADCX(DisasContext *s, X86DecodedInsn *decode)
     gen_ADCOX(s, decode, CC_OP_ADCX);
 }
 
+/*
+ * tcg_nzcv: the op of a 32- or 64-bit ADD, SUB or AND that sets the flags,
+ * T0 = T0 op T1, which a reader may turn into its flag-setting form
+ * (gen_nzcv_cond).  An APX NF form sets none: the op is left alone, and
+ * the flags of an earlier one stay usable across it.  A compare with zero
+ * (SUB of an immediate 0, AND of a register with itself) isn't recorded:
+ * its lazy evaluation is a CBZ or TBZ.
+ */
+static void gen_nzcv_alu(DisasContext *s, X86DecodedInsn *decode,
+                         TCGOpcode opc, MemOp ot)
+{
+    TCGOp *op = tcg_last_op();
+    X86DecodedOp *a = &decode->op[1], *b = &decode->op[2];
+
+    if ((s->prefix & PREFIX_EVEX) && EVEX_APX_NF(s)) {
+        return;
+    }
+    s->nzcv_valid = false;
+    if ((opc == INDEX_op_sub && b->unit == X86_OP_IMM &&
+         decode->immediate == 0) ||
+        (opc == INDEX_op_and && a->unit == X86_OP_INT &&
+         b->unit == X86_OP_INT && !a->has_ea && !b->has_ea && a->n == b->n)) {
+        return;
+    }
+    if (!s->nzcv_on || (ot != MO_32 && ot != MO_64) ||
+        tcg_ctx->emit_before_op || !op || op->opc != opc ||
+        arg_temp(op->args[0]) != tcgv_tl_temp(s->T0) ||
+        arg_temp(op->args[1]) != tcgv_tl_temp(s->T0) ||
+        arg_temp(op->args[2]) != tcgv_tl_temp(s->T1)) {
+        return;
+    }
+    s->nzcv_prod = op;
+    s->nzcv_w32 = ot == MO_32;
+    s->nzcv_pending = true;
+}
+
 static void gen_ADD(DisasContext *s, X86DecodedInsn *decode)
 {
     MemOp ot = decode->op[1].ot;
@@ -3215,6 +3251,7 @@ static void gen_ADD(DisasContext *s, X86DecodedInsn *decode)
                                     s->mem_index, ot | MO_LE);
     } else {
         tcg_gen_add_tl(s->T0, s->T0, s->T1);
+        gen_nzcv_alu(s, decode, INDEX_op_add, ot);
     }
     prepare_update2_cc(decode, s, CC_OP_ADDB + ot);
 }
@@ -3233,6 +3270,7 @@ static void gen_AND(DisasContext *s, X86DecodedInsn *decode)
                                     s->mem_index, ot | MO_LE);
     } else {
         tcg_gen_and_tl(s->T0, s->T0, s->T1);
+        gen_nzcv_alu(s, decode, INDEX_op_and, ot);
     }
     prepare_update1_cc(decode, s, CC_OP_LOGICB + ot);
 }
@@ -3394,7 +3432,8 @@ static void gen_bt_flags(DisasContext *s, X86DecodedInsn *decode, TCGv src,
      * C is the result of the test, Z is unchanged, and the others
      * are all undefined.
      */
-    if (s->cc_op == CC_OP_DYNAMIC || CC_OP_HAS_EFLAGS(s->cc_op)) {
+    if (s->cc_op == CC_OP_DYNAMIC || CC_OP_HAS_EFLAGS(s->cc_op) ||
+        s->cc_op == CC_OP_COX) {
         /* Generate EFLAGS and replace the C bit.  */
         cf = tcg_temp_new();
         tcg_gen_setcond_tl(TCG_COND_TSTNE, cf, src, mask);
@@ -4588,6 +4627,9 @@ static void gen_Jcc(DisasContext *s, X86DecodedInsn *decode)
 {
     TCGLabel *taken = gen_new_label();
 
+    if (gen_jcc_checked_backedge(s, decode->b & 0xf, decode->immediate)) {
+        return;
+    }
     gen_bnd_jmp(s);
     if (gen_jmp_rel_loops(s, s->dflag, decode->immediate)) {
         /*
@@ -4616,7 +4658,7 @@ static void gen_JCXZ(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_JMP(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_update_cc_op(s);
+    gen_update_cc_op_exit(s);
     gen_jmp_rel(s, s->dflag, decode->immediate, 0);
 }
 
@@ -6366,6 +6408,34 @@ static void gen_rot_carry(X86DecodedInsn *decode, TCGv result,
     }
 }
 
+/*
+ * tcg_lazy_rot: a rotate by a nonzero count after a known state for the
+ * other flags leaves that state (CC_OP_COX) instead of computing EFLAGS.
+ * Its CF and OF go to decode->cc_dst and decode->cc_src2, as with
+ * gen_eflags_adcox, and gen_rot_lazy_end packs them into CC_DST2.
+ */
+static bool gen_rot_lazy_begin(DisasContext *s, X86DecodedInsn *decode,
+                               bool can_be_zero)
+{
+    if (!tcg_lazy_rot || can_be_zero ||
+        !(s->cc_op == CC_OP_COX || cc_op_cox_base(s->cc_op))) {
+        gen_eflags_adcox(s, decode, false, can_be_zero);
+        return false;
+    }
+    decode->cc_dst = tcg_temp_new();
+    decode->cc_src2 = tcg_temp_new();
+    return true;
+}
+
+static void gen_rot_lazy_end(X86DecodedInsn *decode)
+{
+    decode->cc_dst2 = tcg_temp_new();
+    tcg_gen_deposit_tl(decode->cc_dst2, decode->cc_dst, decode->cc_src2, 1, 1);
+    decode->cc_dst = NULL;
+    decode->cc_src2 = NULL;
+    decode->cc_op = CC_OP_COX;
+}
+
 static void gen_ROL(DisasContext *s, X86DecodedInsn *decode)
 {
     bool can_be_zero;
@@ -6373,12 +6443,13 @@ static void gen_ROL(DisasContext *s, X86DecodedInsn *decode)
     MemOp ot = gen_shift_count(s, decode, &can_be_zero, &count, decode->op[2].unit);
     TCGv_i32 temp32, count32;
     TCGv old = tcg_temp_new();
+    bool lazy;
 
     if (!count) {
         return;
     }
 
-    gen_eflags_adcox(s, decode, false, can_be_zero);
+    lazy = gen_rot_lazy_begin(s, decode, can_be_zero);
     tcg_gen_mov_tl(old, s->T0);
     temp32 = gen_rot_replicate(ot, s->T0);
     if (temp32) {
@@ -6392,6 +6463,9 @@ static void gen_ROL(DisasContext *s, X86DecodedInsn *decode)
     }
     gen_rot_carry(decode, s->T0, can_be_zero, count, 0);
     gen_rot_overflow(decode, s->T0, old, can_be_zero, count);
+    if (lazy) {
+        gen_rot_lazy_end(decode);
+    }
 }
 
 static void gen_ROR(DisasContext *s, X86DecodedInsn *decode)
@@ -6401,12 +6475,13 @@ static void gen_ROR(DisasContext *s, X86DecodedInsn *decode)
     MemOp ot = gen_shift_count(s, decode, &can_be_zero, &count, decode->op[2].unit);
     TCGv_i32 temp32, count32;
     TCGv old = tcg_temp_new();
+    bool lazy;
 
     if (!count) {
         return;
     }
 
-    gen_eflags_adcox(s, decode, false, can_be_zero);
+    lazy = gen_rot_lazy_begin(s, decode, can_be_zero);
     tcg_gen_mov_tl(old, s->T0);
     temp32 = gen_rot_replicate(ot, s->T0);
     if (temp32) {
@@ -6421,6 +6496,9 @@ static void gen_ROR(DisasContext *s, X86DecodedInsn *decode)
         gen_rot_carry(decode, s->T0, can_be_zero, count, TARGET_LONG_BITS - 1);
     }
     gen_rot_overflow(decode, s->T0, old, can_be_zero, count);
+    if (lazy) {
+        gen_rot_lazy_end(decode);
+    }
 }
 
 static void gen_RORX(DisasContext *s, X86DecodedInsn *decode)
@@ -6491,23 +6569,33 @@ static void gen_shift_dynamic_flags(DisasContext *s, X86DecodedInsn *decode, TCG
     decode->cc_op = CC_OP_DYNAMIC;
     decode->cc_op_dynamic = tcg_temp_new_i32();
 
+    CCOp old = s->cc_op;
+    TCGv old_src = cpu_cc_src;
+
+    /* A lazy rotate's state can't be kept at run time: its EFLAGS. */
+    if (old == CC_OP_COX) {
+        old = CC_OP_EFLAGS;
+        old_src = tcg_temp_new();
+        gen_mov_eflags(s, old_src);
+    }
+
     assert(decode->cc_dst == s->T0);
-    if (cc_op_live(s->cc_op) & USES_CC_DST) {
+    if (cc_op_live(old) & USES_CC_DST) {
         decode->cc_dst = tcg_temp_new();
         tcg_gen_movcond_tl(TCG_COND_EQ, decode->cc_dst, count, tcg_constant_tl(0),
                            cpu_cc_dst, s->T0);
     }
 
-    if (cc_op_live(s->cc_op) & USES_CC_SRC) {
+    if (cc_op_live(old) & USES_CC_SRC) {
         tcg_gen_movcond_tl(TCG_COND_EQ, decode->cc_src, count, tcg_constant_tl(0),
-                           cpu_cc_src, decode->cc_src);
+                           old_src, decode->cc_src);
     }
 
     tcg_gen_trunc_tl_i32(count32, count);
-    if (s->cc_op == CC_OP_DYNAMIC || cc_op_lazy(s->cc_op)) {
+    if (old == CC_OP_DYNAMIC || cc_op_lazy(old)) {
         old_cc_op = cpu_cc_op;
     } else {
-        old_cc_op = tcg_constant_i32(s->cc_op);
+        old_cc_op = tcg_constant_i32(old);
     }
     tcg_gen_movcond_i32(TCG_COND_EQ, decode->cc_op_dynamic, count32, tcg_constant_i32(0),
                         old_cc_op, tcg_constant_i32(cc_op));
@@ -6995,6 +7083,7 @@ static void gen_SUB(DisasContext *s, X86DecodedInsn *decode)
     } else {
         tcg_gen_mov_tl(s->cc_srcT, s->T0);
         tcg_gen_sub_tl(s->T0, s->T0, s->T1);
+        gen_nzcv_alu(s, decode, INDEX_op_sub, ot);
     }
     prepare_update2_cc(decode, s, CC_OP_SUBB + ot);
 }
@@ -7538,10 +7627,12 @@ static void gen_VCVTSx2SI(DisasContext *s, X86DecodedInsn *decode)
 
 /*
  * CVTSS2SI/CVTSD2SI and the truncating CVTTSS2SI/CVTTSD2SI with
- * x-ssefp=native.  The rounding forms first round to an integer in the
- * current rounding mode (the host's follows MXCSR), which raises inexact
- * as x86 does; then both convert with the host's conversion, which rounds
- * toward zero.  x86 returns the "integer indefinite" (the most negative
+ * x-ssefp=native.  The rounding forms first round element 0 to an integer
+ * in the current rounding mode (the host's follows MXCSR), which raises
+ * inexact as x86 does: a scalar rounding, so that the other elements of a
+ * register source raise nothing.  Then both convert with the host's
+ * conversion, which rounds toward zero.
+ * x86 returns the "integer indefinite" (the most negative
  * value) where the input is a NaN or out of range; the host gives 0 or
  * saturates.  So take the indefinite value wherever the input's
  * magnitude, tested as an integer, is at least 2^31 (2^63): that is every
@@ -7567,7 +7658,7 @@ static bool gen_cvtsx2si_native(DisasContext *s, X86DecodedInsn *decode,
     is64 = decode->op[0].ot == MO_64;
 #endif
     if (!fp_native_s(INDEX_op_fcvtzsi_vec, vece) ||
-        (round && (!fp_native_s(INDEX_op_frintx_vec, vece) ||
+        (round && (!fp_native_s(INDEX_op_frintxs_vec, vece) ||
                    (vece == MO_64 && !is64)))) {
         return false;
     }
@@ -7575,7 +7666,7 @@ static bool gen_cvtsx2si_native(DisasContext *s, X86DecodedInsn *decode,
     if (round) {
         TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V128);
 
-        tcg_gen_frintx_vec(vece, t, a);
+        tcg_gen_frintxs_vec(vece, t, a, a);
         a = t;
     }
     bits = tcg_temp_new_i64();
@@ -8304,4 +8395,26 @@ static void gen_XSAVEOPT(DisasContext *s, X86DecodedInsn *decode)
 
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
     gen_helper_xsave(tcg_env, s->A0, features);
+}
+
+/*
+ * The insns that may keep a lazy rotate's state (CC_OP_COX) or read it:
+ * none of them converts it to EFLAGS (gen_flush_cox) with an op that may
+ * fault both before and after the conversion.  Readers convert only for
+ * PF, BE, L or LE, and after their own loads (CMOVcc) or with no access
+ * at all (Jcc, SETcc to a register; SETcc to memory reads into a temp).
+ */
+static bool cox_keeps(X86GenFunc gen)
+{
+    return gen == gen_MOV || gen == gen_LEA || gen == gen_PUSH ||
+           gen == gen_POP || gen == gen_XCHG || gen == gen_CBW ||
+           gen == gen_CWD || gen == gen_NOT || gen == gen_NEG ||
+           gen == gen_ADD || gen == gen_ADC || gen == gen_SUB ||
+           gen == gen_SBB || gen == gen_AND || gen == gen_OR ||
+           gen == gen_XOR || gen == gen_CMP || gen == gen_TEST ||
+           gen == gen_INC || gen == gen_DEC || gen == gen_ROL ||
+           gen == gen_ROR || gen == gen_SHL || gen == gen_SHR ||
+           gen == gen_SAR || gen == gen_IMUL || gen == gen_IMUL3 ||
+           gen == gen_MUL || gen == gen_Jcc || gen == gen_SETcc ||
+           gen == gen_CMOVcc;
 }

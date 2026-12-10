@@ -36,6 +36,9 @@
 #include "helper-tcg.h"
 #include "host/counter.h"
 #include "decode-new.h"
+#include "direct/direct.h"
+
+static void gen_lea_modrm(struct DisasContext *s, X86DecodedInsn *decode);
 
 #include "exec/log.h"
 
@@ -46,16 +49,6 @@
 /* Fixes for Windows namespace pollution.  */
 #undef IN
 #undef OUT
-
-#define PREFIX_REPZ   0x01
-#define PREFIX_REPNZ  0x02
-#define PREFIX_LOCK   0x04
-#define PREFIX_DATA   0x08
-#define PREFIX_ADR    0x10
-#define PREFIX_VEX    0x20
-#define PREFIX_REX    0x40
-#define PREFIX_REX2   0x80
-#define PREFIX_EVEX   0x100
 
 #ifdef TARGET_X86_64
 # define ctztl  ctz64
@@ -95,32 +88,21 @@ typedef struct DisasContext {
     target_ulong cs_base;  /* base of CS segment */
     target_ulong pc_save;
 
-    MemOp aflag;
-    MemOp dflag;
-
-    uint16_t prefix;
-    int8_t override; /* -1 if no override, else R_CS, R_DS, etc */
-
-    bool has_modrm;
-    uint8_t modrm;
+    /*
+     * The current instruction's decode state: the decoder works on ds,
+     * code generation reads the same fields by their own names.
+     */
+    union {
+        X86DecodeState ds;
+        struct {
+            X86_DECODE_STATE_FIELDS
+        };
+    };
 
 #ifndef CONFIG_USER_ONLY
     uint8_t cpl;   /* code priv level */
     uint8_t iopl;  /* i/o priv level */
 #endif
-    uint8_t vex_l;  /* vex vector length */
-    uint8_t vex_v;  /* vex vvvv register, without 1's complement.  */
-    bool vex_ndd; /* is this a 3-operand instruction? */
-    bool vex_w; /* used by AVX even on 32-bit processors */
-    uint8_t rip_offset; /* only used in x86_64, but left for simplicity */
-
-    uint8_t rex_r; /* 0 for i386, but left for simplicity */
-    uint8_t rex_x;
-    uint8_t rex_b;
-
-    uint8_t evex2;
-    uint8_t evex3;
-    uint8_t evex4;
     bool fp_runtime; /* tcg_fpcheck_runtime: CR0.MP/EM/TS not in flags */
     bool iopl_runtime; /* tcg_iopl_runtime, not vm86: IOPL not in flags */
     uint32_t fp_clear; /* HF_MP/EM/TS bits checked clear earlier in the TB */
@@ -159,6 +141,19 @@ typedef struct DisasContext {
     bool cc_keep;
 
     CCOp cc_op;  /* current CC operation */
+    CCOp cox_base;  /* with cc_op CC_OP_COX, the earlier operation */
+    bool in_insn;   /* within disas_insn (jmpbuf is set) */
+    /*
+     * tcg_nzcv (nzcv_on for this TB): the op of the last 32- or 64-bit
+     * ADD, SUB or AND (nzcv_prod, recorded by gen_nzcv_alu, nzcv_w32 for
+     * 32 bits) and its CC operation, once set (nzcv_pending until then):
+     * nzcv_cc.  A reader, while cc_op is still that one (nzcv_valid) and
+     * no op since may change the host's flags, turns the op into its
+     * flag-setting form and reads them (gen_nzcv_cond).
+     */
+    bool nzcv_on, nzcv_pending, nzcv_valid, nzcv_w32;
+    CCOp nzcv_cc;
+    TCGOp *nzcv_prod;
     /*
      * With tcg_flags_guess, the CC operation the block was entered with
      * when it was translated, while cc_op is still that dynamic state;
@@ -183,6 +178,8 @@ typedef struct DisasContext {
     TCGv T1;
 
     sigjmp_buf jmpbuf;
+    const X86FetchOps *fetch; /* NULL: through the translator */
+    void *fetch_opaque;
     TCGOp *prev_insn_start;
     /*
      * tcg_vexzero: the ymm registers whose upper half a VEX.128 write left
@@ -318,6 +315,7 @@ STUB_HELPER(write_crN, TCGv_env env, TCGv_i32 reg, TCGv val)
 static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
                         int tb_num);
 static void gen_jmp_rel_csize(DisasContext *s, int diff, int tb_num);
+static void gen_update_cc_op_exit(DisasContext *s);
 static void gen_exception_gpf(DisasContext *s);
 
 /* i386 shift ops */
@@ -380,6 +378,7 @@ static const uint8_t cc_op_live_[] = {
     [CC_OP_SBB_SELF] = USES_CC_DST,
     [CC_OP_INCLB ... CC_OP_DECLQ] =
         USES_CC_DST | USES_CC_SRC | USES_CC_SRC2 | USES_CC_DST2,
+    [CC_OP_COX] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2 | USES_CC_DST2,
 };
 
 /* A lazy INC/DEC: CC_OP holds the earlier operation too (cpu.h). */
@@ -404,6 +403,16 @@ static uint8_t cc_op_live(CCOp op)
         result |= USES_CC_DST2;
     }
     return result;
+}
+
+/*
+ * tcg_lazy_rot: the operations a lazy rotate keeps for SF, ZF, AF and PF,
+ * whose ZF and SF come from CC_DST alone.
+ */
+static bool cc_op_cox_base(CCOp op)
+{
+    return (op >= CC_OP_ADDB && op <= CC_OP_LOGICQ) ||
+           (op >= CC_OP_SHLB && op <= CC_OP_SARQ);
 }
 
 /* x-flags=dead: in user mode, and not with RF or single-stepping. */
@@ -456,12 +465,18 @@ static void set_cc_op_1(DisasContext *s, CCOp op, bool dirty)
         tcg_gen_discard_i32(cpu_cc_op);
     }
     s->cc_op_dirty = dirty;
+    if (op == CC_OP_COX) {
+        s->cox_base = s->cc_op;
+    }
     s->cc_op = op;
     s->cc_op_guess = CC_OP_DYNAMIC;
 }
 
 static void set_cc_op(DisasContext *s, CCOp op)
 {
+    s->nzcv_valid = s->nzcv_pending && op != CC_OP_DYNAMIC;
+    s->nzcv_cc = op;
+    s->nzcv_pending = false;
     /*
      * The DYNAMIC setting is translator only, everything else
      * will be spilled later.
@@ -471,7 +486,62 @@ static void set_cc_op(DisasContext *s, CCOp op)
 
 static void assume_cc_op(DisasContext *s, CCOp op)
 {
+    s->nzcv_valid = false;
     set_cc_op_1(s, op, false);
+}
+
+/*
+ * tcg_nzcv: the aarch64 condition code for Jcc condition b on the flags of
+ * the last ADD, SUB or AND recorded (gen_nzcv_alu), its op turned into the
+ * form that sets them, if nothing since may change them; else -1.
+ */
+static int gen_nzcv_cond(DisasContext *s, int b)
+{
+    /* O, B, Z, BE, S, P, L, LE: VS, CS/CC, EQ, LS, MI, -, LT, LE. */
+    static const int8_t cond[3][8] = {
+        { 6, 2, 0, -1, 4, -1, 11, 13 },     /* ADDS: C is CF */
+        { 6, 3, 0, 9, 4, -1, 11, 13 },      /* SUBS: C is !CF */
+        { 6, 2, 0, 0, 4, -1, 11, 13 },      /* ANDS: C and V clear */
+    };
+    int fam, c, n = 0;
+
+    if (!s->nzcv_valid || s->cc_op != s->nzcv_cc) {
+        return -1;
+    }
+    switch (s->cc_op) {
+    case CC_OP_ADDL:
+    case CC_OP_ADDQ:
+        fam = 0;
+        break;
+    case CC_OP_SUBL:
+    case CC_OP_SUBQ:
+        fam = 1;
+        break;
+    case CC_OP_LOGICL:
+    case CC_OP_LOGICQ:
+        fam = 2;
+        break;
+    default:
+        return -1;
+    }
+    c = cond[fam][(b >> 1) & 7];
+    if (c < 0) {
+        return -1;
+    }
+    for (TCGOp *op = tcg_last_op(); op && n < 256;
+         op = QTAILQ_PREV(op, link), n++) {
+        TCGOp *p = s->nzcv_prod;
+
+        if (op != p) {
+            if (tcg_op_may_set_nzcv(op)) {
+                return -1;
+            }
+            continue;
+        }
+        tcg_op_set_nzcv(p, s->nzcv_w32);
+        return c ^ (b & 1);
+    }
+    return -1;
 }
 
 /*
@@ -506,9 +576,52 @@ static void gen_vexzero_flush(DisasContext *s)
     }
 }
 
+/* Whether an op since the current insn's start may fault or call out. */
+static bool insn_may_have_faulted(DisasContext *s)
+{
+    for (TCGOp *op = QTAILQ_NEXT(s->base.insn_start, link); op;
+         op = QTAILQ_NEXT(op, link)) {
+        if (op->opc == INDEX_op_call ||
+            (tcg_op_defs[op->opc].flags & TCG_OPF_SIDE_EFFECTS)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * A lazy rotate's state is never stored: EFLAGS instead, computed from
+ * its operands into CC_SRC.  Within an insn, a fault must restore the
+ * state that the insn's record names.  Before anything that may fault,
+ * the record becomes EFLAGS.  After it, the record keeps the lazy state:
+ * only the insns cox_keeps admits get here, and none of them may fault
+ * after converting.  Every other insn converts before its first op.
+ */
+static void gen_mov_eflags(DisasContext *s, TCGv reg);
+
+static void gen_flush_cox(DisasContext *s)
+{
+    bool first = s->in_insn && !insn_may_have_faulted(s);
+
+    /*
+     * Not set_cc_op: a condition prepared from CC_DST and CC_DST2 may be
+     * evaluated after this, so nothing is discarded.
+     */
+    gen_mov_eflags(s, cpu_cc_src);
+    s->cc_op = CC_OP_EFLAGS;
+    s->cc_op_dirty = true;
+    s->nzcv_valid = false;
+    if (first) {
+        tcg_set_insn_start_param(s->base.insn_start, 1, CC_OP_EFLAGS);
+    }
+}
+
 static void gen_update_cc_op(DisasContext *s)
 {
     gen_vexzero_flush(s);
+    if (s->cc_op == CC_OP_COX) {
+        gen_flush_cox(s);
+    }
     if (s->cc_op_dirty) {
         tcg_gen_movi_i32(cpu_cc_op, s->cc_op);
         s->cc_op_dirty = false;
@@ -954,6 +1067,16 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
         return;
     }
 
+    if (s->cc_op == CC_OP_COX) {
+        live = cc_op_live(s->cox_base);
+        gen_helper_cc_compute_all_cox(reg,
+            live & USES_CC_DST ? cpu_cc_dst : tcg_constant_tl(0),
+            live & USES_CC_SRC ? cpu_cc_src : tcg_constant_tl(0),
+            live & USES_CC_SRC2 ? cpu_cc_src2 : tcg_constant_tl(0),
+            cpu_cc_dst2, tcg_constant_i32(s->cox_base));
+        return;
+    }
+
     dst = cpu_cc_dst;
     src1 = cpu_cc_src;
     src2 = cpu_cc_src2;
@@ -991,6 +1114,10 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
 /* compute all eflags to cc_src */
 static void gen_compute_eflags(DisasContext *s)
 {
+    if (s->cc_op == CC_OP_COX) {
+        gen_flush_cox(s);
+        return;
+    }
     gen_mov_eflags(s, cpu_cc_src);
     set_cc_op(s, CC_OP_EFLAGS);
 }
@@ -1212,6 +1339,10 @@ static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
         return (CCPrepare) { .cond = TCG_COND_TSTNE,
                              .reg = cpu_cc_src, .imm = CC_C };
 
+    case CC_OP_COX:
+        return (CCPrepare) { .cond = TCG_COND_TSTNE,
+                             .reg = cpu_cc_dst2, .imm = 1 };
+
     default:
         /*
          * The need to compute only C from CC_OP_DYNAMIC is important
@@ -1253,6 +1384,8 @@ static CCPrepare gen_prepare_eflags_s(DisasContext *s, TCGv reg)
         return (CCPrepare) { .cond = TCG_COND_NEVER, .reg = cpu_cc_dst };
     case CC_OP_CCMPB ... CC_OP_CCMPQ:
         return gen_prepare_sign_nz(cpu_cc_src2, cc_op_size(s->cc_op));
+    case CC_OP_COX:
+        return gen_prepare_sign_nz(cpu_cc_dst, cc_op_size(s->cox_base));
     default:
         return gen_prepare_sign_nz(cpu_cc_dst, cc_op_size(s->cc_op));
     }
@@ -1266,6 +1399,9 @@ static CCPrepare gen_prepare_eflags_o(DisasContext *s, TCGv reg)
     case CC_OP_ADCOX:
         return (CCPrepare) { .cond = TCG_COND_NE, .reg = cpu_cc_src2,
                              .rhs_type = CC_PREPARE_DIRECT };
+    case CC_OP_COX:
+        return (CCPrepare) { .cond = TCG_COND_TSTNE, .reg = cpu_cc_dst2,
+                             .imm = 2 };
     case CC_OP_SBB_SELF:
     case CC_OP_LOGICB ... CC_OP_LOGICQ:
     case CC_OP_POPCNT:
@@ -1316,6 +1452,8 @@ static CCPrepare gen_prepare_eflags_z(DisasContext *s, TCGv reg)
         return (CCPrepare) { .cond = TCG_COND_EQ, .reg = reg, .imm = 0 };
     case CC_OP_POPCNT:
         return (CCPrepare) { .cond = TCG_COND_EQ, .reg = cpu_cc_dst };
+    case CC_OP_COX:
+        return gen_prepare_val_nz(cpu_cc_dst, cc_op_size(s->cox_base), true);
     default:
         {
             MemOp size = cc_op_size(s->cc_op);
@@ -1498,7 +1636,14 @@ static CCPrepare gen_prepare_cc(DisasContext *s, int b, TCGv reg)
 
 static void gen_neg_setcc(DisasContext *s, int b, TCGv reg)
 {
-    CCPrepare cc = gen_prepare_cc(s, b, reg);
+    int ac = gen_nzcv_cond(s, b);
+    CCPrepare cc;
+
+    if (ac >= 0) {
+        tcg_gen_nzcv_setcond(TCG_TYPE_TL, tcgv_tl_temp(reg), ac, true);
+        return;
+    }
+    cc = gen_prepare_cc(s, b, reg);
 
     if (cc.rhs_type == CC_PREPARE_DIRECT) {
         if (cc.cond == TCG_COND_EQ) {
@@ -1514,7 +1659,14 @@ static void gen_neg_setcc(DisasContext *s, int b, TCGv reg)
 
 static void gen_setcc(DisasContext *s, int b, TCGv reg)
 {
-    CCPrepare cc = gen_prepare_cc(s, b, reg);
+    int ac = gen_nzcv_cond(s, b);
+    CCPrepare cc;
+
+    if (ac >= 0) {
+        tcg_gen_nzcv_setcond(TCG_TYPE_TL, tcgv_tl_temp(reg), ac, false);
+        return;
+    }
+    cc = gen_prepare_cc(s, b, reg);
 
     if (cc.rhs_type == CC_PREPARE_DIRECT) {
         if (cc.cond == TCG_COND_EQ) {
@@ -1537,7 +1689,14 @@ static inline void gen_compute_eflags_c(DisasContext *s, TCGv reg)
    value 'b'. In the fast case, T0 is guaranteed not to be used. */
 static inline void gen_jcc_noeob(DisasContext *s, int b, TCGLabel *l1)
 {
-    CCPrepare cc = gen_prepare_cc(s, b, NULL);
+    int ac = gen_nzcv_cond(s, b);
+    CCPrepare cc;
+
+    if (ac >= 0) {
+        tcg_gen_nzcv_brcond(ac, l1);
+        return;
+    }
+    cc = gen_prepare_cc(s, b, NULL);
 
     tcg_gen_brcond_tl(cc.cond, cc.reg, cc.reg2, l1);
 }
@@ -1548,14 +1707,23 @@ static inline void gen_jcc_noeob(DisasContext *s, int b, TCGLabel *l1)
    cc_op is clean.  */
 static inline void gen_jcc(DisasContext *s, int b, TCGLabel *l1)
 {
-    CCPrepare cc = gen_prepare_cc(s, b, NULL);
+    int ac = gen_nzcv_cond(s, b);
+    CCPrepare cc;
+
+    if (ac >= 0) {
+        gen_update_cc_op_exit(s);
+        tcg_gen_nzcv_brcond(ac, l1);
+        return;
+    }
+    cc = gen_prepare_cc(s, b, NULL);
 
     /*
      * Note that this must be _after_ gen_prepare_cc, because it can change
      * the cc_op to CC_OP_EFLAGS (because it's CC_OP_DYNAMIC or because
-     * it's cheaper to just compute the flags)!
+     * it's cheaper to just compute the flags)!  Both ways are gen_jmp_rel,
+     * which stores cc_op where it must (gen_update_cc_op_exit).
      */
-    gen_update_cc_op(s);
+    gen_update_cc_op_exit(s);
     tcg_gen_brcond_tl(cc.cond, cc.reg, cc.reg2, l1);
 }
 
@@ -2166,7 +2334,15 @@ static void gen_conditional_jump_labels(DisasContext *s, target_long diff,
 
 static void gen_cmovcc(DisasContext *s, int b, TCGv dest, TCGv src)
 {
-    CCPrepare cc = gen_prepare_cc(s, b, NULL);
+    int ac = gen_nzcv_cond(s, b);
+    CCPrepare cc;
+
+    if (ac >= 0) {
+        tcg_gen_nzcv_movcond(TCG_TYPE_TL, tcgv_tl_temp(dest), ac,
+                             tcgv_tl_temp(src), tcgv_tl_temp(dest));
+        return;
+    }
+    cc = gen_prepare_cc(s, b, NULL);
 
     tcg_gen_movcond_tl(cc.cond, dest, cc.reg, cc.reg2, src, dest);
 }
@@ -2775,22 +2951,75 @@ static int region_entry_cc_op(DisasContext *s)
     case CC_OP_DYNAMIC:
     case CC_OP_ADCB ... CC_OP_ADCQ:
     case CC_OP_SBBB ... CC_OP_SBBQ:
+    case CC_OP_COX:
         return -1;
     default:
         return cc_op_lazy(s->cc_op) ? -1 : s->cc_op;
     }
 }
 
-/* Jump to eip+diff, truncating the result to OT. */
+/*
+ * tcg_ccentry: whether a goto_tb exit with the current flags state may be
+ * keyed: linked only to a TB translated for this state, which the exit then
+ * stores on its unlinked path alone.  User mode; not with plugins (a TB
+ * callback before the first insn would see env's stale state), CF_PCREL,
+ * or x-flags=dead's goto_tb_dead slots.
+ */
+static bool ccentry_keyable(DisasContext *s)
+{
+#ifdef CONFIG_USER_ONLY
+    return tcg_ccentry && s->jmp_opt && !s->base.plugin_enabled &&
+           !(tb_cflags(s->base.tb) & CF_PCREL) && !use_flags_dead(s) &&
+           region_entry_cc_op(s) >= 0;
+#else
+    return false;
+#endif
+}
+
+/*
+ * Before a direct jump's gen_jmp_rel: the state's normalization, and its
+ * store only if the jump can't be keyed; gen_jmp_rel stores it on every
+ * path that needs it.  A unit's or region's branches store it first: a
+ * branch between its blocks is a two-op stub (region_stub_pass), which a
+ * store on the taken side would keep in place.
+ */
+static void gen_update_cc_op_exit(DisasContext *s)
+{
+    if (ccentry_keyable(s) && !s->base.region) {
+        gen_vexzero_flush(s);
+    } else {
+        gen_update_cc_op(s);
+    }
+}
+
+static void gen_jmp_rel_1(DisasContext *s, MemOp ot, target_long diff,
+                          int tb_num);
+
+/*
+ * Jump to eip+diff, truncating the result to OT.  A store of cc_op it
+ * emits is on that jump's path alone: what follows (a Jcc's other way, a
+ * miss path) still has it to store.
+ */
 static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
                         int tb_num)
+{
+    bool dirty = s->cc_op_dirty;
+
+    gen_jmp_rel_1(s, ot, diff, tb_num);
+    s->cc_op_dirty = dirty;
+}
+
+static void gen_jmp_rel_1(DisasContext *s, MemOp ot, target_long diff,
+                          int tb_num)
 {
     bool use_goto_tb = s->jmp_opt;
     target_ulong mask = -1;
     target_ulong new_pc = s->pc + diff;
     target_ulong new_eip = new_pc - s->cs_base;
+    /* gen_update_cc_op_exit left cc_op unstored for a keyed slot. */
+    unsigned key = ccentry_keyable(s) ? region_entry_cc_op(s) + 1 : 0;
 
-    assert(!s->cc_op_dirty);
+    assert(!s->cc_op_dirty || key);
 
     /* In 64-bit mode, operand size is fixed at 64 bits. */
     if (!CODE64(s)) {
@@ -2821,6 +3050,22 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
     }
 
     /*
+     * Native code (x-ecinline): left for from the TB, with no return
+     * stack entry for a CALL, whose return comes back through the module
+     * (an import's x64 view jumps straight to its native function).
+     */
+    if (s->jmp_opt && translator_use_foreign_call(&s->base, new_pc)) {
+        gen_update_cc_op(s);
+        s->rs_call = false;
+        if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
+            tcg_gen_movi_tl(cpu_eip, new_eip);
+        }
+        translator_gen_foreign_call(&s->base);
+        s->base.is_jmp = DISAS_NORETURN;
+        return;
+    }
+
+    /*
      * A CALL with the return stack: push the return, then leave through
      * a goto_tb slot that calls, so the host predicts the return to the
      * landing that follows.  Never a branch within the TB: each CALL
@@ -2833,6 +3078,7 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
         TCGLabel *reset = gen_new_label();
         TCGLabel *req;
 
+        gen_update_cc_op(s);
         s->rs_call = false;
         tcg_gen_push_ret(rs_push_key(s), land, NULL, rs_tag(s));
         req = translator_edge_check(&s->base, new_pc);
@@ -2871,9 +3117,11 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
              * Within a multi-block region: branch to the destination's
              * block; a backward branch checks the exit request first and
              * leaves the TB through the code below if one is pending.
+             * Region blocks take cc_op from env.
              */
             TCGLabel *exit = backward ? gen_new_label() : NULL;
 
+            gen_update_cc_op(s);
             if (exit) {
                 translator_exit_check(&s->base, exit);
             }
@@ -2886,7 +3134,18 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
         }
     }
 
+    /* A loop back to the TB's start finds cc_op in env (not keyed TBs'). */
+    if (s->base.loop_label && !tb_entry_key(s->base.tb) &&
+        new_pc == s->base.pc_first) {
+        gen_update_cc_op(s);
+    }
+    /*
+     * A keyed TB loops back to its start only with its entry state, which
+     * its first insn assumes; with another, it chains to the TB keyed so.
+     */
     if (use_goto_tb && translator_use_goto_tb(&s->base, new_pc)
+        && (!tb_entry_key(s->base.tb) ||
+            (unsigned)region_entry_cc_op(s) + 1 == tb_entry_key(s->base.tb))
         && translator_loop_back(&s->base, new_pc)) {
         /*
          * A loop within the TB (tcg_region): the exit path takes the pc
@@ -2911,10 +3170,24 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
             tcg_gen_goto_tb_dead(dslot, tb_num);
             dead = true;
         }
+        /*
+         * tcg_ccentry: a keyed slot links only to a TB translated for this
+         * flags state; cc_op is stored on the unlinked path and the exit
+         * request's, which share it.
+         */
+        if (key && tb_num < ARRAY_SIZE(tcg_ctx->slot_key)) {
+            tcg_ctx->slot_key[tb_num] = key;
+        } else {
+            key = 0;
+            gen_update_cc_op(s);
+        }
         tcg_gen_goto_tb(tb_num);
         if (req && !dead) {
             gen_set_label(req);
             req = NULL;
+        }
+        if (key) {
+            gen_update_cc_op(s);
         }
         if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
             tcg_gen_movi_tl(cpu_eip, new_eip);
@@ -2934,6 +3207,7 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
         }
         s->base.is_jmp = DISAS_NORETURN;
     } else {
+        gen_update_cc_op(s);
         if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
             tcg_gen_movi_tl(cpu_eip, new_eip);
         }
@@ -2947,19 +3221,18 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
 }
 
 /*
- * Whether gen_jmp_rel(s, ot, diff, ...) would branch back within the TB
- * (tcg_region, or an earlier block of a multi-block region), from the same
- * conditions it uses.
+ * The destination of gen_jmp_rel(s, ot, diff, ...) as a linear pc, like
+ * pc_first (cs_base included: not an eip); false where it isn't known at
+ * translation, which with CF_PCREL is so for a 16-bit jump in 32-bit code
+ * (masked at run time) and for a jump off the page.
  */
-static bool gen_jmp_rel_loops(DisasContext *s, MemOp ot, int diff)
+static bool jmp_rel_dest(DisasContext *s, MemOp ot, int diff,
+                         target_ulong *dest)
 {
     target_ulong mask = -1;
     target_ulong new_pc = s->pc + diff;
     target_ulong new_eip = new_pc - s->cs_base;
 
-    if (!s->jmp_opt || !s->base.loop_label) {
-        return false;
-    }
     if (!CODE64(s)) {
         if (ot == MO_16) {
             mask = 0xffff;
@@ -2978,11 +3251,128 @@ static bool gen_jmp_rel_loops(DisasContext *s, MemOp ot, int diff)
     } else if (!CODE64(s)) {
         new_pc = (uint32_t)(new_eip + s->cs_base);
     }
+    *dest = new_pc;
+    return true;
+}
+
+/*
+ * Whether gen_jmp_rel(s, ot, diff, ...) would branch back within the TB
+ * (tcg_region, or an earlier block of a multi-block region), from the same
+ * conditions it uses.
+ */
+static bool gen_jmp_rel_loops(DisasContext *s, MemOp ot, int diff)
+{
+    target_ulong new_pc;
+
+    if (!s->jmp_opt || !s->base.loop_label ||
+        !jmp_rel_dest(s, ot, diff, &new_pc)) {
+        return false;
+    }
     if (s->base.region) {
         return translator_region_backward(&s->base, new_pc);
     }
     return new_pc == s->base.pc_first
            && translator_use_goto_tb(&s->base, new_pc);
+}
+
+/*
+ * tcg_backedge: a Jcc whose taken side is a backward edge with an exit
+ * check prepares its condition, checks the exit request, and then
+ * branches on its own condition.  Otherwise, within a multi-block region,
+ * the Jcc takes the inverse condition to its fall-through, then checks
+ * and branches back; where the edge leaves the TB, the Jcc branches to
+ * a label that checks before the goto_tb slot.  Here a region's back
+ * edge branches straight to its block, and a TB's to a label whose exit
+ * no longer checks: where that exit gets a slot and nothing precedes it
+ * (tcg_slotplace keeps the boundary globals' moves off it), the branch
+ * can be linked through to the target TB.
+ *
+ * The condition is prepared before the check, so that host flags kept
+ * from the producer (x-nzcv) reach the branch.  A pending request leaves
+ * the TB at the Jcc with the flags as prepared (the same flags, perhaps
+ * as CC_OP_EFLAGS), and the Jcc runs again.
+ *
+ * Not with MPX (gen_bnd_jmp acts before the branch); in a TB's loop to
+ * its own start (an XLBL_LOOP label takes one unconditional branch);
+ * with plugins (the Jcc's callbacks would run twice); where every exit
+ * checks (edge_end); with CF_PCREL, whose eip update would precede the
+ * slot or have to be undone on the fall-through; with sampled regions
+ * (tcg_superblock), whose samples the request's exit, with no TB, would
+ * lose; or where the edge can't use goto_tb, or leaves for native code.
+ * Returns false, emitting nothing, where the Jcc keeps the usual shape.
+ */
+static bool gen_jcc_checked_backedge(DisasContext *s, int b, int diff)
+{
+    target_ulong pc_save = s->pc_save;
+    bool dirty, region, backward;
+    TCGLabel *req, *taken;
+    target_ulong dest;
+    CCPrepare cc = { };
+    CCOp cc_op;
+    int ac;
+
+    if (!tcg_backedge || tcg_superblock || !s->jmp_opt ||
+        !s->base.edge_checks || s->base.edge_end ||
+        s->base.plugin_enabled || (s->flags & HF_MPX_EN_MASK) ||
+        (tb_cflags(s->base.tb) & CF_PCREL) ||
+        !jmp_rel_dest(s, s->dflag, diff, &dest)) {
+        return false;
+    }
+    if (s->base.region && translator_region_backward(&s->base, dest)) {
+        region = true;
+    } else if (dest > s->base.pc_first ||
+               !translator_use_goto_tb(&s->base, dest) ||
+               translator_use_foreign_call(&s->base, dest) ||
+               gen_jmp_rel_loops(s, s->dflag, diff)) {
+        return false;
+    } else {
+        region = false;
+    }
+
+    /* As gen_jcc, with the check between the preparation and the branch. */
+    ac = gen_nzcv_cond(s, b);
+    if (ac < 0) {
+        cc = gen_prepare_cc(s, b, NULL);
+    }
+    gen_update_cc_op_exit(s);
+    /* The request's exit stores cc_op on its own path if it must. */
+    cc_op = s->cc_op;
+    dirty = s->cc_op_dirty;
+
+    if (region) {
+        req = gen_new_label();
+        translator_exit_check(&s->base, req);
+        /* The state the branch enters the block with, as prepared. */
+        taken = translator_region_target(&s->base, dest, &backward,
+                                         region_entry_cc_op(s));
+        assert(taken && backward);
+    } else {
+        req = translator_edge_check(&s->base, dest);
+        assert(req);
+        taken = gen_new_label();
+    }
+    if (ac >= 0) {
+        tcg_gen_nzcv_brcond(ac, taken);
+    } else {
+        tcg_gen_brcond_tl(cc.cond, cc.reg, cc.reg2, taken);
+    }
+    if (region) {
+        gen_jmp_rel_csize(s, 0, 1);
+    } else {
+        s->base.edge_checked = true;
+        gen_conditional_jump_labels(s, diff, NULL, taken);
+        s->base.edge_checked = false;
+    }
+
+    gen_set_label(req);
+    if (dirty) {
+        tcg_gen_movi_i32(cpu_cc_op, cc_op);
+    }
+    s->pc_save = pc_save;
+    gen_update_eip_cur(s);
+    tcg_gen_exit_tb(NULL, 0);
+    s->base.is_jmp = DISAS_NORETURN;
+    return true;
 }
 
 /* Jump to eip+diff, truncating to the current code size. */
@@ -4477,6 +4867,11 @@ static bool x86_cache_cc_op_ok(uint64_t op)
         || op == CC_OP_SBB_SELF) {
         return true;
     }
+    /* A lazy rotate: its earlier operation in bits 8 to 15. */
+    if ((op & 0xff) == CC_OP_COX && !(op >> 16)) {
+        op >>= 8;
+        return cc_op_cox_base(op) && (op & 3) <= MO_TL;
+    }
     return op >= CC_OP_FIRST_BWLQ && op <= CC_OP_CCMPQ && (op & 3) <= MO_TL;
 }
 
@@ -4641,13 +5036,17 @@ void tcg_x86_init(void)
         /*
          * With tcg_cc_regs, CC_DST and CC_SRC in host registers between
          * TBs: a TB that sets the flags leaves them for the next, and one
-         * that reads them first doesn't load them.
+         * that reads them first doesn't load them.  With tcg_cc_op_reg,
+         * CC_OP too, unless it is pinned: no store of it at block ends.
          */
         if (tcg_cc_regs &&
             tcg_boundary_global_add(tcgv_tl_temp(cpu_cc_dst))) {
             bool both = tcg_boundary_global_add(tcgv_tl_temp(cpu_cc_src));
 
             tcg_debug_assert(both);
+            if (tcg_cc_op_reg && !tcgv_i32_temp(cpu_cc_op)->pinned) {
+                tcg_boundary_global_add(tcgv_i32_temp(cpu_cc_op));
+            }
         }
     }
 
@@ -4725,6 +5124,19 @@ void tcg_x86_init(void)
     tcg_cache_insn_nbad = ARRAY_SIZE(x86_cache_bad_cc_ops);
 }
 
+/* The CPUID feature words the decoder and code generation check. */
+static void x86_init_cpuid_features(DisasContext *dc, CPUX86State *env)
+{
+    dc->cpuid_features = env->features[FEAT_1_EDX];
+    dc->cpuid_ext_features = env->features[FEAT_1_ECX];
+    dc->cpuid_ext2_features = env->features[FEAT_8000_0001_EDX];
+    dc->cpuid_ext3_features = env->features[FEAT_8000_0001_ECX];
+    dc->cpuid_7_0_ebx_features = env->features[FEAT_7_0_EBX];
+    dc->cpuid_7_0_ecx_features = env->features[FEAT_7_0_ECX];
+    dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
+    dc->cpuid_xsave_features = env->features[FEAT_XSAVE];
+}
+
 static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -4733,6 +5145,14 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     uint32_t cflags = tb_cflags(dc->base.tb);
     int cpl = (flags >> HF_CPL_SHIFT) & 3;
     int iopl = (flags >> IOPL_SHIFT) & 3;
+
+#ifdef HOST_AARCH64
+    if (unlikely(getenv("XTCG_DT_COMPILE"))) {
+        /* Development: the direct translator's compile tool. */
+        xtd_compile_tool(env, flags, getenv("XTCG_DT_COMPILE"));
+    }
+#endif
+    dc->fetch = NULL;
 #ifndef CONFIG_USER_ONLY
     dc->fp_runtime = tcg_fpcheck_runtime;
     dc->iopl_runtime = tcg_iopl_runtime && !(flags & HF_VM_MASK);
@@ -4745,7 +5165,8 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->fp_entry_mask = 0;
     dc->fence_insn = false;
 
-    dc->cs_base = dc->base.tb->cs_base;
+    /* The base, without a tcg_ccentry key (tb_entry_key). */
+    dc->cs_base = (uint32_t)dc->base.tb->cs_base;
     dc->pc_save = dc->base.pc_next;
     dc->flags = flags;
 #ifndef CONFIG_USER_ONLY
@@ -4767,20 +5188,17 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     g_assert(GUEST(dc) == ((flags & HF_GUEST_MASK) != 0));
 
     dc->cc_op = CC_OP_DYNAMIC;
+    dc->cox_base = CC_OP_DYNAMIC;
+    dc->in_insn = false;
+    dc->nzcv_on = tcg_nzcv && !tcg_ctx->nzcv_retry;
+    dc->nzcv_pending = dc->nzcv_valid = false;
     dc->cc_op_dirty = false;
     /* The block is translated when it is first entered. */
     dc->cc_op_guess = tcg_flags_guess ? env->cc_op : CC_OP_DYNAMIC;
     dc->ymmh_pending = 0;
     /* select memory access functions */
     dc->mem_index = cpu_mmu_index(cpu, false);
-    dc->cpuid_features = env->features[FEAT_1_EDX];
-    dc->cpuid_ext_features = env->features[FEAT_1_ECX];
-    dc->cpuid_ext2_features = env->features[FEAT_8000_0001_EDX];
-    dc->cpuid_ext3_features = env->features[FEAT_8000_0001_ECX];
-    dc->cpuid_7_0_ebx_features = env->features[FEAT_7_0_EBX];
-    dc->cpuid_7_0_ecx_features = env->features[FEAT_7_0_ECX];
-    dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
-    dc->cpuid_xsave_features = env->features[FEAT_XSAVE];
+    x86_init_cpuid_features(dc, env);
     dc->jmp_direct = false;
     dc->rs_call = dc->rs_ret = false;
     dc->rs_land_unlinked = false;
@@ -4793,6 +5211,16 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->A0 = tcg_temp_new();
 
     dc->cc_srcT = NULL;
+
+    /*
+     * A keyed TB (tcg_ccentry) starts with the flags state of the jumps
+     * that link to it, which they didn't store: the operands are in their
+     * globals, cc_op only here (i386_tr_tb_start finishes the state).
+     */
+    if (tb_entry_key(dc->base.tb)) {
+        dc->cc_op = tb_entry_key(dc->base.tb) - 1;
+        dc->cc_op_dirty = true;
+    }
 }
 
 static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
@@ -4825,6 +5253,15 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     if (dcbase->plugin_enabled) {
         gen_update_cc_op(dc);
     }
+    /*
+     * A keyed TB's SUB: its first operand rebuilt, as a region block's,
+     * after the loop label, so on every iteration of a loop back here.
+     */
+    if (dcbase->num_insns == 1 && tb_entry_key(dcbase->tb) &&
+        (cc_op_live(dc->cc_op) & USES_CC_SRCT)) {
+        dc->cc_srcT = tcg_temp_new();
+        tcg_gen_add_tl(dc->cc_srcT, cpu_cc_dst, cpu_cc_src);
+    }
     dc->prev_insn_start = dc->base.insn_start;
     dc->prev_insn_end = tcg_last_op();
     if (tb_cflags(dcbase->tb) & CF_PCREL) {
@@ -4832,7 +5269,9 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     }
     /* A lazy INC/DEC's CC_OP is already in env, set at run time. */
     tcg_gen_insn_start(pc_arg,
-                       cc_op_lazy(dc->cc_op) ? CC_OP_DYNAMIC : dc->cc_op,
+                       cc_op_lazy(dc->cc_op) ? CC_OP_DYNAMIC :
+                       dc->cc_op == CC_OP_COX ?
+                       CC_OP_COX | dc->cox_base << 8 : dc->cc_op,
                        (uint64_t)dc->ymmh_pending << X86_INSN_YMMH_SHIFT);
 }
 
@@ -4856,16 +5295,21 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 #endif
 
     dc->after_fence = dc->fence_insn;
+    dc->nzcv_pending = false;
     dc->fence_insn = false;
 
     switch (sigsetjmp(dc->jmpbuf, 0)) {
     case 0:
+        dc->in_insn = true;
         disas_insn(dc, cpu);
+        dc->in_insn = false;
         break;
     case 1:
+        dc->in_insn = false;
         gen_exception_gpf(dc);
         break;
     case 2:
+        dc->in_insn = false;
         /* Restore state that may affect the next instruction. */
         dc->pc = dc->base.pc_next;
         assert(dc->cc_op_dirty == orig_cc_op_dirty);
@@ -4927,7 +5371,7 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
          */
         break;
     case DISAS_TOO_MANY:
-        gen_update_cc_op(dc);
+        gen_update_cc_op_exit(dc);
         gen_jmp_rel_csize(dc, 0, 0);
         break;
     case DISAS_EOB_NEXT:
@@ -4986,6 +5430,7 @@ static void i386_tr_block_start(DisasContextBase *dcbase, CPUState *cpu)
     int entry = translator_region_entry(dcbase);
 
     dc->cc_op = entry < 0 ? CC_OP_DYNAMIC : entry;
+    dc->nzcv_valid = false;
     dc->cc_op_dirty = false;
     assert(!dc->ymmh_pending);
     dc->cc_srcT = NULL;
@@ -5024,4 +5469,237 @@ void x86_translate_code(CPUState *cpu, TranslationBlock *tb,
 #endif
     translator_loop(cpu, tb, max_insns, pc, host_pc, &i386_tr_ops, &dc.base,
                     addr_type);
+}
+
+X86DecodeResult x86_decode_insn(CPUX86State *env, vaddr pc, uint32_t hflags,
+                                const X86FetchOps *fetch, void *opaque,
+                                X86DecodeState *ds, X86DecodedInsn *decode,
+                                int *len)
+{
+    /* No translation block: only what decoding reads is set. */
+    DisasContext dc = { };
+    X86DecodeResult r;
+    bool accept_lock;
+    int jmp;
+
+    dc.base.pc_next = pc;
+    dc.base.num_insns = 1;      /* no later instruction to keep in the TB */
+    dc.flags = hflags;
+    dc.fetch = fetch;
+    dc.fetch_opaque = opaque;
+    x86_init_cpuid_features(&dc, env);
+
+    jmp = sigsetjmp(dc.jmpbuf, 0);
+    if (jmp) {
+        /* 2, a later instruction crossing out of the TB, can't happen. */
+        assert(jmp == 1 || jmp == X86_FETCH_FAULT);
+        return jmp == X86_FETCH_FAULT ? X86_DECODE_FETCH_FAULT
+                                      : X86_DECODE_TOO_LONG;
+    }
+    r = x86_decode(&dc, env, decode, &accept_lock);
+    *ds = dc.ds;
+    *len = dc.pc - pc;
+    return r;
+}
+
+XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
+{
+    static const struct {
+        X86GenFunc gen;
+        XtdOp op;
+    } map[] = {
+        { gen_MOV, XTD_MOV }, { gen_LEA, XTD_LEA },
+        { gen_ADD, XTD_ADD }, { gen_SUB, XTD_SUB },
+        { gen_AND, XTD_AND }, { gen_OR, XTD_OR }, { gen_XOR, XTD_XOR },
+        { gen_CMP, XTD_CMP }, { gen_TEST, XTD_TEST },
+        { gen_INC, XTD_INC }, { gen_DEC, XTD_DEC },
+        { gen_NEG, XTD_NEG }, { gen_NOT, XTD_NOT },
+        { gen_IMUL3, XTD_IMUL3 }, { gen_BEXTR, XTD_BEXTR },
+        { gen_SHL, XTD_SHL }, { gen_SHR, XTD_SHR }, { gen_SAR, XTD_SAR },
+        { gen_Jcc, XTD_JCC }, { gen_JMP, XTD_JMP },
+        { gen_PUSH, XTD_PUSH }, { gen_POP, XTD_POP },
+        { gen_CALL, XTD_CALL }, { gen_CALL_m, XTD_CALLM },
+        { gen_RET, XTD_RET }, { gen_JMP_m, XTD_JMPM },
+        { gen_CMOVcc, XTD_CMOV },
+        { gen_SETcc, XTD_SETCC }, { gen_BT, XTD_BT },
+        { gen_CBW, XTD_CBW }, { gen_CWD, XTD_CWD },
+        { gen_ADC, XTD_ADC }, { gen_SBB, XTD_SBB },
+        { gen_MOVDQ, XTD_MOVDQ }, { gen_PSHUFD, XTD_PSHUFD },
+        { gen_PSHUFB, XTD_PSHUFB }, { gen_PSLLDQ_i, XTD_PSLLDQ },
+        { gen_MOVD_to, XTD_MOVD_TO }, { gen_PADDD, XTD_PADDD },
+        { gen_PXOR, XTD_PXOR }, { gen_VEXTRACTPS, XTD_EXTRACTPS },
+        { gen_SHA1RNDS4, XTD_SHA1RNDS4 }, { gen_SHA1NEXTE, XTD_SHA1NEXTE },
+        { gen_SHA1MSG1, XTD_SHA1MSG1 }, { gen_SHA1MSG2, XTD_SHA1MSG2 },
+        { gen_ROL, XTD_ROL }, { gen_ROR, XTD_ROR },
+        { gen_BSF, XTD_BSF }, { gen_BSR, XTD_BSR },
+        { gen_TZCNT, XTD_TZCNT }, { gen_LZCNT, XTD_LZCNT },
+        { gen_BSWAP, XTD_BSWAP }, { gen_MUL, XTD_MUL }, { gen_IMUL, XTD_IMUL1 },
+        { gen_DIV, XTD_DIV }, { gen_IDIV, XTD_IDIV },
+        { gen_BTC, XTD_BTC }, { gen_BTS, XTD_BTS }, { gen_BTR, XTD_BTR },
+        { gen_MOVQ, XTD_MOVQ }, { gen_MOVD_from, XTD_MOVD_FROM },
+        { gen_PUNPCKLBW, XTD_PUNPCKLBW }, { gen_PUNPCKLWD, XTD_PUNPCKLWD },
+        { gen_PUNPCKLDQ, XTD_PUNPCKLDQ }, { gen_PUNPCKLQDQ, XTD_PUNPCKLQDQ },
+        { gen_PUNPCKHBW, XTD_PUNPCKHBW }, { gen_PUNPCKHWD, XTD_PUNPCKHWD },
+        { gen_PUNPCKHDQ, XTD_PUNPCKHDQ }, { gen_PUNPCKHQDQ, XTD_PUNPCKHQDQ },
+        { gen_PCMPEQB, XTD_PCMPEQB }, { gen_PCMPEQW, XTD_PCMPEQW },
+        { gen_PCMPEQD, XTD_PCMPEQD }, { gen_PCMPEQQ, XTD_PCMPEQQ },
+        { gen_PADDQ, XTD_PADDQ }, { gen_VSHUF, XTD_SHUF },
+        { gen_PMOVMSKB, XTD_PMOVMSKB }, { gen_MOVMSK, XTD_MOVMSK },
+        { gen_PSHUFLW, XTD_PSHUFLW }, { gen_PSHUFHW, XTD_PSHUFHW },
+        { gen_PADDB, XTD_PADDB }, { gen_PADDW, XTD_PADDW },
+        { gen_PSUBB, XTD_PSUBB }, { gen_PSUBW, XTD_PSUBW },
+        { gen_PSUBD, XTD_PSUBD }, { gen_PSUBQ, XTD_PSUBQ },
+        { gen_PAND, XTD_PAND }, { gen_PANDN, XTD_PANDN }, { gen_POR, XTD_POR },
+        { gen_PEXTRW, XTD_PEXTRW }, { gen_PEXTRB, XTD_PEXTR },
+        { gen_PEXTR, XTD_PEXTR },
+        { gen_VMOVSS_ld, XTD_MOVSS_LD }, { gen_VMOVSD_ld, XTD_MOVSD_LD },
+        { gen_VMOVSS_st, XTD_MOVSS_ST }, { gen_VMOVLPx_st, XTD_MOVLP_ST },
+        { gen_VMOVHPx_st, XTD_MOVHP_ST }, { gen_VMOVSS, XTD_MOVSS_RR },
+        { gen_VMOVLPx, XTD_MOVSD_RR }, { gen_VMOVLPx_ld, XTD_MOVLP_LD },
+        { gen_VMOVHPx_ld, XTD_MOVHP_LD }, { gen_VMOVLHPS, XTD_MOVLHPS },
+        { gen_VMOVHLPS, XTD_MOVHLPS },
+        { gen_VUNPCKLPx, XTD_UNPCKLP }, { gen_VUNPCKHPx, XTD_UNPCKHP },
+        { gen_VADD, XTD_FADD }, { gen_VSUB, XTD_FSUB },
+        { gen_VMUL, XTD_FMUL }, { gen_VDIV, XTD_FDIV },
+        { gen_VMIN, XTD_FMIN }, { gen_VMAX, XTD_FMAX },
+        { gen_VSQRT, XTD_FSQRT },
+        { gen_VCVTSI2Sx, XTD_CVTSI2SX }, { gen_VCVTTSx2SI, XTD_CVTTSX2SI },
+        { gen_VCVTSS2SD, XTD_CVTSS2SD }, { gen_VCVTSD2SS, XTD_CVTSD2SS },
+        { gen_VUCOMI, XTD_UCOMI }, { gen_VCOMI, XTD_COMI },
+        { gen_VCMP, XTD_FCMP },
+        { gen_VCVTDQ2PD, XTD_CVTDQ2PD }, { gen_VCVTTPD2DQ, XTD_CVTTPD2DQ },
+        { gen_VCVTPD2DQ, XTD_CVTPD2DQ },
+        { gen_VFMADD231Sx, XTD_FMADD231 }, { gen_VFMADD213Sx, XTD_FMADD213 },
+        { gen_VFMADD132Sx, XTD_FMADD132 },
+        { gen_VFNMADD231Sx, XTD_FNMADD231 },
+        { gen_VFNMADD213Sx, XTD_FNMADD213 },
+        { gen_VFNMADD132Sx, XTD_FNMADD132 },
+        { gen_VFMSUB231Sx, XTD_FMSUB231 }, { gen_VFMSUB213Sx, XTD_FMSUB213 },
+        { gen_VFMSUB132Sx, XTD_FMSUB132 },
+        { gen_VFNMSUB231Sx, XTD_FNMSUB231 },
+        { gen_VFNMSUB213Sx, XTD_FNMSUB213 },
+        { gen_VFNMSUB132Sx, XTD_FNMSUB132 },
+        { gen_PCMPGTB, XTD_PCMPGTB }, { gen_PCMPGTW, XTD_PCMPGTW },
+        { gen_PCMPGTD, XTD_PCMPGTD }, { gen_PCMPGTQ, XTD_PCMPGTQ },
+        { gen_PACKSSWB, XTD_PACKSSWB }, { gen_PACKSSDW, XTD_PACKSSDW },
+        { gen_PACKUSWB, XTD_PACKUSWB }, { gen_VPACKUSDW, XTD_PACKUSDW },
+        { gen_PSRLW_i, XTD_PSRLW_I }, { gen_PSRLD_i, XTD_PSRLD_I },
+        { gen_PSRLQ_i, XTD_PSRLQ_I }, { gen_PSRAW_i, XTD_PSRAW_I },
+        { gen_PSRAD_i, XTD_PSRAD_I }, { gen_PSLLW_i, XTD_PSLLW_I },
+        { gen_PSLLD_i, XTD_PSLLD_I }, { gen_PSLLQ_i, XTD_PSLLQ_I },
+        { gen_PSRLDQ_i, XTD_PSRLDQ },
+        { gen_VZEROUPPER, XTD_VZEROUPPER },
+        { gen_VBROADCASTx128, XTD_VBROADCAST128 },
+        { gen_VINSERTx128, XTD_VINSERT128 },
+        { gen_VEXTRACTx128, XTD_VEXTRACT128 },
+        { gen_VPERM2x128, XTD_VPERM2X128 }, { gen_VPERMQ, XTD_VPERMQ },
+        { gen_VPERMD, XTD_VPERMD },
+        { gen_VPBROADCASTB, XTD_VPBROADCASTB },
+        { gen_VPBROADCASTW, XTD_VPBROADCASTW },
+        { gen_VPBROADCASTD, XTD_VPBROADCASTD },
+        { gen_VPBROADCASTQ, XTD_VPBROADCASTQ },
+        { gen_SHLD, XTD_SHLD }, { gen_SHRD, XTD_SHRD },
+        { gen_XADD, XTD_XADD }, { gen_CMPXCHG, XTD_CMPXCHG },
+        { gen_STOS, XTD_STOS },
+        { gen_XCHG, XTD_XCHG }, { gen_INT, XTD_INT },
+        { gen_LFENCE, XTD_LFENCE },
+        { gen_SFENCE, XTD_SFENCE }, { gen_MFENCE, XTD_MFENCE },
+        { gen_STMXCSR, XTD_STMXCSR }, { gen_LDMXCSR, XTD_LDMXCSR },
+        { gen_PAVGB, XTD_PAVGB }, { gen_PAVGW, XTD_PAVGW },
+        { gen_PSLLW_r, XTD_PSLLW_R }, { gen_PSLLD_r, XTD_PSLLD_R },
+        { gen_PSLLQ_r, XTD_PSLLQ_R }, { gen_PSRLW_r, XTD_PSRLW_R },
+        { gen_PSRLD_r, XTD_PSRLD_R }, { gen_PSRLQ_r, XTD_PSRLQ_R },
+        { gen_PSRAW_r, XTD_PSRAW_R }, { gen_PSRAD_r, XTD_PSRAD_R },
+        { gen_PMULLW, XTD_PMULLW }, { gen_PMULLD, XTD_PMULLD },
+        { gen_PMULHW, XTD_PMULHW }, { gen_PMULHUW, XTD_PMULHUW },
+        { gen_PMADDWD, XTD_PMADDWD }, { gen_PMULUDQ, XTD_PMULUDQ },
+        { gen_PMULDQ, XTD_PMULDQ },
+        { gen_VAESENC, XTD_AESENC }, { gen_VAESENCLAST, XTD_AESENCLAST },
+        { gen_VAESDEC, XTD_AESDEC }, { gen_VAESDECLAST, XTD_AESDECLAST },
+        { gen_PALIGNR, XTD_PALIGNR },
+        { gen_VPMOVSXBW, XTD_PMOVSXBW }, { gen_VPMOVSXBD, XTD_PMOVSXBD },
+        { gen_VPMOVSXBQ, XTD_PMOVSXBQ }, { gen_VPMOVSXWD, XTD_PMOVSXWD },
+        { gen_VPMOVSXWQ, XTD_PMOVSXWQ }, { gen_VPMOVSXDQ, XTD_PMOVSXDQ },
+        { gen_VPMOVZXBW, XTD_PMOVZXBW }, { gen_VPMOVZXBD, XTD_PMOVZXBD },
+        { gen_VPMOVZXBQ, XTD_PMOVZXBQ }, { gen_VPMOVZXWD, XTD_PMOVZXWD },
+        { gen_VPMOVZXWQ, XTD_PMOVZXWQ }, { gen_VPMOVZXDQ, XTD_PMOVZXDQ },
+        { gen_PINSRW, XTD_PINSRW },
+        { gen_PINSRB, XTD_PINSRB }, { gen_PINSR, XTD_PINSR },
+        { gen_PMAXSB, XTD_PMAXSB }, { gen_PMAXSW, XTD_PMAXSW },
+        { gen_PMAXSD, XTD_PMAXSD }, { gen_PMAXUB, XTD_PMAXUB },
+        { gen_PMAXUW, XTD_PMAXUW }, { gen_PMAXUD, XTD_PMAXUD },
+        { gen_PMINSB, XTD_PMINSB }, { gen_PMINSW, XTD_PMINSW },
+        { gen_PMINSD, XTD_PMINSD }, { gen_PMINUB, XTD_PMINUB },
+        { gen_PMINUW, XTD_PMINUW }, { gen_PMINUD, XTD_PMINUD },
+        { gen_PSIGNB, XTD_PSIGNB }, { gen_PSIGNW, XTD_PSIGNW },
+        { gen_PSIGND, XTD_PSIGND },
+        { gen_BLENDVPS, XTD_BLENDVPS }, { gen_VBLENDVPS, XTD_BLENDVPS },
+        { gen_BLENDVPD, XTD_BLENDVPD }, { gen_VBLENDVPD, XTD_BLENDVPD },
+        { gen_PBLENDVB, XTD_PBLENDVB }, { gen_VPBLENDVB, XTD_PBLENDVB },
+        { gen_VRSQRT, XTD_RSQRT }, { gen_VRCP, XTD_RCP },
+        { gen_VCVTSx2SI, XTD_CVTSX2SI }, { gen_VCVTDQ2PS, XTD_CVTDQ2PS },
+        { gen_VCVTTPS2DQ, XTD_CVTTPS2DQ }, { gen_VCVTPS2DQ, XTD_CVTPS2DQ },
+        { gen_PMULHRSW, XTD_PMULHRSW }, { gen_PSADBW, XTD_PSADBW },
+        { gen_PHADDW, XTD_PHADDW }, { gen_PHADDD, XTD_PHADDD },
+        { gen_VPSLLV, XTD_PSLLV }, { gen_VPSRLV, XTD_PSRLV },
+        { gen_VPSRAV, XTD_PSRAV },
+        { gen_VPBLENDW, XTD_PBLENDW }, { gen_VBLENDPS, XTD_BLENDPS },
+        { gen_VBLENDPD, XTD_BLENDPD },
+        { gen_VPDPBUSD, XTD_PDPBUSD }, { gen_VPDPBUSDS, XTD_PDPBUSDS },
+        { gen_VCVTPS2PD, XTD_CVTPS2PD }, { gen_VCVTPD2PS, XTD_CVTPD2PS },
+        { gen_VPTEST, XTD_PTEST },
+        { gen_VINSERTPS_r, XTD_INSERTPS }, { gen_VINSERTPS_m, XTD_INSERTPS },
+        { gen_VDPPS, XTD_DPPS }, { gen_VHADD, XTD_HADDP },
+        { gen_VTESTPS, XTD_VTESTP }, { gen_VTESTPD, XTD_VTESTP },
+        { gen_VPERMILPS_i, XTD_PSHUFD }, { gen_VPERMILPS, XTD_PERMILPS },
+        { gen_VPGATHERD, XTD_VPGATHERD }, { gen_VPGATHERQ, XTD_VPGATHERQ },
+        { gen_VPMASKMOV, XTD_MASKMOV_LD }, { gen_VPMASKMOV_st, XTD_MASKMOV_ST },
+        { gen_VMASKMOVPS, XTD_MASKMOV_LD }, { gen_VMASKMOVPD, XTD_MASKMOV_LD },
+        { gen_VMASKMOVPS_st, XTD_MASKMOV_ST },
+        { gen_VMASKMOVPD_st, XTD_MASKMOV_ST },
+        { gen_VMOVSLDUP, XTD_MOVSLDUP }, { gen_VMOVSHDUP, XTD_MOVSHDUP },
+        { gen_VMOVDDUP, XTD_MOVDDUP },
+        { gen_VROUNDPS, XTD_ROUND }, { gen_VROUNDPD, XTD_ROUND },
+        { gen_VROUNDSS, XTD_ROUND }, { gen_VROUNDSD, XTD_ROUND },
+        { gen_VFMADD231Px, XTD_FMADD231 }, { gen_VFMADD213Px, XTD_FMADD213 },
+        { gen_VFMADD132Px, XTD_FMADD132 },
+        { gen_VFNMADD231Px, XTD_FNMADD231 },
+        { gen_VFNMADD213Px, XTD_FNMADD213 },
+        { gen_VFNMADD132Px, XTD_FNMADD132 },
+        { gen_VFMSUB231Px, XTD_FMSUB231 }, { gen_VFMSUB213Px, XTD_FMSUB213 },
+        { gen_VFMSUB132Px, XTD_FMSUB132 },
+        { gen_VFNMSUB231Px, XTD_FNMSUB231 },
+        { gen_VFNMSUB213Px, XTD_FNMSUB213 },
+        { gen_VFNMSUB132Px, XTD_FNMSUB132 },
+    };
+    unsigned check;
+
+    *ext = decode->e.ext1 == X86_EXT_Signed ? XTD_EXT_SIGN
+           : decode->e.ext1 == X86_EXT_Unsigned ? XTD_EXT_ZERO
+           : XTD_EXT_NONE;
+    /*
+     * Not with a check the translator makes before emitting (privilege,
+     * IOPL, mode) or an intercept: a NOP with one (WBINVD) is no NOP.
+     * INT's IOPL check is virtual-8086 mode's alone, which the units'
+     * 64-bit code (lower_int) never runs in.
+     */
+    check = decode->e.check;
+    if (decode->e.gen == gen_INT) {
+        check &= ~X86_CHECK_vm86_iopl;
+    }
+    if (decode->e.is_decode || decode->e.has_intercept ||
+        (check & (X86_CHECK_cpl0 | X86_CHECK_iopl |
+                  X86_CHECK_prot | X86_CHECK_smm))) {
+        return XTD_NONE;
+    }
+    for (int i = 0; i < ARRAY_SIZE(map); i++) {
+        if (decode->e.gen == map[i].gen) {
+            /* gen_NOP is gen_MOV: a NOP writes nothing. */
+            if (map[i].op == XTD_MOV && decode->op[0].unit == X86_OP_SKIP) {
+                return XTD_NOP;
+            }
+            return map[i].op;
+        }
+    }
+    return XTD_NONE;
 }

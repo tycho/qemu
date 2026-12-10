@@ -64,6 +64,7 @@ typedef enum XtActive {
     XT_ACT_ATOMIC,      /* in cpu_exec_step_atomic: likewise */
     XT_ACT_ADAPTER,     /* a guarded adapter access (xt_guest_read) */
     XT_ACT_FAULT,       /* the fault continuation is running */
+    XT_ACT_DIRECT,      /* the direct engine's activation (direct.c) */
 } XtActive;
 
 /* Event kinds of the per-thread ring. */
@@ -116,6 +117,7 @@ typedef enum XtFaultKind {
     XT_FK_SMC,          /* a TB's entry check reading its guest code */
     XT_FK_ADAPTER,      /* xt_guest_read */
     XT_FK_CROSS,        /* an ordered access crossing 16 bytes faulted */
+    XT_FK_DIRECT,       /* a direct unit's guest access (direct.c) */
 } XtFaultKind;
 
 typedef struct XtFault {
@@ -151,6 +153,8 @@ typedef enum XtExitKind {
 #define XT_EXCP_NATIVE 0x10100
 /* xt_run_core's for a suspension request, seen before a run */
 #define XT_EXCP_SUSPEND 0x10101
+/* cpu_exec's exit to the direct engine (x-direct), at env->eip */
+#define XT_EXCP_DIRECT 0x10102
 
 typedef struct XtExit {
     XtExitKind kind;
@@ -219,6 +223,18 @@ typedef struct XtThread {
     uint64_t counts[XT_EV__MAX];
     unsigned ring_pos;
     unsigned logged;        /* events written to the log so far */
+    /*
+     * x-ecinline: the native call a TB's frame was left for: the RSP it
+     * was made with, and the code buffer's flush count when it was left.
+     */
+    uint64_t co_rsp;
+    unsigned co_flush;
+    /* ec_foreign_goto's last target, and whether it returns to a caller. */
+    uint64_t fg_pc;
+    bool fg_ret;
+    /* x-direct: the direct engine's per-thread state (direct.c) */
+    struct XtDirectThread *direct;
+    vaddr direct_seen;      /* ec_foreign_pc: a RIP the engine routes */
     XtEvent ring[XT_RING];
 } XtThread;
 
@@ -255,6 +271,11 @@ extern bool xt_rcu_stress;
 /* Testing (keywords exitstrict, exitreport): the process's end. */
 extern bool xt_exit_strict, xt_exit_report;
 /*
+ * Testing (suspnative): a stop asked for, as the doorbell watcher asks,
+ * wherever the engine finds the guest's next code native.
+ */
+extern bool xt_susp_native;
+/*
  * Testing (keyword lockcheck): each outer acquisition of the mmap lock
  * checked to be where a stop of the thread would wait for its release
  * (arm64ec.c); the misses counted, the first one's caller kept.
@@ -263,6 +284,13 @@ extern bool xt_lock_check, xt_gate_check;
 void xt_lock_checked(void *caller);
 /* Testing (keyword rcuinj=N): registrations interrupted at step N. */
 extern int xt_rcu_inj_step;
+/*
+ * Testing: a thread's own end held US microseconds inside ThreadTerm,
+ * spinning (termhold=US), and left in ntdll's callback, its doorbell
+ * unanswered, as without ec_term_answer (termnoanswer).
+ */
+extern int xt_term_hold_us;
+extern bool xt_term_noanswer;
 /*
  * Whether ordered accesses that cross 16 bytes fault on this host
  * (fault.c): the number of forms tried that faulted or gave wrong bytes,
@@ -276,9 +304,26 @@ bool xt_cross_probe_take(uint32_t code, uint64_t *pc);
  * code is handled as that access's crossing fault.
  */
 extern bool xt_cross_inject;
+/*
+ * Testing (keyword heapcycle=env or heapcycle=lock): a lock held across
+ * heap allocations against the mmap lock (arm64ec.c).
+ */
+enum { XT_HEAP_CYCLE_ENV = 1, XT_HEAP_CYCLE_LOCK };
+extern int xt_heap_cycle;
 CPUState *xt_cpu_new(void);
 void xt_cpu_free(CPUState *cs);
 extern const char *xt_cpu_model;   /* -cpu syntax; set before init */
+/*
+ * The module's variable @name (env.c): the process's environment, else
+ * the user's and then the system's in the registry.  In @buf, wide and
+ * terminated, its length in @lenp; false if unset or too long.
+ */
+bool xt_env(const WCHAR *name, WCHAR *buf, size_t size, size_t *lenp);
+/*
+ * The user's local application data directory (env.c): LOCALAPPDATA, else
+ * the user's profile and AppData\Local.  Its length in @buf, or 0.
+ */
+size_t xt_local_appdata(WCHAR *buf, size_t size);
 /* The x64 module's CPU model (XTAJIT_CPU), decided once. */
 typedef enum XtCpuModel {
     XT_CPU_SSE,
@@ -552,6 +597,7 @@ static inline bool xt_ec_segs_loaded(XtThread *t)
 }
 void xt_ec_import_call(XtThread *t, ARM64_NT_CONTEXT *n, uint64_t pc,
                        uint32_t nzcv);
+void xt_ec_import_fast(XtThread *t, uint64_t pc, uint32_t nzcv);
 /* Whether the guest has YMM state: its XCR0 enables the AVX component. */
 static inline bool xt_ec_ymm(XtThread *t)
 {
@@ -762,8 +808,80 @@ extern IMAGE_DOS_HEADER __ImageBase;
 extern bool xt_cache_fresh;
 void xt_cache_files_init(CPUState *first);
 
+/*
+ * direct.c: the direct engine (x-direct, the x64 module).  Routing:
+ * whether the engine runs PC (building its unit if it has none yet).  The
+ * activation: from env->eip until a unit leaves for something the engine
+ * doesn't run, then -1 (run TCG), XT_EXCP_NATIVE for native code (at
+ * t->native_target), or the trap number of a guest fault.  With ENTRY, a
+ * run's first activation: -1 at once unless a unit runs env->eip where
+ * cpu_exec would have left for one.
+ * Faults: whether PC is in the engine's code; the recovery of a fault at
+ * one of its accesses (the stub to resume at, the fault kept for the
+ * activation); a ring push or pop into the ring's guard, recentred.
+ */
+void xt_direct_init(void);
+/*
+ * direct-asm.S: enter a unit, STATE's guest state (XtDirectState) in the
+ * direct ABI's registers and env in x28, at CODE.  Units leave through
+ * xtd_mod_exit, which stores the state back and returns.
+ */
+void xtd_mod_enter(void *state, uintptr_t code, CPUX86State *env);
+extern char xtd_mod_exit[];
+/*
+ * arm64ec.S: the units' way out (the dispatcher's miss path): a call to
+ * native code leaves from there when it can (xtd_fast), else
+ * xtd_mod_exit; xtd_mod_out_lean is its lean form, the way out instead
+ * when xtd_out_fast has XTD_OUT_LEAN (xt_direct_exit_lean).
+ */
+extern char xtd_mod_out[];
+extern char xtd_mod_out_lean[];
+/* direct.c's, for xtd_mod_out and the resume: the engine's generation */
+extern uint32_t xtd_gen;
+extern bool xtd_fast;
+extern uint32_t xtd_mx_off;
+extern bool xtd_lean;
+/*
+ * arm64ec.c's, fixed at init: whether xtd_mod_out leaves in assembly
+ * (XTD_OUT_FAST), and whether the units leave by its lean form instead
+ * (XTD_OUT_LEAN, by xtd_lean).
+ */
+#define XTD_OUT_FAST        1
+#define XTD_OUT_LEAN        2
+extern uint8_t xtd_out_fast;
+/*
+ * An entry into units' lean form (direct.c's XtDirectThread.lean): on, and
+ * whether the departure clears softfloat's and MXCSR's copies of the
+ * guest's FP flags (x-ncfpcr not qemu).
+ */
+#define XTD_LEAN_ON         1
+#define XTD_LEAN_FLAGS      2
+void xt_direct_exit_lean(void);
+bool xt_direct_routes(XtThread *t, vaddr pc);
+int xt_direct_run(XtThread *t, bool entry);
+/*
+ * A direct activation kept across a call to native code (xt_direct_run's
+ * call-out): whether T's is still resumable (the engine's generation as at
+ * the departure), and its resume, which doesn't return.  arm64ec.c: the
+ * departure itself, with the kept frame's lowest address.
+ */
+bool xt_direct_resumable(XtThread *t);
+G_NORETURN void xt_direct_resume(XtThread *t);
+/*
+ * A lean frame (XT_EC_KEPT_DIRECT_LEAN) given up: the thread's ring top as
+ * its departure left it, TOP, for the next activation.
+ */
+void xt_direct_kept_top(XtThread *t, uint64_t top);
+G_NORETURN void xt_ec_direct_depart(XtThread *t, uintptr_t sp);
+bool xt_direct_pc(uintptr_t pc);
+uintptr_t xt_direct_fault(XtThread *t, const XtFault *f);
+bool xt_direct_ring_fault(XtThread *t, vaddr addr, XtNativeContext *ctx);
+void xt_direct_thread_end(XtThread *t);
+void xt_direct_print_stats(void);
+
 /* fault.c */
 bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx);
+bool xt_cache_guard_fault(EXCEPTION_RECORD *er, XtNativeContext *ctx);
 uint32_t xt_fault_count(void);
 /* Resume at CTX, all of it (wow64.c, arm64ec.c); returns only on failure. */
 NTSTATUS xt_continue_native(XtNativeContext *ctx);

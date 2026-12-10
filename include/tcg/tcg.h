@@ -347,8 +347,18 @@ typedef struct TCGTemp {
     unsigned int boundary:2;
     /* 1 + its index in TCGContext.chain_dead, or 0 (tcg_chain_dead_add). */
     unsigned int chain_dead:4;
+    /*
+     * tcg_flagdesc: the global's value is not in its location (its slot,
+     * though TEMP_VAL_MEM, or a pinned global's register is stale) but is
+     * pinned scalar @desc_src's value, or @val if @desc_src is NULL, until
+     * the last guest access whose recovery needs it.  The writeback lists
+     * record it; desc_materialize_from() emits it if @desc_src is about to
+     * change.
+     */
+    unsigned int desc:1;
 
     int64_t val;
+    struct TCGTemp *desc_src;
     struct TCGTemp *mem_base;
     intptr_t mem_offset;
     const char *name;
@@ -375,6 +385,13 @@ typedef struct TCGTempSet {
  */
 #define DEAD_ARG  (1 << 4)
 #define SYNC_ARG  (1 << 0)
+/*
+ * tcg_flagdesc: a mov whose output only guest accesses' recovery reads,
+ * from a constant or a pinned global: its value is described in the
+ * writeback lists instead of computed (desc_materialize_from() may still
+ * emit it).  Above any mov's DEAD_ARG and SYNC_ARG bits.
+ */
+#define DESC_MOV  (1u << 31)
 typedef uint32_t TCGLifeData;
 
 struct TCGOp {
@@ -483,7 +500,7 @@ struct TCGContext {
      * written, which may hold anything.  boundary_check: the allocator is
      * checking a boundary, where they may be dirty in their registers.
      */
-    TCGTemp *boundary[2];
+    TCGTemp *boundary[3];
     int nb_boundary;
     bool boundary_in;
     bool boundary_check;
@@ -492,6 +509,14 @@ struct TCGContext {
     TCGLdstWriteback *ldst_wb;  /* likewise, tcg_lazysync */
     unsigned ldst_nb_wb;
     struct TCGLazyDead *lazy_dead;  /* tcg_lazysync, from liveness */
+    /*
+     * tcg_flagdesc, in liveness: per global, whether its value is live
+     * only for guest accesses' recovery (a fault, or a slow path that
+     * stores the writeback list), and the pinned globals that may change
+     * between here and those accesses (bits index pinned[]).
+     */
+    uint8_t *la_rec;
+    uint64_t *la_rec_clobbers;
     int nb_lazy_dead;
     TCGLazyMap *lazy_map;       /* tcg_lazysync, user mode: per access */
     int nb_lazy_map;
@@ -501,6 +526,11 @@ struct TCGContext {
     TCGTemp *frame_temp;
 
     TranslationBlock *gen_tb;     /* tb for which code is being generated */
+    /*
+     * tcg_ccentry: each goto_tb slot's entry key (TBJmpSlot.key), set by
+     * the front end, 0 by default.  Indexed by slot (< 8).
+     */
+    uint8_t slot_key[8];
     tcg_insn_unit *code_buf;      /* pointer for start of tb */
     tcg_insn_unit *code_ptr;      /* pointer for running end of tb */
 
@@ -569,6 +599,11 @@ struct TCGContext {
     uint32_t cap_span;
     uint8_t *cap_bytes;
     struct TCGCacheArtExt *cap_ext;
+    /* The cache's counters for this context's translations, or NULL. */
+    struct TCGCacheStats *cache_stats;
+    /* The cache's lookups: where candidates are copied (tb_cache_lookup). */
+    void *cache_buf[4], *cache_sbuf, *cache_fbuf;
+    size_t cache_buf_size[4];
     int cap_next;
     uint64_t *cap_acq;
     int cap_nacq, cap_maxacq;
@@ -613,6 +648,13 @@ struct TCGContext {
      * carry-using opcodes like addco+addci.
      */
     bool carry_live;
+    /*
+     * Liveness: a TCG_OPF_NZCV_IN op follows (nzcv_live).  Code generation:
+     * the flags of the last kept TCG_OPF_NZCV_OUT op are still in NZCV
+     * (nzcv_valid); a reader that finds them changed fails the TB, which is
+     * translated again without them (nzcv_retry).
+     */
+    bool nzcv_live, nzcv_valid, nzcv_retry;
     /* tcg_alignfold: a guest access of this TB checks its alignment. */
     bool align_access;
 
@@ -1059,6 +1101,13 @@ enum {
      * are dead.  Unlike TCG_OPF_SIDE_EFFECTS, globals need not be synced.
      */
     TCG_OPF_FP_STATUS    = 0x400,
+    /*
+     * Instruction sets the host's condition flags (NZCV), which a later
+     * TCG_OPF_NZCV_IN op reads; nothing in between may change them.
+     */
+    TCG_OPF_NZCV_OUT     = 0x800,
+    /* Instruction reads the flags of the last TCG_OPF_NZCV_OUT op. */
+    TCG_OPF_NZCV_IN      = 0x1000,
 };
 
 typedef struct TCGOpDef {
@@ -1076,6 +1125,15 @@ extern const size_t tcg_op_defs_max;
  * on which we are currently executing.
  */
 bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags);
+
+/*
+ * INDEX_op_nzcv_* (tcg_nzcv): the add, sub and and's constant.
+ * tcg_op_may_set_nzcv: whether an op's code may change the host flags,
+ * conservatively.
+ */
+#define TCG_NZCV_W32        1
+#define TCG_NZCV_NOFLAGS    2
+bool tcg_op_may_set_nzcv(const TCGOp *op);
 /*
  * tcg_op_deposit_valid:
  * Query if a deposit into (ofs, len) is supported for @type by

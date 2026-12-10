@@ -97,6 +97,13 @@ struct DisasContextBase {
      */
     bool edge_end;
     /*
+     * Set by a front end around the exits of one branch whose exit check
+     * it has already emitted, ahead of the branch on every path to them,
+     * with no guest effect in between: translator_edge_check() then emits
+     * no check.
+     */
+    bool edge_checked;
+    /*
      * A multi-block region (translator_region_target), or NULL; whether
      * this TB may become one; the goto_tb slots it has used.
      */
@@ -228,6 +235,17 @@ bool translator_loop_back(DisasContextBase *db, vaddr dest);
  * guest state must be up to date as for a jump between TBs.
  */
 TCGLabel *translator_edge_check(DisasContextBase *db, vaddr dest);
+
+/*
+ * translator_use_foreign_call: with tcg_ecinline, whether a direct jump to
+ * @dest, which the front end may chain (no single-stepping or other
+ * per-insn exit pending), leaves for code that isn't the guest's from the
+ * TB (tcg_foreign_code).  translator_gen_foreign_call() then ends the TB
+ * there, the guest's pc already set to @dest: goto_ptr to
+ * tcg_ec_callout_entry, a host address no translation cache keeps.
+ */
+bool translator_use_foreign_call(DisasContextBase *db, vaddr dest);
+void translator_gen_foreign_call(DisasContextBase *db);
 
 /**
  * translator_ptr_guard

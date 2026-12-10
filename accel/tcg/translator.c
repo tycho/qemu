@@ -31,6 +31,7 @@
 #include "tcg/startup.h"
 #include "exec/helper-gen-common.h"
 #include "internal-common.h"
+#include "exec/mmap-lock.h"
 #include "qemu/crc32c.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
@@ -137,7 +138,7 @@ TCGLabel *translator_edge_check(DisasContextBase *db, vaddr dest)
     TCGLabel *exit;
     TCGv_i32 count;
 
-    if ((!db->edge_checks && !db->edge_end) ||
+    if ((!db->edge_checks && !db->edge_end) || db->edge_checked ||
         (dest > db->pc_first && !db->edge_end)) {
         return NULL;
     }
@@ -790,6 +791,18 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
     return use_cross_page_goto_tb() || translator_is_same_page(db, dest);
 }
 
+bool translator_use_foreign_call(DisasContextBase *db, vaddr dest)
+{
+    return tcg_ecinline && tcg_ec_callout_entry && tcg_foreign_code &&
+           !(tb_cflags(db->tb) & CF_NO_GOTO_PTR) && tcg_foreign_code(dest);
+}
+
+void translator_gen_foreign_call(DisasContextBase *db)
+{
+    tcg_cache_exclude(tcg_ctx, TCG_CACHE_X_HOSTPTR);
+    tcg_gen_goto_ptr(tcg_constant_ptr(tcg_ec_callout_entry));
+}
+
 bool translator_ptr_guard(DisasContextBase *db, vaddr pc, vaddr addr,
                           MemOp mop, uint64_t *val)
 {
@@ -886,6 +899,30 @@ static bool inline_lookup_checks_breakpoints(void)
 #endif
 }
 
+/*
+ * x-ijlean (tcg_jc_code): the probe's hit path, with @jc the entry and
+ * @epc its key: the entry holds the TB's host code.  It is made only for a
+ * TB valid in this TB's state (tcg_jc_ctx); a cleared entry's key is one
+ * no lookup at the slot has; and a TB's invalidation poisons the entries
+ * naming it (tb_jmp_cache_set).
+ */
+static void gen_inline_lookup_code(TCGv_ptr jc, TCGv_i64 epc, TCGv_i64 key,
+                                   TCGLabel *miss)
+{
+    TCGv_ptr ptr = tcg_temp_ebb_new_ptr();
+
+    tcg_gen_ld_ptr(ptr, jc, offsetof(CPUJumpCache, array[0].code));
+    tcg_gen_brcond_i64(TCG_COND_NE, epc, key, miss);
+    if (inline_lookup_checks_breakpoints()) {
+        tcg_gen_ld_ptr(jc, tcg_env,
+                       offsetof(CPUState, breakpoints.tqh_first) -
+                       sizeof(CPUState));
+        tcg_gen_brcondi_ptr(TCG_COND_NE, jc, 0, miss);
+    }
+    tcg_gen_goto_ptr(ptr);
+    tcg_temp_free_ptr(ptr);
+}
+
 static void gen_inline_lookup(TCGv_i64 pc, uint64_t cs_base, uint32_t flags)
 {
     TCGLabel *miss = gen_new_label();
@@ -926,49 +963,58 @@ static void gen_inline_lookup(TCGv_i64 pc, uint64_t cs_base, uint32_t flags)
     tcg_gen_add_ptr(jc, jc, tb);
     QEMU_BUILD_BUG_ON(sizeof(vaddr) != sizeof(uint64_t));
     tcg_gen_ld_i64(t64, jc, offsetof(CPUJumpCache, array[0].pc));
-    tcg_gen_ld_ptr(tb, jc, offsetof(CPUJumpCache, array[0].tb));
-    if (gkey) {
-        /* Either key; no branch between, as tb must stay live. */
-        tcg_gen_setcond_i64(TCG_COND_EQ, key, t64, key);
-        tcg_gen_setcond_i64(TCG_COND_EQ, gkey, t64, gkey);
-        tcg_gen_or_i64(key, key, gkey);
-        tcg_gen_brcondi_i64(TCG_COND_EQ, key, 0, miss);
-        tcg_temp_free_i64(gkey);
+    if (tcg_jc_code) {
+        /* x-ijlean: user mode, where there is no global salt. */
+        tcg_debug_assert(!gkey);
+        gen_inline_lookup_code(jc, t64, key, miss);
     } else {
-        tcg_gen_brcond_i64(TCG_COND_NE, t64, key, miss);
+        tcg_gen_ld_ptr(tb, jc, offsetof(CPUJumpCache, array[0].tb));
+        if (gkey) {
+            /* Either key; no branch between, as tb must stay live. */
+            tcg_gen_setcond_i64(TCG_COND_EQ, key, t64, key);
+            tcg_gen_setcond_i64(TCG_COND_EQ, gkey, t64, gkey);
+            tcg_gen_or_i64(key, key, gkey);
+            tcg_gen_brcondi_i64(TCG_COND_EQ, key, 0, miss);
+            tcg_temp_free_i64(gkey);
+        } else {
+            tcg_gen_brcond_i64(TCG_COND_NE, t64, key, miss);
+        }
+        tcg_gen_brcondi_ptr(TCG_COND_EQ, tb, 0, miss);
+
+        /* check_for_breakpoints() runs only in the helper. */
+        if (inline_lookup_checks_breakpoints()) {
+            tcg_gen_ld_ptr(jc, tcg_env,
+                           offsetof(CPUState, breakpoints.tqh_first) -
+                           sizeof(CPUState));
+            tcg_gen_brcondi_ptr(TCG_COND_NE, jc, 0, miss);
+        }
+
+        if (tcg_jc_ctx) {
+            /*
+             * The cache holds TBs for this TB's state only (tcg_jc_ctx); still,
+             * an entry may be a TB invalidated since, which must not run.
+             */
+            tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, cflags));
+            tcg_gen_brcondi_i32(TCG_COND_TSTNE, t32, CF_INVALID, miss);
+        } else {
+            tcg_gen_ld_i64(t64, tb, offsetof(TranslationBlock, cs_base));
+            tcg_gen_brcondi_i64(TCG_COND_NE, t64, cs_base, miss);
+            tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, flags));
+            tcg_gen_brcondi_i32(TCG_COND_NE, t32, flags, miss);
+
+            /*
+             * curr_cflags(); a stale TB has CF_INVALID set and never
+             * matches.
+             */
+            tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, cflags));
+            tcg_gen_ld_i32(cf, tcg_env,
+                           offsetof(CPUState, tcg_cflags) - sizeof(CPUState));
+            tcg_gen_brcond_i32(TCG_COND_NE, t32, cf, miss);
+        }
+
+        tcg_gen_ld_ptr(tb, tb, offsetof(TranslationBlock, tc.ptr));
+        tcg_gen_goto_ptr(tb);
     }
-    tcg_gen_brcondi_ptr(TCG_COND_EQ, tb, 0, miss);
-
-    /* check_for_breakpoints() runs only in the helper. */
-    if (inline_lookup_checks_breakpoints()) {
-        tcg_gen_ld_ptr(jc, tcg_env,
-                       offsetof(CPUState, breakpoints.tqh_first) -
-                       sizeof(CPUState));
-        tcg_gen_brcondi_ptr(TCG_COND_NE, jc, 0, miss);
-    }
-
-    if (tcg_jc_ctx) {
-        /*
-         * The cache holds TBs for this TB's state only (tcg_jc_ctx); still,
-         * an entry may be a TB invalidated since, which must not run.
-         */
-        tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, cflags));
-        tcg_gen_brcondi_i32(TCG_COND_TSTNE, t32, CF_INVALID, miss);
-    } else {
-        tcg_gen_ld_i64(t64, tb, offsetof(TranslationBlock, cs_base));
-        tcg_gen_brcondi_i64(TCG_COND_NE, t64, cs_base, miss);
-        tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, flags));
-        tcg_gen_brcondi_i32(TCG_COND_NE, t32, flags, miss);
-
-        /* curr_cflags(); a stale TB has CF_INVALID set and never matches. */
-        tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, cflags));
-        tcg_gen_ld_i32(cf, tcg_env,
-                       offsetof(CPUState, tcg_cflags) - sizeof(CPUState));
-        tcg_gen_brcond_i32(TCG_COND_NE, t32, cf, miss);
-    }
-
-    tcg_gen_ld_ptr(tb, tb, offsetof(TranslationBlock, tc.ptr));
-    tcg_gen_goto_ptr(tb);
 
     gen_set_label(miss);
     if (tcg_tblayout) {
@@ -1317,6 +1363,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->edge_end = tcg_edge_sys && tcg_region && ops->edge_checks &&
                    (cflags & CF_NOIRQ) && !(cflags & CF_USE_ICOUNT);
 #endif
+    db->edge_checked = false;
 
     ops->init_disas_context(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
@@ -1356,7 +1403,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
      * With tcg_region, a TB may branch back to its first insn instead
      * of chaining to itself.  Not with icount (the budget is charged per
      * TB entry), plugins (they count TB executions) or without an exit
-     * check.
+     * check.  A keyed TB (tcg_ccentry) holds one block and is no region's
+     * head; it loops back to its first insn only with its entry state (the
+     * front end's choice), so an exit request there finds the key's state
+     * (the target's synchronize_from_tb).
      */
     db->loop_label = NULL;
     db->region = NULL;
@@ -1378,10 +1428,15 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
         }
     }
     is_head = db->region_capable && tcg_superblock && region_cap >= 0
+              && !(tcg_ccentry && tb_entry_key(tb))
               && translator_region_is_head(tb_page_addr0(tb));
 #ifdef CONFIG_USER_ONLY
+    /*
+     * A keyed TB (tcg_ccentry) holds one block: keyed copies of units
+     * would translate their blocks again for each entry state.
+     */
     unit = db->region_capable && region_cap >= 0 && !is_head
-           && tcg_units > 1;
+           && tcg_units > 1 && !(tcg_ccentry && tb_entry_key(tb));
 #endif
     if (is_head) {
         tcg_cache_exclude(tcg_ctx, TCG_CACHE_X_REGION);
@@ -1718,7 +1773,9 @@ static bool translator_ld_1(CPUArchState *env, DisasContextBase *db,
                 tb_unlock_page1(page0, old_page1);
             }
             tb_set_page_addr1(tb, new_page1);
+            mmap_lock();
             tb_lock_page1(page0, new_page1);
+            mmap_unlock();
         }
         host = db->host_addr[1];
     }

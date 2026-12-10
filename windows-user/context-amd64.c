@@ -12,6 +12,8 @@
 #include "hw/core/cpu.h"
 #include "cpu.h"
 #include "xtajit.h"
+#include "tcg/debug-assert.h"
+#include "tcg/host-fpenv.h"
 
 /*
  * x64 user mode's selectors: in long mode only FS and GS have bases, and
@@ -212,7 +214,8 @@ static inline void ec_v_load(ZMMReg *z, const ARM64_NT_NEON128 *v)
  * The guest's state as native code keeps it (the packed form): x64
  * registers in their ARM64EC places, the MMX registers where Windows
  * looks for them (FEX's ARM64EC module packs them the same way), NZCV and
- * SS from EFLAGS, FPCR and FPSR from MXCSR; YMMn's upper half in V16+n,
+ * SS from EFLAGS, FPCR and FPSR from MXCSR (FPCR native code's mode for
+ * it, as Windows maps it); YMMn's upper half in V16+n,
  * where Windows' x64 view of the context finds it; nothing in x13, x14,
  * x18, x23, x24 or x28.  The rest of EFLAGS and the x87 control state have no
  * place here.  Straight from the CPU state, for an exit through a context
@@ -225,8 +228,16 @@ void xt_ec_pack(XtThread *t, ARM64_NT_CONTEXT *n)
 {
     static const int8_t mm_lo[8] = { 30, 6, 7, 9, 10, 11, 12, 15 };
     CPUX86State *env = t->env;
-    uint32_t mx = env->mxcsr;
     uint64_t hi16 = 0, hi17 = 0;
+    uint32_t mx;
+
+    /*
+     * MXCSR as STMXCSR gives it: softfloat's flags included.  The host FP
+     * state is released, so env->mxcsr can take them.
+     */
+    tcg_debug_assert(!t->cpu->host_fp_guest);
+    update_mxcsr_from_sse_status(env);
+    mx = env->mxcsr;
 
     /*
      * DR6's single-step and breakpoint bits have no place in the packed
@@ -266,9 +277,7 @@ void xt_ec_pack(XtThread *t, ARM64_NT_CONTEXT *n)
     }
     n->X16 = hi16;
     n->X17 = hi17;
-    /* RC: x86 down 1, up 2; Arm RP (up) 1, RM (down) 2. */
-    n->Fpcr = ((((mx >> 13) & 3) == 1 ? 2 : ((mx >> 13) & 3) == 2 ? 1 :
-                (mx >> 13) & 3) << 22) | (mx & 0x8000 ? 1u << 24 : 0);
+    n->Fpcr = x86_native_fpcr(mx);
     n->Fpsr = (mx & 1 ? 1 : 0) | (mx & 4 ? 2 : 0) | (mx & 8 ? 4 : 0) |
               (mx & 0x10 ? 8 : 0) | (mx & 0x20 ? 0x10 : 0) |
               (mx & 2 ? 0x80 : 0);
@@ -374,6 +383,24 @@ void xt_ec_import_engine(XtThread *t, uint64_t pc, uint32_t nzcv)
     CC_OP = CC_OP_EFLAGS;
     env->df = 1 - (2 * ((eflags >> 10) & 1));
     env->eflags = eflags & ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    env_archcpu(env)->eflags_in_tcg = true;
+    t->bp_skip = false;
+    t->bp_hit = 0;
+}
+
+/*
+ * x-ecfast: a native call's return to the frame its departure kept with
+ * the flags lazy.  The arithmetic flags are volatile across a call: CF,
+ * ZF, SF and OF are the incoming NZCV's, PF and AF 0; every other EFLAGS
+ * bit, DF included, is as the call left it.
+ */
+void xt_ec_import_fast(XtThread *t, uint64_t pc, uint32_t nzcv)
+{
+    CPUX86State *env = t->env;
+
+    env->eip = pc;
+    CC_SRC = ec_eflags(nzcv) & (CC_O | CC_S | CC_Z | CC_C);
+    CC_OP = CC_OP_EFLAGS;
     env_archcpu(env)->eflags_in_tcg = true;
     t->bp_skip = false;
     t->bp_hit = 0;

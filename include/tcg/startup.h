@@ -180,6 +180,15 @@ extern bool tcg_lazysync;
 extern bool tcg_lazysync_user;
 
 /*
+ * With tcg_lazysync in user mode: a copy into a global from a constant or
+ * a pinned global, whose value only a fault's recovery needs (the global
+ * is written again before anything else reads it), emits no code; the
+ * guest accesses' writeback lists name the constant or the pinned
+ * register instead.
+ */
+extern bool tcg_flagdesc;
+
+/*
  * tcg_pin: a front end pins its most used guest registers (tcg_temp_pin).
  * tcg_pin_user: user mode sets it where the host signal handler can store
  * pinned globals (tcg_pinned_unwind) and no plugin reads guest registers;
@@ -198,6 +207,11 @@ extern bool tcg_pin_user;
 extern bool tcg_pin_vec;
 extern bool tcg_pin_cc;
 extern bool tcg_pin_pc;
+/*
+ * tcg_pinned_reg: the host register (the backend's TCGReg) that holds the
+ * global at env offset @offset across TBs, or -1 if it isn't pinned.
+ */
+int tcg_pinned_reg(intptr_t offset);
 /*
  * tcg_edge_sys: with tcg_region, in system mode as in user mode, TBs check
  * the exit request on the exits that may close a cycle instead of at
@@ -220,6 +234,23 @@ bool tcg_pin_system_ok(void);
  * tcg_boundary_global_add), where the backend has registers for them.
  */
 extern bool tcg_cc_regs;
+
+/*
+ * tcg_cc_op_reg: with tcg_cc_regs, the front end's lazy condition-code
+ * operation becomes a boundary global too, where it isn't pinned and the
+ * backend has a register for it.
+ */
+extern bool tcg_cc_op_reg;
+
+/*
+ * tcg_nzcv: front ends may keep a flag result in the host's NZCV for
+ * readers in the same block (INDEX_op_nzcv_*), where the host has them
+ * (tcg_nzcv_host); tcg_nzcv_retries counts TBs translated again without
+ * them (a reader found them changed).
+ */
+extern bool tcg_nzcv;
+extern unsigned tcg_nzcv_retries;
+bool tcg_nzcv_host(void);
 
 /*
  * Front ends keep vector registers in env_alias vector
@@ -257,6 +288,22 @@ void tcg_set_env_scratch(intptr_t ofs, intptr_t size);
 extern bool tcg_region;
 
 /*
+ * With exit checks on backward edges (DisasContextBase.edge_checks): a
+ * conditional jump whose taken side goes back prepares its condition,
+ * checks the exit request, and then branches back on the condition
+ * itself.
+ */
+extern bool tcg_backedge;
+
+/*
+ * With boundary globals: a conditional branch to a label that opens with
+ * a goto_tb slot puts them in their registers before the branch rather
+ * than at the label, so that the slot can be first at its label and the
+ * branch linked straight to the slot's TB.
+ */
+extern bool tcg_slotplace;
+
+/*
  * With tcg_region, the profile samples (one per millisecond) after which a
  * loop's blocks are translated as one multi-block region (0: never).
  * User mode, and only for TBs that aren't PC-relative.
@@ -285,7 +332,8 @@ extern bool tcg_region_entry;
  * @max_threads: number of vcpu threads in system mode
  *
  * Allocate and initialize TCG resources, especially the JIT buffer.
- * In user-only mode, @max_threads is unused.
+ * In user-only mode, @max_threads is the number of translation contexts
+ * (x-partrans), 1 by default.
  */
 void tcg_init(size_t tb_size, int splitwx, unsigned max_threads);
 
@@ -297,6 +345,25 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads);
  * function before initiating translation.
  */
 void tcg_register_thread(void);
+
+#ifdef CONFIG_USER_ONLY
+/*
+ * x-partrans: the number of translation contexts in user mode, or 0 for
+ * the one shared context.
+ */
+extern unsigned tcg_partrans;
+
+/**
+ * tcg_ctx_borrow: Take a translation context for one translation
+ *
+ * With x-partrans, a context no other thread is using, waiting for one if
+ * all are; otherwise the one shared context.  It becomes tcg_ctx until the
+ * caller gives it back with tcg_ctx_return, which makes tcg_ctx the shared
+ * context again.
+ */
+struct TCGContext *tcg_ctx_borrow(void);
+void tcg_ctx_return(struct TCGContext *s);
+#endif
 
 /**
  * tcg_prologue_init(): Generate the code for the TCG prologue
@@ -446,6 +513,84 @@ void tcg_retstack_reset(CPUState *cpu);
  * and return whether they changed it.
  */
 extern bool tcg_retalign;
+
+/*
+ * tcg_ecinline (x-ecinline, user mode, a front end with native code):
+ * generated code leaving for native code keeps its frame.  The prologue
+ * then has two more entries, which no flush reclaims, and which keep the
+ * host's return predictor in step with the return stack (a call that
+ * doesn't return leaves an entry there that a later return mispredicts):
+ * - tcg_ec_callout_entry, reached by goto_ptr (a direct jump,
+ *   translator_gen_foreign_call, or helper_lookup_tb_ptr's
+ *   tcg_foreign_goto): stores the TB boundary's state to env as the
+ *   epilogue does, then calls tcg_ec_callout_fn(sp, env) on the frame,
+ *   which returns where to go.  A zero target declines: the state is
+ *   loaded again and the TB leaves through the epilogue, its exit to
+ *   native code intact.  Otherwise the stub jumps (not calls) to
+ *   tcg_ec_leave_fn(env, target, arg).
+ * - tcg_ec_resume_entry(env, code, sp), jumped to by the front end: back
+ *   on the frame at SP, with the TB boundary's state loaded from env, then
+ *   to CODE: by a return if its bit 0 is set (a return stack landing,
+ *   tcg_retstack_take_landing, whose host call is owed), else by a jump,
+ *   or out through the epilogue if it is zero.
+ * - with tcg_ecfast, if the front end has tcg_ec_callout_fast_fn: the
+ *   call-out entry jumps there first, the state stored and still in the
+ *   pinned registers, env in its register, with x0 (the host's first
+ *   argument register) the rest of the entry, where it goes on if it
+ *   doesn't leave.
+ * - tcg_ec_resume_fast_entry(env, landing, sp), jumped to by a front end
+ *   that has put the pinned globals in their registers itself
+ *   (tcg_pinned_reg): back on the frame at SP, with the rest of the TB
+ *   boundary's state loaded from env, then to LANDING by a return.
+ */
+typedef struct TCGEcCallout {
+    uintptr_t target, arg;
+} TCGEcCallout;
+
+extern bool tcg_ecinline;
+/*
+ * tcg_ecfast (x-ecfast, with x-ecinline): a call-out made with the
+ * default FP control leaves the flags lazy and the host FP state held,
+ * and its return takes the flags from the incoming state.
+ */
+extern bool tcg_ecfast;
+/*
+ * tcg_ncfpcr (x-ncfpcr, the x64 Windows module, with x-ssefp=native): the
+ * host FP mode native code called from guest code runs in.
+ * TCG_NCFPCR_QEMU: QEMU's own.  TCG_NCFPCR_NATIVE: the one the guest's
+ * MXCSR maps to, as Windows gives it.  TCG_NCFPCR_GUEST: the guest's own,
+ * with DAZ also where Windows shows it, so that a call switches no mode.
+ * Under NATIVE and GUEST the mode and flags native code leaves come back
+ * into MXCSR.  A byte, which assembly reads.
+ */
+typedef enum TCGNcFpcr {
+    TCG_NCFPCR_QEMU,
+    TCG_NCFPCR_NATIVE,
+    TCG_NCFPCR_GUEST,
+} TCGNcFpcr;
+extern uint8_t tcg_ncfpcr;
+extern TCGEcCallout (*tcg_ec_callout_fn)(uintptr_t sp, void *env);
+extern const void *tcg_ec_leave_fn;
+extern const void *tcg_ec_callout_entry;
+extern const void *tcg_ec_resume_entry;
+extern const void *tcg_ec_resume_fast_entry;
+extern const void *tcg_ec_callout_fast_fn;
+/*
+ * tcg_retalign: pop the top entry if its key is @key, and return its
+ * landing if a return may take it (pushed in this invocation of generated
+ * code, its host call owed), else 0.
+ */
+uintptr_t tcg_retstack_take_landing(CPUState *cpu, uint64_t key);
+/*
+ * tcg_retalign: the top entry's landing, as tcg_retstack_take_landing
+ * would return it, without popping the entry: its key in *KEY, the env
+ * slot that holds the return stack's top in *SLOT, the top once the
+ * entry is popped in *NEXT, and the ring's bounds in *LO and *HI.  0 if
+ * a return may take none.
+ */
+uintptr_t tcg_retstack_peek_landing(CPUState *cpu, uint64_t *key,
+                                    uint64_t ***slot, uint64_t **next,
+                                    uint64_t **lo, uint64_t **hi);
 bool tcg_retstack_pop_key(CPUState *cpu, uint64_t key);
 bool tcg_retstack_push_key(CPUState *cpu, uint64_t key);
 /*
@@ -554,6 +699,19 @@ extern bool tcg_flags_dead;
  * flag producer) keep the earlier state for CF instead of computing it.
  */
 extern bool tcg_lazy_incdec;
+
+/*
+ * x86 user mode: a direct jump whose flags state is known at translation
+ * links only to a TB translated for that state (its key in the TB's
+ * cs_base, tb_entry_key), and stores the state only on its unlinked path.
+ */
+extern bool tcg_ccentry;
+
+/*
+ * x86 guests: a rotate by a nonzero count after a known flags state keeps
+ * that state for SF, ZF, AF and PF instead of computing all the flags.
+ */
+extern bool tcg_lazy_rot;
 
 /*
  * x86 guests: what a CR3 write flushes from the softmmu TLB (the TCG
@@ -686,6 +844,39 @@ extern bool tcg_zext32_active;
  * through the epilogue to the main loop, which returns.
  */
 extern bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
+
+/*
+ * tcg_foreign_goto: after helper_lookup_tb_ptr's tcg_foreign_pc has
+ * prepared an exit, the front end may take the jump instead: a host
+ * address for goto_ptr to jump to (tcg_ec_callout_entry), or NULL for the
+ * exit through the epilogue.
+ */
+extern const void *(*tcg_foreign_goto)(CPUState *cpu);
+
+/*
+ * tcg_direct (x-direct, user mode): the front end's direct translator runs
+ * guest code where it can, TCG the rest.  tcg_direct_ok: set by a front
+ * end that has one, whether the host can run it; x-direct=on needs it.
+ * tcg_direct_invalidate: set with it, called by tb_invalidate_phys_range
+ * with the range (under the mmap lock), whose direct translations go too.
+ */
+extern bool tcg_direct;
+/*
+ * x-direct-cache: with x-direct and x-cache=files, the direct translator's
+ * units kept in the translation cache's files and installed from them.  A
+ * setting of what is kept, not of what is emitted: outside the files'
+ * fingerprint.
+ */
+extern bool tcg_direct_cache;
+extern bool (*tcg_direct_ok)(void);
+extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
+
+/*
+ * tcg_foreign_code: whether @pc is code that isn't the guest's, with no
+ * other effect: for the translator, which may then leave a direct jump to
+ * it through tcg_ec_callout_entry (translator_use_foreign_call).
+ */
+extern bool (*tcg_foreign_code)(vaddr pc);
 
 /*
  * tcg_cpu_bound: set by a user-mode front end that sets current_cpu
