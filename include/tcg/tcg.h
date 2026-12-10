@@ -947,6 +947,12 @@ static inline TCGOp *tcg_last_op(void)
     return QTAILQ_LAST(&tcg_ctx->ops);
 }
 
+/*
+ * Whether an op emitted after @mark is a sync point (a call, side effects,
+ * a branch, label or exit), where the globals' values must be in memory.
+ */
+bool tcg_sync_point_since(TCGOp *mark);
+
 /* Test for whether to terminate the TB for using too many opcodes.  */
 static inline bool tcg_op_buf_full(void)
 {
