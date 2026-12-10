@@ -32,6 +32,19 @@
 #include "exec/helper-info.c.inc"
 #undef  HELPER_H
 
+#ifndef CONFIG_USER_ONLY
+/* Self-modifying code is checked at TB entry in user mode only (user-exec.c) */
+void HELPER(tb_smc_check)(CPUArchState *env, void *ptr)
+{
+    g_assert_not_reached();
+}
+
+void HELPER(tb_smc_stale)(CPUArchState *env, void *ptr)
+{
+    g_assert_not_reached();
+}
+#endif
+
 #ifdef __arm64ec__
 void *HELPER(memset)(void *ptr, int32_t c, void *len)
 {

@@ -316,7 +316,6 @@ DEF_HELPER_FLAGS_4(gvec_leus64, TCG_CALL_NO_RWG, void, ptr, ptr, i64, i32)
 
 DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
 
-#ifdef CONFIG_USER_ONLY
+/* User mode only; system mode has stubs (target-common code includes this) */
 DEF_HELPER_2(tb_smc_check, void, env, ptr)
 DEF_HELPER_2(tb_smc_stale, noreturn, env, ptr)
-#endif
