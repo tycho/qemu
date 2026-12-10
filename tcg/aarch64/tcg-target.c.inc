@@ -773,6 +773,8 @@ typedef enum {
     Iqrr_e_AESMC      = 0x4e286800,  /* FEAT_AES */
     Iqrr_e_AESIMC     = 0x4e287800,  /* FEAT_AES */
     /* Cryptographic two-register SHA (Q bit and size are fixed). */
+    Iqrr_e_SHA1H      = 0x5e280800,  /* FEAT_SHA1 */
+    Iqrr_e_SHA1SU1    = 0x5e281800,  /* FEAT_SHA1 */
     Iqrr_e_SHA256SU0  = 0x5e282800,  /* FEAT_SHA256 */
 
     /* AdvSIMD two-reg misc.  */
@@ -5942,6 +5944,14 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_sha1m_vec:
         tcg_out_insn_qrrr_e(s, Iqrrr_e_SHA1M, 0, 0, a0, a2, args[3]);
         break;
+    case INDEX_op_sha1h_vec:
+        /* A scalar result: the upper elements are zeroed. */
+        tcg_out_insn_qrr_e(s, Iqrr_e_SHA1H, 0, 0, a0, a1);
+        break;
+    case INDEX_op_sha1su1_vec:
+        /* The words are both the first input and the output. */
+        tcg_out_insn_qrr_e(s, Iqrr_e_SHA1SU1, 0, 0, a0, a2);
+        break;
     case INDEX_op_aese_vec:
         /* The state is both the first input and the output. */
         tcg_out_insn_qrr_e(s, Iqrr_e_AESE, 0, 0, a0, a2);
@@ -6610,6 +6620,8 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_sha1c_vec:
     case INDEX_op_sha1p_vec:
     case INDEX_op_sha1m_vec:
+    case INDEX_op_sha1h_vec:
+    case INDEX_op_sha1su1_vec:
         return type == TCG_TYPE_V128 && (cpuinfo & CPUINFO_SHA1);
     case INDEX_op_aese_vec:
     case INDEX_op_aesd_vec:
@@ -6873,12 +6885,14 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
         return C_O1_I3(w, 0, w, w);
     case INDEX_op_aese_vec:
     case INDEX_op_aesd_vec:
+    case INDEX_op_sha1su1_vec:
     case INDEX_op_sha256su0_vec:
         return C_O1_I2(w, 0, w);
     case INDEX_op_clmul64_vec:
         return C_O1_I2(w, w, w);
     case INDEX_op_aesmc_vec:
     case INDEX_op_aesimc_vec:
+    case INDEX_op_sha1h_vec:
         return C_O1_I1(w, w);
     case INDEX_op_widen_vec:
     case INDEX_op_addlp_vec:

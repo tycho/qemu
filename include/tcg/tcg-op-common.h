@@ -451,6 +451,11 @@ void tcg_gen_usdot4_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec c);
  * element 0 of e is the fifth word; w holds the message words plus round
  * constant for the four rounds, in order.  r is the new a, b, c, d.
  *
+ * sha1h: element 0 of a rotated left by 30 in element 0 of r, the other
+ * elements zero.  sha1su1: the message schedule's last step; with t = a ^
+ * { b[1], b[2], b[3], 0 }, r[i] = rol(t[i], 1) for i < 3 and r[3] =
+ * rol(t[3], 1) ^ rol(t[0], 2).
+ *
  * aese: SubBytes(ShiftRows(a ^ k)); aesd: InvSubBytes(InvShiftRows(a ^ k));
  * aesmc: MixColumns(a); aesimc: InvMixColumns(a); the state in the byte
  * order of the AES standard's column-major array.
@@ -460,6 +465,8 @@ void tcg_gen_usdot4_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec c);
 void tcg_gen_sha1c_vec(TCGv_vec r, TCGv_vec a, TCGv_vec e, TCGv_vec w);
 void tcg_gen_sha1p_vec(TCGv_vec r, TCGv_vec a, TCGv_vec e, TCGv_vec w);
 void tcg_gen_sha1m_vec(TCGv_vec r, TCGv_vec a, TCGv_vec e, TCGv_vec w);
+void tcg_gen_sha1h_vec(TCGv_vec r, TCGv_vec a);
+void tcg_gen_sha1su1_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b);
 void tcg_gen_aese_vec(TCGv_vec r, TCGv_vec a, TCGv_vec k);
 void tcg_gen_aesd_vec(TCGv_vec r, TCGv_vec a, TCGv_vec k);
 void tcg_gen_aesmc_vec(TCGv_vec r, TCGv_vec a);

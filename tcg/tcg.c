@@ -3693,6 +3693,8 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_sha1c_vec:
     case INDEX_op_sha1p_vec:
     case INDEX_op_sha1m_vec:
+    case INDEX_op_sha1h_vec:
+    case INDEX_op_sha1su1_vec:
         return type == TCG_TYPE_V128 && TCG_TARGET_HAS_sha1_vec;
     case INDEX_op_aese_vec:
     case INDEX_op_aesd_vec:
