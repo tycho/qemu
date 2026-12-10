@@ -123,6 +123,7 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-repstr", "on" },
         { "x-vexzero", "on" },
         { "x-crypto", "on" },
+        { "x-sha-chain", "on" },
         { "x-alignfold", "on" },
         { "x-region", "on" },
         { "x-nzcv", "on" },
