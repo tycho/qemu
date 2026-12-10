@@ -439,6 +439,13 @@ extern bool tcg_vexzero;
 extern bool tcg_crypto;
 
 /*
+ * tcg_sha_chain: with tcg_crypto, the guest's SHA-1 and SHA-256 insns pass
+ * their results to each other in the host's element order where the guest
+ * registers are globals, instead of converting every input and result.
+ */
+extern bool tcg_sha_chain;
+
+/*
  * tcg_tbpack: tcg_tb_alloc puts a TB's struct right below its code, both
  * 16-byte aligned, instead of each in its own instruction-cache lines.
  */

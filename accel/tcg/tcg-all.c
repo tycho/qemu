@@ -167,6 +167,9 @@ static void tcg_follow_settings(void)
     /* x-simd: VEX.128 upper halves zeroed once a block */
     tcg_vexzero = tcg_vecld;
 
+    /* x-crypto: SHA insns chained in the host's element order */
+    tcg_sha_chain = tcg_crypto;
+
     /* x-tblookup: cross-page jumps through a shared generated probe */
     tcg_xpage = tcg_ijmp_inline ? TCG_XPAGE_STUB : TCG_XPAGE_CALL;
 
