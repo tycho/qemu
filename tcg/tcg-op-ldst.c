@@ -408,15 +408,82 @@ static void tcg_gen_bswap(TCGType type, TCGTemp *dst,
     }
 }
 
+/*
+ * x-tso-chain, under TCG_TSO_ACQREL: a promoted load (MO_ACQ_REL_CROSS) is
+ * a plain load that leaves a chain open, instead of a load followed by the
+ * barrier a load-acquire stands for.  The chain's token
+ * (TCGContext.tso_dep) holds its last load's value, and the next ordered
+ * load's address gets a dependency on it (addr_dep), which orders that
+ * load after the chain's.  A promoted load continues the chain; a
+ * load-acquire ends it, and orders every later access after the chain
+ * too.  An unordered access leaves the chain open, and so does a
+ * store-release, which is ordered after every earlier access.  Any other
+ * op that may access guest memory, call out or leave the straight-line
+ * code ends the chain with the barrier (tcg_emit_op, tcg_tso_run_end), as
+ * it ends a run of grouped accesses.  A chain and such a run never mix:
+ * each ends the other before it begins.
+ */
+static bool tcg_tso_chained(MemOp order)
+{
+#ifdef CONFIG_PLUGIN
+    /*
+     * Instrumentation is inserted after translation, where the chain's
+     * state is no longer known: no chains in a TB that may have it.
+     */
+    if (tcg_ctx->plugin_db) {
+        return false;
+    }
+#endif
+    return tcg_tso_chain && (order & MO_ACQ_REL_CROSS) &&
+           tcg_op_supported(INDEX_op_addr_dep, tcg_ctx->addr_type, 0);
+}
+
+/* End an open chain, with its barrier, before a grouped access. */
+static void tcg_tso_chain_end(void)
+{
+    if (tcg_ctx->tso_dep) {
+        tcg_tso_run_end();
+    }
+}
+
+/* The chain's token becomes a copy of @val, a promoted load's value. */
+static void tcg_tso_chain_token(TCGType type, TCGTemp *val)
+{
+    TCGType addr_type = tcg_ctx->addr_type;
+    TCGTemp *tok = tcg_temp_new_internal(addr_type, TEMP_EBB);
+
+    if (type == addr_type) {
+        tcg_gen_mov(type, tok, val);
+    } else if (type == TCG_TYPE_I32) {
+        tcg_gen_extu_i32_i64(temp_tcgv_i64(tok), temp_tcgv_i32(val));
+    } else {
+        tcg_gen_extrl_i64_i32(temp_tcgv_i32(tok), temp_tcgv_i64(val));
+    }
+    if (tcg_ctx->tso_dep) {
+        tcg_temp_free_internal(tcg_ctx->tso_dep);
+    }
+    tcg_ctx->tso_dep = tok;
+    tcg_ctx->tso_run_ld = true;
+}
+
 static void tcg_gen_qemu_ld_int(TCGType type, TCGTemp *val,
                                 TCGTemp *addr, TCGArg idx, MemOp memop)
 {
     MemOp orig_memop, order;
     MemOpIdx orig_oi, oi;
     TCGv_i64 copy_addr;
-    TCGTemp *addr_new;
+    TCGTemp *addr_new, *addr_dep = NULL;
+    bool chained, dep;
 
     order = tcg_gen_ldst_order(TCG_MO_LD_LD | TCG_MO_ST_LD);
+    chained = tcg_tso_chained(order);
+    if (chained) {
+        order = 0;
+        if (!tcg_ctx->tso_dep) {
+            tcg_tso_run_end();
+        }
+    }
+    dep = tcg_ctx->tso_dep && (order || chained);
     memop = tcg_canonicalize_memop(memop, type != TCG_TYPE_I32, 0);
     orig_memop = memop;
     orig_oi = make_memop_idx(memop, idx);
@@ -431,7 +498,31 @@ static void tcg_gen_qemu_ld_int(TCGType type, TCGTemp *val,
 
     addr_new = tci_extend_addr(addr);
     copy_addr = plugin_maybe_preserve_addr(addr);
-    tcg_gen_op_tti(INDEX_op_qemu_ld, type, val, addr_new, oi);
+    if (dep) {
+        addr_dep = tcg_temp_new_internal(tcg_ctx->addr_type, TEMP_EBB);
+        tcg_gen_addr_dep(tcg_ctx->addr_type, addr_dep, addr_new,
+                         tcg_ctx->tso_dep);
+    }
+    if (dep || chained) {
+        /* The load is ordered after the chain: it doesn't end it. */
+        tcg_ctx->tso_run_emit = true;
+    }
+    tcg_gen_op_tti(INDEX_op_qemu_ld, type, val, addr_dep ? addr_dep : addr_new,
+                   oi);
+    if (dep || chained) {
+        tcg_ctx->tso_run_emit = false;
+    }
+    if (addr_dep) {
+        tcg_temp_free_internal(addr_dep);
+    }
+    if (chained) {
+        tcg_tso_chain_token(type, val);
+    } else if (dep) {
+        /* A load-acquire ordered after the chain ends it. */
+        tcg_temp_free_internal(tcg_ctx->tso_dep);
+        tcg_ctx->tso_dep = NULL;
+        tcg_ctx->tso_run_ld = false;
+    }
 
     if ((orig_memop ^ memop) & MO_BSWAP) {
         unsigned flags = (orig_memop & MO_SIGN
@@ -479,7 +570,14 @@ static void tcg_gen_qemu_st_int(TCGType type, TCGTemp *orig_val,
     }
 
     addr_new = tci_extend_addr(addr);
-    tcg_gen_op_tti(INDEX_op_qemu_st, type, val, addr_new, oi);
+    if (tcg_ctx->tso_dep && order == MO_ACQ_REL) {
+        /* A store-release is ordered after an open chain already. */
+        tcg_ctx->tso_run_emit = true;
+        tcg_gen_op_tti(INDEX_op_qemu_st, type, val, addr_new, oi);
+        tcg_ctx->tso_run_emit = false;
+    } else {
+        tcg_gen_op_tti(INDEX_op_qemu_st, type, val, addr_new, oi);
+    }
     plugin_gen_mem_callbacks_tmp(type, orig_val, NULL, addr,
                                  orig_oi, QEMU_PLUGIN_MEM_W);
     maybe_free_addr(addr, addr_new);
@@ -670,6 +768,10 @@ void tcg_tso_run_end(void)
 
     tcg_ctx->tso_run_ld = false;
     tcg_ctx->tso_run_st = false;
+    if (tcg_ctx->tso_dep) {
+        tcg_temp_free_internal(tcg_ctx->tso_dep);
+        tcg_ctx->tso_dep = NULL;
+    }
     if (ld) {
         tcg_gen_mb(TCG_MO_LD_LD | TCG_MO_LD_ST | TCG_BAR_SC);
     }
@@ -702,6 +804,7 @@ static void tcg_gen_qemu_ld_i128_int(TCGv_i128 val, TCGTemp *addr,
         }
     }
     if (group) {
+        tcg_tso_chain_end();
         tcg_ctx->tso_run_emit = true;
     } else {
         tcg_tso_run_end();
@@ -915,6 +1018,7 @@ static void qemu_ld_vec_ordered(TCGv_vec lo, TCGTemp *addr_lo, MemOp memop_lo,
     if (tcg_tso_vec_grouped(memop_lo, hi != NULL)) {
         bool order = tcg_gen_ldst_order(TCG_MO_LD_LD | TCG_MO_ST_LD);
 
+        tcg_tso_chain_end();
         tcg_ctx->tso_run_emit = true;
         qemu_ldst_vec1(INDEX_op_qemu_ld_vec, lo, addr_lo, idx, memop_lo,
                        addr_type);
@@ -950,6 +1054,7 @@ static void qemu_st_vec_ordered(TCGv_vec lo, TCGTemp *addr_lo, MemOp memop_lo,
                                 TCGArg idx, TCGType addr_type)
 {
     if (tcg_tso_vec_grouped(memop_lo, hi != NULL)) {
+        tcg_tso_chain_end();
         if (!tcg_ctx->tso_run_st &&
             tcg_gen_ldst_order(TCG_MO_LD_ST | TCG_MO_ST_ST)) {
             tcg_gen_req_mo_plain_st();
@@ -1031,6 +1136,7 @@ static void tcg_gen_qemu_st_i128_int(TCGv_i128 val, TCGTemp *addr,
     check_max_alignment(memop_alignment_bits(memop));
     if (tcg_tso_grouped(memop) &&
         tcg_gen_ldst_order(TCG_MO_LD_ST | TCG_MO_ST_ST)) {
+        tcg_tso_chain_end();
         if (!tcg_ctx->tso_run_st) {
             tcg_gen_req_mo_plain_st();
             tcg_ctx->tso_run_st = true;
