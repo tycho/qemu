@@ -1188,6 +1188,10 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op == XTD_VTESTP && dt_off("vtestp")) {
         return XTD_NONE;
     }
+    if (((op == XTD_PSHUFD && in->d.b == 0x04) || op == XTD_PERMILPS) &&
+        dt_off("permil")) {
+        return XTD_NONE;    /* VPERMILPS: immediate (as VPSHUFD), register */
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -9346,6 +9350,75 @@ static bool avx_maskmov(XtdUnit *u, XtdInsn *in)
     return !u->vfail;
 }
 
+/*
+ * VPERMILPS by a register's controls, a lane of RD from RN's by RM's: each
+ * element's TBL bytes 4 * (control & 3) + 0, 1, 2, 3, as the product of the
+ * control's two bits and 0x04040404 plus 0x03020100 (K3, KM, KB); T2 a
+ * scratch.
+ */
+static void permil_lane(XtdUnit *u, int rd, int rn, int rm, int t2, int k3,
+                        int km, int kb)
+{
+    emit(u, a64_v3(0, t2, rm, k3));
+    emit(u, a64_vmul(2, t2, t2, km));
+    emit(u, a64_v3(1, t2, t2, kb));
+    emit(u, a64_tbl(rd, rn, t2));
+}
+
+/* VPERMILPS by a register's controls, 128 or 256 bits (lane by lane). */
+static bool avx_permilps(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int k3, km, kb, base, off, bl, r, t2;
+
+    if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
+        o[2].ot != (y ? MO_256 : MO_128)) {
+        return NO(u);
+    }
+    k3 = vcache_lit(u, 0x0000000300000003ull, 0x0000000300000003ull);
+    km = vcache_lit(u, 0x0404040404040404ull, 0x0404040404040404ull);
+    kb = vcache_lit(u, 0x0302010003020100ull, 0x0302010003020100ull);
+    vconv(u, a, VF_X);
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        bl = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        record(u);
+        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
+        if (y) {
+            record(u);
+            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        }
+        bl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    r = vdest(u, d);
+    t2 = vtemp(u, r);
+    if (u->vfail) {
+        return NO(u);
+    }
+    permil_lane(u, r, u->vs.x[a].loc, bl, t2, k3, km, kb);
+    vwrite(u, d, r, VF_X);
+    if (y) {
+        int ah = yr(u, a, XTD_VT0), dh;
+        int bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
+
+        dh = yw(u, d, XTD_VT0);
+        permil_lane(u, dh, ah, bh, t2, k3, km, kb);
+        ydone(u, d, dh);
+    } else {
+        yzero(u, d);
+    }
+    return !u->vfail;
+}
+
 static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o = in->d.op;
@@ -9371,6 +9444,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         return avx_vnni(u, in);
     case XTD_PTEST: case XTD_VTESTP:
         return avx_ptest(u, in, true);
+    case XTD_PERMILPS:
+        return avx_permilps(u, in);
     case XTD_VPGATHERD: case XTD_VPGATHERQ:
         return avx_gather(u, in);
     case XTD_FMA_FIRST ... XTD_FMA_LAST:
