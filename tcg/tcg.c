@@ -433,6 +433,7 @@ bool tcg_hyperv;
 bool tcg_hvtimers;
 bool tcg_vexzero;
 bool tcg_crypto;
+bool tcg_sha_chain;
 TCGZext32Mode tcg_zext32;
 bool tcg_zext32_poison;
 bool tcg_zext32_nofix;

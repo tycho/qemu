@@ -6691,8 +6691,110 @@ static void gen_SFENCE(DisasContext *s, X86DecodedInsn *decode)
     tcg_gen_mb(TCG_MO_ST_ST | TCG_BAR_SC);
 }
 
+/*
+ * x-sha-chain.  x86 keeps the SHA state in a different element order from
+ * Arm's insns (SHA-1's state and message words reversed, SHA-256's state
+ * split differently between two registers); converting each insn's
+ * inputs and result puts permutes on the rounds' dependency chain.
+ * Instead each lowering records the result's forms in Arm's order
+ * (ShaForm), and the next lowering that reads the register, while it
+ * still holds that result, takes them as they are.  The result itself is
+ * still computed and stored: where nothing reads it, liveness removes it.
+ * Forms are only found where the guest registers are globals (x-regcache);
+ * elsewhere the lowerings still run, converting every input.
+ */
+static bool sha_chain_can(DisasContext *s)
+{
+    return tcg_sha_chain && tcg_crypto && !s->base.plugin_enabled &&
+           tcg_can_emit_vec_op(INDEX_op_perm_vec, TCG_TYPE_V128, MO_32) > 0;
+}
+
+static bool sha1_chain_can(DisasContext *s)
+{
+    return sha_chain_can(s) && crypto_can(INDEX_op_sha1h_vec, MO_32) &&
+           crypto_can(INDEX_op_sha1su1_vec, MO_32);
+}
+
+/* perm_vec's pattern for the four 32-bit elements reversed. */
+#define SHA_REV32X4 0x0123
+
+/* The most recent form of @kind whose result the register at @ofs holds. */
+static ShaForm *sha_form_find(DisasContext *s, int ofs, int kind)
+{
+    for (unsigned i = 1; i <= SHA_FORMS && i <= s->sha_forms_made; i++) {
+        ShaForm *f = &s->sha_forms[(s->sha_forms_made - i) % SHA_FORMS];
+
+        if (f->kind == kind &&
+            tcg_vec_global_is_copy(f->mark, f->x, tcg_env, ofs)) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+/* A form for @x, which the last op emitted computed. */
+static ShaForm *sha_form_new(DisasContext *s, int kind, TCGv_vec x)
+{
+    ShaForm *f = &s->sha_forms[s->sha_forms_made++ % SHA_FORMS];
+
+    *f = (ShaForm){ .kind = kind, .mark = tcg_last_op(), .x = x };
+    return f;
+}
+
+/* The register at @ofs, elements reversed: a form's, or permuted. */
+static TCGv_vec sha_arm_operand(DisasContext *s, int ofs)
+{
+    ShaForm *f = sha_form_find(s, ofs, SHA_FORM_REV);
+    TCGv_vec v;
+
+    if (f) {
+        return f->rev;
+    }
+    v = tcg_temp_new_vec(TCG_TYPE_V128);
+    tcg_gen_ld_vec(v, tcg_env, ofs);
+    tcg_gen_perm_vec(MO_32, v, v, v, SHA_REV32X4);
+    return v;
+}
+
+/* Reverse @arm into a new temp, record its forms, store it at @ofs. */
+static ShaForm *sha_store(DisasContext *s, int ofs, int kind, TCGv_vec arm)
+{
+    TCGv_vec x = tcg_temp_new_vec(TCG_TYPE_V128);
+    ShaForm *f;
+
+    tcg_gen_perm_vec(MO_32, x, arm, arm, SHA_REV32X4);
+    f = sha_form_new(s, kind, x);
+    f->rev = arm;
+    tcg_gen_st_vec(x, tcg_env, ofs);
+    return f;
+}
+
+/*
+ * SHA1NEXTE: the message words plus, in the first word, the state's A
+ * rotated by 30: in Arm's order, sha1h of the state (whose element 0 is A)
+ * added to the words.  Its form keeps both operands apart for SHA1RNDS4,
+ * which passes the rotated A as Arm's e.
+ */
+static void gen_sha1nexte_chain(DisasContext *s, X86DecodedInsn *decode)
+{
+    TCGv_vec msg = sha_arm_operand(s, decode->op[2].offset);
+    TCGv_vec abcd = sha_arm_operand(s, decode->op[1].offset);
+    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V128);
+    ShaForm *f;
+
+    tcg_gen_sha1h_vec(t, abcd);
+    tcg_gen_add_vec(MO_32, t, t, msg);
+    f = sha_store(s, decode->op[0].offset, SHA_FORM_SHA1NEXTE, t);
+    f->rev = msg;
+    f->abcd = abcd;
+}
+
 static void gen_SHA1NEXTE(DisasContext *s, X86DecodedInsn *decode)
 {
+    if (sha1_chain_can(s)) {
+        gen_sha1nexte_chain(s, decode);
+        return;
+    }
     if (vint_can_direct(INDEX_op_ext_vec, MO_8) &&
         vint_can(INDEX_op_rotli_vec, MO_32)) {
         /* b + { 0, 0, 0, rol(a[3], 30) } */
@@ -6731,6 +6833,25 @@ static void gen_SHA1MSG1(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_SHA1MSG2(DisasContext *s, X86DecodedInsn *decode)
 {
+    /*
+     * x-sha-chain: Arm's sha1su1 is SHA1MSG2 with the elements reversed.
+     * SHA1MSG2 gives W16-W19 in elements 3 to 0 from a = W12-W15 (less
+     * their W[t-3] terms) and W13-W15 in elements 2 to 0 of b: W16 =
+     * rol(a[3] ^ b[2]), W17 = rol(a[2] ^ b[1]), W18 = rol(a[1] ^ b[0]),
+     * W19 = rol(a[0] ^ W16).  With A, B the reversed a, b, sha1su1 gives
+     * rol(A[0] ^ B[1]), rol(A[1] ^ B[2]), rol(A[2] ^ B[3]) and
+     * rol(A[3], 1) ^ rol(A[0] ^ B[1], 2) = rol(A[3] ^ rol(A[0] ^ B[1])):
+     * W16 to W19 in elements 0 to 3.
+     */
+    if (sha1_chain_can(s)) {
+        TCGv_vec a = sha_arm_operand(s, decode->op[1].offset);
+        TCGv_vec b = sha_arm_operand(s, decode->op[2].offset);
+        TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        tcg_gen_sha1su1_vec(r, a, b);
+        sha_store(s, decode->op[0].offset, SHA_FORM_REV, r);
+        return;
+    }
     if (vint_can_direct(INDEX_op_ext_vec, MO_8) &&
         vint_can(INDEX_op_rotli_vec, MO_32)) {
         /*
@@ -6772,6 +6893,44 @@ static void gen_SHA1RNDS4(DisasContext *s, X86DecodedInsn *decode)
         INDEX_op_sha1m_vec, INDEX_op_sha1p_vec
     };
     unsigned i = decode->immediate & 3;
+
+    /*
+     * x-sha-chain: the state from its form where the register holds one;
+     * after SHA1NEXTE, its message words and its state's sha1h as Arm's e,
+     * which the first round adds as x86 adds the first word's E.
+     */
+    if (crypto_can(f[i], MO_32) && sha1_chain_can(s)) {
+        TCGv_vec abcd = sha_arm_operand(s, decode->op[0].offset);
+        ShaForm *nx = sha_form_find(s, decode->op[1].offset,
+                                    SHA_FORM_SHA1NEXTE);
+        TCGv_vec w, e;
+        TCGv_vec wk = tcg_temp_new_vec(TCG_TYPE_V128);
+        TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        if (nx) {
+            w = nx->rev;
+            e = tcg_temp_new_vec(TCG_TYPE_V128);
+            tcg_gen_sha1h_vec(e, nx->abcd);
+        } else {
+            w = sha_arm_operand(s, decode->op[1].offset);
+            e = tcg_constant_vec(TCG_TYPE_V128, MO_32, 0);
+        }
+        tcg_gen_add_vec(MO_32, wk, w,
+                        tcg_constant_vec(TCG_TYPE_V128, MO_32, k[i]));
+        switch (i) {
+        case 0:
+            tcg_gen_sha1c_vec(r, abcd, e, wk);
+            break;
+        case 2:
+            tcg_gen_sha1m_vec(r, abcd, e, wk);
+            break;
+        default:
+            tcg_gen_sha1p_vec(r, abcd, e, wk);
+            break;
+        }
+        sha_store(s, decode->op[0].offset, SHA_FORM_REV, r);
+        return;
+    }
 
     /*
      * x-crypto: four rounds with TCG's SHA-1 ops, which keep a, b, c, d in
@@ -6879,6 +7038,118 @@ static void gen_SHA256MSG2(DisasContext *s, X86DecodedInsn *decode)
 /* perm_vec's pattern for elements 1, 0, 3, 2: each 64-bit half reversed. */
 #define SHA256_REV64 0x2301
 
+/*
+ * The most recent SHA256RNDS2 form of @kind whose @x the register at @xofs
+ * holds and whose @y the register at @yofs holds.
+ */
+static ShaForm *sha_form_find2(DisasContext *s, int kind, int xofs, int yofs)
+{
+    for (unsigned i = 1; i <= SHA_FORMS && i <= s->sha_forms_made; i++) {
+        ShaForm *f = &s->sha_forms[(s->sha_forms_made - i) % SHA_FORMS];
+
+        if (f->kind == kind &&
+            tcg_vec_global_is_copy(f->mark, f->x, tcg_env, xofs) &&
+            tcg_vec_global_is_copy(f->ymark, f->y, tcg_env, yofs)) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * The x86 result of two of the four rounds whose state is @h (a4, a3, a2,
+ * a1) and @h2 (e4, e3, e2, e1): F, E, B, A in elements 0 to 3, each 64-bit
+ * half reversed.  After rounds 1 and 2 that is e1, e2, a1, a2, the upper
+ * halves; after rounds 3 and 4, e3, e4, a3, a4, the lower halves.
+ */
+static TCGv_vec sha256_result(TCGv_vec h, TCGv_vec h2, bool rounds12)
+{
+    TCGv_vec x = tcg_temp_new_vec(TCG_TYPE_V128);
+
+    tcg_gen_zip_vec(MO_64, x, h2, h, rounds12);
+    tcg_gen_perm_vec(MO_32, x, x, x, SHA256_REV64);
+    return x;
+}
+
+/*
+ * x-sha-chain: OpenSSL's pair, SHA256RNDS2 b, a; PSHUFD $0x0e, xmm0, xmm0;
+ * SHA256RNDS2 a, b, is four rounds.  The second's operands are the first's
+ * result and the first's source, so its state is the first's after two
+ * rounds, and its two rounds are rounds 3 and 4 from the first's start,
+ * with the low words of XMM0 as it now is: four rounds from that start
+ * with WK0 and WK1 of the first's XMM0 and two words of this one, whatever
+ * was done to XMM0 in between.  Their state is the next pair's start, in
+ * Arm's order.  Rounds 1 and 2 of those four are the first's: the second
+ * stores their result over the first's (the same value), so that the
+ * first's rounds are dead code, unless something reads the first's result
+ * in between.  A sync point in between (a guest load, say) keeps it live
+ * for sure: then this insn starts a pair instead.  That keeps the pairing
+ * OpenSSL's, which has its loads between pairs, where a TB starts in the
+ * middle of a pair; whichever insns are paired, the result is the same.
+ */
+static bool gen_sha256rnds2_chain(DisasContext *s, X86DecodedInsn *decode)
+{
+    int dofs = decode->op[1].offset, sofs = decode->op[2].offset;
+    TCGv_vec wk = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec h = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec h2 = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec abcd, efgh, y, x;
+    TCGOp *ymark;
+    ShaForm *f;
+
+    f = sha_form_find2(s, SHA_FORM_SHA256_PENDING, sofs, dofs);
+    if (f && !tcg_sync_point_since(f->mark)) {
+        tcg_gen_ld_vec(wk, tcg_env, ZMM_OFFSET(0));
+        tcg_gen_zip_vec(MO_64, wk, f->wk, wk, false);
+        tcg_gen_sha256h_vec(h, f->abcd, f->efgh, wk);
+        tcg_gen_sha256h2_vec(h2, f->efgh, f->abcd, wk);
+        y = sha256_result(h, h2, true);
+        ymark = tcg_last_op();
+        tcg_gen_st_vec(y, tcg_env, sofs);
+        x = sha256_result(h, h2, false);
+        f = sha_form_new(s, SHA_FORM_SHA256_STATE, x);
+        f->abcd = h;
+        f->efgh = h2;
+        f->y = y;
+        f->ymark = ymark;
+        tcg_gen_st_vec(x, tcg_env, decode->op[0].offset);
+        return true;
+    }
+
+    f = sha_form_find2(s, SHA_FORM_SHA256_STATE, sofs, dofs);
+    if (f) {
+        abcd = f->abcd;
+        efgh = f->efgh;
+        y = f->x;
+        ymark = f->mark;
+    } else {
+        TCGv_vec s1 = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        y = tcg_temp_new_vec(TCG_TYPE_V128);
+        abcd = tcg_temp_new_vec(TCG_TYPE_V128);
+        efgh = tcg_temp_new_vec(TCG_TYPE_V128);
+        tcg_gen_ld_vec(s1, tcg_env, dofs);
+        tcg_gen_ld_vec(y, tcg_env, sofs);
+        ymark = tcg_last_op();
+        tcg_gen_zip_vec(MO_64, abcd, y, s1, true);
+        tcg_gen_perm_vec(MO_32, abcd, abcd, abcd, SHA256_REV64);
+        tcg_gen_zip_vec(MO_64, efgh, y, s1, false);
+        tcg_gen_perm_vec(MO_32, efgh, efgh, efgh, SHA256_REV64);
+    }
+    tcg_gen_ld_vec(wk, tcg_env, ZMM_OFFSET(0));
+    tcg_gen_sha256h_vec(h, abcd, efgh, wk);
+    tcg_gen_sha256h2_vec(h2, efgh, abcd, wk);
+    x = sha256_result(h, h2, true);
+    f = sha_form_new(s, SHA_FORM_SHA256_PENDING, x);
+    f->abcd = abcd;
+    f->efgh = efgh;
+    f->wk = wk;
+    f->y = y;
+    f->ymark = ymark;
+    tcg_gen_st_vec(x, tcg_env, decode->op[0].offset);
+    return true;
+}
+
 static bool gen_sha256rnds2_inline(DisasContext *s, X86DecodedInsn *decode)
 {
     TCGv_vec s1, s2, wk, abcd, efgh, h;
@@ -6888,6 +7159,9 @@ static bool gen_sha256rnds2_inline(DisasContext *s, X86DecodedInsn *decode)
         tcg_can_emit_vec_op(INDEX_op_zip_vec, TCG_TYPE_V128, MO_64) <= 0 ||
         tcg_can_emit_vec_op(INDEX_op_perm_vec, TCG_TYPE_V128, MO_32) <= 0) {
         return false;
+    }
+    if (sha_chain_can(s)) {
+        return gen_sha256rnds2_chain(s, decode);
     }
     s1 = tcg_temp_new_vec(TCG_TYPE_V128);
     s2 = tcg_temp_new_vec(TCG_TYPE_V128);

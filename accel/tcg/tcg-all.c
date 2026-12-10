@@ -836,6 +836,16 @@ static void tcg_set_crypto(Object *obj, bool value, Error **errp)
     tcg_crypto = value;
 }
 
+static bool tcg_get_sha_chain(Object *obj, Error **errp)
+{
+    return tcg_sha_chain;
+}
+
+static void tcg_set_sha_chain(Object *obj, bool value, Error **errp)
+{
+    tcg_sha_chain = value;
+}
+
 static bool tcg_get_vexzero(Object *obj, Error **errp)
 {
     return tcg_vexzero;
@@ -1762,6 +1772,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "SHA-1, SHA-256, AES round, carry-less multiply and CRC-32C "
         "insns as host insns inline, where the host has them, instead "
         "of helper calls");
+
+    object_class_property_add_bool(oc, "x-sha-chain", tcg_get_sha_chain,
+                                   tcg_set_sha_chain);
+    object_class_property_set_description(oc, "x-sha-chain",
+        "with x-crypto, SHA-1 and SHA-256 insns pass their results to each "
+        "other in the host's element order, off the rounds' dependency "
+        "chain");
 
     object_class_property_add_bool(oc, "x-vexzero", tcg_get_vexzero,
                                    tcg_set_vexzero);
