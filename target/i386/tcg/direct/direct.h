@@ -219,6 +219,7 @@ typedef enum XtdOp {
     XTD_PTEST,          /* PTEST, VPTEST */
     XTD_INSERTPS,       /* INSERTPS, VINSERTPS */
     XTD_VTESTP,         /* VTESTPS, VTESTPD (an odd opcode) */
+    XTD_PERMILPS,       /* VPERMILPS by a register's controls */
     XTD_VPGATHERD,      /* VPGATHERDD/DQ, VGATHERDPS/DPD: 32-bit indices */
     XTD_VPGATHERQ,      /* VPGATHERQD/QQ, VGATHERQPS/QPD: 64-bit indices */
     XTD_MASKMOV_LD,     /* VPMASKMOVD/Q, VMASKMOVPS/PD: load, store */
