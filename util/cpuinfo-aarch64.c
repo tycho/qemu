@@ -43,7 +43,14 @@
 # ifndef HWCAP2_FRINT
 #  define HWCAP2_FRINT 0
 # endif
+# ifndef HWCAP_CPUID
+#  define HWCAP_CPUID 0
+# endif
 #endif
+
+/* MIDR_EL1's implementer field: Apple's code. */
+#define MIDR_IMPLEMENTER(midr)  (((midr) >> 24) & 0xff)
+#define MIDR_IMPL_APPLE         0x61
 #ifdef CONFIG_ELF_AUX_INFO
 #include <sys/auxv.h>
 #endif
@@ -186,6 +193,13 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
     info |= (hwcap & HWCAP_SHA2 ? CPUINFO_SHA2 : 0);
     info |= (hwcap & HWCAP_CRC32 ? CPUINFO_CRC32 : 0);
     info |= (hwcap & HWCAP_ASIMDDP ? CPUINFO_DOTPROD : 0);
+    if (hwcap & HWCAP_CPUID) {
+        /* The kernel emulates the ID registers' reads at EL0. */
+        uint64_t midr;
+
+        asm("mrs %0, midr_el1" : "=r"(midr));
+        info |= MIDR_IMPLEMENTER(midr) == MIDR_IMPL_APPLE ? CPUINFO_APPLE : 0;
+    }
 
     unsigned long hwcap2 = qemu_getauxval(AT_HWCAP2);
     info |= (hwcap2 & HWCAP2_BTI ? CPUINFO_BTI : 0);
@@ -214,6 +228,8 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
     info |= sysctl_for_bool("hw.optional.arm.FEAT_LRCPC3") * CPUINFO_LRCPC3;
     info |= sysctl_for_bool("hw.optional.arm.FEAT_AFP") * CPUINFO_AFP;
     info |= sysctl_for_bool("hw.optional.arm.FEAT_RPRES") * CPUINFO_RPRES;
+    /* macOS runs on Apple's cores alone. */
+    info |= CPUINFO_APPLE;
 #endif
 #ifdef _WIN32
     {
@@ -226,6 +242,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
             uint64_t pfr1 = win32_id_reg(key, L"CP 4021");
             uint64_t mmfr1 = win32_id_reg(key, L"CP 4039");
             uint64_t mmfr2 = win32_id_reg(key, L"CP 403A");
+            uint64_t midr = win32_id_reg(key, L"CP 4000");
 
             NtClose(key);
             info |= ID_FIELD(isar0, 20) >= 2 ? CPUINFO_LSE : 0;
@@ -245,6 +262,8 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
             info |= ID_FIELD(isar0, 12) >= 1 ? CPUINFO_SHA2 : 0;
             info |= ID_FIELD(isar0, 44) >= 1 ? CPUINFO_DOTPROD : 0;
             info |= ID_FIELD(isar1, 52) >= 1 ? CPUINFO_I8MM : 0;
+            info |= MIDR_IMPLEMENTER(midr) == MIDR_IMPL_APPLE ?
+                    CPUINFO_APPLE : 0;
         } else {
             /*
              * The processor features the kernel publishes in
