@@ -1188,6 +1188,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op == XTD_CVTPD2PS && dt_off("pd2ps")) {
         return XTD_NONE;
     }
+    if (op == XTD_HADDP && dt_off("hadd")) {
+        return XTD_NONE;
+    }
     if (op == XTD_VTESTP && dt_off("vtestp")) {
         return XTD_NONE;
     }
@@ -1913,7 +1916,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
     case XTD_MOVSS_RR ... XTD_MOVHLPS:
-    case XTD_FADD ... XTD_FMAX: case XTD_FCMP: case XTD_DPPS:
+    case XTD_FADD ... XTD_FMAX: case XTD_FCMP: case XTD_DPPS: case XTD_HADDP:
     case XTD_CVTSI2SX: case XTD_CVTSS2SD: case XTD_CVTSD2SS:
         /* d's other elements are kept (packed: d an operand). */
         *def = xbit(d);
@@ -6528,6 +6531,25 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         return true;
     case XTD_DPPS:
         return fp_dpps(u, in);
+    case XTD_HADDP:
+        /*
+         * FADDP: the sums of a's adjacent pairs, then the source's, each
+         * the even element plus the odd one, as x86 adds them.
+         */
+        dbl = in->ds.prefix & PREFIX_DATA;
+        if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
+            return NO(u);
+        }
+        vconv(u, a, VF_X);
+        l = vsrc(u, in, 2, 4);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        dl = u->vs.x[a].loc;
+        r = vdest(u, d);
+        emit(u, a64_faddp(dbl, r, dl, l));
+        vwrite(u, d, r, VF_X);
+        return true;
     case XTD_FMA_FIRST ... XTD_FMA_LAST: {
         /*
          * As TCG's native form (gen_fma_native_s): operands A * B + C in
