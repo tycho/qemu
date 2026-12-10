@@ -760,6 +760,15 @@ static inline uint32_t a64_vfp3(int op, bool dbl, int rd, int rn, int rm)
 }
 
 /*
+ * FADDP Vd, Vn, Vm, .4s or .2d (DBL): the sums of adjacent pairs, Vn's then
+ * Vm's, each the even element plus the odd one
+ */
+static inline uint32_t a64_faddp(bool dbl, int rd, int rn, int rm)
+{
+    return 0x6e20d400 | ((uint32_t)dbl << 22) | (rm << 16) | (rn << 5) | rd;
+}
+
+/*
  * FCMEQ / FCMGE / FCMGT (OP 0, 1, 2) Vd, Vn, Vm, .4s or .2d (DBL); SCALAR:
  * the scalar form, Sd or Dd, the rest of Vd zeroed
  */
