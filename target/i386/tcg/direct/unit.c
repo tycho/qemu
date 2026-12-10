@@ -1008,7 +1008,7 @@ static void flag_effects(XtdInsn *in)
         break;
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
     case XTD_MUL: case XTD_IMUL1:
-    case XTD_UCOMI: case XTD_COMI: case XTD_PTEST:
+    case XTD_UCOMI: case XTD_COMI: case XTD_PTEST: case XTD_VTESTP:
         in->fdef = F_ALL;
         break;
     case XTD_ROL: case XTD_ROR:
@@ -1183,6 +1183,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
         return XTD_NONE;
     }
     if (op == XTD_DPPS && dt_off("dpps")) {
+        return XTD_NONE;
+    }
+    if (op == XTD_VTESTP && dt_off("vtestp")) {
         return XTD_NONE;
     }
     if (op == XTD_UNPCKLP) {
@@ -8695,7 +8698,9 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
 }
 
 /*
- * PTEST/VPTEST: ZF = (a & b) == 0, CF = (b & ~a) == 0, the others 0.  Both
+ * PTEST/VPTEST: ZF = (a & b) == 0, CF = (b & ~a) == 0, the others 0;
+ * VTESTPS/VTESTPD the same of the elements' sign bits alone, each element
+ * of a & b and b & ~a made all-ones or zero by its sign (CMLT).  Both
  * reduced to their largest dword (UMAXP twice; a 256-bit form's upper
  * halves ORed in first): T3's low word a & b's, its high b & ~a's.  In the
  * convention (C = !CF): ANDS of the low word for N, Z, C and V clear, then
@@ -8751,6 +8756,12 @@ static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex)
         emit(u, a64_v3(1, p, p, t));
         emit(u, a64_vbic(t, bh, ah));
         emit(u, a64_v3(1, q, q, t));
+    }
+    if (in->op == XTD_VTESTP) {
+        int sz = in->d.b & 1 ? 3 : 2;
+
+        emit(u, a64_cmlt0(sz, p, p));
+        emit(u, a64_cmlt0(sz, q, q));
     }
     emit(u, a64_umaxp_4s(p, p, q));
     emit(u, a64_umaxp_4s(p, p, p));
@@ -9358,7 +9369,7 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         break;
     case XTD_PDPBUSD: case XTD_PDPBUSDS:
         return avx_vnni(u, in);
-    case XTD_PTEST:
+    case XTD_PTEST: case XTD_VTESTP:
         return avx_ptest(u, in, true);
     case XTD_VPGATHERD: case XTD_VPGATHERQ:
         return avx_gather(u, in);
@@ -9838,7 +9849,7 @@ static void compile(XtdUnit *u, vaddr entry)
         u->vres = 0;
         if (in->fdef & F_P) {
             u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
-                         in->op == XTD_PTEST;
+                         in->op == XTD_PTEST || in->op == XTD_VTESTP;
         }
         address_after(u, in, mark);
         if (!u->zx_set) {
