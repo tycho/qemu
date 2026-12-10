@@ -1179,6 +1179,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if ((op == XTD_MASKMOV_LD || op == XTD_MASKMOV_ST) && dt_off("maskmov")) {
         return XTD_NONE;
     }
+    if (op == XTD_INSERTPS && dt_off("insertps")) {
+        return XTD_NONE;
+    }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
     }
@@ -1814,6 +1817,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         }
         break;
     case XTD_PSHUFB: case XTD_PADDD: case XTD_SHA1MSG1: case XTD_SHA1MSG2:
+    case XTD_INSERTPS:
         *def = xbit(d);
         *use = xbit(d) | xbit(xreg(&o[2]));
         break;
@@ -6787,6 +6791,37 @@ static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_pinsrw(XtdUnit *u, XtdInsn *in, bool vex);
 
+/*
+ * INSERTPS/VINSERTPS: d = a with one element replaced, by the element of
+ * a register IMM[7:6] selects or a dword from memory, at the place
+ * IMM[5:4] selects; then the elements IMM[3:0] selects zeroed.
+ */
+static bool sse_insertps(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), a = xreg(&o[1]), r, l;
+    unsigned imm = in->d.immediate & 0xff;
+    int from = o[2].has_ea ? 0 : (imm >> 6) & 3;
+
+    if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != MO_32)) {
+        return NO(u);
+    }
+    vconv(u, a, VF_X);
+    l = vsrc(u, in, 2, 2);
+    if (l < 0 || u->vfail) {
+        return NO(u);
+    }
+    r = vbase(u, d, a, l);
+    emit(u, a64_ins_s(r, (imm >> 4) & 3, l, from));
+    for (int j = 0; j < 4; j++) {
+        if (imm & (1u << j)) {
+            emit(u, a64_ins_g(2, r, j, A64_ZR));
+        }
+    }
+    vwrite(u, d, r, VF_X);
+    return !u->vfail;
+}
+
 static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o = in->d.op;
@@ -7388,6 +7423,8 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         return avx_pinsrw(u, in, false);
     case XTD_PTEST:
         return avx_ptest(u, in, false);
+    case XTD_INSERTPS:
+        return sse_insertps(u, in);
     default:
         return NO(u);
     }
