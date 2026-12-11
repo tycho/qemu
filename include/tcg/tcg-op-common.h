@@ -764,6 +764,14 @@ TCGv_ptr tcg_constant_ptr_int(intptr_t x);
 QEMU_ARG_NONNULL void tcg_gen_ld_ptr(TCGv_ptr r, TCGv_ptr a, intptr_t o);
 QEMU_ARG_NONNULL void tcg_gen_st_ptr(TCGv_ptr r, TCGv_ptr a, intptr_t o);
 QEMU_ARG_NONNULL void tcg_gen_discard_ptr(TCGv_ptr a);
+
+/*
+ * The front end reads the state the fault-optional globals in @mask hold
+ * here (tcg_faultflags), from them or from values derived from them.  Bit
+ * i of @mask stands for the i-th global made fault-optional, in creation
+ * order.  Nothing is emitted without tcg_faultflags.
+ */
+void tcg_gen_flags_use(unsigned mask);
 QEMU_ARG_NONNULL void tcg_gen_add_ptr(TCGv_ptr r, TCGv_ptr a, TCGv_ptr b);
 QEMU_ARG_NONNULL void tcg_gen_addi_ptr(TCGv_ptr r, TCGv_ptr a, intptr_t b);
 QEMU_ARG_NONNULL void tcg_gen_mov_ptr(TCGv_ptr d, TCGv_ptr s);
