@@ -150,6 +150,14 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-zext32", "on" },
 #ifndef _WIN32
         /*
+         * Self-modifying code found by checksums, and EFLAGS at a guest
+         * fault left stale where no later insn reads them.
+         */
+        { "x-smc", "check" },
+        { "x-faultflags", "auto" },
+#endif
+#ifndef _WIN32
+        /*
          * Keyed TBs hold one block each: more installs for the Windows
          * modules' cache than the keys save there.
          */
@@ -212,6 +220,8 @@ static void tcg_accel_instance_init(Object *obj)
 
 bool one_insn_per_tb;
 bool tcg_smc_check;
+/* x-faultflags=auto: loose where x-smc=check makes it safe. */
+static bool tcg_faultflags_auto;
 bool tcg_smc_call;
 
 #ifndef CONFIG_USER_ONLY
@@ -347,6 +357,21 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
             return -EINVAL;
         }
         tcg_hvtimers = true;
+    }
+#endif
+
+#ifdef CONFIG_USER_ONLY
+    /*
+     * x-faultflags=loose: a TB of code that may change ends after each
+     * store that may change it (x-smc=check), so no restart retranslates
+     * changed code at an access that dropped a flag value.
+     */
+    if (tcg_faultflags_auto) {
+        tcg_faultflags = tcg_smc_check;
+    }
+    if (tcg_faultflags && !tcg_smc_check) {
+        error_report("x-faultflags=loose needs x-smc=check");
+        return -EINVAL;
     }
 #endif
 
@@ -1422,6 +1447,33 @@ static void tcg_set_lazy_rot(Object *obj, bool value, Error **errp)
     tcg_lazy_rot = value;
 }
 
+static char *tcg_get_faultflags(Object *obj, Error **errp)
+{
+    bool loose = tcg_faultflags_auto ? tcg_smc_check : tcg_faultflags;
+
+    return g_strdup(loose ? "loose" : "exact");
+}
+
+static void tcg_set_faultflags(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "exact")) {
+        tcg_faultflags = false;
+        tcg_faultflags_auto = false;
+    } else if (!strcmp(value, "loose")) {
+#ifdef CONFIG_USER_ONLY
+        tcg_faultflags = true;
+        tcg_faultflags_auto = false;
+#else
+        error_setg(errp, "x-faultflags=loose is only available in user mode");
+#endif
+    } else if (!strcmp(value, "auto")) {
+        tcg_faultflags = false;
+        tcg_faultflags_auto = true;
+    } else {
+        error_setg(errp, "x-faultflags must be exact, loose or auto");
+    }
+}
+
 static bool tcg_get_region_entry(Object *obj, Error **errp)
 {
     return tcg_region_entry;
@@ -2064,6 +2116,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-lazyrot",
         "x86: ROL and ROR by a nonzero count after a known flags state keep "
         "that state for SF, ZF, AF and PF rather than computing them");
+
+    object_class_property_add_str(oc, "x-faultflags",
+                                  tcg_get_faultflags, tcg_set_faultflags);
+    object_class_property_set_description(oc, "x-faultflags",
+        "User mode: exact (EFLAGS at a guest fault are exact), loose (a "
+        "guest access doesn't keep the inputs of x86 flags that no later "
+        "instruction reads: a fault may show them stale; needs "
+        "x-smc=check) or auto (loose with x-smc=check, else exact)");
 
     object_class_property_add_str(oc, "x-superblock",
                                   tcg_get_superblock, tcg_set_superblock);

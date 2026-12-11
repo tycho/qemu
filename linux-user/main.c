@@ -1042,7 +1042,9 @@ int main(int argc, char **argv, char **envp)
         xtcg_set_accel_props(OBJECT(accel));
         tcg_lazysync_user = tcg_lazysync && host_signal_lazysync_ok();
         tcg_pin_user = tcg_pin && host_signal_lazysync_ok() && !have_plugins;
-        ac->init_machine(accel, NULL);
+        if (ac->init_machine(accel, NULL) < 0) {
+            exit(EXIT_FAILURE);
+        }
     }
 
     /*

@@ -144,7 +144,7 @@ static uint32_t glue(compute_aco_inc, SUFFIX)(DATA_TYPE dst, DATA_TYPE src1)
 {
     uint32_t cf, af, of;
 
-    cf = src1;
+    cf = src1 & 1;
     af = (dst ^ (dst - 1)) & CC_A; /* bits 0..3 are all clear */
     of = (dst == SIGN_MASK) * CC_O;
     return cf + af + of;
@@ -154,7 +154,7 @@ static uint32_t glue(compute_aco_dec, SUFFIX)(DATA_TYPE dst, DATA_TYPE src1)
 {
     uint32_t cf, af, of;
 
-    cf = src1;
+    cf = src1 & 1;
     af = (dst ^ (dst + 1)) & CC_A; /* bits 0..3 are all set */
     of = (dst == SIGN_MASK - 1) * CC_O;
     return cf + af + of;
