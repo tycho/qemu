@@ -356,6 +356,12 @@ typedef struct TCGTemp {
      * change.
      */
     unsigned int desc:1;
+    /*
+     * A global whose value a guest fault needn't show (tcg_faultflags):
+     * liveness doesn't keep it for a guest access unless the access is
+     * exact (TCGOP_LDST_EXACT).  tcg_global_fault_optional sets it.
+     */
+    unsigned int fault_optional:1;
 
     int64_t val;
     struct TCGTemp *desc_src;
@@ -421,6 +427,13 @@ struct TCGOp {
 #define TCGOP_TYPE(X)     (X)->param1
 #define TCGOP_FLAGS(X)    (X)->param2
 #define TCGOP_VECE(X)     (X)->param2
+
+/*
+ * In TCGOP_FLAGS of a guest access, above its size: the fault-optional
+ * globals are live at it (tcg_faultflags).  Not part of the constraint
+ * lookup.
+ */
+#define TCGOP_LDST_EXACT  0x80
 
 /* Make sure operands fit in the bitfields above.  */
 QEMU_BUILD_BUG_ON(NB_OPS > (1 << 8));
@@ -1369,5 +1382,14 @@ bool tcg_can_emit_vecop_list(const TCGOpcode *, TCGType, unsigned);
 void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs);
 /* tcg_dump_stats: Append TCG statistics to @buf */
 void tcg_dump_stats(GString *buf);
+
+/*
+ * tcg_faultflags: @ts is a global whose value a guest fault needn't show
+ * (an x86 lazy condition code's input).  A guest access keeps it only if
+ * a later flags_use op naming it, or an op of the access's own insn,
+ * reads it.  Make them fault-optional in creation order (the bits of
+ * tcg_gen_flags_use's mask).
+ */
+void tcg_global_fault_optional(TCGTemp *ts);
 
 #endif /* TCG_H */

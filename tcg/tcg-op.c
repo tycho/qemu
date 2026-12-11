@@ -796,6 +796,13 @@ void tcg_gen_discard(TCGType type, TCGTemp *src)
     tcg_gen_op1(INDEX_op_discard, type, temp_arg(src));
 }
 
+void tcg_gen_flags_use(unsigned mask)
+{
+    if (tcg_faultflags) {
+        tcg_gen_op1(INDEX_op_flags_use, TCG_TYPE_I32, mask);
+    }
+}
+
 void tcg_gen_div(TCGType type, TCGTemp *dst, TCGTemp *src1, TCGTemp *src2)
 {
     if (tcg_op_supported(INDEX_op_divs, type, 0)) {
