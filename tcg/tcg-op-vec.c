@@ -409,6 +409,16 @@ void tcg_gen_sha1m_vec(TCGv_vec r, TCGv_vec a, TCGv_vec e, TCGv_vec w)
     do_crypto(INDEX_op_sha1m_vec, MO_32, 3, r, a, e, w);
 }
 
+void tcg_gen_sha1h_vec(TCGv_vec r, TCGv_vec a)
+{
+    do_crypto(INDEX_op_sha1h_vec, MO_32, 1, r, a, NULL, NULL);
+}
+
+void tcg_gen_sha1su1_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b)
+{
+    do_crypto(INDEX_op_sha1su1_vec, MO_32, 2, r, a, b, NULL);
+}
+
 void tcg_gen_aese_vec(TCGv_vec r, TCGv_vec a, TCGv_vec k)
 {
     do_crypto(INDEX_op_aese_vec, MO_8, 2, r, a, k, NULL);
@@ -623,6 +633,161 @@ void tcg_gen_st_vec(TCGv_vec r, TCGv_ptr b, TCGArg o)
     } else {
         vec_gen_ldst(INDEX_op_st_vec, r, b, o);
     }
+}
+
+/* How far tcg_vec_global_is_copy looks, and how many copies it follows. */
+#define VEC_COPY_OPS    256
+#define VEC_COPY_TEMPS  8
+
+/* Whether @ts lives in memory (a global, pinned or not), not a temp. */
+static bool vec_copy_in_memory(TCGTemp *ts)
+{
+    return ts->kind != TEMP_EBB && ts->kind != TEMP_TB;
+}
+
+/* Whether @op may store to the memory of global @ts. */
+static bool vec_copy_store_hits(TCGOp *op, TCGTemp *ts)
+{
+    intptr_t off, size, lo = ts->mem_offset;
+    intptr_t hi = lo + tcg_type_size(ts->base_type);
+
+    switch (op->opc) {
+    case INDEX_op_st8:
+        size = 1;
+        break;
+    case INDEX_op_st16:
+        size = 2;
+        break;
+    case INDEX_op_st32:
+        size = 4;
+        break;
+    case INDEX_op_st:
+    case INDEX_op_st_vec:
+        size = tcg_type_size(TCGOP_TYPE(op));
+        break;
+    default:
+        return false;
+    }
+    if (arg_temp(op->args[1]) != ts->mem_base) {
+        /* Based on another pointer, which may point anywhere. */
+        return true;
+    }
+    off = op->args[2];
+    return off < hi && lo < off + size;
+}
+
+/* Remove set[i]; return the new count. */
+static unsigned vec_copy_drop(TCGTemp **set, unsigned n, unsigned i)
+{
+    set[i] = set[n - 1];
+    return n - 1;
+}
+
+/*
+ * Whether the global at @b + @o is, as far as the ops since @mark show, a
+ * copy of @val as it was after @mark.  The ops after @mark are followed
+ * with the set of temps known to hold that value: a move of the same type
+ * from a member adds its destination, and any other write to a member
+ * removes it; if @mark is a move to @val, its source starts in the set.
+ * False means "not shown": at a label, branch or exit, an op with side
+ * effects other than a guest memory access, @val written again, or past
+ * VEC_COPY_OPS ops.  Any helper call removes every global (helpers write
+ * guest registers through pointers whatever their flags say), and a store
+ * that may reach a global's memory removes that global.
+ *
+ * @val is a temp, not a global (its value must not change behind the ops'
+ * backs), and @mark an op still in the current op stream.
+ */
+bool tcg_vec_global_is_copy(TCGOp *mark, TCGv_vec val, TCGv_ptr b, TCGArg o)
+{
+    TCGContext *s = tcg_ctx;
+    TCGTemp *vt = tcgv_vec_temp(val);
+    TCGTemp *g = tcg_alias_global(s, tcgv_ptr_temp(b), o, vt->base_type);
+    TCGTemp *set[VEC_COPY_TEMPS];
+    unsigned n = 1, steps = 0;
+    TCGOp *op = mark;
+
+    tcg_debug_assert(vt->kind == TEMP_EBB || vt->kind == TEMP_TB);
+    if (!g) {
+        return false;
+    }
+    set[0] = vt;
+    if ((mark->opc == INDEX_op_mov || mark->opc == INDEX_op_mov_vec) &&
+        arg_temp(mark->args[0]) == vt) {
+        set[n++] = arg_temp(mark->args[1]);
+    }
+    while ((op = QTAILQ_NEXT(op, link)) != NULL) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        unsigned nb_oargs = def->nb_oargs;
+        bool copy = false;
+
+        if (++steps > VEC_COPY_OPS) {
+            return false;
+        }
+        switch (op->opc) {
+        case INDEX_op_insn_start:
+            continue;
+        case INDEX_op_mov:
+        case INDEX_op_mov_vec:
+            for (unsigned i = 0; i < n; i++) {
+                copy |= set[i] == arg_temp(op->args[1]);
+            }
+            copy &= TCGOP_TYPE(op) == vt->base_type;
+            break;
+        case INDEX_op_call:
+            for (unsigned i = n; i-- > 1; ) {
+                if (vec_copy_in_memory(set[i])) {
+                    n = vec_copy_drop(set, n, i);
+                }
+            }
+            nb_oargs = TCGOP_CALLO(op);
+            break;
+        case INDEX_op_qemu_ld:
+        case INDEX_op_qemu_st:
+        case INDEX_op_qemu_ld2:
+        case INDEX_op_qemu_st2:
+        case INDEX_op_qemu_ld_vec:
+        case INDEX_op_qemu_st_vec:
+        case INDEX_op_qemu_ld_x:
+        case INDEX_op_qemu_st_x:
+        case INDEX_op_qemu_ld_vec_x:
+        case INDEX_op_qemu_st_vec_x:
+            /* Guest memory: a fault leaves the TB, never to return here. */
+            break;
+        default:
+            if (def->flags & (TCG_OPF_BB_END | TCG_OPF_SIDE_EFFECTS)) {
+                return false;
+            }
+            for (unsigned i = n; i-- > 1; ) {
+                if (vec_copy_in_memory(set[i]) &&
+                    vec_copy_store_hits(op, set[i])) {
+                    n = vec_copy_drop(set, n, i);
+                }
+            }
+            break;
+        }
+        for (unsigned j = 0; j < nb_oargs; j++) {
+            TCGTemp *out = arg_temp(op->args[j]);
+
+            if (out == vt) {
+                return false;
+            }
+            for (unsigned i = n; i-- > 1; ) {
+                if (set[i] == out) {
+                    n = vec_copy_drop(set, n, i);
+                }
+            }
+        }
+        if (copy && n < VEC_COPY_TEMPS) {
+            set[n++] = arg_temp(op->args[0]);
+        }
+    }
+    for (unsigned i = 0; i < n; i++) {
+        if (set[i] == g) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void tcg_gen_stl_vec(TCGv_vec r, TCGv_ptr b, TCGArg o, TCGType low_type)
