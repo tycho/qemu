@@ -149,6 +149,14 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-zext32", "on" },
 #ifndef _WIN32
         /*
+         * Self-modifying code found by checksums, and EFLAGS at a guest
+         * fault left stale where no later insn reads them.
+         */
+        { "x-smc", "check" },
+        { "x-faultflags", "auto" },
+#endif
+#ifndef _WIN32
+        /*
          * Keyed TBs hold one block each: more installs for the Windows
          * modules' cache than the keys save there.
          */
