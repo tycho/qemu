@@ -3210,9 +3210,9 @@ static void tgen_qemu_atomic(TCGContext *s, TCGType type, TCGReg ret,
     TCGReg host;
 
     /*
-     * A CASAL whose compare fails writes nothing, so its release orders
-     * nothing: as with the helpers, which use the same insn, ordering
-     * that case is the guest front end's concern.
+     * A CASAL whose compare fails may perform no write, so its release
+     * ordering can't be assumed: as with the helpers, which use the same
+     * insn, ordering that case is the guest front end's concern.
      */
     ldst = prepare_atomic_addr(s, &host, addr_reg, oi);
     switch (aop) {
@@ -3240,12 +3240,12 @@ static void tgen_qemu_atomic(TCGContext *s, TCGType type, TCGReg ret,
         ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
     }
     /*
-     * The helpers follow a guest atomic with a full barrier under
-     * x-tso=acqrel (cpu_tso_atomic_fence): so does this, on both paths.
+     * No barrier after it under x-tso=acqrel: an acquire-release LSE
+     * atomic that writes orders every access before it before every
+     * access after it.  A compare that fails is the front end's to order
+     * (x86's gen_cmpxchg_retry); the slow path's helper ends with its own
+     * barrier (cpu_tso_atomic_fence).
      */
-    if (tcg_tso_mode == TCG_TSO_ACQREL) {
-        tcg_out_mb(s, TCG_MO_ALL);
-    }
 }
 
 static TCGConstraintSetIndex cset_qemu_atomic(TCGType type, unsigned flags)
