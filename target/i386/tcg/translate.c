@@ -81,6 +81,43 @@ static TCGv cpu_seg_base[6];
 static TCGv_i64 cpu_bndl[4];
 static TCGv_i64 cpu_bndu[4];
 
+/*
+ * tcg_sha_chain: a SHA insn's result as the lowering computed it, with the
+ * forms of it, in the host's element order, that the next SHA insn wants.
+ * Valid while the guest register still holds @x (tcg_vec_global_is_copy).
+ */
+typedef struct ShaForm {
+    enum {
+        SHA_FORM_NONE,
+        SHA_FORM_REV,           /* @rev: @x, its elements reversed */
+        /* SHA1NEXTE's: @rev its message words reversed, @abcd its state */
+        SHA_FORM_SHA1NEXTE,
+        /*
+         * SHA256RNDS2's, for the next one whose source holds @x and whose
+         * destination holds @y; the state in Arm's order, @abcd, @efgh.
+         * PENDING: the first of a pair, its state before its rounds, XMM0
+         * then in @wk, @y its source.  STATE: the second, its state after
+         * four rounds, @y the first's result.
+         */
+        SHA_FORM_SHA256_PENDING,
+        SHA_FORM_SHA256_STATE,
+    } kind;
+    /*
+     * Every TCGv_vec here is a temp that nothing writes once the form
+     * exists: the forms stay valid while the registers hold @x and @y.
+     */
+    TCGOp *mark;                /* the last op computing @x */
+    TCGv_vec x;                 /* the result, as the guest register has it */
+    TCGv_vec rev;
+    TCGv_vec abcd;
+    TCGv_vec efgh;
+    TCGv_vec wk;
+    TCGOp *ymark;               /* as @mark, for @y */
+    TCGv_vec y;
+} ShaForm;
+
+#define SHA_FORMS 16
+
 typedef struct DisasContext {
     DisasContextBase base;
 
@@ -187,6 +224,9 @@ typedef struct DisasContext {
      */
     uint16_t ymmh_pending;
     TCGOp *prev_insn_end;
+    /* tcg_sha_chain: the last SHA_FORMS forms, a ring; the count made. */
+    ShaForm sha_forms[SHA_FORMS];
+    unsigned sha_forms_made;
 } DisasContext;
 
 /*
@@ -5227,6 +5267,8 @@ static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
     DisasContext *dc = container_of(db, DisasContext, base);
 
+    dc->sha_forms_made = 0;
+
     /*
      * The CR0 check on entry (gen_check_cr0_fp), its mask filled in by
      * i386_tr_tb_stop; with no FPU or SIMD insn it stays 0 and
@@ -5318,6 +5360,7 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         dc->ymmh_pending = orig_ymmh_pending;
         dc->base.num_insns--;
         tcg_remove_ops_after(dc->prev_insn_end);
+        dc->sha_forms_made = 0;
         dc->base.insn_start = dc->prev_insn_start;
         dc->base.is_jmp = DISAS_TOO_MANY;
         return;
