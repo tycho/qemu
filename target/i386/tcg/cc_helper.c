@@ -50,22 +50,28 @@ QEMU_GENERAL_REGS_ONLY_BEGIN
 
 #endif
 
+/*
+ * The carry and overflow operands are booleans; they are masked so that a
+ * stale one (x-faultflags=loose leaves inputs nothing reads) can't change
+ * another flag.
+ */
 static target_ulong compute_all_adcx(target_ulong dst, target_ulong src1,
                                      target_ulong src2)
 {
-    return (src1 & ~CC_C) | (dst * CC_C);
+    return (src1 & ~CC_C) | ((dst & 1) * CC_C);
 }
 
 static target_ulong compute_all_adox(target_ulong dst, target_ulong src1,
                                      target_ulong src2)
 {
-    return (src1 & ~CC_O) | (src2 * CC_O);
+    return (src1 & ~CC_O) | ((src2 & 1) * CC_O);
 }
 
 static target_ulong compute_all_adcox(target_ulong dst, target_ulong src1,
                                       target_ulong src2)
 {
-    return (src1 & ~(CC_C | CC_O)) | (dst * CC_C) | (src2 * CC_O);
+    return (src1 & ~(CC_C | CC_O)) | ((dst & 1) * CC_C) |
+           ((src2 & 1) * CC_O);
 }
 
 /* A lazy INC/DEC's run-time CC_OP: its own operation in bits 0-7. */
@@ -373,10 +379,16 @@ target_ulong HELPER(cc_compute_all_cox)(target_ulong dst, target_ulong src1,
     return x86_cc_compute_all_cox(dst, src1, src2, dst2, op);
 }
 
+/*
+ * Only the arithmetic flags: with x-faultflags=loose, a CC_OP_EFLAGS
+ * state's CC_SRC may be a stale value that no insn reads, which must not
+ * reach TF, DF, IOPL or AC in a signal frame.
+ */
 uint32_t cpu_cc_compute_all(CPUX86State *env)
 {
     return HELPER(cc_compute_all2)(CC_DST, CC_SRC, CC_SRC2, env->cc_dst2,
-                                   CC_OP);
+                                   CC_OP) &
+           (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
 }
 
 target_ulong HELPER(cc_compute_c)(target_ulong dst, target_ulong src1,
@@ -407,7 +419,7 @@ target_ulong HELPER(cc_compute_c)(target_ulong dst, target_ulong src1,
     case CC_OP_DECW:
     case CC_OP_DECL:
     case CC_OP_DECQ:
-        return src1;
+        return src1 & 1;
 
     case CC_OP_MULB:
     case CC_OP_MULW:
@@ -420,7 +432,7 @@ target_ulong HELPER(cc_compute_c)(target_ulong dst, target_ulong src1,
 
     case CC_OP_ADCX:
     case CC_OP_ADCOX:
-        return dst;
+        return dst & 1;
 
     case CC_OP_ADDB:
         return compute_c_addb(dst, src1);
