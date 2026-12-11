@@ -3808,9 +3808,9 @@ static void gen_CMP(DisasContext *s, X86DecodedInsn *decode)
 /*
  * x86 makes a locked CMPXCHG a full barrier: it always writes the
  * destination, writing back the old value when the compare fails.  The
- * host's cmpxchg makes no write when the compare fails, and is then no
- * more than an acquire load on some hosts (Arm's CASAL), which doesn't
- * order earlier guest accesses before it.  So after a failed compare,
+ * host's cmpxchg may make no write when the compare fails, and is then
+ * no more than an acquire load on some hosts (Arm's CASAL), which
+ * doesn't order earlier guest accesses before it.  So after a failed compare,
  * issue a full barrier and try again: the first attempt wrote nothing
  * and its result is dropped; the second, ordered after every earlier
  * access, is the one that counts.
@@ -3823,15 +3823,14 @@ static void gen_CMP(DisasContext *s, X86DecodedInsn *decode)
 static bool gen_cmpxchg_retry(DisasContext *s)
 {
     /*
-     * Only with barriers before guest accesses (x-tso=barrier).  With
-     * x-tso=acqrel the failed compare's acquire load is ordered after an
-     * earlier store-release and before every later access, and a
-     * load-acquire before it orders it: nothing to repair.  That doesn't
-     * cover the unordered accesses x-tso-vec=group/none and x-tso-stack
-     * make (a plain store, then the acquire load), which those settings
-     * give up ordering for anyway, as they do for other accesses.
+     * Also with x-tso=acqrel.  There the failed compare's acquire load is
+     * ordered after an earlier store-release, but not after a plain store:
+     * a store promoted for a 16-byte crossing is a barrier and a plain
+     * store, which the failed compare's load may pass.  No barrier after
+     * the cmpxchg can order that load; the retry's barrier before the
+     * second attempt does.  Not with x-tso=none, which orders nothing.
      */
-    if (tcg_tso_mode != TCG_TSO_BARRIER) {
+    if (tcg_tso_mode == TCG_TSO_NONE) {
         return false;
     }
     return (tb_cflags(s->base.tb) & CF_PARALLEL) && tcg_mo_needed(TCG_MO_ALL);
