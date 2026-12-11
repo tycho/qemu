@@ -3524,6 +3524,13 @@ bool tcg_flags_dead;
 bool tcg_lazy_incdec;
 bool tcg_ccentry;
 bool tcg_lazy_rot;
+bool tcg_faultflags;
+
+void tcg_global_fault_optional(TCGTemp *ts)
+{
+    tcg_debug_assert(ts->kind == TEMP_GLOBAL);
+    ts->fault_optional = 1;
+}
 
 bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
 {
@@ -3552,6 +3559,7 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_nzcv_brcond:
         return tcg_nzcv_host();
     case INDEX_op_discard:
+    case INDEX_op_flags_use:
     case INDEX_op_set_label:
     case INDEX_op_call:
     case INDEX_op_br:
@@ -4801,7 +4809,8 @@ static const TCGArgConstraint *op_args_ct(TCGOpcode opc, TCGType type,
 
 static const TCGArgConstraint *opcode_args_ct(const TCGOp *op)
 {
-    return op_args_ct(op->opc, TCGOP_TYPE(op), TCGOP_FLAGS(op));
+    return op_args_ct(op->opc, TCGOP_TYPE(op),
+                      TCGOP_FLAGS(op) & ~TCGOP_LDST_EXACT);
 }
 
 bool tcg_op_imm_match(TCGOpcode opc, TCGType type, tcg_target_ulong imm)
@@ -5883,6 +5892,182 @@ static void la_chain_dead(TCGContext *s, int ng)
     }
 }
 
+static bool op_is_guest_access(TCGOpcode opc);
+
+/*
+ * tcg_faultflags: whether guest access @op keeps the fault-optional
+ * globals.  Atomic accesses do (an EXCP_ATOMIC retry runs the insn again
+ * from its start), and so do the accesses of an insn that reads them
+ * (la_fault_readers): QEMU may restart an insn at its own access.
+ */
+static bool la_access_drops(const TCGOp *op)
+{
+    return tcg_faultflags && op->opc != INDEX_op_qemu_atomic &&
+           !(TCGOP_FLAGS(op) & TCGOP_LDST_EXACT);
+}
+
+/*
+ * tcg_faultflags: mark exact the guest accesses whose fault-optional
+ * globals a later insn may need from env: those of an insn that reads one
+ * before writing it, or holds a flags_use (QEMU may restart an insn at its
+ * own access), and those followed by a flags_use, a label or a branch
+ * before the globals it names are written again (a restart at the access
+ * runs that reader, which then reads them from env).  Liveness
+ * keeps everything at an exact access; at the others it keeps only what a
+ * later op reads in TCG.
+ */
+static void la_fault_readers(TCGContext *s)
+{
+    uint8_t *written = tcg_malloc(s->nb_globals);
+    uint8_t *bit = tcg_malloc(s->nb_globals);
+    /* What is needed after each label, once seen; else every global. */
+    uint16_t *at_label = tcg_malloc(s->nb_labels * sizeof(uint16_t));
+    TCGOp *op, *start = QTAILQ_FIRST(&s->ops);
+    unsigned all = 0, need = 0;
+    bool reads = false;
+
+    memset(written, 0, s->nb_globals);
+    memset(bit, 0, s->nb_globals);
+    memset(at_label, 0xff, s->nb_labels * sizeof(uint16_t));
+    /* Bit n: the n-th fault-optional global, as in flags_use's mask. */
+    for (int i = 0, n = 0; i < s->nb_globals && n < 8; i++) {
+        if (s->temps[i].fault_optional) {
+            bit[i] = 1u << n++;
+            all |= bit[i];
+        }
+    }
+
+    /* Each insn that reads the incoming fault-optional values. */
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        int nb_o, nb_i;
+
+        if (op->opc == INDEX_op_insn_start) {
+            for (TCGOp *a = start; reads && a != op;
+                 a = QTAILQ_NEXT(a, link)) {
+                if (op_is_guest_access(a->opc)) {
+                    TCGOP_FLAGS(a) |= TCGOP_LDST_EXACT;
+                }
+            }
+            start = op;
+            reads = false;
+            memset(written, 0, s->nb_globals);
+            continue;
+        }
+        if (op_is_guest_access(op->opc)) {
+            TCGOP_FLAGS(op) &= ~TCGOP_LDST_EXACT;
+        }
+        if (op->opc == INDEX_op_flags_use) {
+            reads = true;
+            continue;
+        }
+        if (op->opc == INDEX_op_call) {
+            nb_o = TCGOP_CALLO(op);
+            nb_i = TCGOP_CALLI(op);
+        } else {
+            nb_o = def->nb_oargs;
+            nb_i = def->nb_iargs;
+        }
+        for (int i = nb_o; i < nb_o + nb_i; i++) {
+            TCGTemp *ts = arg_temp(op->args[i]);
+
+            if (ts && ts->fault_optional && !written[temp_idx(ts)]) {
+                reads = true;
+            }
+        }
+        for (int i = 0; i < nb_o; i++) {
+            TCGTemp *ts = arg_temp(op->args[i]);
+
+            if (ts->fault_optional) {
+                written[temp_idx(ts)] = 1;
+            }
+        }
+    }
+    for (TCGOp *a = start; reads && a; a = QTAILQ_NEXT(a, link)) {
+        if (op_is_guest_access(a->opc)) {
+            TCGOP_FLAGS(a) |= TCGOP_LDST_EXACT;
+        }
+    }
+
+    /* Each access before a later reader, backwards. */
+    QTAILQ_FOREACH_REVERSE(op, &s->ops, link) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        int nb_o;
+
+        if (op->opc == INDEX_op_flags_use) {
+            need |= op->args[0] & all;
+            continue;
+        }
+        if (op_is_guest_access(op->opc)) {
+            if (need) {
+                TCGOP_FLAGS(op) |= TCGOP_LDST_EXACT;
+            }
+        }
+        switch (op->opc) {
+        case INDEX_op_set_label:
+            at_label[arg_label(op->args[0])->id] = need;
+            continue;
+        case INDEX_op_br:
+            need = at_label[arg_label(op->args[0])->id] & all;
+            continue;
+        case INDEX_op_brcond:
+        case INDEX_op_nzcv_brcond:
+            need |= at_label[arg_label(op->args[def->nb_iargs +
+                                               def->nb_cargs - 1])->id] & all;
+            continue;
+        case INDEX_op_ret_tb:
+        case INDEX_op_goto_tb_dead:
+            /*
+             * Taken, they leave the TB: liveness keeps what a successor
+             * reads (and after goto_tb_dead, it writes the flags first).
+             */
+            continue;
+        default:
+            break;
+        }
+        if (def->flags & TCG_OPF_BB_EXIT) {
+            need = 0;
+            continue;
+        }
+        if (def->flags & (TCG_OPF_BB_END | TCG_OPF_COND_BRANCH)) {
+            need = all;
+            continue;
+        }
+        if (op->opc == INDEX_op_discard) {
+            need &= ~bit[temp_idx(arg_temp(op->args[0]))];
+            continue;
+        }
+        nb_o = op->opc == INDEX_op_call ? TCGOP_CALLO(op) : def->nb_oargs;
+        for (int i = 0; i < nb_o; i++) {
+            TCGTemp *ts = arg_temp(op->args[i]);
+
+            if (temp_idx(ts) < s->nb_globals) {
+                need &= ~bit[temp_idx(ts)];
+            }
+        }
+    }
+}
+
+/*
+ * liveness analysis: a guest access that drops the fault-optional globals
+ * no later op reads; the others must be in memory, as for la_global_sync.
+ */
+static void la_global_sync_access(TCGContext *s)
+{
+    for (int k = 0; k < s->nb_la_globals; ++k) {
+        int i = s->la_globals[k];
+        int state = s->temps[i].state;
+
+        if (s->temps[i].fault_optional && (state & TS_DEAD)) {
+            continue;
+        }
+        s->temps[i].state = state | TS_MEM;
+        if (state == TS_DEAD) {
+            la_reset_pref(&s->temps[i]);
+        }
+    }
+}
+
 static void la_global_sync(TCGContext *s, int ng)
 {
     for (int k = 0; k < s->nb_la_globals; ++k) {
@@ -5971,6 +6156,7 @@ static void la_global_live(TCGContext *s, int ng, TCGOp *op, int nb_oargs)
     TCGLazyDead *ld = &s->lazy_dead[s->nb_lazy_dead++];
     uint64_t outputs = s->la_rec ? la_pinned_outputs(s, op, nb_oargs)
                                    | la_pinned_fold_maybe(s, op) : 0;
+    bool drops = la_access_drops(op);
 
     ld->op = op;
     ld->dead = NULL;
@@ -5979,7 +6165,7 @@ static void la_global_live(TCGContext *s, int ng, TCGOp *op, int nb_oargs)
         TCGTemp *ts = &s->temps[i];
         bool output = false;
 
-        if (!(ts->state & TS_DEAD)) {
+        if (!(ts->state & TS_DEAD) || (ts->fault_optional && drops)) {
             continue;
         }
         for (int o = 0; o < nb_oargs; o++) {
@@ -7136,6 +7322,7 @@ bool tcg_op_may_set_nzcv(const TCGOp *op)
     case INDEX_op_st:
     case INDEX_op_insn_start:
     case INDEX_op_discard:
+    case INDEX_op_flags_use:
     case INDEX_op_mb:
     case INDEX_op_nzcv_setcond:
     case INDEX_op_nzcv_movcond:
@@ -7385,6 +7572,10 @@ liveness_pass_1(TCGContext *s)
     s->lazy_map = tcg_malloc(sizeof(TCGLazyMap) * s->nb_ops);
     s->nb_lazy_map = 0;
 
+    if (tcg_faultflags) {
+        la_fault_readers(s);
+    }
+
     /* ??? Should be redundant with the exit_tb that ends the TB.  */
     la_func_end(s, nb_globals, nb_temps);
 
@@ -7541,6 +7732,9 @@ liveness_pass_1(TCGContext *s)
             la_rec_kill(s, ts);
             ts->state = TS_DEAD;
             la_reset_pref(ts);
+            break;
+        case INDEX_op_flags_use:
+            /* la_fault_readers made the accesses before it exact. */
             break;
 
         case INDEX_op_muls2:
@@ -7758,6 +7952,9 @@ liveness_pass_1(TCGContext *s)
                 assert_carry_dead(s);
                 if (op_lazysync(opc)) {
                     la_global_live(s, nb_globals, op, nb_oargs);
+                } else if (op_is_guest_access(opc) && la_access_drops(op)) {
+                    la_rec_clear(s);
+                    la_global_sync_access(s);
                 } else if (s->boundary_in && opc == INDEX_op_push_ret) {
                     /*
                      * A return-stack push shows no guest state; the call
@@ -12742,6 +12939,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
                 goto do_default;
             }
             break;
+        case INDEX_op_flags_use:
+            break;
         case INDEX_op_insn_start:
             assert_carry_dead(s);
             if (num_insns >= 0) {
@@ -12931,7 +13130,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         do_default:
             /* Sanity check that we've not introduced any unhandled opcodes. */
             tcg_debug_assert(tcg_op_supported(opc, TCGOP_TYPE(op),
-                                              TCGOP_FLAGS(op)));
+                                              TCGOP_FLAGS(op) &
+                                              ~TCGOP_LDST_EXACT));
             /* Note: in order to speed up the code, it would be much
                faster to have specialized register allocator functions for
                some common argument patterns */

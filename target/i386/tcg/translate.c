@@ -421,6 +421,23 @@ static const uint8_t cc_op_live_[] = {
     [CC_OP_COX] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2 | USES_CC_DST2,
 };
 
+/*
+ * x-faultflags: the incoming flags state is read here; name the globals
+ * it is computed from (fault-optional in this order: CC_DST, CC_SRC,
+ * CC_SRC2, CC_DST2).
+ */
+static uint8_t cc_op_live(CCOp op);
+
+static void gen_flags_use(DisasContext *s)
+{
+    uint8_t live = cc_op_live(s->cc_op);
+
+    tcg_gen_flags_use((live & USES_CC_DST ? 1 : 0) |
+                      (live & USES_CC_SRC ? 2 : 0) |
+                      (live & USES_CC_SRC2 ? 4 : 0) |
+                      (live & USES_CC_DST2 ? 8 : 0));
+}
+
 /* A lazy INC/DEC: CC_OP holds the earlier operation too (cpu.h). */
 static bool cc_op_lazy(CCOp op)
 {
@@ -544,6 +561,8 @@ static int gen_nzcv_cond(DisasContext *s, int b)
         { 6, 2, 0, 0, 4, -1, 11, 13 },      /* ANDS: C and V clear */
     };
     int fam, c, n = 0;
+
+    gen_flags_use(s);
 
     if (!s->nzcv_valid || s->cc_op != s->nzcv_cc) {
         return -1;
@@ -1102,6 +1121,8 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
     TCGv_i32 cc_op;
     int live, dead;
 
+    gen_flags_use(s);
+
     if (s->cc_op == CC_OP_EFLAGS) {
         tcg_gen_mov_tl(reg, cpu_cc_src);
         return;
@@ -1154,6 +1175,7 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
 /* compute all eflags to cc_src */
 static void gen_compute_eflags(DisasContext *s)
 {
+    gen_flags_use(s);
     if (s->cc_op == CC_OP_COX) {
         gen_flush_cox(s);
         return;
@@ -1169,6 +1191,8 @@ static void gen_compute_eflags(DisasContext *s)
 static TCGv gen_eflags(DisasContext *s)
 {
     TCGv t;
+
+    gen_flags_use(s);
 
     if (!s->cc_keep || s->cc_op == CC_OP_EFLAGS) {
         gen_compute_eflags(s);
@@ -1320,6 +1344,8 @@ static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
 {
     MemOp size;
 
+    gen_flags_use(s);
+
     switch (s->cc_op) {
     case CC_OP_SUBB ... CC_OP_SUBQ:
         /* (DATA_TYPE)CC_SRCT < (DATA_TYPE)CC_SRC */
@@ -1403,6 +1429,7 @@ static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
 /* compute eflags.P, trying to store it in reg if not NULL */
 static CCPrepare gen_prepare_eflags_p(DisasContext *s, TCGv reg)
 {
+    gen_flags_use(s);
     return (CCPrepare) { .cond = TCG_COND_TSTNE, .reg = gen_eflags(s),
                          .imm = CC_P };
 }
@@ -1410,6 +1437,7 @@ static CCPrepare gen_prepare_eflags_p(DisasContext *s, TCGv reg)
 /* compute eflags.S, trying to store it in reg if not NULL */
 static CCPrepare gen_prepare_eflags_s(DisasContext *s, TCGv reg)
 {
+    gen_flags_use(s);
     switch (s->cc_op) {
     case CC_OP_DYNAMIC:
         return (CCPrepare) { .cond = TCG_COND_TSTNE, .reg = gen_eflags(s),
@@ -1434,6 +1462,7 @@ static CCPrepare gen_prepare_eflags_s(DisasContext *s, TCGv reg)
 /* compute eflags.O, trying to store it in reg if not NULL */
 static CCPrepare gen_prepare_eflags_o(DisasContext *s, TCGv reg)
 {
+    gen_flags_use(s);
     switch (s->cc_op) {
     case CC_OP_ADOX:
     case CC_OP_ADCOX:
@@ -1476,6 +1505,7 @@ static CCPrepare gen_prepare_eflags_o(DisasContext *s, TCGv reg)
 /* compute eflags.Z, trying to store it in reg if not NULL */
 static CCPrepare gen_prepare_eflags_z(DisasContext *s, TCGv reg)
 {
+    gen_flags_use(s);
     switch (s->cc_op) {
     case CC_OP_EFLAGS:
     case CC_OP_ADCX:
@@ -1511,6 +1541,8 @@ static CCPrepare gen_prepare_cc(DisasContext *s, int b, TCGv reg)
     MemOp size;
     CCPrepare cc;
     TCGv flags;
+
+    gen_flags_use(s);
 
     inv = b & 1;
     jcc_op = (b >> 1) & 7;
@@ -5028,6 +5060,15 @@ void tcg_x86_init(void)
     tcg_chain_dead_add(tcgv_tl_temp(cpu_cc_src));
     tcg_chain_dead_add(tcgv_tl_temp(cpu_cc_src2));
     tcg_chain_dead_add(tcgv_tl_temp(cpu_cc_dst2));
+    /*
+     * The inputs of the lazy flags: a guest access needn't keep those no
+     * later insn reads (x-faultflags=loose).  CC_OP stays exact: a lazy
+     * INC/DEC's state lives in it, which the insn records can't restore.
+     */
+    tcg_global_fault_optional(tcgv_tl_temp(cpu_cc_dst));
+    tcg_global_fault_optional(tcgv_tl_temp(cpu_cc_src));
+    tcg_global_fault_optional(tcgv_tl_temp(cpu_cc_src2));
+    tcg_global_fault_optional(tcgv_tl_temp(cpu_cc_dst2));
 #ifndef TARGET_X86_64
     tcg_guest_addr32 = true;
 #endif

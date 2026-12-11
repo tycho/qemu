@@ -736,6 +736,15 @@ extern bool tcg_ccentry;
 extern bool tcg_lazy_rot;
 
 /*
+ * User mode: a guest memory access doesn't keep the values of
+ * fault-optional globals (x86: the lazy condition codes' inputs) that no
+ * later insn reads before they are written again; the accesses of an insn
+ * that reads them stay exact.  A guest fault can then show stale flags
+ * that nothing reads (the accelerator property x-faultflags=loose).
+ */
+extern bool tcg_faultflags;
+
+/*
  * x86 guests: what a CR3 write flushes from the softmmu TLB (the TCG
  * accelerator property x-cr3-flush).
  */
