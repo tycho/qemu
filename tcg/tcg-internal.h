@@ -268,4 +268,8 @@ static inline void tcg_gen_extu(TCGTemp *dst, TCGTemp *src)
 /* End the open run of grouped guest accesses (tcg_tso_vec_group). */
 void tcg_tso_run_end(void);
 
+/* @ret = @addr, with an address dependency on @dep (INDEX_op_addr_dep). */
+void tcg_gen_addr_dep(TCGType type, TCGTemp *ret, TCGTemp *addr,
+                      TCGTemp *dep);
+
 #endif /* TCG_INTERNAL_H */

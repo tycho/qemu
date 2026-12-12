@@ -1485,6 +1485,10 @@ static const TCGOutOpBinary outop_ctz = {
     .out_rri = tgen_ctzi,
 };
 
+static const TCGOutOpBinary outop_addr_dep = {
+    .base.static_constraint = C_NotImplemented,
+};
+
 static const TCGOutOpCrc32c outop_crc32c = {
     .base.static_constraint = C_NotImplemented,
 };

@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "tcg/startup.h"
 #include "qemu/cutils.h"
 #include "exec/log.h"
 #include "system/tcg.h"
@@ -133,6 +134,14 @@ void cpu_loop_exit_noexc(CPUState *cpu)
 
 void cpu_loop_exit(CPUState *cpu)
 {
+    if (tcg_tso_chain) {
+        /*
+         * The loads of a chain left open in generated code (x-tso-chain)
+         * have had no barrier yet: order them before whatever runs next,
+         * the guest exception's handler or the retry of an access.
+         */
+        smp_mb();
+    }
     /* Undo the setting in cpu_tb_exec.  */
     cpu->neg.can_do_io = true;
     /* Undo any setting in generated code.  */

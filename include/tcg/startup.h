@@ -89,6 +89,14 @@ extern bool tcg_tso_vec_atomic;
 extern bool tcg_tso_stack;
 
 /*
+ * With TCG_TSO_ACQREL, a promoted load (MO_ACQ_REL_CROSS) is a plain load
+ * ordered before the next ordered load by an address dependency, and the
+ * barrier a load-acquire stands for is shared by a chain of them
+ * (accel property x-tso-chain; tcg_gen_qemu_ld_int).
+ */
+extern bool tcg_tso_chain;
+
+/*
  * With TCG_TSO_ACQREL, a guest insn whose MO_ACQ_REL accesses have crossed
  * a 16-byte boundary is promoted: retranslated with MO_ACQ_REL_CROSS, a
  * form that handles any alignment without a data-dependent branch.
@@ -123,6 +131,13 @@ bool tcg_tso_fault_resume(void *puc);
 
 /* True if the host backend can emit MO_ACQ_REL accesses. */
 bool tcg_can_ldst_acqrel(void);
+
+/*
+ * Whether the backend can chain promoted loads (x-tso-chain), and whether
+ * it pays on this host ("auto").
+ */
+bool tcg_can_tso_chain(void);
+bool tcg_tso_chain_auto(void);
 
 /*
  * tcg_atomic: guest atomic read-modify-write accesses (xchg, add, and, or,
@@ -424,6 +439,13 @@ extern bool tcg_vexzero;
 extern bool tcg_crypto;
 
 /*
+ * tcg_sha_chain: with tcg_crypto, the guest's SHA-1 and SHA-256 insns pass
+ * their results to each other in the host's element order where the guest
+ * registers are globals, instead of converting every input and result.
+ */
+extern bool tcg_sha_chain;
+
+/*
  * tcg_tbpack: tcg_tb_alloc puts a TB's struct right below its code, both
  * 16-byte aligned, instead of each in its own instruction-cache lines.
  */
@@ -712,6 +734,15 @@ extern bool tcg_ccentry;
  * that state for SF, ZF, AF and PF instead of computing all the flags.
  */
 extern bool tcg_lazy_rot;
+
+/*
+ * User mode: a guest memory access doesn't keep the values of
+ * fault-optional globals (x86: the lazy condition codes' inputs) that no
+ * later insn reads before they are written again; the accesses of an insn
+ * that reads them stay exact.  A guest fault can then show stale flags
+ * that nothing reads (the accelerator property x-faultflags=loose).
+ */
+extern bool tcg_faultflags;
 
 /*
  * x86 guests: what a CR3 write flushes from the softmmu TLB (the TCG

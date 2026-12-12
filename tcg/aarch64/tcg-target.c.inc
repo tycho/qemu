@@ -773,6 +773,8 @@ typedef enum {
     Iqrr_e_AESMC      = 0x4e286800,  /* FEAT_AES */
     Iqrr_e_AESIMC     = 0x4e287800,  /* FEAT_AES */
     /* Cryptographic two-register SHA (Q bit and size are fixed). */
+    Iqrr_e_SHA1H      = 0x5e280800,  /* FEAT_SHA1 */
+    Iqrr_e_SHA1SU1    = 0x5e281800,  /* FEAT_SHA1 */
     Iqrr_e_SHA256SU0  = 0x5e282800,  /* FEAT_SHA256 */
 
     /* AdvSIMD two-reg misc.  */
@@ -3208,9 +3210,9 @@ static void tgen_qemu_atomic(TCGContext *s, TCGType type, TCGReg ret,
     TCGReg host;
 
     /*
-     * A CASAL whose compare fails writes nothing, so its release orders
-     * nothing: as with the helpers, which use the same insn, ordering
-     * that case is the guest front end's concern.
+     * A CASAL whose compare fails may perform no write, so its release
+     * ordering can't be assumed: as with the helpers, which use the same
+     * insn, ordering that case is the guest front end's concern.
      */
     ldst = prepare_atomic_addr(s, &host, addr_reg, oi);
     switch (aop) {
@@ -3238,12 +3240,12 @@ static void tgen_qemu_atomic(TCGContext *s, TCGType type, TCGReg ret,
         ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
     }
     /*
-     * The helpers follow a guest atomic with a full barrier under
-     * x-tso=acqrel (cpu_tso_atomic_fence): so does this, on both paths.
+     * No barrier after it under x-tso=acqrel: an acquire-release LSE
+     * atomic that writes orders every access before it before every
+     * access after it.  A compare that fails is the front end's to order
+     * (x86's gen_cmpxchg_retry); the slow path's helper ends with its own
+     * barrier (cpu_tso_atomic_fence).
      */
-    if (tcg_tso_mode == TCG_TSO_ACQREL) {
-        tcg_out_mb(s, TCG_MO_ALL);
-    }
 }
 
 static TCGConstraintSetIndex cset_qemu_atomic(TCGType type, unsigned flags)
@@ -4308,6 +4310,23 @@ static void tcg_out_set_carry(TCGContext *s)
     tcg_out_insn(s, addsub_shift, SUBS, TCG_TYPE_I32,
                  TCG_REG_XZR, TCG_REG_XZR, TCG_REG_XZR);
 }
+
+/*
+ * a0 = a1, with an address dependency on a2: a load from a0 is ordered
+ * after the load that produced a2.  EOR of a register with itself carries
+ * the dependency, though its value is always zero.
+ */
+static void tgen_addr_dep(TCGContext *s, TCGType type,
+                          TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I64, TCG_REG_TMP0, a2, a2);
+    tcg_out_insn(s, addsub_shift, ADD, type, a0, a1, TCG_REG_TMP0);
+}
+
+static const TCGOutOpBinary outop_addr_dep = {
+    .base.static_constraint = C_O1_I2(r, r, r),
+    .out_rrr = tgen_addr_dep,
+};
 
 static void tgen_and(TCGContext *s, TCGType type,
                      TCGReg a0, TCGReg a1, TCGReg a2)
@@ -5925,6 +5944,14 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_sha1m_vec:
         tcg_out_insn_qrrr_e(s, Iqrrr_e_SHA1M, 0, 0, a0, a2, args[3]);
         break;
+    case INDEX_op_sha1h_vec:
+        /* A scalar result: the upper elements are zeroed. */
+        tcg_out_insn_qrr_e(s, Iqrr_e_SHA1H, 0, 0, a0, a1);
+        break;
+    case INDEX_op_sha1su1_vec:
+        /* The words are both the first input and the output. */
+        tcg_out_insn_qrr_e(s, Iqrr_e_SHA1SU1, 0, 0, a0, a2);
+        break;
     case INDEX_op_aese_vec:
         /* The state is both the first input and the output. */
         tcg_out_insn_qrr_e(s, Iqrr_e_AESE, 0, 0, a0, a2);
@@ -6593,6 +6620,8 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_sha1c_vec:
     case INDEX_op_sha1p_vec:
     case INDEX_op_sha1m_vec:
+    case INDEX_op_sha1h_vec:
+    case INDEX_op_sha1su1_vec:
         return type == TCG_TYPE_V128 && (cpuinfo & CPUINFO_SHA1);
     case INDEX_op_aese_vec:
     case INDEX_op_aesd_vec:
@@ -6856,12 +6885,14 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
         return C_O1_I3(w, 0, w, w);
     case INDEX_op_aese_vec:
     case INDEX_op_aesd_vec:
+    case INDEX_op_sha1su1_vec:
     case INDEX_op_sha256su0_vec:
         return C_O1_I2(w, 0, w);
     case INDEX_op_clmul64_vec:
         return C_O1_I2(w, w, w);
     case INDEX_op_aesmc_vec:
     case INDEX_op_aesimc_vec:
+    case INDEX_op_sha1h_vec:
         return C_O1_I1(w, w);
     case INDEX_op_widen_vec:
     case INDEX_op_addlp_vec:

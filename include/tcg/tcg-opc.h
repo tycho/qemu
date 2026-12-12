@@ -28,6 +28,8 @@
 
 /* predefined ops */
 DEF(discard, 1, 0, 0, TCG_OPF_NOT_PRESENT)
+/* Fault-optional globals are read here (tcg_faultflags); no code. */
+DEF(flags_use, 0, 0, 1, TCG_OPF_NOT_PRESENT)
 DEF(set_label, 0, 0, 1, TCG_OPF_BB_END | TCG_OPF_NOT_PRESENT)
 
 /* variable number of parameters */
@@ -43,6 +45,7 @@ DEF(spin_hint, 0, 0, 0, TCG_OPF_NOT_PRESENT)
 DEF(mov, 1, 1, 0, TCG_OPF_INT | TCG_OPF_NOT_PRESENT)
 
 DEF(add, 1, 2, 0, TCG_OPF_INT)
+DEF(addr_dep, 1, 2, 0, TCG_OPF_INT)
 DEF(and, 1, 2, 0, TCG_OPF_INT)
 DEF(andc, 1, 2, 0, TCG_OPF_INT)
 DEF(bswap16, 1, 1, 1, TCG_OPF_INT)
@@ -200,6 +203,8 @@ DEF(usdot4_vec, 1, 3, 0, TCG_OPF_VECTOR)
 DEF(sha1c_vec, 1, 3, 0, TCG_OPF_VECTOR)
 DEF(sha1p_vec, 1, 3, 0, TCG_OPF_VECTOR)
 DEF(sha1m_vec, 1, 3, 0, TCG_OPF_VECTOR)
+DEF(sha1h_vec, 1, 1, 0, TCG_OPF_VECTOR)
+DEF(sha1su1_vec, 1, 2, 0, TCG_OPF_VECTOR)
 DEF(aese_vec, 1, 2, 0, TCG_OPF_VECTOR)
 DEF(aesd_vec, 1, 2, 0, TCG_OPF_VECTOR)
 DEF(aesmc_vec, 1, 1, 0, TCG_OPF_VECTOR)
