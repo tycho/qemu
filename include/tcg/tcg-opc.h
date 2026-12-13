@@ -283,6 +283,9 @@ DEF(scvtf_vec, 1, 1, 0, TCG_OPF_VECTOR | TCG_OPF_FP_STATUS)
 DEF(fcvtzs_vec, 1, 1, 0, TCG_OPF_VECTOR | TCG_OPF_FP_STATUS)
 DEF(frintx_vec, 1, 1, 0, TCG_OPF_VECTOR | TCG_OPF_FP_STATUS)
 DEF(frint32_vec, 1, 1, 1, TCG_OPF_VECTOR | TCG_OPF_FP_STATUS)
+DEF(fcvtl_vec, 1, 1, 1, TCG_OPF_VECTOR | TCG_OPF_FP_STATUS)
+DEF(fcvtn_vec, 1, 1, 0, TCG_OPF_VECTOR | TCG_OPF_FP_STATUS)
+DEF(fcvtn2_vec, 1, 2, 0, TCG_OPF_VECTOR | TCG_OPF_FP_STATUS)
 DEF(frint_vec, 1, 1, 1, TCG_OPF_VECTOR | TCG_OPF_FP_STATUS)
 
 /* The same on element 0; the other elements come from the first input. */
