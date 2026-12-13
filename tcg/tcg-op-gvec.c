@@ -24,6 +24,7 @@
 #include "tcg/tcg-op-gvec-common.h"
 #include "tcg/tcg-gvec-desc.h"
 #include "tcg-has.h"
+#include "tcg-internal.h"
 
 #define MAX_UNROLL  4
 
@@ -477,10 +478,16 @@ static TCGType choose_vector_type(const TCGOpcode *list, unsigned vece,
     return 0;
 }
 
-static void do_dup_store(TCGType type, TCGv_ptr dbase, uint32_t dofs,
+/*
+ * Returns true if every store of @t_vec was emitted as a move to an alias
+ * global (tcg_gen_stl_vec_alias).  The tail cleared by expand_clr uses its
+ * own temp and doesn't count.
+ */
+static bool do_dup_store(TCGType type, TCGv_ptr dbase, uint32_t dofs,
                          uint32_t oprsz, uint32_t maxsz, TCGv_vec t_vec)
 {
     uint32_t i = 0;
+    bool global = true;
 
     tcg_debug_assert(oprsz >= 8);
 
@@ -490,7 +497,8 @@ static void do_dup_store(TCGType type, TCGv_ptr dbase, uint32_t dofs,
      * are misaligned wrt the maximum vector size, so do that first.
      */
     if (dofs & 8) {
-        tcg_gen_stl_vec(t_vec, dbase, dofs + i, TCG_TYPE_V64);
+        global &= tcg_gen_stl_vec_alias(t_vec, dbase, dofs + i,
+                                        TCG_TYPE_V64);
         i += 8;
     }
 
@@ -502,17 +510,20 @@ static void do_dup_store(TCGType type, TCGv_ptr dbase, uint32_t dofs,
          * that e.g. size == 80 would be expanded with 2x32 + 1x16.
          */
         for (; i + 32 <= oprsz; i += 32) {
-            tcg_gen_stl_vec(t_vec, dbase, dofs + i, TCG_TYPE_V256);
+            global &= tcg_gen_stl_vec_alias(t_vec, dbase, dofs + i,
+                                            TCG_TYPE_V256);
         }
         /* fallthru */
     case TCG_TYPE_V128:
         for (; i + 16 <= oprsz; i += 16) {
-            tcg_gen_stl_vec(t_vec, dbase, dofs + i, TCG_TYPE_V128);
+            global &= tcg_gen_stl_vec_alias(t_vec, dbase, dofs + i,
+                                            TCG_TYPE_V128);
         }
         break;
     case TCG_TYPE_V64:
         for (; i < oprsz; i += 8) {
-            tcg_gen_stl_vec(t_vec, dbase, dofs + i, TCG_TYPE_V64);
+            global &= tcg_gen_stl_vec_alias(t_vec, dbase, dofs + i,
+                                            TCG_TYPE_V64);
         }
         break;
     default:
@@ -521,6 +532,27 @@ static void do_dup_store(TCGType type, TCGv_ptr dbase, uint32_t dofs,
 
     if (oprsz < maxsz) {
         expand_clr(dbase, dofs + oprsz, maxsz - oprsz);
+    }
+    return global;
+}
+
+/*
+ * Free the expansion's scratch vector @t after its last use if @aliased:
+ * every load and store of it was emitted as a move from or to an alias
+ * global (tcg_gen_ld_vec_alias, tcg_gen_st_vec_alias).  Such an access
+ * creates no memory-forwarding record of its own, and the global takes
+ * part in copy propagation like any temp.  A scratch used for a real
+ * memory access is kept, so that the optimizer can forward that memory
+ * (tcg/optimize.c); its slot counts against TCG_MAX_TEMPS until the end
+ * of the translation.
+ *
+ * The fni callbacks borrow their operands and must not keep them for
+ * later emission.
+ */
+static void gvec_free_if_aliased(TCGv_vec t, bool aliased)
+{
+    if (aliased) {
+        tcg_temp_free_vec(t);
     }
 }
 
@@ -568,7 +600,8 @@ static void do_dup(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
         } else {
             tcg_gen_dupi_vec(vece, t_vec, in_c);
         }
-        do_dup_store(type, dbase, dofs, oprsz, maxsz, t_vec);
+        gvec_free_if_aliased(t_vec, do_dup_store(type, dbase, dofs, oprsz,
+                                                 maxsz, t_vec));
         return;
     }
 
@@ -1055,13 +1088,16 @@ static void expand_2_vec(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
     for (uint32_t i = 0; i < oprsz; i += tysz) {
         TCGv_vec t0 = tcg_temp_new_vec(type);
         TCGv_vec t1 = tcg_temp_new_vec(type);
+        bool g0 = tcg_gen_ld_vec_alias(t0, abase, aofs + i);
+        bool g1 = true;
 
-        tcg_gen_ld_vec(t0, abase, aofs + i);
         if (load_dest) {
-            tcg_gen_ld_vec(t1, dbase, dofs + i);
+            g1 = tcg_gen_ld_vec_alias(t1, dbase, dofs + i);
         }
         fni(vece, t1, t0);
-        tcg_gen_st_vec(t1, dbase, dofs + i);
+        g1 &= tcg_gen_st_vec_alias(t1, dbase, dofs + i);
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
     }
 }
 
@@ -1076,13 +1112,16 @@ static void expand_2i_vec(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
     for (uint32_t i = 0; i < oprsz; i += tysz) {
         TCGv_vec t0 = tcg_temp_new_vec(type);
         TCGv_vec t1 = tcg_temp_new_vec(type);
+        bool g0 = tcg_gen_ld_vec_alias(t0, abase, aofs + i);
+        bool g1 = true;
 
-        tcg_gen_ld_vec(t0, abase, aofs + i);
         if (load_dest) {
-            tcg_gen_ld_vec(t1, dbase, dofs + i);
+            g1 = tcg_gen_ld_vec_alias(t1, dbase, dofs + i);
         }
         fni(vece, t1, t0, c);
-        tcg_gen_st_vec(t1, dbase, dofs + i);
+        g1 &= tcg_gen_st_vec_alias(t1, dbase, dofs + i);
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
     }
 }
 
@@ -1095,14 +1134,17 @@ static void expand_2s_vec(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
     for (uint32_t i = 0; i < oprsz; i += tysz) {
         TCGv_vec t0 = tcg_temp_new_vec(type);
         TCGv_vec t1 = tcg_temp_new_vec(type);
+        bool g0 = tcg_gen_ld_vec_alias(t0, abase, aofs + i);
+        bool g1;
 
-        tcg_gen_ld_vec(t0, abase, aofs + i);
         if (scalar_first) {
             fni(vece, t1, c, t0);
         } else {
             fni(vece, t1, t0, c);
         }
-        tcg_gen_st_vec(t1, dbase, dofs + i);
+        g1 = tcg_gen_st_vec_alias(t1, dbase, dofs + i);
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
     }
 }
 
@@ -1117,14 +1159,18 @@ static void expand_3_vec(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
         TCGv_vec t0 = tcg_temp_new_vec(type);
         TCGv_vec t1 = tcg_temp_new_vec(type);
         TCGv_vec t2 = tcg_temp_new_vec(type);
+        bool g0 = tcg_gen_ld_vec_alias(t0, abase, aofs + i);
+        bool g1 = tcg_gen_ld_vec_alias(t1, bbase, bofs + i);
+        bool g2 = true;
 
-        tcg_gen_ld_vec(t0, abase, aofs + i);
-        tcg_gen_ld_vec(t1, bbase, bofs + i);
         if (load_dest) {
-            tcg_gen_ld_vec(t2, dbase, dofs + i);
+            g2 = tcg_gen_ld_vec_alias(t2, dbase, dofs + i);
         }
         fni(vece, t2, t0, t1);
-        tcg_gen_st_vec(t2, dbase, dofs + i);
+        g2 &= tcg_gen_st_vec_alias(t2, dbase, dofs + i);
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
+        gvec_free_if_aliased(t2, g2);
     }
 }
 
@@ -1143,17 +1189,21 @@ static void expand_3i_vec(unsigned vece, uint32_t dofs, uint32_t aofs,
         TCGv_vec t0 = tcg_temp_new_vec(type);
         TCGv_vec t1 = tcg_temp_new_vec(type);
         TCGv_vec t2 = tcg_temp_new_vec(type);
+        bool g0 = tcg_gen_ld_vec_alias(t0, tcg_env, aofs + i);
+        bool g1 = tcg_gen_ld_vec_alias(t1, tcg_env, bofs + i);
+        bool g2 = true;
 
-        tcg_gen_ld_vec(t0, tcg_env, aofs + i);
-        tcg_gen_ld_vec(t1, tcg_env, bofs + i);
         if (load_dest) {
-            tcg_gen_ld_vec(t2, tcg_env, dofs + i);
+            g2 = tcg_gen_ld_vec_alias(t2, tcg_env, dofs + i);
         }
         fni(vece, t2, t0, t1, c);
-        tcg_gen_st_vec(t2, tcg_env, dofs + i);
+        g2 &= tcg_gen_st_vec_alias(t2, tcg_env, dofs + i);
         if (write_aofs) {
-            tcg_gen_st_vec(t0, tcg_env, aofs + i);
+            g0 &= tcg_gen_st_vec_alias(t0, tcg_env, aofs + i);
         }
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
+        gvec_free_if_aliased(t2, g2);
     }
 }
 
@@ -1169,15 +1219,20 @@ static void expand_4_vec(unsigned vece, uint32_t dofs, uint32_t aofs,
         TCGv_vec t1 = tcg_temp_new_vec(type);
         TCGv_vec t2 = tcg_temp_new_vec(type);
         TCGv_vec t3 = tcg_temp_new_vec(type);
+        bool g1 = tcg_gen_ld_vec_alias(t1, tcg_env, aofs + i);
+        bool g2 = tcg_gen_ld_vec_alias(t2, tcg_env, bofs + i);
+        bool g3 = tcg_gen_ld_vec_alias(t3, tcg_env, cofs + i);
+        bool g0;
 
-        tcg_gen_ld_vec(t1, tcg_env, aofs + i);
-        tcg_gen_ld_vec(t2, tcg_env, bofs + i);
-        tcg_gen_ld_vec(t3, tcg_env, cofs + i);
         fni(vece, t0, t1, t2, t3);
-        tcg_gen_st_vec(t0, tcg_env, dofs + i);
+        g0 = tcg_gen_st_vec_alias(t0, tcg_env, dofs + i);
         if (write_aofs) {
-            tcg_gen_st_vec(t1, tcg_env, aofs + i);
+            g1 &= tcg_gen_st_vec_alias(t1, tcg_env, aofs + i);
         }
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
+        gvec_free_if_aliased(t2, g2);
+        gvec_free_if_aliased(t3, g3);
     }
 }
 
@@ -1196,12 +1251,17 @@ static void expand_4i_vec(unsigned vece, uint32_t dofs, uint32_t aofs,
         TCGv_vec t1 = tcg_temp_new_vec(type);
         TCGv_vec t2 = tcg_temp_new_vec(type);
         TCGv_vec t3 = tcg_temp_new_vec(type);
+        bool g1 = tcg_gen_ld_vec_alias(t1, tcg_env, aofs + i);
+        bool g2 = tcg_gen_ld_vec_alias(t2, tcg_env, bofs + i);
+        bool g3 = tcg_gen_ld_vec_alias(t3, tcg_env, cofs + i);
+        bool g0;
 
-        tcg_gen_ld_vec(t1, tcg_env, aofs + i);
-        tcg_gen_ld_vec(t2, tcg_env, bofs + i);
-        tcg_gen_ld_vec(t3, tcg_env, cofs + i);
         fni(vece, t0, t1, t2, t3, c);
-        tcg_gen_st_vec(t0, tcg_env, dofs + i);
+        g0 = tcg_gen_st_vec_alias(t0, tcg_env, dofs + i);
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
+        gvec_free_if_aliased(t2, g2);
+        gvec_free_if_aliased(t3, g3);
     }
 }
 
@@ -3392,10 +3452,13 @@ static void expand_2sh_vec(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
     for (uint32_t i = 0; i < oprsz; i += tysz) {
         TCGv_vec t0 = tcg_temp_new_vec(type);
         TCGv_vec t1 = tcg_temp_new_vec(type);
+        bool g0 = tcg_gen_ld_vec_alias(t0, abase, aofs + i);
+        bool g1;
 
-        tcg_gen_ld_vec(t0, abase, aofs + i);
         fni(vece, t1, t0, shift);
-        tcg_gen_st_vec(t1, dbase, dofs + i);
+        g1 = tcg_gen_st_vec_alias(t1, dbase, dofs + i);
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
     }
 }
 
@@ -4013,11 +4076,15 @@ static void expand_cmp_vec(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
         TCGv_vec t0 = tcg_temp_new_vec(type);
         TCGv_vec t1 = tcg_temp_new_vec(type);
         TCGv_vec t2 = tcg_temp_new_vec(type);
+        bool g0 = tcg_gen_ld_vec_alias(t0, abase, aofs + i);
+        bool g1 = tcg_gen_ld_vec_alias(t1, bbase, bofs + i);
+        bool g2;
 
-        tcg_gen_ld_vec(t0, abase, aofs + i);
-        tcg_gen_ld_vec(t1, bbase, bofs + i);
         tcg_gen_cmp_vec(cond, vece, t2, t0, t1);
-        tcg_gen_st_vec(t2, dbase, dofs + i);
+        g2 = tcg_gen_st_vec_alias(t2, dbase, dofs + i);
+        gvec_free_if_aliased(t0, g0);
+        gvec_free_if_aliased(t1, g1);
+        gvec_free_if_aliased(t2, g2);
     }
 }
 
