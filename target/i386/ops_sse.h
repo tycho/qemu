@@ -589,31 +589,41 @@ void glue(HELPER(cvtpd2ps), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 }
 
 #if SHIFT >= 1
+/*
+ * F16C's conversions don't flush half-precision values: VCVTPH2PS ignores
+ * DAZ and reports no denormal operand for a half denormal, and VCVTPS2PH
+ * ignores FTZ.  Each runs on a copy of sse_status with those modes off.
+ */
 void glue(HELPER(cvtph2ps), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
+    float_status st = env->sse_status;
+    int flags = get_float_exception_flags(&st);
     int i;
 
+    set_flush_inputs_to_zero(false, &st);
     for (i = 2 << SHIFT; --i >= 0; ) {
-         d->ZMM_S(i) = float16_to_float32(s->ZMM_H(i), true, &env->sse_status);
+        d->ZMM_S(i) = float16_to_float32(s->ZMM_H(i), true, &st);
     }
+    flags |= get_float_exception_flags(&st) & ~float_flag_input_denormal_used;
+    set_float_exception_flags(flags, &env->sse_status);
 }
 
 void glue(HELPER(cvtps2ph), SUFFIX)(CPUX86State *env, Reg *d, Reg *s, int mode)
 {
+    float_status st = env->sse_status;
     int i;
-    FloatRoundMode prev_rounding_mode = get_float_rounding_mode(&env->sse_status);
-    if (!(mode & (1 << 2))) {
-        set_x86_rounding_mode(mode & 3, &env->sse_status);
-    }
 
+    if (!(mode & (1 << 2))) {
+        set_x86_rounding_mode(mode & 3, &st);
+    }
+    set_flush_to_zero(false, &st);
     for (i = 0; i < 2 << SHIFT; i++) {
-        d->ZMM_H(i) = float32_to_float16(s->ZMM_S(i), true, &env->sse_status);
+        d->ZMM_H(i) = float32_to_float16(s->ZMM_S(i), true, &st);
     }
     for (i >>= 2; i < 1 << SHIFT; i++) {
         d->Q(i) = 0;
     }
-
-    set_float_rounding_mode(prev_rounding_mode, &env->sse_status);
+    set_float_exception_flags(get_float_exception_flags(&st), &env->sse_status);
 }
 #endif
 
