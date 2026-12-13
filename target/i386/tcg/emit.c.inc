@@ -2264,7 +2264,7 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
     TCGv_vec d[2], m[2];
     int d_ofs[2], m_ofs[2];
     TCGv_i64 t, all;
-    TCGv addr;
+    TCGv addr, base, a0;
     TCGLabel *slow, *done;
 
     if (!vint_can_direct(INDEX_op_insert_vec, esz)) {
@@ -2294,6 +2294,17 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
         tcg_gen_ld_vec(d[h], tcg_env, d_ofs[h]);
         tcg_gen_ld_vec(m[h], tcg_env, m_ofs[h]);
     }
+    /*
+     * The base register plus displacement, without the segment: each
+     * element's sum with its scaled index is truncated to the address size
+     * before the segment base is added.  s->A0 is left as the helper below
+     * expects it.
+     */
+    a0 = s->A0;
+    s->A0 = tcg_temp_new();
+    base = gen_lea_modrm_1(s, decode->mem, true);
+    s->A0 = a0;
+
     for (int i = 0; i < n; i++) {
         int h = i / per_half, j = i % per_half;
 
@@ -2305,10 +2316,9 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
         }
         tcg_gen_trunc_i64_tl(addr, t);
         tcg_gen_shli_tl(addr, addr, decode->mem.scale);
-        tcg_gen_add_tl(addr, addr, s->A0);
-        if (s->aflag != MO_64) {
-            tcg_gen_ext32u_tl(addr, addr);
-        }
+        tcg_gen_add_tl(addr, addr, base);
+        gen_lea_v_seg_dest(s, s->aflag, addr, addr, decode->mem.def_seg,
+                           s->override);
         tcg_gen_qemu_ld_i64(t, addr, s->mem_index, esz | MO_LE);
         tcg_gen_insert_vec_i64(esz, d[h], d[h], t, j);
         tcg_gen_st_vec(d[h], tcg_env, d_ofs[h]);
