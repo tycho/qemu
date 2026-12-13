@@ -1426,7 +1426,6 @@ static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)              \
 }
 FRINT32_SSE(VCVTPS2DQ, gen_cvtps2dq_frint32)
 FRINT32_SSE(VCVTTPS2DQ, gen_cvttps2dq_frint32)
-UNARY_INT_SSE(VCVTPH2PS, cvtph2ps)
 
 
 static inline void gen_unary_imm_sse(DisasContext *s, X86DecodedInsn *decode,
@@ -5258,11 +5257,93 @@ static void gen_VCVTPS2PD(DisasContext *s, X86DecodedInsn *decode)
     }
 }
 
+/*
+ * x-ssefp=native: VCVTPH2PS widens op2's four halves (VEX.256: eight) to
+ * singles, exactly.  The host doesn't flush a half denormal input, nor
+ * report it as a denormal operand: x86 ignores DAZ here and raises no DE.
+ */
+static bool gen_cvtph2ps_native(DisasContext *s, X86DecodedInsn *decode)
+{
+    TCGv_vec a, lo, hi;
+
+    if (!fp_native_s(INDEX_op_fcvtl_vec, MO_16)) {
+        return false;
+    }
+    a = tcg_temp_new_vec(TCG_TYPE_V128);
+    lo = tcg_temp_new_vec(TCG_TYPE_V128);
+    tcg_gen_ld_vec(a, tcg_env, decode->op[2].offset);
+    tcg_gen_fcvtl_vec(MO_16, lo, a, false);
+    if (s->vex_l) {
+        hi = tcg_temp_new_vec(TCG_TYPE_V128);
+        tcg_gen_fcvtl_vec(MO_16, hi, a, true);
+        tcg_gen_st_vec(hi, tcg_env, decode->op[0].offset + 16);
+    }
+    tcg_gen_st_vec(lo, tcg_env, decode->op[0].offset);
+    return true;
+}
+
+static void gen_VCVTPH2PS(DisasContext *s, X86DecodedInsn *decode)
+{
+    if (!gen_cvtph2ps_native(s, decode)) {
+        gen_unary_int_sse(s, decode, gen_helper_cvtph2ps_xmm,
+                          gen_helper_cvtph2ps_ymm);
+    }
+}
+
+/*
+ * x-ssefp=native: VCVTPS2PH narrows op1's four singles (VEX.256: eight) to
+ * halves in the low 64 (128) bits of op0, zeros above; the host doesn't
+ * flush a half denormal result, as x86 ignores FTZ here.  With bit 2 of
+ * the immediate set, MXCSR's rounding mode applies, which the host FP
+ * environment holds.  Otherwise bits 1:0 give the mode: the host converts
+ * when MXCSR's mode is that one, tested at run time, and the helper when
+ * it isn't.
+ */
+static void gen_cvtps2ph_native(DisasContext *s, X86DecodedInsn *decode)
+{
+    int imm = decode->immediate;
+    TCGLabel *other = NULL, *done = NULL;
+    TCGv_vec r, a;
+
+    if (!(imm & 4)) {
+        TCGv_i32 rc = tcg_temp_new_i32();
+
+        other = gen_new_label();
+        done = gen_new_label();
+        tcg_gen_ld_i32(rc, tcg_env, offsetof(CPUX86State, mxcsr));
+        tcg_gen_extract_i32(rc, rc, 13, 2);     /* MXCSR.RC */
+        tcg_gen_brcondi_i32(TCG_COND_NE, rc, imm & 3, other);
+    }
+    r = tcg_temp_new_vec(TCG_TYPE_V128);
+    a = tcg_temp_new_vec(TCG_TYPE_V128);
+    tcg_gen_ld_vec(a, tcg_env, decode->op[1].offset);
+    tcg_gen_fcvtn_vec(MO_16, r, a);
+    if (s->vex_l) {
+        tcg_gen_ld_vec(a, tcg_env, decode->op[1].offset + 16);
+        tcg_gen_fcvtn2_vec(MO_16, r, r, a);
+        tcg_gen_st_vec(tcg_constant_vec(TCG_TYPE_V128, MO_64, 0), tcg_env,
+                       decode->op[0].offset + 16);
+    }
+    tcg_gen_st_vec(r, tcg_env, decode->op[0].offset);
+    if (other) {
+        tcg_gen_br(done);
+        gen_set_label(other);
+        gen_unary_imm_fp_sse(s, decode, gen_helper_cvtps2ph_xmm,
+                             gen_helper_cvtps2ph_ymm);
+        gen_set_label(done);
+    }
+}
+
 static void gen_VCVTPS2PH(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_unary_imm_fp_sse(s, decode,
-                      gen_helper_cvtps2ph_xmm,
-                      gen_helper_cvtps2ph_ymm);
+    if (fp_native_s(INDEX_op_fcvtn_vec, MO_16) &&
+        fp_native_s(INDEX_op_fcvtn2_vec, MO_16)) {
+        gen_cvtps2ph_native(s, decode);
+    } else {
+        gen_unary_imm_fp_sse(s, decode,
+                             gen_helper_cvtps2ph_xmm,
+                             gen_helper_cvtps2ph_ymm);
+    }
     /*
      * VCVTPS2PH is the only instruction that performs an operation on a
      * register source and then *stores* into memory.
