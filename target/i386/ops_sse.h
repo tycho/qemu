@@ -2387,42 +2387,45 @@ void glue(HELPER(vpmaskmovq_ld), SUFFIX)(CPUX86State *env,
 }
 
 void glue(HELPER(vpgatherdd), SUFFIX)(CPUX86State *env,
-        Reg *d, Reg *v, Reg *s, target_ulong a0, unsigned scale, target_ulong amask)
+        Reg *d, Reg *v, Reg *s, target_ulong a0, target_ulong seg_base,
+        uint32_t desc)
 {
     int i;
     for (i = 0; i < (2 << SHIFT); i++) {
         if (v->L(i) >> 31) {
-            target_ulong addr = a0
-                + ((target_ulong)(int32_t)s->L(i) << scale);
-            d->L(i) = cpu_ldl_le_data_ra(env, addr & amask, GETPC());
+            target_ulong addr = vsib_addr(a0, (target_ulong)(int32_t)s->L(i),
+                                          seg_base, desc);
+            d->L(i) = cpu_ldl_le_data_ra(env, addr, GETPC());
         }
         v->L(i) = 0;
     }
 }
 
 void glue(HELPER(vpgatherdq), SUFFIX)(CPUX86State *env,
-        Reg *d, Reg *v, Reg *s, target_ulong a0, unsigned scale, target_ulong amask)
+        Reg *d, Reg *v, Reg *s, target_ulong a0, target_ulong seg_base,
+        uint32_t desc)
 {
     int i;
     for (i = 0; i < (1 << SHIFT); i++) {
         if (v->Q(i) >> 63) {
-            target_ulong addr = a0
-                + ((target_ulong)(int32_t)s->L(i) << scale);
-            d->Q(i) = cpu_ldq_le_data_ra(env, addr & amask, GETPC());
+            target_ulong addr = vsib_addr(a0, (target_ulong)(int32_t)s->L(i),
+                                          seg_base, desc);
+            d->Q(i) = cpu_ldq_le_data_ra(env, addr, GETPC());
         }
         v->Q(i) = 0;
     }
 }
 
 void glue(HELPER(vpgatherqd), SUFFIX)(CPUX86State *env,
-        Reg *d, Reg *v, Reg *s, target_ulong a0, unsigned scale, target_ulong amask)
+        Reg *d, Reg *v, Reg *s, target_ulong a0, target_ulong seg_base,
+        uint32_t desc)
 {
     int i;
     for (i = 0; i < (1 << SHIFT); i++) {
         if (v->L(i) >> 31) {
-            target_ulong addr = a0
-                + ((target_ulong)(int64_t)s->Q(i) << scale);
-            d->L(i) = cpu_ldl_le_data_ra(env, addr & amask, GETPC());
+            target_ulong addr = vsib_addr(a0, (target_ulong)(int64_t)s->Q(i),
+                                          seg_base, desc);
+            d->L(i) = cpu_ldl_le_data_ra(env, addr, GETPC());
         }
         v->L(i) = 0;
     }
@@ -2433,14 +2436,15 @@ void glue(HELPER(vpgatherqd), SUFFIX)(CPUX86State *env,
 }
 
 void glue(HELPER(vpgatherqq), SUFFIX)(CPUX86State *env,
-        Reg *d, Reg *v, Reg *s, target_ulong a0, unsigned scale, target_ulong amask)
+        Reg *d, Reg *v, Reg *s, target_ulong a0, target_ulong seg_base,
+        uint32_t desc)
 {
     int i;
     for (i = 0; i < (1 << SHIFT); i++) {
         if (v->Q(i) >> 63) {
-            target_ulong addr = a0
-                + ((target_ulong)(int64_t)s->Q(i) << scale);
-            d->Q(i) = cpu_ldq_le_data_ra(env, addr & amask, GETPC());
+            target_ulong addr = vsib_addr(a0, (target_ulong)(int64_t)s->Q(i),
+                                          seg_base, desc);
+            d->Q(i) = cpu_ldq_le_data_ra(env, addr, GETPC());
         }
         v->Q(i) = 0;
     }

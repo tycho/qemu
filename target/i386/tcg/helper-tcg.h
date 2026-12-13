@@ -135,4 +135,29 @@ static inline void do_end_instruction(CPUX86State *env)
     env->hflags &= ~HF_INHIBIT_IRQ_MASK;
     env->eflags &= ~HF_RF_MASK;
 }
+
+/*
+ * VSIB gathers: the helpers' descriptor holds the scale and how each
+ * element's address is formed.  The base (base register plus displacement)
+ * and the scaled index are added and truncated to the address size; then
+ * the segment base is added, and in 32-bit code the sum truncated again.
+ */
+#define VSIB_SCALE_MASK 3
+#define VSIB_ADDR32     4
+#define VSIB_LINEAR32   8
+
+static inline target_ulong vsib_addr(target_ulong base, target_ulong index,
+                                     target_ulong seg_base, uint32_t desc)
+{
+    target_ulong addr = base + (index << (desc & VSIB_SCALE_MASK));
+
+    if (desc & VSIB_ADDR32) {
+        addr = (uint32_t)addr;
+    }
+    addr += seg_base;
+    if (desc & VSIB_LINEAR32) {
+        addr = (uint32_t)addr;
+    }
+    return addr;
+}
 #endif /* I386_HELPER_TCG_H */
