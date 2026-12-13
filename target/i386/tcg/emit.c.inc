@@ -43,8 +43,9 @@ typedef void (*SSEFunc_0_pppi)(TCGv_ptr reg_a, TCGv_ptr reg_b, TCGv_ptr reg_c,
                                TCGv_i32 val);
 typedef void (*SSEFunc_0_eppt)(TCGv_ptr env, TCGv_ptr reg_a, TCGv_ptr reg_b,
                                TCGv val);
-typedef void (*SSEFunc_0_eppptit)(TCGv_ptr env, TCGv_ptr reg_a, TCGv_ptr reg_b,
-                                 TCGv_ptr reg_c, TCGv a0, TCGv_i32 scale, TCGv amask);
+typedef void (*SSEFunc_0_eppptti)(TCGv_ptr env, TCGv_ptr reg_a, TCGv_ptr reg_b,
+                                 TCGv_ptr reg_c, TCGv a0, TCGv seg_base,
+                                 TCGv_i32 desc);
 typedef void (*SSEFunc_0_eppppi)(TCGv_ptr env, TCGv_ptr reg_a, TCGv_ptr reg_b,
                                   TCGv_ptr reg_c, TCGv_ptr reg_d, TCGv_i32 flags);
 typedef void (*SSEFunc_0_eppppii)(TCGv_ptr env, TCGv_ptr reg_a, TCGv_ptr reg_b,
@@ -90,6 +91,14 @@ static void gen_lea_modrm(DisasContext *s, X86DecodedInsn *decode)
     TCGv ea;
 
     ea = gen_lea_modrm_1(s, *mem, decode->e.vex_class == 12);
+    if (decode->e.vex_class == 12) {
+        /*
+         * VSIB: the index is added to the base before the sum is truncated
+         * to the address size and the segment base added (gen_vsib_avx).
+         */
+        tcg_gen_mov_tl(s->A0, ea);
+        return;
+    }
     if (decode->e.special == X86_SPECIAL_BitTest) {
         MemOp ot = decode->op[1].ot;
         int poslen = 8 << ot;
@@ -3038,20 +3047,33 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
 /* Same as above, but with extra arguments to the helper.  */
 static inline void gen_vsib_avx(DisasContext *s, X86DecodedInsn *decode,
                                 bool qidx,
-                                SSEFunc_0_eppptit d_xmm, SSEFunc_0_eppptit q_xmm,
-                                SSEFunc_0_eppptit d_ymm, SSEFunc_0_eppptit q_ymm)
+                                SSEFunc_0_eppptti d_xmm,
+                                SSEFunc_0_eppptti q_xmm,
+                                SSEFunc_0_eppptti d_ymm,
+                                SSEFunc_0_eppptti q_ymm)
 {
-    SSEFunc_0_eppptit d = s->vex_l ? d_ymm : d_xmm;
-    SSEFunc_0_eppptit q = s->vex_l ? q_ymm : q_xmm;
-    SSEFunc_0_eppptit fn = s->vex_w ? q : d;
-    TCGv_i32 scale = tcg_constant_i32(decode->mem.scale);
+    SSEFunc_0_eppptti d = s->vex_l ? d_ymm : d_xmm;
+    SSEFunc_0_eppptti q = s->vex_l ? q_ymm : q_xmm;
+    SSEFunc_0_eppptti fn = s->vex_w ? q : d;
     TCGv_ptr index = tcg_temp_new_ptr();
-    TCGv mask = tcg_constant_tl(MAKE_64BIT_MASK(0, 8 << s->aflag));
+    TCGv seg_base = lea_seg_base(s, decode->mem.def_seg, s->override);
+    uint32_t desc = decode->mem.scale;
     TCGLabel *done = gen_vint_gather(s, decode, qidx);
 
-    /* Pass third input as (index, base, scale) */
+    if (s->aflag == MO_32) {
+        desc |= VSIB_ADDR32;
+    }
+    if (!CODE64(s)) {
+        desc |= VSIB_LINEAR32;
+    }
+    if (!seg_base) {
+        seg_base = tcg_constant_tl(0);
+    }
+
+    /* Pass third input as (index, base, segment base, scale) */
     tcg_gen_addi_ptr(index, tcg_env, ZMM_OFFSET(decode->mem.index));
-    fn(tcg_env, OP_PTR0, OP_PTR1, index, s->A0, scale, mask);
+    fn(tcg_env, OP_PTR0, OP_PTR1, index, s->A0, seg_base,
+       tcg_constant_i32(desc));
     if (done) {
         gen_set_label(done);
     }
