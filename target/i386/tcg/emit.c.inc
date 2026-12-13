@@ -5175,8 +5175,62 @@ static void gen_VCOMI(DisasContext *s, X86DecodedInsn *decode)
     assume_cc_op(s, CC_OP_EFLAGS);
 }
 
+/*
+ * x-ssefp=native: CVTPD2PS narrows op2's two doubles (VEX.256: four) in
+ * MXCSR's mode into the low 64 (128) bits, zeros above (up to the
+ * 256 bits of op0 for VEX.256, which is decoded as a ymm); CVTPS2PD widens
+ * the low two singles (VEX.256: four) of op2, exactly.  The host
+ * conversions round, detect tininess and handle NaNs as the scalar ones
+ * do.  The whole source is read before the destination is written, so
+ * op0 may be op2.
+ */
+static bool gen_cvtpd2ps_native(DisasContext *s, X86DecodedInsn *decode)
+{
+    TCGv_vec r, a;
+
+    if (!fp_native_s(INDEX_op_fcvtn_vec, MO_32) ||
+        !fp_native_s(INDEX_op_fcvtn2_vec, MO_32)) {
+        return false;
+    }
+    r = tcg_temp_new_vec(TCG_TYPE_V128);
+    a = tcg_temp_new_vec(TCG_TYPE_V128);
+    tcg_gen_ld_vec(a, tcg_env, decode->op[2].offset);
+    tcg_gen_fcvtn_vec(MO_32, r, a);
+    if (s->vex_l) {
+        tcg_gen_ld_vec(a, tcg_env, decode->op[2].offset + 16);
+        tcg_gen_fcvtn2_vec(MO_32, r, r, a);
+        tcg_gen_st_vec(tcg_constant_vec(TCG_TYPE_V128, MO_64, 0), tcg_env,
+                       decode->op[0].offset + 16);
+    }
+    tcg_gen_st_vec(r, tcg_env, decode->op[0].offset);
+    return true;
+}
+
+static bool gen_cvtps2pd_native(DisasContext *s, X86DecodedInsn *decode)
+{
+    TCGv_vec a, lo, hi;
+
+    if (!fp_native_s(INDEX_op_fcvtl_vec, MO_32)) {
+        return false;
+    }
+    a = tcg_temp_new_vec(TCG_TYPE_V128);
+    lo = tcg_temp_new_vec(TCG_TYPE_V128);
+    tcg_gen_ld_vec(a, tcg_env, decode->op[2].offset);
+    tcg_gen_fcvtl_vec(MO_32, lo, a, false);
+    if (s->vex_l) {
+        hi = tcg_temp_new_vec(TCG_TYPE_V128);
+        tcg_gen_fcvtl_vec(MO_32, hi, a, true);
+        tcg_gen_st_vec(hi, tcg_env, decode->op[0].offset + 16);
+    }
+    tcg_gen_st_vec(lo, tcg_env, decode->op[0].offset);
+    return true;
+}
+
 static void gen_VCVTPD2PS(DisasContext *s, X86DecodedInsn *decode)
 {
+    if (gen_cvtpd2ps_native(s, decode)) {
+        return;
+    }
     if (s->vex_l) {
         gen_helper_cvtpd2ps_ymm(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -5186,6 +5240,9 @@ static void gen_VCVTPD2PS(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_VCVTPS2PD(DisasContext *s, X86DecodedInsn *decode)
 {
+    if (gen_cvtps2pd_native(s, decode)) {
+        return;
+    }
     if (s->vex_l) {
         gen_helper_cvtps2pd_ymm(tcg_env, OP_PTR0, OP_PTR2);
     } else {
