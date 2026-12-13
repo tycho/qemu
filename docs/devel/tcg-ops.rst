@@ -1007,6 +1007,22 @@ result of each operation must be used.
          (``TCG_FRINT_NEAREST`` ... ``TCG_FRINT_ZERO``), or in the current
          rounding mode (``TCG_FRINT_CURRENT``).
 
+   * - fcvtl_vec *v0*, *v1*, *high*
+
+     - | Convert the low (*high* = 0) or high (*high* = 1) half of *v1*'s
+         elements, of the size ``TCGOP_VECE`` (half or single precision),
+         to elements of twice the size: exact.
+
+   * - fcvtn_vec *v0*, *v1*
+
+     - | Convert *v1*'s elements to elements of half the size
+         ``TCGOP_VECE`` (half or single precision) in the current rounding
+         mode, into the low half of *v0*; the high half is zero.
+
+   * - fcvtn2_vec *v0*, *v1*, *v2*
+
+     - | As fcvtn_vec, into the high half of *v0*; the low half is *v1*'s.
+
 The scalar operations work on element 0 of a 128-bit vector.  The other
 elements of *v0* are those of *v1*.
 
