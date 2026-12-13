@@ -290,29 +290,48 @@ static TCGv_vec alias_global(TCGv_vec r, TCGv_ptr b, TCGArg o)
     return g ? temp_tcgv_vec(g) : NULL;
 }
 
-void tcg_gen_ld_vec(TCGv_vec r, TCGv_ptr b, TCGArg o)
+/*
+ * tcg_gen_ld_vec and tcg_gen_st_vec, returning true if the access was
+ * emitted as a move from or to an alias global, false if it was emitted
+ * as a load from or store to memory.  The access is emitted either way.
+ */
+bool tcg_gen_ld_vec_alias(TCGv_vec r, TCGv_ptr b, TCGArg o)
 {
     TCGv_vec g = alias_global(r, b, o);
 
     if (g) {
         tcg_gen_mov_vec(r, g);
-    } else {
-        vec_gen_ldst(INDEX_op_ld_vec, r, b, o);
+        return true;
     }
+    vec_gen_ldst(INDEX_op_ld_vec, r, b, o);
+    return false;
 }
 
-void tcg_gen_st_vec(TCGv_vec r, TCGv_ptr b, TCGArg o)
+bool tcg_gen_st_vec_alias(TCGv_vec r, TCGv_ptr b, TCGArg o)
 {
     TCGv_vec g = alias_global(r, b, o);
 
     if (g) {
         tcg_gen_mov_vec(g, r);
-    } else {
-        vec_gen_ldst(INDEX_op_st_vec, r, b, o);
+        return true;
     }
+    vec_gen_ldst(INDEX_op_st_vec, r, b, o);
+    return false;
 }
 
-void tcg_gen_stl_vec(TCGv_vec r, TCGv_ptr b, TCGArg o, TCGType low_type)
+void tcg_gen_ld_vec(TCGv_vec r, TCGv_ptr b, TCGArg o)
+{
+    tcg_gen_ld_vec_alias(r, b, o);
+}
+
+void tcg_gen_st_vec(TCGv_vec r, TCGv_ptr b, TCGArg o)
+{
+    tcg_gen_st_vec_alias(r, b, o);
+}
+
+/* tcg_gen_stl_vec, returning true as tcg_gen_st_vec_alias does. */
+bool tcg_gen_stl_vec_alias(TCGv_vec r, TCGv_ptr b, TCGArg o,
+                           TCGType low_type)
 {
     TCGArg ri = tcgv_vec_arg(r);
     TCGArg bi = tcgv_ptr_arg(b);
@@ -323,10 +342,15 @@ void tcg_gen_stl_vec(TCGv_vec r, TCGv_ptr b, TCGArg o, TCGType low_type)
     tcg_debug_assert(low_type <= type);
     /* A whole vector: as tcg_gen_st_vec, which may write an alias global. */
     if (low_type == type) {
-        tcg_gen_st_vec(r, b, o);
-        return;
+        return tcg_gen_st_vec_alias(r, b, o);
     }
     vec_gen_3(INDEX_op_st_vec, low_type, 0, ri, bi, o);
+    return false;
+}
+
+void tcg_gen_stl_vec(TCGv_vec r, TCGv_ptr b, TCGArg o, TCGType low_type)
+{
+    tcg_gen_stl_vec_alias(r, b, o, low_type);
 }
 
 void tcg_gen_and_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
