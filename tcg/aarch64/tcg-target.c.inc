@@ -811,6 +811,8 @@ typedef enum {
     Iqrr_e_FRINTP     = 0x0ea18800,
     Iqrr_e_FRINTZ     = 0x0ea19800,
     Iqrr_e_FRINTI     = 0x2ea19800,
+    Iqrr_e_FCVTL      = 0x0e217800,  /* size: the narrow format */
+    Iqrr_e_FCVTN      = 0x0e216800,
 
     /*
      * Floating-point data processing, scalar: two sources, one source,
@@ -858,6 +860,14 @@ typedef enum {
     BTI_C             = 0xd503245f,
     BTI_J             = 0xd503249f,
     BTI_JC            = 0xd50324df,
+
+    /* Population count without FEAT_CSSC: AdvSIMD CNT and ADDV, 8B. */
+    Isimd_CNT_8B      = 0x0e205800,
+    Isimd_ADDV_8B     = 0x0e31b800,
+    /* FMOV (general): S or D from W or X, and W from S. */
+    Ifmovg_SW         = 0x1e270000,
+    Ifmovg_DX         = 0x9e670000,
+    Ifmovg_WS         = 0x1e260000,
 } AArch64Insn;
 
 static inline uint32_t tcg_in32(TCGContext *s)
@@ -4410,12 +4420,29 @@ static const TCGOutOpBinary outop_clz = {
 
 static TCGConstraintSetIndex cset_ctpop(TCGType type, unsigned flags)
 {
-    return cpuinfo & CPUINFO_CSSC ? C_O1_I1(r, r) : C_NotImplemented;
+    return cpuinfo & CPUINFO_CSSC || tcg_lean ? C_O1_I1(r, r)
+                                              : C_NotImplemented;
 }
 
 static void tgen_ctpop(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
 {
-    tcg_out_insn(s, rr_sf, CNT, type, a0, a1);
+    TCGReg t = TCG_VEC_TMP0 & 0x1f;
+
+    if (cpuinfo & CPUINFO_CSSC) {
+        tcg_out_insn(s, rr_sf, CNT, type, a0, a1);
+        return;
+    }
+    /*
+     * Without FEAT_CSSC: count each byte of the value in the scratch
+     * vector register and add the counts.  FMOV from a general register
+     * zeroes the rest of the vector register, and ADDV the rest of its
+     * result, so FMOV to W gives the count zero-extended.  No flags.
+     */
+    tcg_out32(s, (type == TCG_TYPE_I32 ? Ifmovg_SW : Ifmovg_DX)
+              | (a1 & 0x1f) << 5 | t);
+    tcg_out32(s, Isimd_CNT_8B | t << 5 | t);
+    tcg_out32(s, Isimd_ADDV_8B | t << 5 | t);
+    tcg_out32(s, Ifmovg_WS | t << 5 | (a0 & 0x1f));
 }
 
 static const TCGOutOpUnary outop_ctpop = {
@@ -6379,6 +6406,16 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
                                                    : Iqrr_e_FRINT32X,
                            is_q, fsz, a0, a1);
         break;
+    case INDEX_op_fcvtl_vec:
+        /* FCVTL, or FCVTL2 for the high half. */
+        tcg_out_insn(s, qrr_e, FCVTL, a2, vece == MO_32, a0, a1);
+        break;
+    case INDEX_op_fcvtn_vec:
+        tcg_out_insn(s, qrr_e, FCVTN, 0, vece == MO_32, a0, a1);
+        break;
+    case INDEX_op_fcvtn2_vec:
+        tcg_out_insn(s, qrr_e, FCVTN, 1, vece == MO_32, a0, a2);
+        break;
     case INDEX_op_frint_vec:
         {
             static const AArch64Insn frint[] = {
@@ -6681,6 +6718,12 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_frint32_vec:
         return type == TCG_TYPE_V128 && vece >= MO_32
                && (cpuinfo & CPUINFO_AFP) && (cpuinfo & CPUINFO_FRINTTS);
+    case INDEX_op_fcvtl_vec:
+    case INDEX_op_fcvtn_vec:
+    case INDEX_op_fcvtn2_vec:
+        /* vece is the narrow format's: half or single precision. */
+        return type == TCG_TYPE_V128 && (vece == MO_16 || vece == MO_32)
+               && (cpuinfo & CPUINFO_AFP);
 
     case INDEX_op_frecpe_vec:
     case INDEX_op_frsqrte_vec:
@@ -6819,6 +6862,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_frsqrtes_vec:
     case INDEX_op_fcvts_vec:
     case INDEX_op_movs_vec:
+    case INDEX_op_fcvtn2_vec:
         return C_O1_I2(w, 0, w);
     case INDEX_op_fcmp3_vec:
         return C_O1_I2(r, w, w);
@@ -6840,6 +6884,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_shli_vec:
     case INDEX_op_shri_vec:
     case INDEX_op_frint32_vec:
+    case INDEX_op_fcvtl_vec:
+    case INDEX_op_fcvtn_vec:
     case INDEX_op_sari_vec:
         return C_O1_I1(w, w);
     case INDEX_op_ld_vec:

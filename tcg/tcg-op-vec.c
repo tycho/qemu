@@ -1399,6 +1399,27 @@ void tcg_gen_frint32_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGFrint mode)
               tcgv_vec_arg(a), mode);
 }
 
+void tcg_gen_fcvtl_vec(unsigned vece, TCGv_vec r, TCGv_vec a, bool high)
+{
+    TCGTemp *rt = tcgv_vec_temp(r);
+
+    tcg_assert_listed_vecop(INDEX_op_fcvtl_vec);
+    tcg_debug_assert(tcg_can_emit_vec_op(INDEX_op_fcvtl_vec,
+                                         rt->base_type, vece) > 0);
+    vec_gen_3(INDEX_op_fcvtl_vec, rt->base_type, vece, temp_arg(rt),
+              tcgv_vec_arg(a), high);
+}
+
+void tcg_gen_fcvtn_vec(unsigned vece, TCGv_vec r, TCGv_vec a)
+{
+    do_op2_nofail(vece, r, a, INDEX_op_fcvtn_vec);
+}
+
+void tcg_gen_fcvtn2_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
+{
+    do_op3_nofail(vece, r, a, b, INDEX_op_fcvtn2_vec);
+}
+
 static void do_op4_nofail(unsigned vece, TCGv_vec r, TCGv_vec a,
                           TCGv_vec b, TCGArg c, TCGOpcode opc)
 {
