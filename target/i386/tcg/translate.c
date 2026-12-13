@@ -618,29 +618,38 @@ static TCGv eip_cur_tl(DisasContext *s)
     }
 }
 
+/*
+ * The base of the segment selected from the override segment (OVR_SEG,
+ * -1 for none) and the default segment (DEF_SEG), or NULL if addresses in
+ * it have none to add.
+ */
+static TCGv lea_seg_base(DisasContext *s, int def_seg, int ovr_seg)
+{
+    if (ovr_seg < 0) {
+        ovr_seg = def_seg;
+    }
+    if (ovr_seg >= R_FS || (ovr_seg >= 0 && ADDSEG(s))) {
+        return cpu_seg_base[ovr_seg];
+    }
+    return NULL;
+}
+
 /* Compute SEG:REG into DEST.  SEG is selected from the override segment
    (OVR_SEG) and the default segment (DEF_SEG).  OVR_SEG may be -1 to
    indicate no override.  */
 static void gen_lea_v_seg_dest(DisasContext *s, MemOp aflag, TCGv dest, TCGv a0,
                                int def_seg, int ovr_seg)
 {
-    int easize;
-    bool has_base;
+    TCGv seg_base = lea_seg_base(s, def_seg, ovr_seg);
+    int easize = CODE64(s) ? MO_64 : MO_32;
 
-    if (ovr_seg < 0) {
-        ovr_seg = def_seg;
-    }
-
-    has_base = ovr_seg >= R_FS || (ovr_seg >= 0 && ADDSEG(s));
-    easize = CODE64(s) ? MO_64 : MO_32;
-
-    if (has_base) {
+    if (seg_base) {
         if (aflag < easize) {
             /* Truncate before summing base.  */
             tcg_gen_ext_tl(dest, a0, aflag);
             a0 = dest;
         }
-        tcg_gen_add_tl(dest, a0, cpu_seg_base[ovr_seg]);
+        tcg_gen_add_tl(dest, a0, seg_base);
         a0 = dest;
     } else {
         /* Possibly one extension, but that's it.  */
