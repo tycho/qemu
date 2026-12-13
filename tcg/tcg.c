@@ -3026,6 +3026,13 @@ void tcg_prologue_init(void)
     tcg_debug_assert(tcg_code_gen_epilogue != NULL);
 #endif
 
+    /* Experiment: XTCG_TBPAD=N shifts all translated code by N bytes. */
+    {
+        const char *pad = getenv("XTCG_TBPAD");
+        if (pad) {
+            s->code_ptr = (void *)((uintptr_t)s->code_ptr + atoi(pad));
+        }
+    }
     tcg_region_prologue_set(s);
 }
 
