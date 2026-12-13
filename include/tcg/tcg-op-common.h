@@ -380,6 +380,9 @@ void tcg_gen_frint_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGFrint mode);
  * invalid.
  */
 void tcg_gen_frint32_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGFrint mode);
+void tcg_gen_fcvtl_vec(unsigned vece, TCGv_vec r, TCGv_vec a, bool high);
+void tcg_gen_fcvtn_vec(unsigned vece, TCGv_vec r, TCGv_vec a);
+void tcg_gen_fcvtn2_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
 /*
  * The same on element 0 of 128-bit vectors.  The result's other elements
  * are those of the first input.
