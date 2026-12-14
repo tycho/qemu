@@ -36,9 +36,20 @@ static inline void perf_report_prologue(const void *start, size_t size)
 {
 }
 
+#if defined(CONFIG_USER_ONLY) && defined(_WIN32)
+/* Development: the Windows modules' map of TCG's code (XTCG_TB_MAP). */
+extern void (*xt_tb_report)(uint64_t guest_pc, TranslationBlock *tb,
+                            const void *start);
+#endif
+
 static inline void perf_report_code(uint64_t guest_pc, TranslationBlock *tb,
                                     const void *start)
 {
+#if defined(CONFIG_USER_ONLY) && defined(_WIN32)
+    if (xt_tb_report) {
+        xt_tb_report(guest_pc, tb, start);
+    }
+#endif
 }
 
 static inline void perf_exit(void)

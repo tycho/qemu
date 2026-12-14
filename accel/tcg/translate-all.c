@@ -45,6 +45,11 @@
 #include "tb-context.h"
 #include "internal-common.h"
 #include "tcg/perf.h"
+
+#if defined(CONFIG_USER_ONLY) && defined(_WIN32)
+void (*xt_tb_report)(uint64_t guest_pc, TranslationBlock *tb,
+                     const void *start);
+#endif
 #include "qemu/plugin.h"
 #include "tcg/insn-start-words.h"
 #ifdef CONFIG_USER_ONLY
