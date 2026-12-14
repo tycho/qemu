@@ -3960,6 +3960,11 @@ static void gen_unreachable(DisasContext *s, X86DecodedInsn *decode)
 {
     g_assert_not_reached();
 }
+
+static void gen_exception_gpf_insn(DisasContext *s, X86DecodedInsn *decode)
+{
+    gen_exception_gpf(s);
+}
 #endif
 
 #ifndef CONFIG_USER_ONLY
@@ -5268,6 +5273,22 @@ static void gen_XRSTOR(DisasContext *s, X86DecodedInsn *decode)
     }
 }
 
+#ifndef CONFIG_USER_ONLY
+static void gen_XRSTORS(DisasContext *s, X86DecodedInsn *decode)
+{
+    TCGv_i64 features = tcg_temp_new_i64();
+
+    tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
+    gen_helper_xrstors(tcg_env, s->A0, features);
+    if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_MPX) {
+        s->base.is_jmp = DISAS_EOB_NEXT;
+    }
+}
+#else
+/* XRSTORS and XSAVES need CPL 0.  */
+#define gen_XRSTORS gen_exception_gpf_insn
+#endif
+
 static void gen_XSAVE(DisasContext *s, X86DecodedInsn *decode)
 {
     TCGv_i64 features = tcg_temp_new_i64();
@@ -5291,3 +5312,15 @@ static void gen_XSAVEC(DisasContext *s, X86DecodedInsn *decode)
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
     gen_helper_xsavec(tcg_env, s->A0, features);
 }
+
+#ifndef CONFIG_USER_ONLY
+static void gen_XSAVES(DisasContext *s, X86DecodedInsn *decode)
+{
+    TCGv_i64 features = tcg_temp_new_i64();
+
+    tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
+    gen_helper_xsaves(tcg_env, s->A0, features);
+}
+#else
+#define gen_XSAVES gen_exception_gpf_insn
+#endif
