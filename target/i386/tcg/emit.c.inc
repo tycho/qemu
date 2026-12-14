@@ -8935,6 +8935,7 @@ static void gen_XRSTOR(DisasContext *s, X86DecodedInsn *decode)
 #ifndef CONFIG_USER_ONLY
 static void gen_XRSTORS(DisasContext *s, X86DecodedInsn *decode)
 {
+    gen_vexzero_flush(s);
     TCGv_i64 features = tcg_temp_new_i64();
 
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
@@ -8968,6 +8969,7 @@ static void gen_XSAVEOPT(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_XSAVEC(DisasContext *s, X86DecodedInsn *decode)
 {
+    gen_vexzero_flush(s);
     TCGv_i64 features = tcg_temp_new_i64();
 
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
@@ -8977,6 +8979,7 @@ static void gen_XSAVEC(DisasContext *s, X86DecodedInsn *decode)
 #ifndef CONFIG_USER_ONLY
 static void gen_XSAVES(DisasContext *s, X86DecodedInsn *decode)
 {
+    gen_vexzero_flush(s);
     TCGv_i64 features = tcg_temp_new_i64();
 
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
