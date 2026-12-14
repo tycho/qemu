@@ -54,6 +54,7 @@
 #include "target/i386/tcg/direct/direct.h"
 #include "target/i386/tcg/direct/a64.h"
 #include "tcg/host-fpenv.h"
+#include "tcg/perf.h"
 #include "xtajit.h"
 #include "arm64ec.h"
 
@@ -3332,10 +3333,36 @@ void xt_direct_print_stats(void)
     }
 }
 
+static HANDLE xt_tb_map;
+
+/*
+ * Development: XTCG_TB_MAP=DIR writes DIR\\tb-map-<pid>.txt, each TB as it
+ * is translated or installed from the cache: "T start size pc check
+ * check_end icount cflags" (check: x-smc=check's entry check; check_end:
+ * where an inline check ends, bytes from start).
+ */
+static void tb_map_report(uint64_t guest_pc, TranslationBlock *tb,
+                          const void *start)
+{
+    char buf[160];
+    IO_STATUS_BLOCK io;
+    int n;
+
+    n = snprintf(buf, sizeof(buf), "T %p %x %" PRIx64 " %d %u %u %x\n", start,
+                 (unsigned)tb->tc.size, guest_pc, tb->smc_check,
+                 tb->smc_inline ? tb->smc_check_end : 0, tb->icount,
+                 tb->cflags);
+    NtWriteFile(xt_tb_map, NULL, NULL, NULL, &io, buf, n, NULL, NULL);
+}
+
 void xt_direct_init(void)
 {
     corpus_open();
     xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
+    xt_tb_map = out_open(getenv("XTCG_TB_MAP"), "tb-map", "txt");
+    if (xt_tb_map) {
+        xt_tb_report = tb_map_report;
+    }
     tcg_direct_ok = xtd_ok;
     tcg_direct_invalidate = direct_invalidate;
     tcg_cache_kind_validate[TCG_CACHE_KIND_UNIT] = ucache_valid;
