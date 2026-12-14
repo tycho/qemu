@@ -2005,6 +2005,22 @@ static bool fold_dup(OptContext *ctx, TCGOp *op)
     return finish_folding(ctx, op);
 }
 
+/*
+ * insert_vec r, v, x, 0 into a zero vector: movz_vec r, x, which doesn't
+ * read v, where the backend has it for the element size (32 and 64 bits on
+ * aarch64; a byte or halfword can't become a 32-bit move).
+ */
+static bool fold_insert_vec(OptContext *ctx, TCGOp *op)
+{
+    if (op->args[3] == 0 && arg_is_const_val(op->args[1], 0) &&
+        tcg_can_emit_vec_op(INDEX_op_movz_vec, ctx->type,
+                            TCGOP_VECE(op)) > 0) {
+        op->opc = INDEX_op_movz_vec;
+        op->args[1] = op->args[2];
+    }
+    return finish_folding(ctx, op);
+}
+
 static bool fold_eqv(OptContext *ctx, TCGOp *op)
 {
     uint64_t z_mask, o_mask, s_mask;
@@ -3418,6 +3434,9 @@ void tcg_optimize(TCGContext *s)
             break;
         case INDEX_op_extract_vec:
             done = fold_extract_vec(&ctx, op);
+            break;
+        case INDEX_op_insert_vec:
+            done = fold_insert_vec(&ctx, op);
             break;
         case INDEX_op_ext_i32_i64:
             done = fold_exts(&ctx, op);
