@@ -744,9 +744,10 @@ void tb_lock_page0(tb_page_addr_t address)
 }
 
 /*
- * x-smc=check: TB has gone stale at its entry.  It goes, and execution
- * resumes at its start, which the main loop translates again.  Nothing of
- * the TB has run yet, but a chained entry may not have stored the PC.
+ * x-smc=check: TB has gone stale at its start: at its entry, or at a back
+ * edge to it (x-smc-loop).  It goes, and execution resumes at its start,
+ * which the main loop translates again.  The guest state is that at the
+ * start, but a chained entry may not have stored the PC.
  */
 static void G_NORETURN tb_smc_stale(CPUState *cpu, TranslationBlock *tb)
 {
