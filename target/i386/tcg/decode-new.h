@@ -130,6 +130,7 @@ typedef enum X86CPUIDFeature {
     X86_FEAT_XSAVE,
     X86_FEAT_XSAVEOPT,
     X86_FEAT_XSAVEC,
+    X86_FEAT_XSAVES,
 } X86CPUIDFeature;
 
 /* Execution flags */
