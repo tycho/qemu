@@ -1383,6 +1383,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     tcg_ctx->smc_len = 0;
     tcg_ctx->smc_torn_at = UINT32_MAX;
     smc_split = tcg_smc_check && smc_may_split(db);
+    /* Measurement only: XTCG_SMC_NOSPLIT keeps the check, not the split. */
+    if (getenv("XTCG_SMC_NOSPLIT")) {
+        smc_split = false;
+    }
 #endif
 
     /* Start translating.  */
