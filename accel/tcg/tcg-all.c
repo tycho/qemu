@@ -852,6 +852,16 @@ static void tcg_set_simd(Object *obj, bool value, Error **errp)
     tcg_vint = value;
 }
 
+static bool tcg_get_gather(Object *obj, Error **errp)
+{
+    return tcg_gather;
+}
+
+static void tcg_set_gather(Object *obj, bool value, Error **errp)
+{
+    tcg_gather = value;
+}
+
 static bool tcg_get_crypto(Object *obj, Error **errp)
 {
     return tcg_crypto;
@@ -1818,6 +1828,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "backend can: vector loads and stores as host vector accesses, "
         "permutes and element inserts as host permutes and table lookups, "
         "integer vector operations as host vector operations");
+
+    object_class_property_add_bool(oc, "x-gather", tcg_get_gather,
+                                   tcg_set_gather);
+    object_class_property_set_description(oc, "x-gather",
+        "With x-simd, AVX2 gathers whose mask is all ones in a shorter "
+        "form: each element's address in one operation the backend can "
+        "fold into the load, the mask's state after each element as a "
+        "constant");
 
     object_class_property_add_bool(oc, "x-crypto", tcg_get_crypto,
                                    tcg_set_crypto);
