@@ -690,6 +690,10 @@ static XtdRoute *route_find(vaddr pc, bool insert)
     unsigned mask = (1u << XTD_ROUTE_BITS) - 1;
     unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_ROUTE_BITS);
 
+    /* A key of 0 marks a free slot: RIP 0, never code, has no route. */
+    if (!pc) {
+        return NULL;
+    }
     for (unsigned i = 0; i < 64; i++) {
         XtdRoute *r = &xtd_routes[(h + i) & mask];
         vaddr k = qatomic_load_acquire(&r->pc);
@@ -729,12 +733,55 @@ static void lut_set(vaddr pc, uintptr_t host)
 }
 
 /*
+ * Refills in progress, without the mmap lock, by thread: route refills an
+ * entry with its slot raised, and lut_clear_unit waits for every slot to
+ * drop before it clears.  Indexed by a hash of the thread (threads that
+ * share a slot add), one cache line each.
+ */
+#define XTD_REFILL_SLOTS 64     /* 1 << 6, lut_refill's hash */
+static struct {
+    uint32_t n;
+} QEMU_ALIGNED(64) xtd_refilling[XTD_REFILL_SLOTS];
+
+/*
+ * Make PC's entry lead to its route's host, if that is a unit, without the
+ * mmap lock.  The slot raised (W), a full barrier, the route read (R); a
+ * retirement changes routes (W), a full barrier, then reads the slots (R)
+ * in lut_clear_unit.  So either the retirement sees the slot and waits for
+ * the store, which its clear then removes, or this read sees the route
+ * changed and stores nothing: once lut_clear_unit returns, no entry leads
+ * into the unit, and none will.
+ */
+static void lut_refill(XtThread *t, XtdRoute *r, vaddr pc)
+{
+    uint32_t *slot = &xtd_refilling[((uintptr_t)t * 0x9e3779b97f4a7c15ull) >>
+                                    (64 - 6)].n;
+    uintptr_t host;
+
+    qatomic_inc(slot);
+    smp_mb();                   /* the slot raised before the route read */
+    host = qatomic_load_acquire(&r->host);
+    if (host > XTD_TCG) {
+        lut_set(pc, host);
+        act_inc(&xtd_stats.refills);
+    }
+    qatomic_dec(slot);          /* a release: after the entry's store */
+}
+
+/*
  * Empty the entries that lead into UI: {0, the miss path}.  An entry is
  * set only for a RIP whose route leads into a unit, and every such RIP is
  * in that unit's list (its entry, landings and joins).
  */
 static void lut_clear_unit(const XtdUnitInfo *ui)
 {
+    /* The routes into UI changed first: wait out the refills (lut_refill). */
+    smp_mb();
+    for (unsigned i = 0; i < XTD_REFILL_SLOTS; i++) {
+        while (qatomic_load_acquire(&xtd_refilling[i].n)) {
+            cpu_relax();
+        }
+    }
     for (unsigned k = 0; k < ui->npcs; k++) {
         vaddr pc = xtd_pcs[ui->pcs + k];
         uint64_t *e = xtd_lut + 2 * (pc & ((1u << XTD_LUT_BITS) - 1));
@@ -2154,16 +2201,8 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
     host = r ? qatomic_load_acquire(&r->host) : 0;
     if (host > XTD_TCG &&
         qatomic_read(&xtd_lut[2 * (pc & ((1u << XTD_LUT_BITS) - 1))]) != pc) {
-        /*
-         * The table missed (another RIP took the entry): refill it, under
-         * the lock, so that a retirement's clearing comes after.
-         */
-        WITH_MMAP_LOCK_GUARD() {
-            if (qatomic_read(&r->host) == host) {
-                lut_set(pc, host);
-                xtd_stats.refills++;
-            }
-        }
+        /* The table missed (another RIP took the entry): refill it. */
+        lut_refill(t, r, pc);
     }
     if (!host) {
         bool ok;
