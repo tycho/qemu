@@ -1813,6 +1813,34 @@ static int cpu_exec_setjmp(CPUState *cpu, SyncClocks *sc)
     return cpu_exec_loop(cpu, sc);
 }
 
+#ifdef CONFIG_USER_ONLY
+/*
+ * [EXP] A grace period waits for every reader, and a vCPU in cpu_exec is
+ * one for as long as it runs translated code: one looping there would
+ * hold up every grace period, and with it rcu_register_thread (the
+ * registry's lock is held meanwhile), until its next exit.  So a grace
+ * period that has waited asks it to leave (cpu_exit), as system mode's
+ * vCPU threads do.
+ */
+typedef struct UserForceRcu {
+    Notifier notifier;
+    CPUState *cpu;
+    bool added;
+} UserForceRcu;
+
+static __thread UserForceRcu user_force_rcu;
+
+static void user_force_rcu_notify(Notifier *n, void *data)
+{
+    UserForceRcu *f = container_of(n, UserForceRcu, notifier);
+    CPUState *cpu = qatomic_read(&f->cpu);
+
+    if (cpu) {
+        cpu_exit(cpu);
+    }
+}
+#endif
+
 int cpu_exec(CPUState *cpu)
 {
     struct rcu_reader_data *rcu;
@@ -1833,6 +1861,15 @@ int cpu_exec(CPUState *cpu)
     }
 #endif
 
+#ifdef CONFIG_USER_ONLY
+    /* Before the read lock: adding takes the registry's lock. */
+    if (!user_force_rcu.added) {
+        user_force_rcu.notifier.notify = user_force_rcu_notify;
+        rcu_add_force_rcu_notifier(&user_force_rcu.notifier);
+        user_force_rcu.added = true;
+    }
+    qatomic_set(&user_force_rcu.cpu, cpu);
+#endif
     rcu = get_ptr_rcu_reader();
     rcu_read_lock_reader(rcu);
     cpu_exec_enter(cpu);
@@ -1848,6 +1885,9 @@ int cpu_exec(CPUState *cpu)
     excp = cpu_exec_setjmp(cpu, &sc);
 
     cpu_exec_exit(cpu);
+#ifdef CONFIG_USER_ONLY
+    qatomic_set(&user_force_rcu.cpu, NULL);
+#endif
     rcu_read_unlock_reader(rcu);
     return excp;
 }
