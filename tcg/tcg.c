@@ -374,6 +374,7 @@ bool tcg_vecmem;
 bool tcg_vperm;
 bool tcg_vpermvar;
 bool tcg_vint;
+bool tcg_gather;
 bool tcg_ssefp_vec;
 bool tcg_ssefp_native;
 bool tcg_dse;
@@ -9782,6 +9783,33 @@ static bool tcg_reg_alloc_extract_mem(TCGContext *s, const TCGOp *op)
     return true;
 }
 
+/*
+ * Whether input @ts, tied to an output by @arg_ct, can be operated on in
+ * place although it is a pinned global (readonly to the allocator, its
+ * register reserved): a vector op whose only output is that same global,
+ * unpaired, that needn't be in a new register and whose constraints
+ * accept the global's register.  Vector ops don't fault, so the global
+ * can't be seen half-written; an op writing a pinned register directly is
+ * what the outputs do already (tcg_reg_alloc_op).  Saves copying the
+ * global to a scratch register and the result back.
+ */
+static bool tied_pinned_in_place(const TCGOp *op,
+                                 const TCGArgConstraint *args_ct,
+                                 const TCGArgConstraint *arg_ct,
+                                 const TCGTemp *ts)
+{
+    const TCGOpDef *def = &tcg_op_defs[op->opc];
+    const TCGArgConstraint *o = &args_ct[arg_ct->alias_index];
+
+    return ts->pinned && ts->base_type >= TCG_TYPE_V64 && !ts->desc &&
+           ts->val_type == TEMP_VAL_REG &&
+           (def->flags & TCG_OPF_VECTOR) && def->nb_oargs == 1 &&
+           arg_temp(op->args[arg_ct->alias_index]) == ts &&
+           !o->newreg && o->pair == 0 &&
+           tcg_regset_test_reg(arg_ct->regs, ts->reg) &&
+           tcg_regset_test_reg(o->regs, ts->reg);
+}
+
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 {
     const TCGLifeData arg_life = op->life;
@@ -9901,11 +9929,14 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
                 /*
                  * If the input is readonly, then it cannot also be an
-                 * output and aliased to itself.  If the input is not
+                 * output and aliased to itself, except a pinned global
+                 * written by the op in place.  If the input is not
                  * dead after the instruction, we must allocate a new
                  * register and move it.
                  */
-                if (temp_readonly(ts) || !IS_DEAD_ARG(i)
+                if (tied_pinned_in_place(op, args_ct, arg_ct, ts)) {
+                    /* In the global's register: temp_load keeps it. */
+                } else if (temp_readonly(ts) || !IS_DEAD_ARG(i)
                     || args_ct[arg_ct->alias_index].newreg) {
                     allocate_new_reg = true;
                 } else if (ts->val_type == TEMP_VAL_REG) {
