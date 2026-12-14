@@ -878,6 +878,7 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f);
 bool xt_direct_ring_fault(XtThread *t, vaddr addr, XtNativeContext *ctx);
 void xt_direct_thread_end(XtThread *t);
 void xt_direct_print_stats(void);
+void xt_tb_map_flush(void);
 
 /* fault.c */
 bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx);

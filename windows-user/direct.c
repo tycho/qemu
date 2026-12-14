@@ -3334,25 +3334,54 @@ void xt_direct_print_stats(void)
 }
 
 static HANDLE xt_tb_map;
+static QemuMutex xt_tb_map_lock;
+static char xt_tb_map_buf[1 << 20];
+static size_t xt_tb_map_len;
+
+static void tb_map_write(void)
+{
+    IO_STATUS_BLOCK io;
+
+    if (xt_tb_map_len) {
+        NtWriteFile(xt_tb_map, NULL, NULL, NULL, &io, xt_tb_map_buf,
+                    xt_tb_map_len, NULL, NULL);
+        xt_tb_map_len = 0;
+    }
+}
 
 /*
  * Development: XTCG_TB_MAP=DIR writes DIR\\tb-map-<pid>.txt, each TB as it
  * is translated or installed from the cache: "T start size pc check
  * check_end icount cflags" (check: x-smc=check's entry check; check_end:
- * where an inline check ends, bytes from start).
+ * where an inline check ends, bytes from start).  Buffered, and written
+ * when the buffer fills and at the process's end.
  */
 static void tb_map_report(uint64_t guest_pc, TranslationBlock *tb,
                           const void *start)
 {
-    char buf[160];
-    IO_STATUS_BLOCK io;
+    char line[160];
     int n;
 
-    n = snprintf(buf, sizeof(buf), "T %p %x %" PRIx64 " %d %u %u %x\n", start,
-                 (unsigned)tb->tc.size, guest_pc, tb->smc_check,
+    n = snprintf(line, sizeof(line), "T %p %x %" PRIx64 " %d %u %u %x\n",
+                 start, (unsigned)tb->tc.size, guest_pc, tb->smc_check,
                  tb->smc_inline ? tb->smc_check_end : 0, tb->icount,
                  tb->cflags);
-    NtWriteFile(xt_tb_map, NULL, NULL, NULL, &io, buf, n, NULL, NULL);
+    qemu_mutex_lock(&xt_tb_map_lock);
+    if (xt_tb_map_len + n > sizeof(xt_tb_map_buf)) {
+        tb_map_write();
+    }
+    memcpy(xt_tb_map_buf + xt_tb_map_len, line, n);
+    xt_tb_map_len += n;
+    qemu_mutex_unlock(&xt_tb_map_lock);
+}
+
+void xt_tb_map_flush(void)
+{
+    if (xt_tb_map) {
+        qemu_mutex_lock(&xt_tb_map_lock);
+        tb_map_write();
+        qemu_mutex_unlock(&xt_tb_map_lock);
+    }
 }
 
 void xt_direct_init(void)
@@ -3361,6 +3390,7 @@ void xt_direct_init(void)
     xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
     xt_tb_map = out_open(getenv("XTCG_TB_MAP"), "tb-map", "txt");
     if (xt_tb_map) {
+        qemu_mutex_init(&xt_tb_map_lock);
         xt_tb_report = tb_map_report;
     }
     tcg_direct_ok = xtd_ok;
