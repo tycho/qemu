@@ -2887,20 +2887,17 @@ void HELPER(xsaveopt)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     do_xsave(env, ptr, rfbm, inuse, inuse, GETPC());
 }
 
-void HELPER(xsavec)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+/*
+ * Save in the compacted form.  Space is laid out for every requested
+ * component; only those in use are stored, and XSTATE_BV is cleared for
+ * the others.  The rest of the header is left alone.
+ */
+static void do_xsave_compacted(CPUX86State *env, target_ulong ptr,
+                               uint64_t rfbm, uintptr_t ra)
 {
-    uintptr_t ra = GETPC();
     uint64_t inuse, xcomp_bv;
     X86Access ac;
 
-    do_xsave_chk(env, ptr, ra);
-
-    /*
-     * Space is laid out for every requested component; only those in use
-     * are stored, and XSTATE_BV is cleared for the others.  The rest of
-     * the header is left alone.
-     */
-    rfbm &= env->xcr0;
     inuse = get_xinuse(env) & rfbm;
     xcomp_bv = rfbm | XCOMP_BV_COMPACTED;
 
@@ -2910,6 +2907,32 @@ void HELPER(xsavec)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     access_stq(&ac, ptr + XO(header.xstate_bv), inuse);
     access_stq(&ac, ptr + XO(header.xcomp_bv), xcomp_bv);
 }
+
+void HELPER(xsavec)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    uintptr_t ra = GETPC();
+
+    do_xsave_chk(env, ptr, ra);
+    do_xsave_compacted(env, ptr, rfbm & env->xcr0, ra);
+}
+
+#ifndef CONFIG_USER_ONLY
+void HELPER(xsaves)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    uintptr_t ra = GETPC();
+
+    do_xsave_chk(env, ptr, ra);
+    if (env->hflags & HF_CPL_MASK) {
+        raise_exception_ra(env, EXCP0D_GPF, ra);
+    }
+
+    /*
+     * The modified optimization is not implemented: everything in use
+     * is saved.
+     */
+    do_xsave_compacted(env, ptr, rfbm & (env->xcr0 | env->xss), ra);
+}
+#endif
 
 static void do_xrstor_fpu(X86Access *ac, target_ulong ptr)
 {
@@ -3094,11 +3117,18 @@ void HELPER(fxrstor)(CPUX86State *env, target_ulong ptr)
     do_fxrstor(&ac, ptr);
 }
 
+/*
+ * Check an XSAVE header for XRSTOR, or for XRSTORS if SUPERVISOR, which
+ * takes only the compacted form and the components enabled in XCR0 or
+ * IA32_XSS.
+ */
 static bool valid_xrstor_header(X86Access *ac, uint64_t *pxsbv,
-                                uint64_t *pxcbv, target_ulong ptr)
+                                uint64_t *pxcbv, target_ulong ptr,
+                                bool supervisor)
 {
     CPUX86State *env = ac->env;
     uint64_t xstate_bv, xcomp_bv, reserve0;
+    uint64_t enabled = env->xcr0 | (supervisor ? env->xss : 0);
     int i;
 
     xstate_bv = access_ldq(ac, ptr + XO(header.xstate_bv));
@@ -3115,8 +3145,9 @@ static bool valid_xrstor_header(X86Access *ac, uint64_t *pxsbv,
     if (xcomp_bv & XCOMP_BV_COMPACTED) {
         uint64_t format = xcomp_bv & ~XCOMP_BV_COMPACTED;
 
-        if (!(env->features[FEAT_XSAVE] & CPUID_XSAVE_XSAVEC) ||
-            (format & ~env->xcr0) || (xstate_bv & ~format) || reserve0) {
+        if (!(supervisor ||
+              (env->features[FEAT_XSAVE] & CPUID_XSAVE_XSAVEC)) ||
+            (format & ~enabled) || (xstate_bv & ~format) || reserve0) {
             return false;
         }
         for (i = 0; i < sizeof_field(X86XSaveHeader, reserved); i += 8) {
@@ -3131,7 +3162,7 @@ static bool valid_xrstor_header(X86Access *ac, uint64_t *pxsbv,
      * In standard form, bytes 23:8 must be zero -- which is both
      * XCOMP_BV and the following 64-bit field.
      */
-    if (xcomp_bv || reserve0) {
+    if (supervisor || xcomp_bv || reserve0) {
         return false;
     }
 
@@ -3247,23 +3278,21 @@ static void do_xrstor(X86Access *ac, target_ulong ptr, uint64_t rfbm,
 
 #undef XO
 
-void HELPER(xrstor)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+static void do_xrstor_insn(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
+                           bool supervisor, uintptr_t ra)
 {
-    uintptr_t ra = GETPC();
     X86Access ac;
     uint64_t xstate_bv, xcomp_bv;
     unsigned size, size_ext;
 
-    do_xsave_chk(env, ptr, ra);
-
     /* Begin with just the minimum size to validate the header. */
     size = sizeof(X86LegacyXSaveArea) + sizeof(X86XSaveHeader);
     access_prepare(&ac, env, ptr, size, MMU_DATA_LOAD, ra);
-    if (!valid_xrstor_header(&ac, &xstate_bv, &xcomp_bv, ptr)) {
+    if (!valid_xrstor_header(&ac, &xstate_bv, &xcomp_bv, ptr, supervisor)) {
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
 
-    rfbm &= env->xcr0;
+    rfbm &= env->xcr0 | (supervisor ? env->xss : 0);
     size_ext = xrstor_size(rfbm & xstate_bv, xcomp_bv);
     if (size < size_ext) {
         /* TODO: See if existing page probe has covered extra size. */
@@ -3272,6 +3301,27 @@ void HELPER(xrstor)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
 
     do_xrstor(&ac, ptr, rfbm, xstate_bv, xcomp_bv);
 }
+
+void HELPER(xrstor)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    uintptr_t ra = GETPC();
+
+    do_xsave_chk(env, ptr, ra);
+    do_xrstor_insn(env, ptr, rfbm, false, ra);
+}
+
+#ifndef CONFIG_USER_ONLY
+void HELPER(xrstors)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    uintptr_t ra = GETPC();
+
+    do_xsave_chk(env, ptr, ra);
+    if (env->hflags & HF_CPL_MASK) {
+        raise_exception_ra(env, EXCP0D_GPF, ra);
+    }
+    do_xrstor_insn(env, ptr, rfbm, true, ra);
+}
+#endif
 
 #if defined(CONFIG_USER_ONLY)
 void cpu_x86_fsave(CPUX86State *env, void *host, size_t len)
@@ -3361,7 +3411,7 @@ bool cpu_x86_xrstor(CPUX86State *env, void *host, size_t len, uint64_t rfbm)
     ac.size = sizeof(X86LegacyXSaveArea) + sizeof(X86XSaveHeader);
     assert(ac.size <= len);
 
-    if (!valid_xrstor_header(&ac, &xstate_bv, &xcomp_bv, 0)) {
+    if (!valid_xrstor_header(&ac, &xstate_bv, &xcomp_bv, 0, false)) {
         return false;
     }
     ac.size = MAX(ac.size, xrstor_size(rfbm & xstate_bv, xcomp_bv));
