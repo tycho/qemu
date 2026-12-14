@@ -6136,6 +6136,25 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         tcg_out_perm_vec(s, vece, a0, a1, a2, args[3]);
         break;
     case INDEX_op_concat_i64_vec:
+        if (const_args[1] && const_args[2]) {
+            /* A constant: a replicated one, else LDR Q from the pool. */
+            if (a1 == a2) {
+                tcg_out_dupi_vec(s, TCG_TYPE_V128, MO_64, a0, a1);
+            } else {
+                new_pool_l2(s, R_AARCH64_CONDBR19, s->code_ptr, 0, a1, a2);
+                tcg_out_insn(s, ldlit, LDR_v128, 0, a0);
+            }
+            break;
+        }
+        if (const_args[1] || const_args[2]) {
+            tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_TMP0,
+                         const_args[1] ? a1 : a2);
+            if (const_args[1]) {
+                a1 = TCG_REG_TMP0;
+            } else {
+                a2 = TCG_REG_TMP0;
+            }
+        }
         /*
          * FMOV into element 0, which writes the whole register and so
          * doesn't depend on its old value, then INS (general) into
@@ -6970,7 +6989,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_st_vec:
         return C_O0_I2(w, r);
     case INDEX_op_concat_i64_vec:
-        return C_O1_I2(w, r, r);
+        return C_O1_I2(w, ri, ri);
     case INDEX_op_qemu_ld_vec:
         return C_O1_I1(w, r);
     case INDEX_op_qemu_st_vec:
