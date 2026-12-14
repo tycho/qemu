@@ -124,6 +124,7 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-vexzero", "on" },
         { "x-crypto", "on" },
         { "x-sha-chain", "on" },
+        { "x-gather", "on" },
         { "x-alignfold", "on" },
         { "x-region", "on" },
         { "x-nzcv", "on" },
