@@ -2798,11 +2798,12 @@ static void do_xsave_components(X86Access *ac, target_ulong ptr,
         do_xsave_fpu(ac, ptr);
     }
     /*
-     * The standard form saves MXCSR whenever SSE state is requested, even
-     * where XSAVEOPT leaves out the XMM registers; the compacted form saves
-     * it with them.
+     * The standard form saves MXCSR whenever SSE or AVX state is requested,
+     * even where XSAVEOPT leaves out the XMM registers; the compacted form
+     * saves it with them.
      */
-    if ((xcomp_bv & XCOMP_BV_COMPACTED ? opt : rfbm) & XSTATE_SSE_MASK) {
+    if (xcomp_bv & XCOMP_BV_COMPACTED ? opt & XSTATE_SSE_MASK
+        : rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK)) {
         do_xsave_mxcsr(ac, ptr);
     }
     if (opt & XSTATE_SSE_MASK) {
@@ -3168,15 +3169,16 @@ static void do_xrstor(X86Access *ac, target_ulong ptr, uint64_t rfbm,
             memset(env->fpregs, 0, sizeof(env->fpregs));
         }
     }
+    /*
+     * The standard form of XRSTOR loads MXCSR from memory whenever SSE or
+     * AVX state is requested, whether or not their XSTATE_BV bits are set;
+     * the compacted form loads or initializes it with the XMM registers.
+     */
+    if (!(xcomp_bv & XCOMP_BV_COMPACTED) &&
+        (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK))) {
+        do_xrstor_mxcsr(ac, ptr);
+    }
     if (rfbm & XSTATE_SSE_MASK) {
-        /*
-         * The standard form of XRSTOR loads MXCSR from memory whether or
-         * not the XSTATE_BV bit is set; the compacted form initializes it
-         * with the XMM registers.
-         */
-        if (!(xcomp_bv & XCOMP_BV_COMPACTED)) {
-            do_xrstor_mxcsr(ac, ptr);
-        }
         if (xstate_bv & XSTATE_SSE_MASK) {
             if (xcomp_bv & XCOMP_BV_COMPACTED) {
                 do_xrstor_mxcsr(ac, ptr);
