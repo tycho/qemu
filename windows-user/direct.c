@@ -765,8 +765,7 @@ static void lut_refill(XtThread *t, XtdRoute *r, vaddr pc)
         lut_set(pc, host);
         act_inc(&xtd_stats.refills);
     }
-    smp_mb();                   /* the entry stored before the slot drops */
-    qatomic_dec(slot);
+    qatomic_dec(slot);          /* a release: after the entry's store */
 }
 
 /*
