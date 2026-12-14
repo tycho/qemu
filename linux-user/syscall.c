@@ -14472,7 +14472,19 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
 #if defined TARGET_NR_membarrier && defined __NR_membarrier
     case TARGET_NR_membarrier:
-        return get_errno(membarrier(arg1, arg2));
+        ret = get_errno(membarrier(arg1, arg2));
+        if (!is_error(ret) &&
+            arg1 == TARGET_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) {
+            /*
+             * Every other thread must run new code from now on, but one
+             * in the middle of translated code would run on in it:
+             * wait until each has left cpu_exec, so that it looks up
+             * its next TB.
+             */
+            start_exclusive();
+            end_exclusive();
+        }
+        return ret;
 #endif
 
 #if defined(TARGET_NR_copy_file_range) && defined(__NR_copy_file_range)
