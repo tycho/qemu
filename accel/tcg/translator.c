@@ -1669,7 +1669,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
          * A TB that loops back to its start (tcg_region) checks at its
          * loop label, so on every iteration as at its entry.
          */
-        smc_gen_check(db, tb, db->loop_label ? loop_op : smc_mark);
+        /* Measurement only: XTCG_SMC_LOOPONCE checks at entry alone. */
+        smc_gen_check(db, tb, db->loop_label && !getenv("XTCG_SMC_LOOPONCE")
+                              ? loop_op : smc_mark);
     }
 #endif
 
