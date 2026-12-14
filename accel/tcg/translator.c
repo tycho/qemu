@@ -1368,6 +1368,12 @@ static TCGOp *smc_gen_loop_period(DisasContextBase *db, TCGOp *mark)
     gen_set_label(recheck);
     at = QTAILQ_PREV(s->emit_before_op, link);
 
+    /* [EXP] XTCG_SMC_LOOP_CEIL: no period test, the check at entry only. */
+    if (getenv("XTCG_SMC_LOOP_CEIL")) {
+        s->emit_before_op = NULL;
+        return at;
+    }
+
     s->emit_before_op = db->smc_loop_br;
     tcg_gen_subi_i32(smc_loop_count, smc_loop_count, 1);
     tcg_gen_brcondi_i32(TCG_COND_TSTEQ, smc_loop_count, tcg_smc_loop - 1,
