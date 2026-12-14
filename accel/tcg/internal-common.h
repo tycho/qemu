@@ -120,6 +120,13 @@ extern bool tcg_ijlean;
 extern bool tcg_smc_check;
 
 /*
+ * x-smc-loop (user mode, with x-smc=check): 0, or the period N, a power of
+ * two: a TB that loops back to its start without storing checks its code
+ * at entry and on every Nth back edge, rather than on every iteration.
+ */
+extern uint32_t tcg_smc_loop;
+
+/*
  * x-smc=check-call: the check at a TB's entry is always a helper call,
  * not the checksum emitted in the TB (where the backend has crc32c).
  */

@@ -408,6 +408,12 @@ typedef struct CPUNegativeOffsetState {
 #endif
     IcountDecr icount_decr;
     bool can_do_io;
+    /*
+     * x-smc-loop: counts the back edges of TBs that loop with a periodic
+     * check of their code; its value matters only modulo the period.  A
+     * TCG global, so that a loop keeps it in a register.
+     */
+    uint32_t smc_loop;
 } CPUNegativeOffsetState;
 
 struct KVMState;
