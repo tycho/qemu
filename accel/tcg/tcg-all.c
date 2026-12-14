@@ -150,6 +150,8 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-slotplace", "on" },
         /* Inactive but for i386 guests with no guest base. */
         { "x-zext32", "on" },
+        /* A store-free loop checks its code every 64th iteration. */
+        { "x-smc-loop", "64" },
 #ifndef _WIN32
         /*
          * Self-modifying code found by checksums, and EFLAGS at a guest
