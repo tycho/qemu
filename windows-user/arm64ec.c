@@ -2312,6 +2312,7 @@ static void ec_process_term(HANDLE h, BOOL after, NTSTATUS status)
             }
         }
         xt_ec_stub_inject_report();
+        xt_tb_map_flush();
         if (xt_exit_report || getenv("XTCG_DIRECT_STATS")) {
             xt_direct_print_stats();
         }
