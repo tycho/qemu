@@ -424,6 +424,14 @@ extern bool tcg_vpermvar;
 extern bool tcg_vint;
 
 /*
+ * tcg_gather: with tcg_vint, x86 gathers whose mask is all ones loaded
+ * element by element in a shorter form: each address as base plus scaled
+ * index in one operation, which the backend can fold into the access, and
+ * the mask's state after each element as a constant.
+ */
+extern bool tcg_gather;
+
+/*
  * tcg_vexzero: x86 VEX.128 writes leave the upper half of their ymm
  * register pending zero until the state is next visible, so that a block
  * zeroes each register's upper half once.

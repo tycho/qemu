@@ -169,6 +169,9 @@ static void tcg_follow_settings(void)
     /* x-simd: VEX.128 upper halves zeroed once a block */
     tcg_vexzero = tcg_vecld;
 
+    /* x-simd: AVX2 gathers with an all-ones mask inline */
+    tcg_gather = tcg_vecld;
+
     /* x-crypto: SHA insns chained in the host's element order */
     tcg_sha_chain = tcg_crypto;
 

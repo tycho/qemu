@@ -2971,7 +2971,7 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
     TCGv_vec d[2], m[2];
     int d_ofs[2], m_ofs[2];
     TCGv_i64 t, all;
-    TCGv addr, base, a0;
+    TCGv addr, base, a0, idx;
     TCGLabel *slow, *done;
 
     if (!vint_can_direct(INDEX_op_insert_vec, esz)) {
@@ -2980,6 +2980,7 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
     t = tcg_temp_new_i64();
     all = tcg_temp_new_i64();
     addr = tcg_temp_new();
+    idx = tcg_gather ? tcg_temp_new() : NULL;
     slow = gen_new_label();
     done = gen_new_label();
 
@@ -3021,9 +3022,18 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
         } else {
             tcg_gen_ld_i64(t, tcg_env, index_ofs + offsetof(ZMMReg, ZMM_Q(i)));
         }
-        tcg_gen_trunc_i64_tl(addr, t);
-        tcg_gen_shli_tl(addr, addr, decode->mem.scale);
-        tcg_gen_add_tl(addr, addr, base);
+        if (tcg_gather) {
+            /*
+             * The index in a temp of its own, and base plus scaled index
+             * in one operation: a backend can fold that into the load.
+             */
+            tcg_gen_trunc_i64_tl(idx, t);
+            tcg_gen_lea_tl(addr, base, idx, decode->mem.scale, 0);
+        } else {
+            tcg_gen_trunc_i64_tl(addr, t);
+            tcg_gen_shli_tl(addr, addr, decode->mem.scale);
+            tcg_gen_add_tl(addr, addr, base);
+        }
         gen_lea_v_seg_dest(s, s->aflag, addr, addr, decode->mem.def_seg,
                            s->override);
         tcg_gen_qemu_ld_i64(t, addr, s->mem_index, esz | MO_LE);

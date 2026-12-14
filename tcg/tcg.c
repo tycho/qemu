@@ -374,6 +374,7 @@ bool tcg_vecmem;
 bool tcg_vperm;
 bool tcg_vpermvar;
 bool tcg_vint;
+bool tcg_gather;
 bool tcg_ssefp_vec;
 bool tcg_ssefp_native;
 bool tcg_dse;
