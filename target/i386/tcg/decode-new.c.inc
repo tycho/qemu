@@ -469,8 +469,12 @@ static void decode_group9(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
         X86_OP_ENTRY1(CMPXCHG8B,  M,q,  lock p_00 cpuid(CX8));
     static const X86OpEntry cmpxchg16b =
         X86_OP_ENTRY1(CMPXCHG16B, M,dq, lock p_00 cpuid(CX16));
+    static const X86OpEntry xrstors =
+        X86_OP_ENTRYr(XRSTORS,    M,y,  p_00 cpuid(XSAVES) chk(no_rex2));
     static const X86OpEntry xsavec =
         X86_OP_ENTRYw(XSAVEC,     M,y,  p_00 cpuid(XSAVEC) chk(no_rex2));
+    static const X86OpEntry xsaves =
+        X86_OP_ENTRYw(XSAVES,     M,y,  p_00 cpuid(XSAVES) chk(no_rex2));
 
     int modrm = get_modrm(s, env);
     int op = (modrm >> 3) & 7;
@@ -479,8 +483,12 @@ static void decode_group9(DisasContext *s, CPUX86State *env, X86OpEntry *entry, 
         *entry = group9_reg;
     } else if (op == 1) {
         *entry = REX_W(s) ? cmpxchg16b : cmpxchg8b;
+    } else if (op == 3) {
+        *entry = xrstors;
     } else if (op == 4) {
         *entry = xsavec;
+    } else if (op == 5) {
+        *entry = xsaves;
     } else {
         *entry = UNKNOWN_OPCODE;
     }
@@ -2991,6 +2999,8 @@ static bool has_cpuid_feature(DisasContext *s, X86CPUIDFeature cpuid)
         return (s->cpuid_xsave_features & CPUID_XSAVE_XSAVEOPT);
     case X86_FEAT_XSAVEC:
         return s->cpuid_xsave_features & CPUID_XSAVE_XSAVEC;
+    case X86_FEAT_XSAVES:
+        return s->cpuid_xsave_features & CPUID_XSAVE_XSAVES;
     }
     g_assert_not_reached();
 }

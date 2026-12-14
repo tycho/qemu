@@ -1046,8 +1046,7 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 #define TCG_APM_FEATURES 0
 #define TCG_6_EAX_FEATURES CPUID_6_EAX_ARAT
 #define TCG_XSAVE_FEATURES (CPUID_XSAVE_XSAVEOPT | CPUID_XSAVE_XSAVEC | \
-          CPUID_XSAVE_XGETBV1)
-          /* missing: CPUID_XSAVE_XSAVES */
+          CPUID_XSAVE_XGETBV1 | CPUID_XSAVE_XSAVES)
 #define TCG_14_0_ECX_FEATURES 0
 #define TCG_SGX_12_0_EAX_FEATURES 0
 #define TCG_SGX_12_0_EBX_FEATURES 0
@@ -9602,6 +9601,7 @@ static void x86_cpu_reset_hold(Object *obj, ResetType type)
 #endif
 
     env->xcr0 = xcr0;
+    env->xss = 0;
     cpu_x86_update_cr4(env, cr4);
 
     /*
