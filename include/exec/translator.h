@@ -86,6 +86,14 @@ struct DisasContextBase {
      */
     struct TCGLabel *loop_label;
     /*
+     * x-smc-loop: the branch back to loop_label (translator_loop_back),
+     * before which a periodic check of the TB's code may go; NULL if
+     * none may.  rep_reentry: the loop back re-enters the current insn
+     * (a repeated string insn), which gets no periodic check.
+     */
+    struct TCGOp *smc_loop_br;
+    bool rep_reentry;
+    /*
      * Whether the exit request is checked on the TB's backward and
      * indirect exits instead of at its entry (translator_edge_check).
      */
@@ -218,6 +226,14 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
  * false and emit nothing.
  */
 bool translator_loop_back(DisasContextBase *db, vaddr dest);
+
+/**
+ * translator_smc_loop_init:
+ *
+ * With x-smc-loop, create the TCG global that counts the back edges of
+ * loops with a periodic check of their code.  Called once, after tcg_init.
+ */
+void translator_smc_loop_init(void);
 
 /**
  * translator_edge_check
