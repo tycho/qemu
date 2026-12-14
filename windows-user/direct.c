@@ -690,6 +690,10 @@ static XtdRoute *route_find(vaddr pc, bool insert)
     unsigned mask = (1u << XTD_ROUTE_BITS) - 1;
     unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_ROUTE_BITS);
 
+    /* A key of 0 marks a free slot: RIP 0, never code, has no route. */
+    if (!pc) {
+        return NULL;
+    }
     for (unsigned i = 0; i < 64; i++) {
         XtdRoute *r = &xtd_routes[(h + i) & mask];
         vaddr k = qatomic_load_acquire(&r->pc);
