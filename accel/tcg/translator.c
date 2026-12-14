@@ -1319,6 +1319,7 @@ static TCGv_i32 smc_loop_count;
 
 void translator_smc_loop_init(void)
 {
+    smc_loop_stats = getenv("XTCG_SMC_LOOP_STATS") != NULL;
     smc_loop_count = tcg_global_mem_new_i32(tcg_env,
                                             offsetof(CPUState, neg.smc_loop) -
                                             sizeof(CPUState), "smc_loop");
@@ -1366,16 +1367,25 @@ static TCGOp *smc_gen_loop_period(DisasContextBase *db, TCGOp *mark)
     TCGOp *at;
 
     s->emit_before_op = mark ? QTAILQ_NEXT(mark, link) : QTAILQ_FIRST(&s->ops);
+    if (smc_loop_stats) {
+        gen_helper_smc_loop_stat(tcg_constant_i32(SMC_LOOP_ENTRY));
+    }
     gen_set_label(recheck);
     at = QTAILQ_PREV(s->emit_before_op, link);
 
     s->emit_before_op = db->smc_loop_br;
+    if (smc_loop_stats) {
+        gen_helper_smc_loop_stat(tcg_constant_i32(SMC_LOOP_BACKEDGE));
+    }
     tcg_gen_subi_i32(smc_loop_count, smc_loop_count, 1);
     tcg_gen_brcondi_i32(TCG_COND_TSTEQ, smc_loop_count, tcg_smc_loop - 1,
                         slow);
 
     s->emit_before_op = QTAILQ_NEXT(db->smc_loop_br, link);
     gen_set_label(slow);
+    if (smc_loop_stats) {
+        gen_helper_smc_loop_stat(tcg_constant_i32(SMC_LOOP_RECHECK));
+    }
     tcg_gen_br(recheck);
     s->emit_before_op = NULL;
     return at;

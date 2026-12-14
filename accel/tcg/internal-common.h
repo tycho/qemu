@@ -127,6 +127,14 @@ extern bool tcg_smc_check;
 extern uint32_t tcg_smc_loop;
 
 /*
+ * [DEV] XTCG_SMC_LOOP_STATS: counters of x-smc-loop's checks, for tests
+ * (helper calls in the loops: never in timed builds).
+ */
+enum { SMC_LOOP_ENTRY, SMC_LOOP_RECHECK, SMC_LOOP_BACKEDGE };
+extern bool smc_loop_stats;
+void smc_loop_stats_print(void);
+
+/*
  * x-smc=check-call: the check at a TB's entry is always a helper call,
  * not the checksum emitted in the TB (where the backend has crc32c).
  */

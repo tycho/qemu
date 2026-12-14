@@ -319,3 +319,4 @@ DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
 /* User mode only; system mode has stubs (target-common code includes this) */
 DEF_HELPER_2(tb_smc_check, void, env, ptr)
 DEF_HELPER_2(tb_smc_stale, noreturn, env, ptr)
+DEF_HELPER_FLAGS_1(smc_loop_stat, TCG_CALL_NO_RWG, void, i32)

@@ -749,9 +749,53 @@ void tb_lock_page0(tb_page_addr_t address)
  * which the main loop translates again.  The guest state is that at the
  * start, but a chained entry may not have stored the PC.
  */
+/*
+ * [DEV] XTCG_SMC_LOOP_STATS: per thread, the check last reached (entry
+ * or periodic) and the back edges since; process-wide counts.
+ */
+bool smc_loop_stats;
+static __thread int smc_loop_last = SMC_LOOP_ENTRY;
+static __thread uint64_t smc_loop_since;
+static uint64_t smc_loop_n[3], smc_loop_maxgap;
+static uint64_t smc_loop_stale[2], smc_loop_ifault[2], smc_loop_hfault[2];
+
+void HELPER(smc_loop_stat)(uint32_t what)
+{
+    qatomic_inc(&smc_loop_n[what]);
+    if (what == SMC_LOOP_BACKEDGE) {
+        uint64_t gap = ++smc_loop_since, max;
+
+        while (gap > (max = qatomic_read(&smc_loop_maxgap)) &&
+               qatomic_cmpxchg(&smc_loop_maxgap, max, gap) != max) {
+            continue;
+        }
+    } else {
+        smc_loop_last = what;
+        smc_loop_since = 0;
+    }
+}
+
+void smc_loop_stats_print(void)
+{
+    if (smc_loop_stats) {
+        fprintf(stderr, "xtcg-smc-loop: entries %" PRIu64 " rechecks %" PRIu64
+                " backedges %" PRIu64 " maxgap %" PRIu64
+                " stale %" PRIu64 "/%" PRIu64 " ifault %" PRIu64 "/%" PRIu64
+                " hfault %" PRIu64 "/%" PRIu64 "\n",
+                smc_loop_n[0], smc_loop_n[1], smc_loop_n[2], smc_loop_maxgap,
+                smc_loop_stale[0], smc_loop_stale[1], smc_loop_ifault[0],
+                smc_loop_ifault[1], smc_loop_hfault[0], smc_loop_hfault[1]);
+    }
+}
+
 static void G_NORETURN tb_smc_stale(CPUState *cpu, TranslationBlock *tb)
 {
     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+
+    if (smc_loop_stats) {
+        qatomic_inc(&smc_loop_stale[smc_loop_last]);
+        smc_loop_last = SMC_LOOP_ENTRY;
+    }
 
     mmap_lock();
     tb_phys_invalidate(tb, -1);
@@ -810,6 +854,9 @@ uintptr_t tb_smc_inline_fault(uintptr_t host_pc, uintptr_t host_addr)
         host_addr - (uintptr_t)g2h_untagged_vaddr(tb->pc) >= tb->smc_len) {
         return 0;
     }
+    if (smc_loop_stats) {
+        qatomic_inc(&smc_loop_ifault[smc_loop_last]);
+    }
     return (uintptr_t)tb->smc_stale;
 }
 
@@ -818,6 +865,9 @@ void tb_smc_check_fault(CPUState *cpu)
     TranslationBlock *tb = cpu->smc_check_tb;
 
     cpu->smc_check_tb = NULL;
+    if (smc_loop_stats) {
+        qatomic_inc(&smc_loop_hfault[smc_loop_last]);
+    }
     tb_smc_stale(cpu, tb);
 }
 

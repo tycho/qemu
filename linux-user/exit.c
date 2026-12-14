@@ -25,6 +25,7 @@
 #include "tcg/tcg-cache.h"
 #include "exec/mmap-lock.h"
 #include "accel/tcg/tb-context.h"
+#include "accel/tcg/internal-common.h"
 
 #ifdef CONFIG_GCOV
 extern void __gcov_dump(void);
@@ -89,6 +90,7 @@ void preexit_cleanup(CPUArchState *env, int code)
             tcg_cache_store_foreach(cache_dump, NULL);
             mmap_unlock();
         }
+        smc_loop_stats_print();
         tcg_cache_dir_exit();
         cache_save("XTCG_CACHE_SAVE", false);
         cache_save("XTCG_CACHE_SAVEPACK", true);
