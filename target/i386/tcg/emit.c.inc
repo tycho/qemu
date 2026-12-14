@@ -2957,6 +2957,26 @@ VINT_SHIFTV(VPSRAV, vpsrav, INDEX_op_sarv_vec)
  * after it; NULL, with nothing emitted, when the host can't insert
  * elements.  qidx: 64-bit indices.
  */
+/*
+ * A gather's mask half after its element j of n (n: the half's
+ * participating elements, all ones before): elements up to j zero, those
+ * above all ones, the rest of the half zero.
+ */
+static void gen_vint_gather_mask(TCGv_vec m, MemOp esz, int j, int n)
+{
+    uint64_t q[2] = { 0, 0 };
+    int w = 8 << esz;
+
+    if (j == n - 1) {
+        tcg_gen_dupi_vec(MO_64, m, 0);
+        return;
+    }
+    for (int e = j + 1; e < n; e++) {
+        q[e * w / 64] |= MAKE_64BIT_MASK(e * w % 64, w);
+    }
+    tcg_gen_concat_i64_vec(m, tcg_constant_i64(q[0]), tcg_constant_i64(q[1]));
+}
+
 static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
                                  bool qidx)
 {
@@ -2973,9 +2993,19 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
     TCGv_i64 t, all;
     TCGv addr, base, a0, idx;
     TCGLabel *slow, *done;
+    bool mconst;
 
     if (!vint_can_direct(INDEX_op_insert_vec, esz)) {
         return NULL;
+    }
+    /*
+     * With x-gather, the mask must be all ones in every participating
+     * element: then its state after each element is a constant.  A mask
+     * with other bits set goes to the helper, which keeps them at a fault.
+     */
+    mconst = tcg_gather && vint_can_direct(INDEX_op_concat_i64_vec, MO_64);
+    if (mconst) {
+        signs = -1;
     }
     t = tcg_temp_new_i64();
     all = tcg_temp_new_i64();
@@ -2991,7 +3021,9 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
                        vector_elem_offset(&decode->op[1], MO_64, k));
         tcg_gen_and_i64(all, all, t);
     }
-    tcg_gen_andi_i64(all, all, signs);
+    if (!mconst) {
+        tcg_gen_andi_i64(all, all, signs);
+    }
     tcg_gen_brcondi_i64(TCG_COND_NE, all, signs, slow);
 
     for (int h = 0; h < halves; h++) {
@@ -3000,7 +3032,9 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
         d_ofs[h] = vector_elem_offset(&decode->op[0], MO_128, h);
         m_ofs[h] = vector_elem_offset(&decode->op[1], MO_128, h);
         tcg_gen_ld_vec(d[h], tcg_env, d_ofs[h]);
-        tcg_gen_ld_vec(m[h], tcg_env, m_ofs[h]);
+        if (!mconst) {
+            tcg_gen_ld_vec(m[h], tcg_env, m_ofs[h]);
+        }
     }
     /*
      * The base register plus displacement, without the segment: each
@@ -3039,7 +3073,11 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
         tcg_gen_qemu_ld_i64(t, addr, s->mem_index, esz | MO_LE);
         tcg_gen_insert_vec_i64(esz, d[h], d[h], t, j);
         tcg_gen_st_vec(d[h], tcg_env, d_ofs[h]);
-        tcg_gen_insert_vec_i64(esz, m[h], m[h], tcg_constant_i64(0), j);
+        if (mconst) {
+            gen_vint_gather_mask(m[h], esz, j, MIN(n - h * per_half, per_half));
+        } else {
+            tcg_gen_insert_vec_i64(esz, m[h], m[h], tcg_constant_i64(0), j);
+        }
         tcg_gen_st_vec(m[h], tcg_env, m_ofs[h]);
     }
 
@@ -3055,8 +3093,12 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
         } else {
             tcg_gen_insert_vec_i64(MO_64, d[0], d[0], tcg_constant_i64(0), 1);
             tcg_gen_st_vec(d[0], tcg_env, d_ofs[0]);
-            tcg_gen_insert_vec_i64(MO_64, m[0], m[0], tcg_constant_i64(0), 1);
-            tcg_gen_st_vec(m[0], tcg_env, m_ofs[0]);
+            if (!mconst) {
+                /* (Else the last element's constant is zero.) */
+                tcg_gen_insert_vec_i64(MO_64, m[0], m[0],
+                                       tcg_constant_i64(0), 1);
+                tcg_gen_st_vec(m[0], tcg_env, m_ofs[0]);
+            }
         }
     }
     tcg_gen_br(done);
