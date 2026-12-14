@@ -2029,6 +2029,7 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
     }
 
     /* Go to the main loop but reenter the same instruction.  */
+    s->base.rep_reentry = true;
     gen_jmp_rel_csize(s, -cur_insn_len(s), 0);
 
     if (can_loop) {
