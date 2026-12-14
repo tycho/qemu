@@ -14455,7 +14455,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_membarrier:
         ret = get_errno(membarrier(arg1, arg2));
         if (!is_error(ret) &&
-            arg1 == TARGET_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) {
+            (int)arg1 == TARGET_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) {
             /*
              * Every other thread must run new code from now on, but one
              * in the middle of translated code would run on in it:
