@@ -2799,6 +2799,9 @@ struct target_mount_attr_ver0 {
 /* flags for mlock2() */
 #define TARGET_MLOCK_ONFAULT    0x01
 
+/* membarrier(2) commands */
+#define TARGET_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE (1 << 5)
+
 #if (defined(TARGET_I386) && defined(TARGET_ABI32)) || \
     (defined(TARGET_ARM) && defined(TARGET_ABI32)) || \
     defined(TARGET_M68K) || defined(TARGET_MICROBLAZE) || \
