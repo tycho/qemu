@@ -3106,6 +3106,64 @@ static TCGLabel *gen_vint_gather(DisasContext *s, X86DecodedInsn *decode,
     return done;
 }
 
+/*
+ * There are two output operands, so zero OP1's high 128 bits in the
+ * VEX.128 case.
+ */
+static void gen_vsib_avx_zero_high(DisasContext *s, X86DecodedInsn *decode)
+{
+    if (!s->vex_l) {
+        int ymmh_ofs = vector_elem_offset(&decode->op[1], MO_128, 1);
+
+        tcg_gen_gvec_dup_imm(MO_64, ymmh_ofs, 16, 16, 0);
+    }
+}
+
+/*
+ * tcg_gather: after the helper, a gather's slow path leaves for the next
+ * insn instead of joining the inline path.  The join would be a label
+ * reached by two paths, where the register allocator keeps no global in a
+ * register: every global the inline path left in one (a destination's
+ * upper half, an accumulator) would go to env before it and come back
+ * after it.  With the slow path gone, the inline path reaches the code
+ * after the insn alone, and in a loop keeps its registers across.
+ *
+ * Not where the end of the block has work to do after the insn (a single
+ * step, clearing RF, the interrupt shadow), nor with icount or plugins,
+ * which count the block's insns as run.
+ */
+static bool gen_vint_gather_can_exit(DisasContext *s)
+{
+    return tcg_gather &&
+           !(s->flags & (HF_TF_MASK | HF_RF_MASK | HF_INHIBIT_IRQ_MASK)) &&
+           !(tb_cflags(s->base.tb) & (CF_USE_ICOUNT | CF_SINGLE_STEP)) &&
+           !s->base.plugin_enabled && s->cc_op != CC_OP_COX;
+}
+
+/*
+ * The slow path's exit to the next insn: the rest of the insn (the
+ * zeroing of both outputs' upper halves for VEX.128, as the writeback
+ * does), then the state an exit stores (cc_op, pending upper-half
+ * zeroing), on this path alone: the inline path still owes it all.
+ */
+static void gen_vint_gather_exit(DisasContext *s, X86DecodedInsn *decode)
+{
+    bool dirty = s->cc_op_dirty;
+    uint16_t pending = s->ymmh_pending;
+    target_ulong pc_save = s->pc_save;
+    X86OpUnit unit = decode->op[0].unit;
+
+    gen_vsib_avx_zero_high(s, decode);
+    gen_writeback(s, decode, 0, s->T0);
+    gen_update_cc_op(s);
+    gen_update_eip_next(s);
+    gen_lookup_and_goto_ptr(s, DISAS_JUMP);
+    s->cc_op_dirty = dirty;
+    s->ymmh_pending = pending;
+    s->pc_save = pc_save;
+    decode->op[0].unit = unit;
+}
+
 /* Same as above, but with extra arguments to the helper.  */
 static inline void gen_vsib_avx(DisasContext *s, X86DecodedInsn *decode,
                                 bool qidx,
@@ -3136,18 +3194,13 @@ static inline void gen_vsib_avx(DisasContext *s, X86DecodedInsn *decode,
     tcg_gen_addi_ptr(index, tcg_env, ZMM_OFFSET(decode->mem.index));
     fn(tcg_env, OP_PTR0, OP_PTR1, index, s->A0, seg_base,
        tcg_constant_i32(desc));
+    if (done && gen_vint_gather_can_exit(s)) {
+        gen_vint_gather_exit(s, decode);
+    }
     if (done) {
         gen_set_label(done);
     }
-
-    /*
-     * There are two output operands, so zero OP1's high 128 bits
-     * in the VEX.128 case.
-     */
-    if (!s->vex_l) {
-        int ymmh_ofs = vector_elem_offset(&decode->op[1], MO_128, 1);
-        tcg_gen_gvec_dup_imm(MO_64, ymmh_ofs, 16, 16, 0);
-    }
+    gen_vsib_avx_zero_high(s, decode);
 }
 #define VSIB_AVX(uname, lname, qidx)                                               \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \
