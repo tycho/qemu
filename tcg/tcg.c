@@ -4194,6 +4194,13 @@ static bool xblk_select_loops(TCGContext *s)
         for (int i = 0; i < l->nb_loopregs; i++) {
             TCGRegSet ok = tcg_target_available_regs[lr[i].ts->type] & ~taken;
 
+            /*
+             * Leave one register of the type free of homes: the back
+             * edge moves a global out of another's home through it.
+             */
+            if (ctpop64(ok) < 2) {
+                continue;
+            }
             for (int k = 0; k < ARRAY_SIZE(tcg_target_reg_alloc_order); k++) {
                 TCGReg r = tcg_target_reg_alloc_order[k];
 
