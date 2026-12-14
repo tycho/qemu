@@ -2618,6 +2618,22 @@ void HELPER(frstor)(CPUX86State *env, target_ulong ptr, int data32)
 
 #define XO(X)  offsetof(X86XSaveArea, X)
 
+/* XCOMP_BV bit 63: the area is in the compacted form.  */
+#define XCOMP_BV_COMPACTED  (1ULL << 63)
+
+/*
+ * The offset of state component BIT in an XSAVE area whose header has
+ * XCOMP_BV: STD in the standard form; in the compacted form, the
+ * components set in XCOMP_BV follow the header in order.
+ */
+static target_ulong xsave_offset(uint64_t xcomp_bv, int bit, target_ulong std)
+{
+    if (xcomp_bv & XCOMP_BV_COMPACTED) {
+        return xsave_area_size(xcomp_bv & MAKE_64BIT_MASK(0, bit), true);
+    }
+    return std;
+}
+
 static void do_xsave_fpu(X86Access *ac, target_ulong ptr)
 {
     CPUX86State *env = ac->env;
@@ -2783,38 +2799,59 @@ static uint64_t get_xinuse(CPUX86State *env)
     return inuse;
 }
 
-static void do_xsave_access(X86Access *ac, target_ulong ptr, uint64_t rfbm,
-                            uint64_t inuse, uint64_t opt)
+/*
+ * Store the components in OPT, of those in RFBM, in the form XCOMP_BV
+ * selects; the caller writes the header.
+ */
+static void do_xsave_components(X86Access *ac, target_ulong ptr,
+                                uint64_t rfbm, uint64_t opt,
+                                uint64_t xcomp_bv)
 {
-    uint64_t old_bv, new_bv;
-
     if (opt & XSTATE_FP_MASK) {
         do_xsave_fpu(ac, ptr);
     }
-    if (rfbm & XSTATE_SSE_MASK) {
-        /* Note that saving MXCSR is not suppressed by XSAVEOPT.  */
+    /*
+     * The standard form saves MXCSR whenever SSE or AVX state is requested,
+     * even where XSAVEOPT leaves out the XMM registers; the compacted form
+     * saves it with them.
+     */
+    if (xcomp_bv & XCOMP_BV_COMPACTED ? opt & XSTATE_SSE_MASK
+        : rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK)) {
         do_xsave_mxcsr(ac, ptr);
     }
     if (opt & XSTATE_SSE_MASK) {
         do_xsave_sse(ac, ptr);
     }
     if (opt & XSTATE_YMM_MASK) {
-        do_xsave_ymmh(ac, ptr + XO(avx_state));
+        do_xsave_ymmh(ac, ptr + xsave_offset(xcomp_bv, XSTATE_YMM_BIT,
+                                             XO(avx_state)));
     }
     if (opt & XSTATE_BNDREGS_MASK) {
-        do_xsave_bndregs(ac, ptr + XO(mpx_state.bndreg));
+        do_xsave_bndregs(ac, ptr + xsave_offset(xcomp_bv, XSTATE_BNDREGS_BIT,
+                                                XO(mpx_state.bndreg)));
     }
     if (opt & XSTATE_BNDCSR_MASK) {
-        do_xsave_bndcsr(ac, ptr + XO(mpx_state.bndcsr));
+        do_xsave_bndcsr(ac, ptr + xsave_offset(xcomp_bv, XSTATE_BNDCSR_BIT,
+                                               XO(mpx_state.bndcsr)));
     }
     if (opt & XSTATE_PKRU_MASK) {
-        do_xsave_pkru(ac, ptr + XO(pkru_state));
+        do_xsave_pkru(ac, ptr + xsave_offset(xcomp_bv, XSTATE_PKRU_BIT,
+                                             XO(pkru_state)));
     }
 #ifdef TARGET_X86_64
     if (opt & XSTATE_APX_MASK) {
-        do_xsave_apx(ac, ptr + XO(apx_state));
+        do_xsave_apx(ac, ptr + xsave_offset(xcomp_bv, XSTATE_APX_BIT,
+                                            XO(apx_state)));
     }
 #endif
+}
+
+static void do_xsave_access(X86Access *ac, target_ulong ptr, uint64_t rfbm,
+                            uint64_t inuse, uint64_t opt)
+{
+    uint64_t old_bv, new_bv;
+
+    do_xsave_components(ac, ptr, rfbm, opt, 0);
 
     /* Update the XSTATE_BV field.  */
     old_bv = access_ldq(ac, ptr + XO(header.xstate_bv));
@@ -2862,6 +2899,53 @@ void HELPER(xsaveopt)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     uint64_t inuse = get_xinuse(env);
     do_xsave(env, ptr, rfbm, inuse, inuse, GETPC());
 }
+
+/*
+ * Save in the compacted form.  Space is laid out for every requested
+ * component; only those in use are stored, and XSTATE_BV is cleared for
+ * the others.  The rest of the header is left alone.
+ */
+static void do_xsave_compacted(CPUX86State *env, target_ulong ptr,
+                               uint64_t rfbm, uintptr_t ra)
+{
+    uint64_t inuse, xcomp_bv;
+    X86Access ac;
+
+    inuse = get_xinuse(env) & rfbm;
+    xcomp_bv = rfbm | XCOMP_BV_COMPACTED;
+
+    access_prepare(&ac, env, ptr, xsave_area_size(rfbm, true),
+                   MMU_DATA_STORE, ra);
+    do_xsave_components(&ac, ptr, rfbm, inuse, xcomp_bv);
+    access_stq(&ac, ptr + XO(header.xstate_bv), inuse);
+    access_stq(&ac, ptr + XO(header.xcomp_bv), xcomp_bv);
+}
+
+void HELPER(xsavec)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    uintptr_t ra = GETPC();
+
+    do_xsave_chk(env, ptr, ra);
+    do_xsave_compacted(env, ptr, rfbm & env->xcr0, ra);
+}
+
+#ifndef CONFIG_USER_ONLY
+void HELPER(xsaves)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    uintptr_t ra = GETPC();
+
+    do_xsave_chk(env, ptr, ra);
+    if (env->hflags & HF_CPL_MASK) {
+        raise_exception_ra(env, EXCP0D_GPF, ra);
+    }
+
+    /*
+     * The modified optimization is not implemented: everything in use
+     * is saved.
+     */
+    do_xsave_compacted(env, ptr, rfbm & (env->xcr0 | env->xss), ra);
+}
+#endif
 
 static void do_xrstor_fpu(X86Access *ac, target_ulong ptr)
 {
@@ -3046,23 +3130,52 @@ void HELPER(fxrstor)(CPUX86State *env, target_ulong ptr)
     do_fxrstor(&ac, ptr);
 }
 
+/*
+ * Check an XSAVE header for XRSTOR, or for XRSTORS if SUPERVISOR, which
+ * takes only the compacted form and the components enabled in XCR0 or
+ * IA32_XSS.
+ */
 static bool valid_xrstor_header(X86Access *ac, uint64_t *pxsbv,
-                                target_ulong ptr)
+                                uint64_t *pxcbv, target_ulong ptr,
+                                bool supervisor)
 {
+    CPUX86State *env = ac->env;
     uint64_t xstate_bv, xcomp_bv, reserve0;
+    uint64_t enabled = env->xcr0 | (supervisor ? env->xss : 0);
+    int i;
 
     xstate_bv = access_ldq(ac, ptr + XO(header.xstate_bv));
     xcomp_bv = access_ldq(ac, ptr + XO(header.xcomp_bv));
     reserve0 = access_ldq(ac, ptr + XO(header.reserve0));
     *pxsbv = xstate_bv;
+    *pxcbv = xcomp_bv;
 
     /*
-     * XCOMP_BV bit 63 indicates compact form, which we do not support,
-     * and thus must raise #GP.  That leaves us in standard form.
+     * XCOMP_BV bit 63 selects the compacted form, which needs XSAVEC.
+     * XCOMP_BV may name only components enabled in XCR0, XSTATE_BV only
+     * components in XCOMP_BV, and bytes 63:16 of the header must be zero.
+     */
+    if (xcomp_bv & XCOMP_BV_COMPACTED) {
+        uint64_t format = xcomp_bv & ~XCOMP_BV_COMPACTED;
+
+        if (!(supervisor ||
+              (env->features[FEAT_XSAVE] & CPUID_XSAVE_XSAVEC)) ||
+            (format & ~enabled) || (xstate_bv & ~format) || reserve0) {
+            return false;
+        }
+        for (i = 0; i < sizeof_field(X86XSaveHeader, reserved); i += 8) {
+            if (access_ldq(ac, ptr + XO(header.reserved) + i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /*
      * In standard form, bytes 23:8 must be zero -- which is both
      * XCOMP_BV and the following 64-bit field.
      */
-    if (xcomp_bv || reserve0) {
+    if (supervisor || xcomp_bv || reserve0) {
         return false;
     }
 
@@ -3070,8 +3183,25 @@ static bool valid_xrstor_header(X86Access *ac, uint64_t *pxsbv,
     return (xstate_bv & ~ac->env->xcr0) == 0;
 }
 
-static void do_xrstor(X86Access *ac, target_ulong ptr,
-                      uint64_t rfbm, uint64_t xstate_bv)
+/*
+ * The size of the XSAVE area XRSTOR reads to restore the components in
+ * RESTORE: up to the end of the last of them, which in the compacted form
+ * is where XCOMP_BV places it.
+ */
+static unsigned xrstor_size(uint64_t restore, uint64_t xcomp_bv)
+{
+    if (!(xcomp_bv & XCOMP_BV_COMPACTED)) {
+        return xsave_area_size(restore, false);
+    }
+    if (!restore) {
+        return xsave_area_size(0, true);
+    }
+    return xsave_area_size(xcomp_bv & MAKE_64BIT_MASK(0, 64 - clz64(restore)),
+                           true);
+}
+
+static void do_xrstor(X86Access *ac, target_ulong ptr, uint64_t rfbm,
+                      uint64_t xstate_bv, uint64_t xcomp_bv)
 {
     CPUX86State *env = ac->env;
 
@@ -3083,26 +3213,41 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
             memset(env->fpregs, 0, sizeof(env->fpregs));
         }
     }
-    if (rfbm & XSTATE_SSE_MASK) {
-        /* Note that the standard form of XRSTOR loads MXCSR from memory
-           whether or not the XSTATE_BV bit is set.  */
+    /*
+     * The standard form of XRSTOR loads MXCSR from memory whenever SSE or
+     * AVX state is requested, whether or not their XSTATE_BV bits are set;
+     * the compacted form loads or initializes it with the XMM registers.
+     */
+    if (!(xcomp_bv & XCOMP_BV_COMPACTED) &&
+        (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK))) {
         do_xrstor_mxcsr(ac, ptr);
+    }
+    if (rfbm & XSTATE_SSE_MASK) {
         if (xstate_bv & XSTATE_SSE_MASK) {
+            if (xcomp_bv & XCOMP_BV_COMPACTED) {
+                do_xrstor_mxcsr(ac, ptr);
+            }
             do_xrstor_sse(ac, ptr);
         } else {
+            if (xcomp_bv & XCOMP_BV_COMPACTED) {
+                cpu_set_mxcsr(env, 0x1f80);
+            }
             do_clear_sse(env);
         }
     }
     if (rfbm & XSTATE_YMM_MASK) {
         if (xstate_bv & XSTATE_YMM_MASK) {
-            do_xrstor_ymmh(ac, ptr + XO(avx_state));
+            do_xrstor_ymmh(ac, ptr + xsave_offset(xcomp_bv, XSTATE_YMM_BIT,
+                                                  XO(avx_state)));
         } else {
             do_clear_ymmh(env);
         }
     }
     if (rfbm & XSTATE_BNDREGS_MASK) {
         if (xstate_bv & XSTATE_BNDREGS_MASK) {
-            do_xrstor_bndregs(ac, ptr + XO(mpx_state.bndreg));
+            do_xrstor_bndregs(ac, ptr + xsave_offset(xcomp_bv,
+                                                     XSTATE_BNDREGS_BIT,
+                                                     XO(mpx_state.bndreg)));
             env->hflags |= HF_MPX_IU_MASK;
         } else {
             memset(env->bnd_regs, 0, sizeof(env->bnd_regs));
@@ -3111,7 +3256,9 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
     }
     if (rfbm & XSTATE_BNDCSR_MASK) {
         if (xstate_bv & XSTATE_BNDCSR_MASK) {
-            do_xrstor_bndcsr(ac, ptr + XO(mpx_state.bndcsr));
+            do_xrstor_bndcsr(ac, ptr + xsave_offset(xcomp_bv,
+                                                    XSTATE_BNDCSR_BIT,
+                                                    XO(mpx_state.bndcsr)));
         } else {
             memset(&env->bndcs_regs, 0, sizeof(env->bndcs_regs));
         }
@@ -3120,7 +3267,8 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
     if (rfbm & XSTATE_PKRU_MASK) {
         uint64_t old_pkru = env->pkru;
         if (xstate_bv & XSTATE_PKRU_MASK) {
-            do_xrstor_pkru(ac, ptr + XO(pkru_state));
+            do_xrstor_pkru(ac, ptr + xsave_offset(xcomp_bv, XSTATE_PKRU_BIT,
+                                                  XO(pkru_state)));
         } else {
             env->pkru = 0;
         }
@@ -3132,7 +3280,8 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
 #ifdef TARGET_X86_64
     if (rfbm & XSTATE_APX_MASK) {
         if (xstate_bv & XSTATE_APX_MASK) {
-            do_xrstor_apx(ac, ptr + XO(apx_state));
+            do_xrstor_apx(ac, ptr + xsave_offset(xcomp_bv, XSTATE_APX_BIT,
+                                                 XO(apx_state)));
         } else {
             do_clear_apx(ac);
         }
@@ -3142,31 +3291,50 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
 
 #undef XO
 
-void HELPER(xrstor)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+static void do_xrstor_insn(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
+                           bool supervisor, uintptr_t ra)
 {
-    uintptr_t ra = GETPC();
     X86Access ac;
-    uint64_t xstate_bv;
+    uint64_t xstate_bv, xcomp_bv;
     unsigned size, size_ext;
-
-    do_xsave_chk(env, ptr, ra);
 
     /* Begin with just the minimum size to validate the header. */
     size = sizeof(X86LegacyXSaveArea) + sizeof(X86XSaveHeader);
     access_prepare(&ac, env, ptr, size, MMU_DATA_LOAD, ra);
-    if (!valid_xrstor_header(&ac, &xstate_bv, ptr)) {
+    if (!valid_xrstor_header(&ac, &xstate_bv, &xcomp_bv, ptr, supervisor)) {
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
 
-    rfbm &= env->xcr0;
-    size_ext = xsave_area_size(rfbm & xstate_bv, false);
+    rfbm &= env->xcr0 | (supervisor ? env->xss : 0);
+    size_ext = xrstor_size(rfbm & xstate_bv, xcomp_bv);
     if (size < size_ext) {
         /* TODO: See if existing page probe has covered extra size. */
         access_prepare(&ac, env, ptr, size_ext, MMU_DATA_LOAD, ra);
     }
 
-    do_xrstor(&ac, ptr, rfbm, xstate_bv);
+    do_xrstor(&ac, ptr, rfbm, xstate_bv, xcomp_bv);
 }
+
+void HELPER(xrstor)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    uintptr_t ra = GETPC();
+
+    do_xsave_chk(env, ptr, ra);
+    do_xrstor_insn(env, ptr, rfbm, false, ra);
+}
+
+#ifndef CONFIG_USER_ONLY
+void HELPER(xrstors)(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+{
+    uintptr_t ra = GETPC();
+
+    do_xsave_chk(env, ptr, ra);
+    if (env->hflags & HF_CPL_MASK) {
+        raise_exception_ra(env, EXCP0D_GPF, ra);
+    }
+    do_xrstor_insn(env, ptr, rfbm, true, ra);
+}
+#endif
 
 #if defined(CONFIG_USER_ONLY)
 void cpu_x86_fsave(CPUX86State *env, void *host, size_t len)
@@ -3246,20 +3414,24 @@ bool cpu_x86_xrstor(CPUX86State *env, void *host, size_t len, uint64_t rfbm)
         .haddr1 = host,
         .env = env,
     };
-    uint64_t xstate_bv;
+    uint64_t xstate_bv, xcomp_bv;
 
     /*
      * Since this is only called from user-level signal handling,
      * we should have done the job correctly there.
      */
     assert((rfbm & ~env->xcr0) == 0);
-    ac.size = xsave_area_size(rfbm, false);
+    ac.size = sizeof(X86LegacyXSaveArea) + sizeof(X86XSaveHeader);
     assert(ac.size <= len);
 
-    if (!valid_xrstor_header(&ac, &xstate_bv, 0)) {
+    if (!valid_xrstor_header(&ac, &xstate_bv, &xcomp_bv, 0, false)) {
         return false;
     }
-    do_xrstor(&ac, 0, rfbm, xstate_bv);
+    ac.size = MAX(ac.size, xrstor_size(rfbm & xstate_bv, xcomp_bv));
+    if (ac.size > len) {
+        return false;
+    }
+    do_xrstor(&ac, 0, rfbm, xstate_bv, xcomp_bv);
     return true;
 }
 #endif
