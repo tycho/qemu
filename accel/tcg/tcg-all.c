@@ -43,6 +43,8 @@
 #include "qapi/qapi-builtin-visit.h"
 #include "qapi/qapi-visit-common.h"
 #include "qemu/units.h"
+#include "qemu/host-utils.h"
+#include "exec/translator.h"
 #include "qemu/target-info.h"
 #ifndef CONFIG_USER_ONLY
 #include "hw/core/boards.h"
@@ -105,6 +107,7 @@ static void tcg_accel_instance_init(Object *obj)
 
 bool one_insn_per_tb;
 bool tcg_smc_check;
+uint32_t tcg_smc_loop;
 /* x-faultflags=auto: loose where x-smc=check makes it safe. */
 static bool tcg_faultflags_auto;
 bool tcg_smc_call;
@@ -469,6 +472,11 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     page_init();
     tb_htable_init();
     tcg_init(s->tb_size * MiB, s->splitwx_enabled, max_threads);
+#ifdef CONFIG_USER_ONLY
+    if (tcg_smc_loop) {
+        translator_smc_loop_init();
+    }
+#endif
 
 #if defined(CONFIG_SOFTMMU)
     /*
@@ -1242,6 +1250,36 @@ static void tcg_set_smc(Object *obj, const char *value, Error **errp)
     }
 }
 
+static void tcg_get_smc_loop(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    uint32_t value = tcg_smc_loop;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void tcg_set_smc_loop(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value && (value < 2 || value > 65536 || !is_power_of_2(value))) {
+        error_setg(errp, "x-smc-loop must be 0 or a power of two "
+                   "from 2 to 65536");
+        return;
+    }
+#ifndef CONFIG_USER_ONLY
+    if (value) {
+        error_setg(errp, "x-smc-loop is only available in user mode");
+        return;
+    }
+#endif
+    tcg_smc_loop = value;
+}
+
 static char *tcg_get_cache(Object *obj, Error **errp)
 {
     switch (tcg_cache_mode) {
@@ -1615,6 +1653,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "and TBs of code that may change end after each insn that may "
         "store; user mode only) or check-call (the same, the CRC always "
         "by a helper call)");
+
+    object_class_property_add(oc, "x-smc-loop", "uint32", &uint32_type_info,
+                              tcg_get_smc_loop, tcg_set_smc_loop, NULL, NULL);
+    object_class_property_set_description(oc, "x-smc-loop",
+        "With x-smc=check, a TB that loops back to its start without "
+        "storing checks its code at entry and on every Nth back edge "
+        "(N a power of two up to 65536; user mode only); 0, on every "
+        "iteration");
 
     object_class_property_add_str(oc, "x-cache", tcg_get_cache,
                                   tcg_set_cache);

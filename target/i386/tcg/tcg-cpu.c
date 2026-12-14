@@ -108,10 +108,10 @@ static void x86_cpu_synchronize_from_tb(CPUState *cs,
         }
     }
     /*
-     * A keyed TB (tcg_ccentry), left before its first insn (an exit
-     * request, a stale SMC check): its entry flags state, which the jump
-     * into it didn't store.  A keyed TB has no internal loop, so nothing
-     * leaves it this way after running insns.
+     * A keyed TB (tcg_ccentry), left at its start (an exit request, a
+     * stale SMC check): its entry flags state, which the jump into it
+     * didn't store.  A keyed TB loops back to its start only in that state,
+     * so this holds after iterations of its loop as well.
      */
     if (tb_entry_key(tb)) {
         env->cc_op = tb_entry_key(tb) - 1;
