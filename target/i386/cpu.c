@@ -8930,7 +8930,9 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
                               x86_cpu_xsave_xss_components(cpu);
 
             *eax = env->features[FEAT_XSAVE];
-            *ebx = xsave_area_size(xstate, true);
+            /* The size for the components enabled now, as for sub-leaf 0.  */
+            *ebx = kvm_enabled() ? xsave_area_size(xstate, true)
+                                 : xsave_area_size(env->xcr0 | env->xss, true);
             *ecx = env->features[FEAT_XSAVE_XSS_LO];
             *edx = env->features[FEAT_XSAVE_XSS_HI];
         } else if (count < ARRAY_SIZE(x86_ext_save_areas) &&
