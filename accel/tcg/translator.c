@@ -174,6 +174,12 @@ bool translator_loop_back(DisasContextBase *db, vaddr dest)
     exit = gen_new_label();
     translator_exit_check(db, exit);
     tcg_gen_br(db->loop_label);
+#ifdef CONFIG_USER_ONLY
+    /* x-smc-loop: a periodic check of the TB's code may go before it. */
+    if (tcg_smc_loop && !db->rep_reentry) {
+        db->smc_loop_br = tcg_last_op();
+    }
+#endif
     gen_set_label(exit);
     tcg_gen_exit_tb(db->tb, TB_EXIT_REQUESTED);
     return true;
@@ -1134,12 +1140,13 @@ static bool smc_may_split(const DisasContextBase *db)
 }
 
 /*
- * Whether the ops from OP on may store to guest memory: a store, or a
- * helper call that may have side effects.
+ * Whether the ops from OP on, up to END (exclusive; NULL, to the last),
+ * may store to guest memory: a store, or a helper call that may have side
+ * effects.
  */
-static bool smc_ops_may_store(TCGOp *op)
+static bool smc_ops_may_store(TCGOp *op, TCGOp *end)
 {
-    for (; op; op = QTAILQ_NEXT(op, link)) {
+    for (; op && op != end; op = QTAILQ_NEXT(op, link)) {
         switch (op->opc) {
         case INDEX_op_qemu_st:
         case INDEX_op_qemu_st2:
@@ -1306,6 +1313,73 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
     s->smc_stale = stale;
     tb->smc_inline = true;
 }
+
+/* x-smc-loop: env->neg.smc_loop, a global (translator_smc_loop_init). */
+static TCGv_i32 smc_loop_count;
+
+void translator_smc_loop_init(void)
+{
+    smc_loop_count = tcg_global_mem_new_i32(tcg_env,
+                                            offsetof(CPUState, neg.smc_loop) -
+                                            sizeof(CPUState), "smc_loop");
+}
+
+/*
+ * x-smc-loop: whether the TB loops back to its start (translator_loop_back)
+ * with no op before the branch back that may store.
+ */
+static bool smc_loop_qualifies(DisasContextBase *db)
+{
+    return db->smc_loop_br &&
+           !smc_ops_may_store(QTAILQ_FIRST(&tcg_ctx->ops), db->smc_loop_br);
+}
+
+/*
+ * x-smc-loop: a TB that loops back to its start (translator_loop_back)
+ * and has no op before the branch back that may store (smc_loop_qualifies)
+ * checks its code at entry and on every tcg_smc_loop-th back edge of the
+ * thread, instead of on every iteration.  The loop can't have changed its
+ * own code, since nothing in it stores.  Other agents' changes are seen
+ * within the period; those that invalidate the TB (a flush, a mapping or
+ * protection change) make the thread leave it at once (tb->loops), as
+ * does membarrier's SYNC_CORE, which waits for it (linux-user).
+ *
+ *     recheck:  the check                 (after gen_tb_start's ops)
+ *     loop:     the body
+ *               the exit request's check
+ *               if (!(--smc_loop & (N - 1))) goto slow;
+ *               goto loop
+ *     slow:     goto recheck              (a stub reached by one branch)
+ *
+ * The stub keeps the loop's one unconditional branch back, so the
+ * register allocator keeps the loop's registers across iterations, the
+ * count's among them, and syncs only on the stub's path.  At the back
+ * edge the guest is at the TB's start, as at its entry, which is what the
+ * check's stale path assumes.  Returns the op after which the check goes:
+ * recheck's label.
+ */
+static TCGOp *smc_gen_loop_period(DisasContextBase *db, TCGOp *mark)
+{
+    TCGContext *s = tcg_ctx;
+    TCGLabel *recheck = gen_new_label();
+    TCGLabel *slow = gen_new_label();
+    TCGOp *at;
+
+    s->emit_before_op = mark ? QTAILQ_NEXT(mark, link) : QTAILQ_FIRST(&s->ops);
+    gen_set_label(recheck);
+    at = QTAILQ_PREV(s->emit_before_op, link);
+
+    s->emit_before_op = db->smc_loop_br;
+    tcg_gen_subi_i32(smc_loop_count, smc_loop_count, 1);
+    tcg_gen_brcondi_i32(TCG_COND_TSTEQ, smc_loop_count, tcg_smc_loop - 1,
+                        slow);
+
+    s->emit_before_op = QTAILQ_NEXT(db->smc_loop_br, link);
+    gen_set_label(slow);
+    tcg_gen_br(recheck);
+    s->emit_before_op = NULL;
+    return at;
+}
 #endif
 
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
@@ -1409,6 +1483,8 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
      * (the target's synchronize_from_tb).
      */
     db->loop_label = NULL;
+    db->smc_loop_br = NULL;
+    db->rep_reentry = false;
     db->region = NULL;
     db->region_capable = false;
     db->goto_tb_used = 0;
@@ -1550,7 +1626,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
 #ifdef CONFIG_USER_ONLY
         /* Stop after an insn that may store into the TB's own code.  */
-        if (smc_split && smc_ops_may_store(db->insn_start)) {
+        if (smc_split && smc_ops_may_store(db->insn_start, NULL)) {
             db->is_jmp = DISAS_TOO_MANY;
             break;
         }
@@ -1663,9 +1739,14 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     if (tcg_smc_check && smc_needs_check(db, tb)) {
         /*
          * A TB that loops back to its start (tcg_region) checks at its
-         * loop label, so on every iteration as at its entry.
+         * loop label, so on every iteration as at its entry, unless
+         * x-smc-loop gives it a periodic check.
          */
-        smc_gen_check(db, tb, db->loop_label ? loop_op : smc_mark);
+        if (smc_loop_qualifies(db)) {
+            smc_gen_check(db, tb, smc_gen_loop_period(db, smc_mark));
+        } else {
+            smc_gen_check(db, tb, db->loop_label ? loop_op : smc_mark);
+        }
     }
 #endif
 
