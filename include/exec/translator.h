@@ -118,6 +118,12 @@ struct DisasContextBase {
     struct TranslatorRegion *region;
     bool region_capable;
     unsigned goto_tb_used;
+    /*
+     * x-smc-trace: the most blocks this TB may hold as a checked trace (0:
+     * it is none), and the blocks it holds so far (translator_trace_fall).
+     */
+    int trace_max;
+    int trace_blocks;
 
     /*
      * Record insn data that we cannot read directly from host memory.
@@ -388,10 +394,46 @@ bool translator_region_backward(DisasContextBase *db, vaddr dest);
  * @slot: the goto_tb slot the front end would use (0 or 1)
  *
  * Set @slot to the goto_tb slot to use: the same, or in a multi-block
- * region a slot that is still free.  Return false if none is (leave the TB
- * by lookup instead).
+ * region or a checked trace with side exits a slot that is still free.
+ * Return false if none is (leave the TB by lookup instead).
  */
 bool translator_goto_tb_slot(DisasContextBase *db, int *slot);
+
+/**
+ * translator_goto_tb_numbered:
+ * @db: Disassembly context
+ *
+ * Whether the TB's goto_tb slots are numbered by the front end (0 and 1
+ * for a jump's two ways, and the others from those) rather than taken by
+ * translator_goto_tb_slot from those still free.
+ */
+bool translator_goto_tb_numbered(const DisasContextBase *db);
+
+/**
+ * translator_trace_fall:
+ * @db: Disassembly context
+ * @next: the fall-through of the conditional jump being translated
+ *
+ * x-smc-trace: whether a conditional jump, whose condition the front end
+ * has just emitted as a branch to a label, goes on within the TB to its
+ * fall-through, @next: the TB's code is checked at entry, @next is on its
+ * first page, the trace has fewer than its most blocks, and goto_tb slots
+ * are left for the side exit and the last block's two ways.  If so, the
+ * front end emits the taken side at the label, an exit from the TB as a
+ * TB ending at the jump has, calls translator_trace_side_exit, and goes
+ * on translating at @next.
+ */
+bool translator_trace_fall(DisasContextBase *db, vaddr next);
+
+/**
+ * translator_trace_side_exit:
+ * @db: Disassembly context
+ * @mark: the last op before the side exit
+ *
+ * x-smc-trace: set aside the ops emitted after @mark, a side exit that
+ * starts at its label and leaves the TB, to follow the TB's last block.
+ */
+void translator_trace_side_exit(DisasContextBase *db, struct TCGOp *mark);
 
 /**
  * translator_in_tb_pages:

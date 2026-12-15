@@ -3244,11 +3244,13 @@ static void gen_jmp_rel_1(DisasContext *s, MemOp ot, target_long diff,
         /*
          * x-flags=dead: first a jump that the main loop links only to a
          * TB that overwrites the condition codes, before they are stored;
-         * in TBs with slots to spare.
+         * in TBs with slots to spare, not in a checked trace's (whose
+         * slots go to its side exits).
          */
         if (use_flags_dead(s) &&
             (s->base.region ? translator_goto_tb_slot(&s->base, &dslot)
-                            : dslot <= TB_EXIT_IDXMAX)) {
+             : translator_goto_tb_numbered(&s->base) &&
+               dslot <= TB_EXIT_IDXMAX)) {
             tcg_gen_goto_tb_dead(dslot, tb_num);
             dead = true;
         }
@@ -3454,6 +3456,45 @@ static bool gen_jcc_checked_backedge(DisasContext *s, int b, int diff)
     gen_update_eip_cur(s);
     tcg_gen_exit_tb(NULL, 0);
     s->base.is_jmp = DISAS_NORETURN;
+    return true;
+}
+
+/*
+ * x-smc-trace: after a Jcc's condition branches to @taken (gen_jcc), go on
+ * to the fall-through within the TB (translator_trace_fall), with the
+ * taken side a side exit: at @taken, the exit a TB ending at this Jcc
+ * has, from the same state, set aside to follow the TB's last block.  The
+ * fall-through goes on from the state after the condition's preparation,
+ * as a TB's fall-through exit leaves it; the side exit's changes to the
+ * state are its own.  32- and 64-bit code only, where the fall-through
+ * is s->pc (16-bit code's IP wraps).  Returns false, emitting nothing,
+ * where the Jcc ends the TB.
+ */
+static bool gen_jcc_trace(DisasContext *s, int diff, TCGLabel *taken)
+{
+    DisasContext save;
+    DisasContextBase base;
+    target_ulong dest;
+    TCGOp *mark;
+
+    /* A jump back to the TB's start stays its loop (gen_jmp_rel_loops). */
+    if (!s->base.trace_max || !s->jmp_opt || !(CODE32(s) || CODE64(s)) ||
+        (tb_cflags(s->base.tb) & CF_PCREL) ||
+        !jmp_rel_dest(s, s->dflag, diff, &dest) ||
+        dest == s->base.pc_first ||
+        !translator_trace_fall(&s->base, s->pc)) {
+        return false;
+    }
+    save = *s;
+    mark = tcg_last_op();
+    gen_set_label(taken);
+    gen_jmp_rel(s, s->dflag, diff, 0);
+    translator_trace_side_exit(&s->base, mark);
+
+    base = s->base;
+    *s = save;
+    s->base = base;
+    s->base.is_jmp = DISAS_NEXT;
     return true;
 }
 

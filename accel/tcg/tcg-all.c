@@ -45,6 +45,7 @@
 #include "qemu/units.h"
 #include "qemu/host-utils.h"
 #include "exec/translator.h"
+#include "exec/translation-block.h"
 #include "qemu/target-info.h"
 #ifndef CONFIG_USER_ONLY
 #include "hw/core/boards.h"
@@ -225,6 +226,7 @@ static void tcg_accel_instance_init(Object *obj)
 bool one_insn_per_tb;
 bool tcg_smc_check;
 uint32_t tcg_smc_loop;
+uint32_t tcg_smc_trace;
 /* x-faultflags=auto: loose where x-smc=check makes it safe. */
 static bool tcg_faultflags_auto;
 bool tcg_smc_call;
@@ -1691,6 +1693,37 @@ static void tcg_set_smc_loop(Object *obj, Visitor *v, const char *name,
     tcg_smc_loop = value;
 }
 
+static void tcg_get_smc_trace(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    uint32_t value = tcg_smc_trace;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void tcg_set_smc_trace(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    /* K - 1 side exits and the last block's two jumps take 7 slots. */
+    if (value && (value < 2 || value > TB_JMP_SLOTS - 2)) {
+        error_setg(errp, "x-smc-trace must be 0 or from 2 to %d",
+                   TB_JMP_SLOTS - 2);
+        return;
+    }
+#ifndef CONFIG_USER_ONLY
+    if (value) {
+        error_setg(errp, "x-smc-trace is only available in user mode");
+        return;
+    }
+#endif
+    tcg_smc_trace = value;
+}
+
 static char *tcg_get_cache(Object *obj, Error **errp)
 {
     switch (tcg_cache_mode) {
@@ -2286,6 +2319,15 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "storing checks its code at entry and on every Nth back edge "
         "(N a power of two up to 65536; user mode only); 0, on every "
         "iteration");
+
+    object_class_property_add(oc, "x-smc-trace", "uint32", &uint32_type_info,
+                              tcg_get_smc_trace, tcg_set_smc_trace,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "x-smc-trace",
+        "With x-smc=check, a TB whose code is checked goes on past a "
+        "conditional jump to its fall-through on the same page, up to K "
+        "blocks (2 to 6; user mode only), the taken side leaving the TB; "
+        "0, a checked TB ends at its first conditional jump");
 
     object_class_property_add_str(oc, "x-cache", tcg_get_cache,
                                   tcg_set_cache);

@@ -127,6 +127,14 @@ extern bool tcg_smc_check;
 extern uint32_t tcg_smc_loop;
 
 /*
+ * x-smc-trace (user mode, with x-smc=check): 0, or the most blocks in a
+ * checked trace: a TB whose code is checked goes on past a conditional
+ * jump to its fall-through on the TB's first page, its taken side leaving
+ * the TB through a goto_tb slot of its own (translator_trace_fall).
+ */
+extern uint32_t tcg_smc_trace;
+
+/*
  * x-smc=check-call: the check at a TB's entry is always a helper call,
  * not the checksum emitted in the TB (where the backend has crc32c).
  */

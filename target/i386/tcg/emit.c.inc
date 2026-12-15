@@ -4779,6 +4779,9 @@ static void gen_Jcc(DisasContext *s, X86DecodedInsn *decode)
         return;
     }
     gen_jcc(s, decode->b & 0xf, taken);
+    if (gen_jcc_trace(s, decode->immediate, taken)) {
+        return;
+    }
     gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
 }
 

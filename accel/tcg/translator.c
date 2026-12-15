@@ -730,9 +730,14 @@ int translator_region_entry(const DisasContextBase *db)
     return r ? r->assumed[r->next - 1] : -1;
 }
 
+bool translator_goto_tb_numbered(const DisasContextBase *db)
+{
+    return !db->region && db->trace_blocks <= 1;
+}
+
 bool translator_goto_tb_slot(DisasContextBase *db, int *slot)
 {
-    if (!db->region) {
+    if (translator_goto_tb_numbered(db)) {
         return true;
     }
     for (int i = 0; i < TB_JMP_SLOTS; i++) {
@@ -745,6 +750,68 @@ bool translator_goto_tb_slot(DisasContextBase *db, int *slot)
         }
     }
     return false;
+}
+
+/* x-smc-trace: the side exits set aside (translator_trace_side_exit). */
+static __thread QTAILQ_HEAD(, TCGOp) trace_exits;
+
+/*
+ * x-smc-trace: a checked trace.  A TB whose code is checked at entry
+ * (x-smc=check) holds no units: its check covers its bytes from its
+ * start to its end, and a unit's blocks needn't be contiguous.  Instead
+ * it goes on past a conditional jump to the jump's fall-through, when
+ * that is on the TB's first page, so that one check covers a chain of
+ * guards.  The taken side leaves the TB through a goto_tb slot of its own,
+ * with the state a TB ending at the jump leaves.  Nothing else changes:
+ * an insn that may store still ends the TB, as do indirect jumps, calls
+ * and the page's end, so its bytes stay contiguous and it runs forward
+ * only, its check covering them all.
+ *
+ *   check (at entry)            the side exits, after the TB's end:
+ *   block 1; b.cond exit1       exit1: goto_tb n1; ...; exit_tb n1
+ *   block 2; b.cond exit2       exit2: goto_tb n2; ...; exit_tb n2
+ *   block 3, its own exits
+ *
+ * Once a side exit is linked, its conditional branch is too
+ * (tcg_goto_tb_cold).  The side exits allocate goto_tb slots from those
+ * still free, as a multi-block region does; the trace stops before a
+ * conditional jump while fewer than three are left: one for the side
+ * exit and two for the last block's jump.
+ */
+bool translator_trace_fall(DisasContextBase *db, vaddr next)
+{
+    unsigned used = db->goto_tb_used | (1u << TB_EXIT_REQUESTED);
+
+    if (db->trace_blocks >= db->trace_max ||
+        !translator_is_same_page(db, next) ||
+        db->num_insns >= db->max_insns || tcg_op_buf_full() ||
+        TB_JMP_SLOTS - ctpop32(used) < 3) {
+        return false;
+    }
+    db->trace_blocks++;
+    return true;
+}
+
+void translator_trace_side_exit(DisasContextBase *db, TCGOp *mark)
+{
+    TCGOp *op, *next;
+
+    for (op = QTAILQ_NEXT(mark, link); op; op = next) {
+        next = QTAILQ_NEXT(op, link);
+        QTAILQ_REMOVE(&tcg_ctx->ops, op, link);
+        QTAILQ_INSERT_TAIL(&trace_exits, op, link);
+    }
+}
+
+/* x-smc-trace: the side exits, after the TB's last block. */
+static void trace_put_side_exits(void)
+{
+    TCGOp *op;
+
+    while ((op = QTAILQ_FIRST(&trace_exits))) {
+        QTAILQ_REMOVE(&trace_exits, op, link);
+        QTAILQ_INSERT_TAIL(&tcg_ctx->ops, op, link);
+    }
 }
 
 bool translator_in_tb_pages(const DisasContextBase *db, vaddr addr)
@@ -1488,6 +1555,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->region = NULL;
     db->region_capable = false;
     db->goto_tb_used = 0;
+    db->trace_max = 0;
+    db->trace_blocks = 1;
+    QTAILQ_INIT(&trace_exits);
     if (tcg_region && !plugin_enabled
         && (tcg_ctx->exitreq_label || db->edge_checks)
         && !(cflags & CF_USE_ICOUNT)) {
@@ -1561,6 +1631,15 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 #ifdef CONFIG_USER_ONLY
     /* A TB of several blocks holds no checked code: none needs ending. */
     smc_split = smc_split && !db->region;
+    /*
+     * x-smc-trace: a TB whose first page is checked may go on past its
+     * conditional jumps (translator_trace_fall).  Not with plugins, whose
+     * callbacks count blocks as TBs.
+     */
+    if (tcg_smc_trace && smc_split && !plugin_enabled &&
+        smc_page_needs_check(db->pc_first & TARGET_PAGE_MASK)) {
+        db->trace_max = tcg_smc_trace;
+    }
 #endif
 
  next_block:
@@ -1651,6 +1730,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
     /* Emit code to exit the TB, as indicated by db->is_jmp.  */
     ops->tb_stop(db, cpu);
+    trace_put_side_exits();
     if (db->region) {
         TranslatorRegion *r = db->region;
 
