@@ -1273,6 +1273,134 @@ static bool smc_part_is(const char *part)
     return p && !strcmp(p, part);
 }
 
+/*
+ * [EXP] XTCG_SMC_HASH=xor|rx: the same words combined by XOR, plain or
+ * each rotated by 13 bits more than the last, folded to 32 bits, in place
+ * of the CRC: a floor for a cheaper hash, for measurement only (it misses
+ * changes the CRC catches).  XTCG_SMC_PAD=N: N stores to a dummy buffer before lean's
+ * exit, to give the stale path the helper path's size.
+ */
+static int smc_hash_mode(void)
+{
+    static int m = -1;
+
+    if (m < 0) {
+        const char *p = getenv("XTCG_SMC_HASH");
+
+        m = !p ? 0 : !strcmp(p, "xor") ? 1 : !strcmp(p, "rx") ? 2 : 0;
+    }
+    return m;
+}
+
+static int smc_pad(void)
+{
+    static int n = -1;
+
+    if (n < 0) {
+        const char *p = getenv("XTCG_SMC_PAD");
+
+        n = p ? atoi(p) : 0;
+    }
+    return n;
+}
+
+static int smc_hash_pieces(uint32_t len, uint32_t *off, MemOp *size)
+{
+    int n = 0;
+
+    if (len < 4) {
+        if (len & 2) {
+            off[n] = 0;
+            size[n++] = MO_16;
+        }
+        if (len & 1) {
+            off[n] = len & 2;
+            size[n++] = MO_8;
+        }
+    } else if (len <= 8) {
+        off[n] = 0;
+        size[n++] = MO_32;
+        off[n] = len - 4;
+        size[n++] = MO_32;
+    } else {
+        for (uint32_t o = 0; o < len - 8; o += 8) {
+            off[n] = o;
+            size[n++] = MO_64;
+        }
+        off[n] = len - 8;
+        size[n++] = MO_64;
+    }
+    return n;
+}
+
+static uint32_t smc_hash_host(const uint8_t *b, uint32_t len, int mode)
+{
+    uint32_t off[SMC_INLINE_MAX / 8 + 2];
+    MemOp size[SMC_INLINE_MAX / 8 + 2];
+    int n = smc_hash_pieces(len, off, size);
+    uint64_t h = 0;
+
+    for (int i = 0; i < n; i++) {
+        uint64_t w;
+        unsigned r = mode == 2 ? (13 * i) % 64 : 0;
+
+        switch (size[i]) {
+        case MO_8:
+            w = ldub_p(b + off[i]);
+            break;
+        case MO_16:
+            w = (uint16_t)lduw_le_p(b + off[i]);
+            break;
+        case MO_32:
+            w = (uint32_t)ldl_le_p(b + off[i]);
+            break;
+        default:
+            w = ldq_le_p(b + off[i]);
+            break;
+        }
+        h ^= r ? (w >> r) | (w << (64 - r)) : w;
+    }
+    return (uint32_t)(h ^ (h >> 32));
+}
+
+static void smc_gen_hash(TCGv_i64 h, TCGv_ptr base, uint32_t len, int mode)
+{
+    uint32_t off[SMC_INLINE_MAX / 8 + 2];
+    MemOp size[SMC_INLINE_MAX / 8 + 2];
+    int n = smc_hash_pieces(len, off, size);
+    TCGv_i64 w = tcg_temp_ebb_new_i64();
+
+    for (int i = 0; i < n; i++) {
+        TCGv_i64 d = i ? w : h;
+        unsigned r = mode == 2 ? (13 * i) % 64 : 0;
+
+        switch (size[i]) {
+        case MO_8:
+            tcg_gen_ld8u_i64(d, base, off[i]);
+            break;
+        case MO_16:
+            tcg_gen_ld16u_i64(d, base, off[i]);
+            break;
+        case MO_32:
+            tcg_gen_ld32u_i64(d, base, off[i]);
+            break;
+        default:
+            tcg_gen_ld_i64(d, base, off[i]);
+            break;
+        }
+        if (r) {
+            tcg_gen_rotri_i64(d, d, r);
+        }
+        if (i) {
+            tcg_gen_xor_i64(h, h, w);
+        }
+    }
+    tcg_gen_shri_i64(w, h, 32);
+    tcg_gen_xor_i64(h, h, w);
+    tcg_gen_ext32u_i64(h, h);
+    tcg_temp_free_i64(w);
+}
+
 static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
                           TCGOp *mark)
 {
@@ -1327,8 +1455,15 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
         s->movi_inline = tcgv_ptr_temp(base);
     }
 
-    smc_gen_sum(sum, base, len);
-    tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+    if (smc_hash_mode()) {
+        smc_gen_hash(sum, base, len, smc_hash_mode());
+        tcg_gen_brcondi_i64(TCG_COND_NE, sum,
+                            smc_hash_host(s->smc_buf, len, smc_hash_mode()),
+                            stale);
+    } else {
+        smc_gen_sum(sum, base, len);
+        tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+    }
     tcg_temp_free_i64(sum);
     s->emit_before_op = NULL;
     /* Its faults resume at stale: tcg_gen_code checks they can. */
@@ -1343,6 +1478,12 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
          * that at the TB's start, as for an exit request there, and
          * cpu_tb_exec_after discards the TB (tb_smc_stale_exit).
          */
+        for (int i = 0; i < smc_pad(); i++) {
+            static uint8_t smc_pad_buf[256];
+
+            tcg_gen_st8_i32(tcg_constant_i32(0),
+                            tcg_constant_ptr(smc_pad_buf), i & 255);
+        }
         tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
                         offsetof(CPUState, neg.smc_stale) -
                         sizeof(CPUState));
