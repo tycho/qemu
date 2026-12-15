@@ -847,6 +847,12 @@ static __thread unsigned xc_runlen;
 
 static uint64_t xc_gen[2], xc_gen_guest[2], xc_gen_host[2];
 
+#define XC_LENS 10
+static const unsigned xc_len_lim[XC_LENS] = {
+    3, 8, 16, 24, 32, 48, 64, 128, 256, ~0u
+};
+static uint64_t xc_len[XC_LENS];
+
 void xc_note_gen(TranslationBlock *tb, int host_size)
 {
     int c = !!(tb->xc_flags & XC_CHECKED);
@@ -878,6 +884,11 @@ void xc_census_report(void)
             "with more than one jcc-ended block (traces) %" PRIu64
             " bytes %.1f\n", xc_helperchk, xc_trace_entries,
             xc_trace_entries ? (double)xc_trace_bytes / xc_trace_entries : 0);
+    fprintf(stderr, "xc-census: checked entries by bytes checked (up to");
+    for (int i = 0; i < XC_LENS; i++) {
+        fprintf(stderr, " %u:%" PRIu64, xc_len_lim[i], xc_len[i]);
+    }
+    fprintf(stderr, ")\n");
     for (int i = 0; i < XE_N; i++) {
         fprintf(stderr, "xc-census:   %-18s %12" PRIu64 " %5.1f%%  bytes %.1f\n",
                 xe_name[i], xc_entries[i],
@@ -966,6 +977,12 @@ void HELPER(xc_census)(CPUArchState *env, void *ptr)
         e = XE_ST_OTHER;
     }
     qatomic_add(&xc_insns, tb->icount);
+    for (int i = 0; i < XC_LENS; i++) {
+        if (tb->smc_len <= xc_len_lim[i]) {
+            qatomic_inc(&xc_len[i]);
+            break;
+        }
+    }
     if (!tb->smc_inline) {
         qatomic_inc(&xc_helperchk);
     }
