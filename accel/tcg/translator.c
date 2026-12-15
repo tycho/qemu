@@ -1429,15 +1429,33 @@ static void smc_gen_cold(TranslationBlock *tb, TCGOp *mark)
     TCGContext *s = tcg_ctx;
     TCGLabel *stale = gen_new_label();
     TCGv_i32 z = tcg_temp_ebb_new_i32();
+    int mode = atoi(getenv("XTCG_SMC_COLD"));
 
+    /*
+     * 1: a literal load of &xc_zero, then the word; the stale path calls.
+     * 2: the word from env (neg.smc_stale, 0); the stale path calls.
+     * 3: as 1, the stale path the TB-start exit (XTCG_SMC_EXIT's).
+     * 4: as 2, the stale path the TB-start exit.
+     */
     s->emit_before_op = mark ? QTAILQ_NEXT(mark, link)
                              : QTAILQ_FIRST(&s->ops);
-    tcg_gen_ld_i32(z, tcg_constant_ptr(&xc_zero), 0);
+    if (mode == 2 || mode == 4) {
+        tcg_gen_ld_i32(z, tcg_env,
+                       offsetof(CPUState, neg.smc_stale) - sizeof(CPUState));
+    } else {
+        tcg_gen_ld_i32(z, tcg_constant_ptr(&xc_zero), 0);
+    }
     tcg_gen_brcondi_i32(TCG_COND_NE, z, 0, stale);
     tcg_temp_free_i32(z);
     s->emit_before_op = NULL;
     gen_set_label(stale);
-    gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    if (mode >= 3) {
+        tcg_gen_st_i32(tcg_constant_i32(1), tcg_env,
+                       offsetof(CPUState, neg.smc_stale) - sizeof(CPUState));
+        tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
+    } else {
+        gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    }
 }
 
 static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
