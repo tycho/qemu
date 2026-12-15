@@ -265,6 +265,13 @@ extern bool tcg_cc_op_reg;
  */
 extern bool tcg_nzcv;
 extern unsigned tcg_nzcv_retries;
+
+/*
+ * x-smc=check: TBs translated again with the code check as a helper call,
+ * because a fault of the emitted check's reads couldn't have resumed at
+ * its stale label (TCGContext.smc_fault_unsafe).
+ */
+extern unsigned tcg_smc_fault_retries;
 bool tcg_nzcv_host(void);
 
 /*
