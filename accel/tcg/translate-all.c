@@ -1357,6 +1357,11 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
         search = (uint8_t *)gen_code_buf + gen_code_size;
         search_hw = tcg_ctx->code_gen_highwater;
     }
+#ifdef CONFIG_USER_ONLY
+    if (xc_census) {
+        xc_note_gen(tb, gen_code_size);
+    }
+#endif
     search_size = encode_search(tb, search, search_hw);
     if (unlikely(search_size < 0)) {
         trace_tb_gen_code_buffer_overflow("encode_search");

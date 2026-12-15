@@ -415,6 +415,7 @@ extern int xc_double, xc_census, xc_shape;
 void xc_note_succ(TranslationBlock *tb, vaddr dest);
 void xc_census_init(void);
 void xc_census_report(void);
+void xc_note_gen(TranslationBlock *tb, int host_size);
 #endif
 
 #endif

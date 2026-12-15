@@ -845,6 +845,17 @@ void xc_note_succ(TranslationBlock *tb, vaddr dest)
 static __thread TranslationBlock *xc_prev;
 static __thread unsigned xc_runlen;
 
+static uint64_t xc_gen[2], xc_gen_guest[2], xc_gen_host[2];
+
+void xc_note_gen(TranslationBlock *tb, int host_size)
+{
+    int c = !!(tb->xc_flags & XC_CHECKED);
+
+    qatomic_inc(&xc_gen[c]);
+    qatomic_add(&xc_gen_guest[c], tb->size);
+    qatomic_add(&xc_gen_host[c], host_size);
+}
+
 void xc_census_report(void)
 {
     uint64_t total = 0;
@@ -859,6 +870,10 @@ void xc_census_report(void)
     fprintf(stderr, "xc-census: checked entries %" PRIu64 " (store-free %"
             PRIu64 ", periodic %" PRIu64 "), unchecked entries %" PRIu64 "\n",
             total, xc_cur_sf, xc_cur_periodic, xc_unchecked);
+    fprintf(stderr, "xc-census: translations checked %" PRIu64 " (guest %"
+            PRIu64 " host %" PRIu64 ") unchecked %" PRIu64 " (guest %" PRIu64
+            " host %" PRIu64 ")\n", xc_gen[1], xc_gen_guest[1],
+            xc_gen_host[1], xc_gen[0], xc_gen_guest[0], xc_gen_host[0]);
     fprintf(stderr, "xc-census: helper checks %" PRIu64 "; entries of TBs "
             "with more than one jcc-ended block (traces) %" PRIu64
             " bytes %.1f\n", xc_helperchk, xc_trace_entries,
