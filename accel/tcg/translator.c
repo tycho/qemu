@@ -1288,7 +1288,7 @@ static int smc_hash_mode(void)
         const char *p = getenv("XTCG_SMC_HASH");
 
         m = !p ? 0 : !strcmp(p, "xor") ? 1 : !strcmp(p, "rx") ? 2 :
-            !strcmp(p, "mm") ? 3 : 0;
+            !strcmp(p, "mm") ? 3 : !strcmp(p, "mm1") ? 4 : 0;
     }
     return m;
 }
@@ -1355,7 +1355,7 @@ static uint64_t smc_piece(const uint8_t *b, uint32_t off, MemOp size)
  * mm: pairs of words, each XORed with its key, multiplied to 128 bits and
  * folded (low ^ high); acc = f ^ ror(acc, 41); folded to 32 bits.
  */
-static uint32_t smc_hash_mm(const uint8_t *b, uint32_t len)
+static uint32_t smc_hash_mm(const uint8_t *b, uint32_t len, bool one)
 {
     uint32_t off[SMC_INLINE_MAX / 8 + 2];
     MemOp size[SMC_INLINE_MAX / 8 + 2];
@@ -1364,17 +1364,18 @@ static uint32_t smc_hash_mm(const uint8_t *b, uint32_t len)
 
     for (int i = 0; i < n; i += 2) {
         uint64_t x = smc_piece(b, off[i], size[i]) ^ SMC_K1;
-        uint64_t y = (i + 1 < n ? smc_piece(b, off[i + 1], size[i + 1]) : 0) ^
-                     SMC_K2;
+        uint64_t y = i + 1 < n ? smc_piece(b, off[i + 1], size[i + 1]) : 0;
         uint64_t lo, hi;
 
+        y = one ? y + SMC_K1 : y ^ SMC_K2;
         mulu64(&lo, &hi, x, y);
         acc = (lo ^ hi) ^ (i ? ror64(acc, 41) : 0);
     }
     return (uint32_t)(acc ^ (acc >> 32));
 }
 
-static void smc_gen_mm(TCGv_i64 acc, TCGv_ptr base, uint32_t len)
+/* one: a single key, fold((a ^ K) * (b + K)), for fewer live registers. */
+static void smc_gen_mm(TCGv_i64 acc, TCGv_ptr base, uint32_t len, bool one)
 {
     uint32_t off[SMC_INLINE_MAX / 8 + 2];
     MemOp size[SMC_INLINE_MAX / 8 + 2];
@@ -1385,10 +1386,12 @@ static void smc_gen_mm(TCGv_i64 acc, TCGv_ptr base, uint32_t len)
 
     tcg_gen_ld_i64(k1, tcg_env, offsetof(CPUState, neg.smc_key[0]) -
                    sizeof(CPUState));
-    tcg_gen_ld_i64(k2, tcg_env, offsetof(CPUState, neg.smc_key[1]) -
-                   sizeof(CPUState));
+    if (!one) {
+        tcg_gen_ld_i64(k2, tcg_env, offsetof(CPUState, neg.smc_key[1]) -
+                       sizeof(CPUState));
+    }
     for (int i = 0; i < n; i += 2) {
-        TCGv_i64 ys = k2;
+        TCGv_i64 ys = one ? k1 : k2;
 
         for (int j = 0; j < 2 && i + j < n; j++) {
             TCGv_i64 d = j ? y : x;
@@ -1410,7 +1413,11 @@ static void smc_gen_mm(TCGv_i64 acc, TCGv_ptr base, uint32_t len)
         }
         tcg_gen_xor_i64(x, x, k1);
         if (i + 1 < n) {
-            tcg_gen_xor_i64(y, y, k2);
+            if (one) {
+                tcg_gen_add_i64(y, y, k1);
+            } else {
+                tcg_gen_xor_i64(y, y, k2);
+            }
             ys = y;
         }
         tcg_gen_mulu2_i64(lo, hi, x, ys);
@@ -1440,8 +1447,8 @@ static uint32_t smc_hash_host(const uint8_t *b, uint32_t len, int mode)
     int n;
     uint64_t h = 0;
 
-    if (mode == 3) {
-        return smc_hash_mm(b, len);
+    if (mode >= 3) {
+        return smc_hash_mm(b, len, mode == 4);
     }
     n = smc_hash_pieces(len, off, size);
     for (int i = 0; i < n; i++) {
@@ -1560,8 +1567,8 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
     }
 
     if (smc_hash_mode()) {
-        if (smc_hash_mode() == 3) {
-            smc_gen_mm(sum, base, len);
+        if (smc_hash_mode() >= 3) {
+            smc_gen_mm(sum, base, len, smc_hash_mode() == 4);
         } else {
             smc_gen_hash(sum, base, len, smc_hash_mode());
         }
