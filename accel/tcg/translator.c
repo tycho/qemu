@@ -1353,6 +1353,10 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
             reject = true;
         }
     }
+    {
+        extern uint64_t xs_checked_gen;
+        qatomic_inc(&xs_checked_gen);
+    }
     tb->smc_len = len;
     tb->smc_crc = tb_code_sum(s->smc_buf, len);
     tb->smc_reject = reject;

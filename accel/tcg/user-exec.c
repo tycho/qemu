@@ -792,8 +792,24 @@ void HELPER(tb_smc_check)(CPUArchState *env, void *ptr)
 }
 
 /* x-smc=check emitted in the TB: its check failed, or faulted. */
+uint64_t xs_stale, xs_checked_gen;
+
+static void xs_report(void)
+{
+    fprintf(stderr, "xs-stats: stale %" PRIu64 " checked translations %"
+            PRIu64 "\n", xs_stale, xs_checked_gen);
+}
+
+static void __attribute__((constructor)) xs_init(void)
+{
+    if (getenv("XTCG_SMC_STATS")) {
+        atexit(xs_report);
+    }
+}
+
 void HELPER(tb_smc_stale)(CPUArchState *env, void *ptr)
 {
+    qatomic_inc(&xs_stale);
     tb_smc_stale(env_cpu(env), ptr);
 }
 
