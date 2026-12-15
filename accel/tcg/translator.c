@@ -1404,6 +1404,30 @@ static void smc_gen_cmp(TCGv_i64 acc, TCGv_ptr base, const uint8_t *buf,
     smc_gen_piece(acc, &first, base, buf, len - 8, MO_64);
 }
 
+/*
+ * [EXP] XTCG_SMC_COLD (with XTCG_SMC_SHAPE under x-smc=protect): a
+ * checked TB's entry branch and stale path without the check: a load of
+ * a word that is always 0, a branch on it to the stale path at the TB's
+ * end, which is never taken.
+ */
+static uint32_t xc_zero;
+
+static void smc_gen_cold(TranslationBlock *tb, TCGOp *mark)
+{
+    TCGContext *s = tcg_ctx;
+    TCGLabel *stale = gen_new_label();
+    TCGv_i32 z = tcg_temp_ebb_new_i32();
+
+    s->emit_before_op = mark ? QTAILQ_NEXT(mark, link)
+                             : QTAILQ_FIRST(&s->ops);
+    tcg_gen_ld_i32(z, tcg_constant_ptr(&xc_zero), 0);
+    tcg_gen_brcondi_i32(TCG_COND_NE, z, 0, stale);
+    tcg_temp_free_i32(z);
+    s->emit_before_op = NULL;
+    gen_set_label(stale);
+    gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+}
+
 static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
                           TCGOp *mark)
 {
@@ -1921,6 +1945,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
             (db->smc_loop_br ? XC_LOOP : 0) |
             (tcg_ccentry && tb_entry_key(tb) ? XC_KEYED : 0) |
             (db->trace_blocks > 1 ? XC_TRACE : 0);
+    }
+    if (!tcg_smc_check && xc_shape && getenv("XTCG_SMC_COLD") &&
+        smc_needs_check(db, tb)) {
+        smc_gen_cold(tb, smc_mark);
     }
     if (tcg_smc_check && smc_needs_check(db, tb)) {
         /*
