@@ -484,6 +484,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     if (tcg_smc_loop) {
         translator_smc_loop_init();
     }
+    xc_census_init();
 #endif
 
 #if defined(CONFIG_SOFTMMU)

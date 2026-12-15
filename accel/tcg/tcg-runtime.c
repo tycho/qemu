@@ -43,6 +43,11 @@ void HELPER(tb_smc_stale)(CPUArchState *env, void *ptr)
 {
     g_assert_not_reached();
 }
+
+void HELPER(xc_census)(CPUArchState *env, void *ptr)
+{
+    g_assert_not_reached();
+}
 #endif
 
 #ifdef __arm64ec__

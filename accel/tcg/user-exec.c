@@ -791,6 +791,147 @@ void HELPER(tb_smc_check)(CPUArchState *env, void *ptr)
     }
 }
 
+/* [EXP] XTCG_SMC_CENSUS (internal-common.h). */
+int xc_double, xc_census, xc_shape;
+
+enum {
+    XE_OUTSIDE,     /* first, or after an unchecked TB */
+    XE_SELF,        /* after itself: chained to its own start */
+    XE_SF_FALL,     /* after a store-free checked TB ending at its start */
+    XE_SF_JUMP,     /* after a store-free checked TB elsewhere */
+    XE_SPLIT_FALL,  /* after a checked TB split after a store, adjacent */
+    XE_ST_OTHER,    /* after another checked TB with a store */
+    XE_N
+};
+static const char *const xe_name[XE_N] = {
+    "outside", "self", "sf-fallthrough", "sf-jump", "split-fallthrough",
+    "store-other",
+};
+#define XC_RUNS 9
+static uint64_t xc_entries[XE_N], xc_bytes[XE_N], xc_unchecked;
+static uint64_t xc_cur_sf, xc_cur_periodic, xc_run[XC_RUNS];
+/* sf-jump and store-other: the target against the predecessor's extent */
+#define XC_DIST 6
+static uint64_t xc_dist[2][XC_DIST];
+static const char *const xc_dist_name[XC_DIST] = {
+    "back<=256", "back<=4K", "inside", "fwd<=256", "fwd<=4K", "far",
+};
+
+static __thread TranslationBlock *xc_prev;
+static __thread unsigned xc_runlen;
+
+void xc_census_report(void)
+{
+    uint64_t total = 0;
+
+    if (!xc_census) {
+        return;
+    }
+
+    for (int i = 0; i < XE_N; i++) {
+        total += xc_entries[i];
+    }
+    fprintf(stderr, "xc-census: checked entries %" PRIu64 " (store-free %"
+            PRIu64 ", periodic %" PRIu64 "), unchecked entries %" PRIu64 "\n",
+            total, xc_cur_sf, xc_cur_periodic, xc_unchecked);
+    for (int i = 0; i < XE_N; i++) {
+        fprintf(stderr, "xc-census:   %-18s %12" PRIu64 " %5.1f%%  bytes %.1f\n",
+                xe_name[i], xc_entries[i],
+                total ? 100.0 * xc_entries[i] / total : 0.0,
+                xc_entries[i] ? (double)xc_bytes[i] / xc_entries[i] : 0.0);
+    }
+    for (int k = 0; k < 2; k++) {
+        fprintf(stderr, "xc-census: %s by distance:",
+                k ? "store-other" : "sf-jump");
+        for (int i = 0; i < XC_DIST; i++) {
+            fprintf(stderr, " %s %" PRIu64, xc_dist_name[i], xc_dist[k][i]);
+        }
+        fprintf(stderr, "\n");
+    }
+    fprintf(stderr, "xc-census: store-free runs (checked entries after a "
+            "store-free checked TB), by length 0,1,2,3-4,5-8,9-16,17-64,"
+            "65-1024,>1024:");
+    for (int i = 0; i < XC_RUNS; i++) {
+        fprintf(stderr, " %" PRIu64, xc_run[i]);
+    }
+    fprintf(stderr, "\n");
+}
+
+void xc_census_init(void)
+{
+    xc_double = getenv("XTCG_SMC_DOUBLE") != NULL;
+    xc_census = getenv("XTCG_SMC_CENSUS") != NULL;
+    xc_shape = getenv("XTCG_SMC_SHAPE") != NULL;
+}
+
+static void xc_run_end(unsigned n)
+{
+    static const unsigned lim[XC_RUNS - 1] = { 0, 1, 2, 4, 8, 16, 64, 1024 };
+    int i = 0;
+
+    while (i < XC_RUNS - 1 && n > lim[i]) {
+        i++;
+    }
+    qatomic_inc(&xc_run[i]);
+}
+
+void HELPER(xc_census)(CPUArchState *env, void *ptr)
+{
+    TranslationBlock *tb = ptr, *prev = xc_prev;
+    int e;
+
+    xc_prev = tb;
+    if (!(tb->xc_flags & XC_CHECKED)) {
+        qatomic_inc(&xc_unchecked);
+        if (prev && (prev->xc_flags & XC_CHECKED)) {
+            xc_run_end(xc_runlen);
+            xc_runlen = 0;
+        }
+        return;
+    }
+    if (!prev || !(prev->xc_flags & XC_CHECKED)) {
+        e = XE_OUTSIDE;
+    } else if (prev == tb) {
+        e = XE_SELF;
+    } else if (prev->xc_flags & XC_STOREFREE) {
+        e = prev->pc + prev->size == tb->pc ? XE_SF_FALL : XE_SF_JUMP;
+    } else if ((prev->xc_flags & XC_SPLIT) &&
+               prev->pc + prev->size == tb->pc) {
+        e = XE_SPLIT_FALL;
+    } else {
+        e = XE_ST_OTHER;
+    }
+    if (e == XE_SELF || e == XE_SF_FALL || e == XE_SF_JUMP) {
+        xc_runlen++;
+    } else {
+        if (prev && (prev->xc_flags & XC_CHECKED)) {
+            xc_run_end(xc_runlen);
+        }
+        xc_runlen = 0;
+    }
+    if (e == XE_SF_JUMP || e == XE_ST_OTHER) {
+        vaddr lo = prev->pc, hi = prev->pc + prev->size;
+        int d;
+
+        if (tb->pc >= lo && tb->pc < hi) {
+            d = 2;
+        } else if (tb->pc < lo) {
+            d = lo - tb->pc <= 256 ? 0 : lo - tb->pc <= 4096 ? 1 : 5;
+        } else {
+            d = tb->pc - hi <= 256 ? 3 : tb->pc - hi <= 4096 ? 4 : 5;
+        }
+        qatomic_inc(&xc_dist[e == XE_ST_OTHER][d]);
+    }
+    qatomic_inc(&xc_entries[e]);
+    qatomic_add(&xc_bytes[e], tb->smc_len);
+    if (tb->xc_flags & XC_STOREFREE) {
+        qatomic_inc(&xc_cur_sf);
+    }
+    if (tb->xc_flags & XC_PERIODIC) {
+        qatomic_inc(&xc_cur_periodic);
+    }
+}
+
 /* x-smc=check emitted in the TB: its check failed, or faulted. */
 void HELPER(tb_smc_stale)(CPUArchState *env, void *ptr)
 {
