@@ -1288,7 +1288,8 @@ static int smc_hash_mode(void)
         const char *p = getenv("XTCG_SMC_HASH");
 
         m = !p ? 0 : !strcmp(p, "xor") ? 1 : !strcmp(p, "rx") ? 2 :
-            !strcmp(p, "mm") ? 3 : !strcmp(p, "mm1") ? 4 : 0;
+            !strcmp(p, "mm") ? 3 : !strcmp(p, "mm1") ? 4 :
+            !strcmp(p, "mmh") ? 5 : 0;
     }
     return m;
 }
@@ -1355,7 +1356,8 @@ static uint64_t smc_piece(const uint8_t *b, uint32_t off, MemOp size)
  * mm: pairs of words, each XORed with its key, multiplied to 128 bits and
  * folded (low ^ high); acc = f ^ ror(acc, 41); folded to 32 bits.
  */
-static uint32_t smc_hash_mm(const uint8_t *b, uint32_t len, bool one)
+static uint32_t smc_hash_mm(const uint8_t *b, uint32_t len, bool one,
+                            bool lo_only)
 {
     uint32_t off[SMC_INLINE_MAX / 8 + 2];
     MemOp size[SMC_INLINE_MAX / 8 + 2];
@@ -1369,13 +1371,17 @@ static uint32_t smc_hash_mm(const uint8_t *b, uint32_t len, bool one)
 
         y = one ? y + SMC_K1 : y ^ SMC_K2;
         mulu64(&lo, &hi, x, y);
+        if (lo_only) {
+            hi = 0;
+        }
         acc = (lo ^ hi) ^ (i ? ror64(acc, 41) : 0);
     }
     return (uint32_t)(acc ^ (acc >> 32));
 }
 
 /* one: a single key, fold((a ^ K) * (b + K)), for fewer live registers. */
-static void smc_gen_mm(TCGv_i64 acc, TCGv_ptr base, uint32_t len, bool one)
+static void smc_gen_mm(TCGv_i64 acc, TCGv_ptr base, uint32_t len, bool one,
+                       bool lo_only)
 {
     uint32_t off[SMC_INLINE_MAX / 8 + 2];
     MemOp size[SMC_INLINE_MAX / 8 + 2];
@@ -1420,6 +1426,16 @@ static void smc_gen_mm(TCGv_i64 acc, TCGv_ptr base, uint32_t len, bool one)
             }
             ys = y;
         }
+        if (lo_only) {
+            tcg_gen_mul_i64(lo, x, ys);
+            if (i) {
+                tcg_gen_rotri_i64(acc, acc, 41);
+                tcg_gen_xor_i64(acc, acc, lo);
+            } else {
+                tcg_gen_mov_i64(acc, lo);
+            }
+            continue;
+        }
         tcg_gen_mulu2_i64(lo, hi, x, ys);
         if (i) {
             tcg_gen_rotri_i64(acc, acc, 41);
@@ -1448,7 +1464,7 @@ static uint32_t smc_hash_host(const uint8_t *b, uint32_t len, int mode)
     uint64_t h = 0;
 
     if (mode >= 3) {
-        return smc_hash_mm(b, len, mode == 4);
+        return smc_hash_mm(b, len, mode == 4, mode == 5);
     }
     n = smc_hash_pieces(len, off, size);
     for (int i = 0; i < n; i++) {
@@ -1568,7 +1584,8 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
 
     if (smc_hash_mode()) {
         if (smc_hash_mode() >= 3) {
-            smc_gen_mm(sum, base, len, smc_hash_mode() == 4);
+            smc_gen_mm(sum, base, len, smc_hash_mode() == 4,
+                       smc_hash_mode() == 5);
         } else {
             smc_gen_hash(sum, base, len, smc_hash_mode());
         }
