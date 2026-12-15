@@ -789,6 +789,11 @@ static bool use_cross_page_goto_tb(void)
 
 bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
 {
+#ifdef CONFIG_USER_ONLY
+    if (xc_census) {
+        xc_note_succ(db->tb, dest);
+    }
+#endif
     /* Suppress goto_tb if requested. */
     if (tb_cflags(db->tb) & CF_NO_GOTO_TB) {
         return false;
@@ -1404,6 +1409,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     TCGOp *smc_mark;
     bool smc_split;
     bool xc_split = false;
+
+#ifdef CONFIG_USER_ONLY
+    tb->xc_succ[0] = tb->xc_succ[1] = -1;
+#endif
 #else
     TCGOp *first_insn_start = NULL;
 #endif
@@ -1754,7 +1763,8 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
             (smc_ops_may_store(QTAILQ_FIRST(&tcg_ctx->ops), NULL)
              ? 0 : XC_STOREFREE) |
             (xc_split ? XC_SPLIT : 0) |
-            (db->smc_loop_br ? XC_LOOP : 0);
+            (db->smc_loop_br ? XC_LOOP : 0) |
+            (tcg_ccentry && tb_entry_key(tb) ? XC_KEYED : 0);
     }
     if (tcg_smc_check && smc_needs_check(db, tb)) {
         /*
