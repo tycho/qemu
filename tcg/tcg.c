@@ -12798,6 +12798,24 @@ static void tcg_smc_fault_compare(TCGContext *s)
     s->smc_fault_seen = 2;
 }
 
+/*
+ * [EXP] XTCG_SMC_NOPS=N: N NOPs after the stale path's exit (never
+ * executed), for measurement: footprint without TCG ops.
+ */
+static __thread bool smc_nops_next;
+
+static int smc_nops(void)
+{
+    static int n = -1;
+
+    if (n < 0) {
+        const char *p = getenv("XTCG_SMC_NOPS");
+
+        n = p ? atoi(p) : 0;
+    }
+    return n;
+}
+
 int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
@@ -13100,6 +13118,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             {
                 TCGLabel *l = arg_label(op->args[0]);
                 bool inherit = s->xblk && l->xkind == XLBL_INHERIT && l->snap;
+
+                if (l == s->smc_stale) {
+                    smc_nops_next = true;
+                }
                 bool region = s->xblk && l->xkind == XLBL_REGION;
 
                 /*
@@ -13165,6 +13187,14 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
                 tcg_reg_alloc_boundary_place(s);
             }
             tcg_out_exit_tb(s, op->args[0]);
+#if defined(__aarch64__)
+            if (smc_nops_next) {
+                for (int i = 0; i < smc_nops(); i++) {
+                    tcg_out32(s, 0xd503201f);
+                }
+            }
+#endif
+            smc_nops_next = false;
             break;
         case INDEX_op_goto_tb:
             if (s->chain_dead_used) {
