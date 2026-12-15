@@ -410,6 +410,8 @@ bool translator_region_sampler_parked(int *tid);
 #define XC_LOOP         8   /* loops back to its start (in-TB loop) */
 #define XC_PERIODIC     16  /* x-smc-loop's periodic check */
 extern int xc_double, xc_census, xc_shape;
+#define XC_KEYED 32
+void xc_note_succ(TranslationBlock *tb, vaddr dest);
 void xc_census_init(void);
 void xc_census_report(void);
 #endif

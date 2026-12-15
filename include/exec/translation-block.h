@@ -132,6 +132,7 @@ struct TranslationBlock {
 #ifdef CONFIG_USER_ONLY
     /* [EXP] XTCG_SMC_CENSUS: XC_* (accel/tcg/internal-common.h). */
     uint8_t xc_flags;
+    vaddr xc_succ[2];
     IntervalTreeNode itree;
     /*
      * x-smc=check: whether the TB checks its guest bytes at entry; the

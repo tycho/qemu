@@ -817,6 +817,30 @@ static const char *const xc_dist_name[XC_DIST] = {
     "back<=256", "back<=4K", "inside", "fwd<=256", "fwd<=4K", "far",
 };
 
+/*
+ * Fall-through chains: an entry of a checked TB at the end of a
+ * store-free checked TB on its page that jumps there directly (a guard's
+ * fall-through).  Position p in a chain (0: its head); a TB of K blocks
+ * absorbs the entries with p % K != 0, of an unkeyed segment head or any.
+ */
+#define XC_KS 6
+static const unsigned xc_k[XC_KS] = { 2, 3, 4, 8, 16, 1u << 30 };
+static uint64_t xc_absorb[2][XC_KS], xc_insns, xc_edge[3][2][2];
+static __thread unsigned xc_pos;
+static __thread bool xc_seg_keyed[XC_KS];
+
+void xc_note_succ(TranslationBlock *tb, vaddr dest)
+{
+    if (tb->xc_succ[0] == dest || tb->xc_succ[1] == dest) {
+        return;
+    }
+    if (tb->xc_succ[0] == (vaddr)-1) {
+        tb->xc_succ[0] = dest;
+    } else if (tb->xc_succ[1] == (vaddr)-1) {
+        tb->xc_succ[1] = dest;
+    }
+}
+
 static __thread TranslationBlock *xc_prev;
 static __thread unsigned xc_runlen;
 
@@ -845,6 +869,26 @@ void xc_census_report(void)
                 k ? "store-other" : "sf-jump");
         for (int i = 0; i < XC_DIST; i++) {
             fprintf(stderr, " %s %" PRIu64, xc_dist_name[i], xc_dist[k][i]);
+        }
+        fprintf(stderr, "\n");
+    }
+    fprintf(stderr, "xc-census: guest insns in checked entries %" PRIu64
+            " (checks per 1000 insns %.1f)\n", xc_insns,
+            xc_insns ? 1000.0 * total / xc_insns : 0.0);
+    for (int e = 0; e < 3; e++) {
+        static const char *const en[3] = { "direct-fall", "direct-taken",
+                                           "indirect" };
+        fprintf(stderr, "xc-census: after a checked TB, %-12s unkeyed %"
+                PRIu64 " (same page %" PRIu64 "), keyed %" PRIu64
+                " (same page %" PRIu64 ")\n", en[e], xc_edge[e][0][0] +
+                xc_edge[e][0][1], xc_edge[e][0][1], xc_edge[e][1][0] +
+                xc_edge[e][1][1], xc_edge[e][1][1]);
+    }
+    for (int u = 0; u < 2; u++) {
+        fprintf(stderr, "xc-census: fall-through chains absorb (%s), "
+                "K=2,3,4,8,16,inf:", u ? "any head" : "unkeyed heads");
+        for (int i = 0; i < XC_KS; i++) {
+            fprintf(stderr, " %" PRIu64, xc_absorb[u][i]);
         }
         fprintf(stderr, "\n");
     }
@@ -900,6 +944,33 @@ void HELPER(xc_census)(CPUArchState *env, void *ptr)
         e = XE_SPLIT_FALL;
     } else {
         e = XE_ST_OTHER;
+    }
+    qatomic_add(&xc_insns, tb->icount);
+    if (prev && (prev->xc_flags & XC_CHECKED)) {
+        int edge = tb->pc != prev->xc_succ[0] && tb->pc != prev->xc_succ[1]
+                   ? 2 : prev->pc + prev->size == tb->pc ? 0 : 1;
+        bool same = (tb->pc & TARGET_PAGE_MASK) ==
+                    (prev->pc & TARGET_PAGE_MASK);
+
+        qatomic_inc(&xc_edge[edge][!!(tb->xc_flags & XC_KEYED)][same]);
+        if (edge == 0 && same && (prev->xc_flags & XC_STOREFREE) &&
+            prev != tb) {
+            xc_pos++;
+        } else {
+            xc_pos = 0;
+        }
+    } else {
+        xc_pos = 0;
+    }
+    for (int i = 0; i < XC_KS; i++) {
+        if (xc_pos % xc_k[i] == 0) {
+            xc_seg_keyed[i] = tb->xc_flags & XC_KEYED;
+            continue;
+        }
+        qatomic_inc(&xc_absorb[1][i]);
+        if (!xc_seg_keyed[i]) {
+            qatomic_inc(&xc_absorb[0][i]);
+        }
     }
     if (e == XE_SELF || e == XE_SF_FALL || e == XE_SF_JUMP) {
         xc_runlen++;
