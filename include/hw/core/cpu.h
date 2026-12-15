@@ -421,6 +421,8 @@ typedef struct CPUNegativeOffsetState {
      * TCG global, so that a loop keeps it in a register.
      */
     uint32_t smc_loop;
+    /* [EXP] XTCG_SMC_HASH=mm: its two keys, loaded from env. */
+    uint64_t smc_key[2];
 } CPUNegativeOffsetState;
 
 struct KVMState;

@@ -1834,6 +1834,9 @@ int cpu_exec(CPUState *cpu)
     int excp;
     SyncClocks sc = { 0 };
 
+    cpu->neg.smc_key[0] = 0x243f6a8885a308d3ull;
+    cpu->neg.smc_key[1] = 0x13198a2e03707344ull;
+
     /* replay_interrupt may need current_cpu */
     if (!tcg_cpu_bound) {
         current_cpu = cpu;
