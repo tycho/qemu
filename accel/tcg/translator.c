@@ -566,8 +566,9 @@ static bool region_page_has_breakpoint(CPUState *cpu, vaddr page)
  */
 static bool smc_page_unchecked(vaddr page)
 {
-    return !tcg_smc_check ||
-           (page_get_flags(page) & (PAGE_FIXED_CODE | PAGE_WRITE)) ==
+    return !(tcg_smc_check || xc_shape) ||
+           (page_get_flags(page) &
+            (PAGE_FIXED_CODE | PAGE_WRITE | PAGE_WRITE_ORG)) ==
            PAGE_FIXED_CODE;
 }
 #else
@@ -1179,7 +1180,8 @@ void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc,
  */
 static bool smc_page_needs_check(vaddr page)
 {
-    return (page_get_flags(page) & (PAGE_FIXED_CODE | PAGE_WRITE)) !=
+    return (page_get_flags(page) &
+            (PAGE_FIXED_CODE | PAGE_WRITE | PAGE_WRITE_ORG)) !=
            PAGE_FIXED_CODE;
 }
 
@@ -1361,6 +1363,9 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
     if (reject || tcg_smc_call || len > SMC_INLINE_MAX ||
         !tcg_op_supported(INDEX_op_crc32c, TCG_TYPE_I64, 0)) {
         gen_helper_tb_smc_check(tcg_env, tcg_constant_ptr(tb));
+        if (xc_double) {
+            gen_helper_tb_smc_check(tcg_env, tcg_constant_ptr(tb));
+        }
         s->emit_before_op = NULL;
         return;
     }
@@ -1371,6 +1376,10 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
 
     smc_gen_sum(sum, base, len);
     tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+    if (xc_double) {
+        smc_gen_sum(sum, base, len);
+        tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+    }
     tcg_temp_free_i64(sum);
     s->emit_before_op = NULL;
 
@@ -1461,6 +1470,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 #ifdef CONFIG_USER_ONLY
     TCGOp *smc_mark;
     bool smc_split;
+    bool xc_split = false;
 #else
     TCGOp *first_insn_start = NULL;
 #endif
@@ -1523,7 +1533,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     }
     tcg_ctx->smc_len = 0;
     tcg_ctx->smc_torn_at = UINT32_MAX;
-    smc_split = tcg_smc_check && smc_may_split(db);
+    smc_split = (tcg_smc_check || xc_shape) && smc_may_split(db);
 #endif
 
     /* Start translating.  */
@@ -1707,6 +1717,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
         /* Stop after an insn that may store into the TB's own code.  */
         if (smc_split && smc_ops_may_store(db->insn_start, NULL)) {
             db->is_jmp = DISAS_TOO_MANY;
+            xc_split = true;
             break;
         }
 #endif
@@ -1816,6 +1827,15 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     tb->icount = db->num_insns;
 
 #ifdef CONFIG_USER_ONLY
+    tb->xc_flags = 0;
+    if (xc_census) {
+        tb->xc_flags =
+            (tcg_smc_check && smc_needs_check(db, tb) ? XC_CHECKED : 0) |
+            (smc_ops_may_store(QTAILQ_FIRST(&tcg_ctx->ops), NULL)
+             ? 0 : XC_STOREFREE) |
+            (xc_split ? XC_SPLIT : 0) |
+            (db->smc_loop_br ? XC_LOOP : 0);
+    }
     if (tcg_smc_check && smc_needs_check(db, tb)) {
         /*
          * A TB that loops back to its start (tcg_region) checks at its
@@ -1823,10 +1843,19 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
          * x-smc-loop gives it a periodic check.
          */
         if (smc_loop_qualifies(db)) {
+            tb->xc_flags |= xc_census ? XC_PERIODIC : 0;
             smc_gen_check(db, tb, smc_gen_loop_period(db, smc_mark));
         } else {
             smc_gen_check(db, tb, db->loop_label ? loop_op : smc_mark);
         }
+    }
+    if (xc_census) {
+        TCGOp *at = db->loop_label ? loop_op : smc_mark;
+
+        tcg_ctx->emit_before_op = at ? QTAILQ_NEXT(at, link)
+                                     : QTAILQ_FIRST(&tcg_ctx->ops);
+        gen_helper_xc_census(tcg_env, tcg_constant_ptr(tb));
+        tcg_ctx->emit_before_op = NULL;
     }
 #endif
 

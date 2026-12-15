@@ -394,4 +394,24 @@ void translator_region_sampler_start(void);
 void translator_region_sampler_park(void);
 bool translator_region_sampler_parked(int *tid);
 
+#ifdef CONFIG_USER_ONLY
+/*
+ * [EXP] Measurement only.  XTCG_SMC_DOUBLE: each x-smc=check entry check
+ * emitted twice (its cost, measured by the slowdown).  XTCG_SMC_SHAPE:
+ * with x-smc=protect, TBs shaped as x-smc=check shapes them (one block,
+ * ended after stores) on writable pages, with no check.  XTCG_SMC_CENSUS: every TB calls
+ * helper_xc_census at its entry (at its loop label if it loops), and the
+ * entries of checked TBs are counted by what ran before them; printed at
+ * exit.
+ */
+#define XC_CHECKED      1   /* the TB checks its code at entry */
+#define XC_STOREFREE    2   /* no op of the TB may store */
+#define XC_SPLIT        4   /* ended after an insn that may store */
+#define XC_LOOP         8   /* loops back to its start (in-TB loop) */
+#define XC_PERIODIC     16  /* x-smc-loop's periodic check */
+extern int xc_double, xc_census, xc_shape;
+void xc_census_init(void);
+void xc_census_report(void);
+#endif
+
 #endif
