@@ -1378,7 +1378,19 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
 
     /* At the TB's end: a mismatch, or a fault of the reads above. */
     gen_set_label(stale);
-    gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    if (tcg_smc_lean) {
+        /*
+         * The TB-start exit, with the TB marked stale: the guest state is
+         * that at the TB's start, as for an exit request there, and
+         * cpu_tb_exec_after discards the TB (tb_smc_stale_exit).
+         */
+        tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
+                        offsetof(CPUState, neg.smc_stale) -
+                        sizeof(CPUState));
+        tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
+    } else {
+        gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    }
     s->smc_stale = stale;
     tb->smc_inline = true;
 }

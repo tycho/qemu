@@ -111,6 +111,7 @@ uint32_t tcg_smc_loop;
 /* x-faultflags=auto: loose where x-smc=check makes it safe. */
 static bool tcg_faultflags_auto;
 bool tcg_smc_call;
+bool tcg_smc_lean;
 
 #ifndef CONFIG_USER_ONLY
 static void tcg_vm_change_state(void *opaque, bool running, RunState state)
@@ -201,6 +202,9 @@ static void tcg_follow_settings(void)
 #ifdef CONFIG_USER_ONLY
     tcg_retalign = tcg_retstack && tcg_ec_callout_fn;
 #endif
+
+    /* x-smc=check: a failing check leaves through the TB-start exit */
+    tcg_smc_lean = tcg_smc_check;
 
     /* x-regcache: guest registers pinned across TBs */
     tcg_pin = tcg_dse;

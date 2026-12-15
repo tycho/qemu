@@ -26,6 +26,12 @@ int page_unprotect(CPUState *cpu, tb_page_addr_t address, uintptr_t pc);
 G_NORETURN void tb_smc_check_fault(CPUState *cpu);
 
 /*
+ * tb_smc_stale_exit: @tb left through its TB-start exit because its code
+ * check failed (tcg_smc_lean): discard it and resume at its start.
+ */
+G_NORETURN void tb_smc_stale_exit(CPUState *cpu, TranslationBlock *tb);
+
+/*
  * A host fault at HOST_PC in generated code, a read of HOST_ADDR: if it is
  * a TB's own check of its guest bytes at entry, emitted in the TB (before
  * any guest insn, reading those bytes), the TB has gone stale: returns
