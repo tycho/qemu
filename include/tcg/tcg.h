@@ -711,6 +711,14 @@ struct TCGContext {
      */
     TCGLabel *smc_stale;
     /*
+     * A constant the backend builds in place rather than loading it from
+     * the TB's constant pool, when it loads it before the TB's first
+     * guest instruction (x-smc-entry=lean: the code check's address).
+     * movi_no_pool tells the backend's tcg_out_movi.
+     */
+    TCGTemp *movi_inline;
+    bool movi_no_pool;
+    /*
      * x-smc=check emitted in the TB: the check's base address (a constant
      * temp; its first load is the first that may fault) and its stale
      * label.  A fault of the check's reads resumes at that label, skipping

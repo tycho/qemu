@@ -228,6 +228,7 @@ uint32_t tcg_smc_loop;
 /* x-faultflags=auto: loose where x-smc=check makes it safe. */
 static bool tcg_faultflags_auto;
 bool tcg_smc_call;
+bool tcg_smc_lean;
 
 #ifndef CONFIG_USER_ONLY
 static void tcg_vm_change_state(void *opaque, bool running, RunState state)
@@ -1661,6 +1662,26 @@ static void tcg_set_smc(Object *obj, const char *value, Error **errp)
     }
 }
 
+static char *tcg_get_smc_entry(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_smc_lean ? "lean" : "call");
+}
+
+static void tcg_set_smc_entry(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "call")) {
+        tcg_smc_lean = false;
+    } else if (!strcmp(value, "lean")) {
+#ifdef CONFIG_USER_ONLY
+        tcg_smc_lean = true;
+#else
+        error_setg(errp, "x-smc-entry=lean is only available in user mode");
+#endif
+    } else {
+        error_setg(errp, "x-smc-entry must be call or lean");
+    }
+}
+
 static void tcg_get_smc_loop(Object *obj, Visitor *v, const char *name,
                              void *opaque, Error **errp)
 {
@@ -2278,6 +2299,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "and TBs of code that may change end after each insn that may "
         "store; user mode only) or check-call (the same, the CRC always "
         "by a helper call)");
+
+    object_class_property_add_str(oc, "x-smc-entry", tcg_get_smc_entry,
+                                  tcg_set_smc_entry);
+    object_class_property_set_description(oc, "x-smc-entry",
+        "With x-smc=check, how a TB's emitted check is built: call (a "
+        "mismatch calls a helper) or lean (a mismatch leaves through the "
+        "TB-start exit, and the code's address is built in place; user "
+        "mode only)");
 
     object_class_property_add(oc, "x-smc-loop", "uint32", &uint32_type_info,
                               tcg_get_smc_loop, tcg_set_smc_loop, NULL, NULL);

@@ -3042,6 +3042,8 @@ void tcg_func_start(TCGContext *s)
     s->tso_run_emit = false;
     s->tso_dep = NULL;
     s->chain_dead_used = false;
+    s->movi_inline = NULL;
+    s->movi_no_pool = false;
     s->smc_fault_base = NULL;
     s->smc_fault_label = NULL;
     tcg_pool_reset(s);
@@ -8674,7 +8676,9 @@ static void temp_load(TCGContext *s, TCGTemp *ts, TCGRegSet desired_regs,
         reg = tcg_reg_alloc(s, desired_regs, allocated_regs,
                             preferred_regs, ts->indirect_base);
         if (ts->type <= TCG_TYPE_I64) {
+            s->movi_no_pool = ts == s->movi_inline && s->gen_cur_insn < 0;
             tcg_out_movi(s, ts->type, reg, ts->val);
+            s->movi_no_pool = false;
         } else {
             uint64_t val = ts->val;
             MemOp vece = MO_64;
