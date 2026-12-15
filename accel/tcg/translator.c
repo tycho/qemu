@@ -1260,6 +1260,19 @@ static void smc_gen_sum(TCGv_i64 c0, TCGv_ptr base, uint32_t len)
     }
 }
 
+/* [EXP] XTCG_SMC_PART: one half of x-smc-entry=lean, for measurement. */
+static bool smc_part_is(const char *part)
+{
+    static const char *p;
+    static bool done;
+
+    if (!done) {
+        p = getenv("XTCG_SMC_PART");
+        done = true;
+    }
+    return p && !strcmp(p, part);
+}
+
 static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
                           TCGOp *mark)
 {
@@ -1309,7 +1322,8 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
     TCGv_ptr base = tcg_constant_ptr(g2h_untagged_vaddr(db->pc_first));
     TCGv_i64 sum = tcg_temp_ebb_new_i64();
 
-    if (tcg_smc_lean) {
+    /* [EXP] XTCG_SMC_PART=exit|addr: only that half of lean. */
+    if (tcg_smc_lean && !smc_part_is("exit")) {
         s->movi_inline = tcgv_ptr_temp(base);
     }
 
@@ -1323,7 +1337,7 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
 
     /* At the TB's end: a mismatch, or a fault of the reads above. */
     gen_set_label(stale);
-    if (tcg_smc_lean) {
+    if (tcg_smc_lean && !smc_part_is("addr")) {
         /*
          * The TB-start exit, with the TB marked stale: the guest state is
          * that at the TB's start, as for an exit request there, and
