@@ -809,6 +809,7 @@ static const char *const xe_name[XE_N] = {
 };
 #define XC_RUNS 9
 static uint64_t xc_entries[XE_N], xc_bytes[XE_N], xc_unchecked;
+static uint64_t xc_helperchk, xc_trace_entries, xc_trace_bytes;
 static uint64_t xc_cur_sf, xc_cur_periodic, xc_run[XC_RUNS];
 /* sf-jump and store-other: the target against the predecessor's extent */
 #define XC_DIST 6
@@ -858,6 +859,10 @@ void xc_census_report(void)
     fprintf(stderr, "xc-census: checked entries %" PRIu64 " (store-free %"
             PRIu64 ", periodic %" PRIu64 "), unchecked entries %" PRIu64 "\n",
             total, xc_cur_sf, xc_cur_periodic, xc_unchecked);
+    fprintf(stderr, "xc-census: helper checks %" PRIu64 "; entries of TBs "
+            "with more than one jcc-ended block (traces) %" PRIu64
+            " bytes %.1f\n", xc_helperchk, xc_trace_entries,
+            xc_trace_entries ? (double)xc_trace_bytes / xc_trace_entries : 0);
     for (int i = 0; i < XE_N; i++) {
         fprintf(stderr, "xc-census:   %-18s %12" PRIu64 " %5.1f%%  bytes %.1f\n",
                 xe_name[i], xc_entries[i],
@@ -946,6 +951,13 @@ void HELPER(xc_census)(CPUArchState *env, void *ptr)
         e = XE_ST_OTHER;
     }
     qatomic_add(&xc_insns, tb->icount);
+    if (!tb->smc_inline) {
+        qatomic_inc(&xc_helperchk);
+    }
+    if (tb->xc_flags & XC_TRACE) {
+        qatomic_inc(&xc_trace_entries);
+        qatomic_add(&xc_trace_bytes, tb->size);
+    }
     if (prev && (prev->xc_flags & XC_CHECKED)) {
         int edge = tb->pc != prev->xc_succ[0] && tb->pc != prev->xc_succ[1]
                    ? 2 : prev->pc + prev->size == tb->pc ? 0 : 1;

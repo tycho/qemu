@@ -1844,7 +1844,8 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
              ? 0 : XC_STOREFREE) |
             (xc_split ? XC_SPLIT : 0) |
             (db->smc_loop_br ? XC_LOOP : 0) |
-            (tcg_ccentry && tb_entry_key(tb) ? XC_KEYED : 0);
+            (tcg_ccentry && tb_entry_key(tb) ? XC_KEYED : 0) |
+            (db->trace_blocks > 1 ? XC_TRACE : 0);
     }
     if (tcg_smc_check && smc_needs_check(db, tb)) {
         /*
