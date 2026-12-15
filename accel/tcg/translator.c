@@ -1334,6 +1334,76 @@ static void smc_gen_sum(TCGv_i64 c0, TCGv_ptr base, uint32_t len)
     }
 }
 
+/* [EXP] XTCG_SMC_CMP=1: compare the code with its bytes, not a CRC. */
+static bool smc_cmp_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("XTCG_SMC_CMP");
+        on = e && *e == '1';
+    }
+    return on;
+}
+
+static void smc_gen_piece(TCGv_i64 acc, bool *first, TCGv_ptr base,
+                          const uint8_t *buf, uint32_t off, MemOp size)
+{
+    TCGv_i64 w = *first ? acc : tcg_temp_ebb_new_i64();
+    uint64_t want;
+
+    switch (size) {
+    case MO_8:
+        tcg_gen_ld8u_i64(w, base, off);
+        want = buf[off];
+        break;
+    case MO_16:
+        tcg_gen_ld16u_i64(w, base, off);
+        want = lduw_le_p(buf + off);
+        break;
+    case MO_32:
+        tcg_gen_ld32u_i64(w, base, off);
+        want = (uint32_t)ldl_le_p(buf + off);
+        break;
+    default:
+        tcg_gen_ld_i64(w, base, off);
+        want = ldq_le_p(buf + off);
+        break;
+    }
+    tcg_gen_xori_i64(w, w, want);
+    if (!*first) {
+        tcg_gen_or_i64(acc, acc, w);
+        tcg_temp_free_i64(w);
+    }
+    *first = false;
+}
+
+/* ACC = 0 iff the LEN bytes at BASE are BUF's. */
+static void smc_gen_cmp(TCGv_i64 acc, TCGv_ptr base, const uint8_t *buf,
+                        uint32_t len)
+{
+    bool first = true;
+
+    if (len < 4) {
+        if (len & 2) {
+            smc_gen_piece(acc, &first, base, buf, 0, MO_16);
+        }
+        if (len & 1) {
+            smc_gen_piece(acc, &first, base, buf, len & 2, MO_8);
+        }
+        return;
+    }
+    if (len < 8) {
+        smc_gen_piece(acc, &first, base, buf, 0, MO_32);
+        smc_gen_piece(acc, &first, base, buf, len - 4, MO_32);
+        return;
+    }
+    for (uint32_t off = 0; off < len - 8; off += 8) {
+        smc_gen_piece(acc, &first, base, buf, off, MO_64);
+    }
+    smc_gen_piece(acc, &first, base, buf, len - 8, MO_64);
+}
+
 static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
                           TCGOp *mark)
 {
@@ -1379,11 +1449,16 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
     TCGv_ptr base = tcg_constant_ptr(g2h_untagged_vaddr(db->pc_first));
     TCGv_i64 sum = tcg_temp_ebb_new_i64();
 
-    smc_gen_sum(sum, base, len);
-    tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
-    if (xc_double) {
+    if (smc_cmp_on()) {
+        smc_gen_cmp(sum, base, s->smc_buf, len);
+        tcg_gen_brcondi_i64(TCG_COND_NE, sum, 0, stale);
+    } else {
         smc_gen_sum(sum, base, len);
         tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+        if (xc_double) {
+            smc_gen_sum(sum, base, len);
+            tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+        }
     }
     tcg_temp_free_i64(sum);
     s->emit_before_op = NULL;
