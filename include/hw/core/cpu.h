@@ -414,6 +414,8 @@ typedef struct CPUNegativeOffsetState {
      * TCG global, so that a loop keeps it in a register.
      */
     uint32_t smc_loop;
+    /* [EXP] XTCG_SMC_EXIT: set by a TB's stale exit. */
+    uint32_t smc_stale;
 } CPUNegativeOffsetState;
 
 struct KVMState;

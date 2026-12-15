@@ -1060,6 +1060,14 @@ TranslationBlock *cpu_tb_exec_after(CPUState *cpu, uintptr_t ret,
             assert(cc->set_pc);
             cc->set_pc(cpu, last_tb->pc);
         }
+#ifdef CONFIG_USER_ONLY
+        /* [EXP] XTCG_SMC_EXIT: the TB went stale at its start. */
+        if (unlikely(cpu->neg.smc_stale)) {
+            mmap_lock();
+            tb_phys_invalidate(last_tb, -1);
+            mmap_unlock();
+        }
+#endif
         if (qemu_loglevel_mask(CPU_LOG_EXEC)) {
             vaddr pc = log_pc(cpu, last_tb);
             if (qemu_log_in_addr_range(pc)) {
@@ -1613,6 +1621,13 @@ void cpu_loop_tb_after(CPUState *cpu, TranslationBlock *tb,
     }
 
     *last_tb = NULL;
+#ifdef CONFIG_USER_ONLY
+    /* [EXP] XTCG_SMC_EXIT: a stale exit, the TB gone (cpu_tb_exec_after). */
+    if (unlikely(cpu->neg.smc_stale)) {
+        cpu->neg.smc_stale = 0;
+        return;
+    }
+#endif
     if (tcg_superblock) {
         region_sample(cpu, tb);
     }

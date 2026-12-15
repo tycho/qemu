@@ -1378,6 +1378,18 @@ static void smc_gen_piece(TCGv_i64 acc, bool *first, TCGv_ptr base,
     *first = false;
 }
 
+/* [EXP] XTCG_SMC_EXIT=1: a stale TB leaves through its start's exit. */
+static bool smc_exit_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("XTCG_SMC_EXIT");
+        on = e && *e == '1';
+    }
+    return on;
+}
+
 /* ACC = 0 iff the LEN bytes at BASE are BUF's. */
 static void smc_gen_cmp(TCGv_i64 acc, TCGv_ptr base, const uint8_t *buf,
                         uint32_t len)
@@ -1489,7 +1501,14 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
 
     /* At the TB's end: a mismatch, or a fault of the reads above. */
     gen_set_label(stale);
-    gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    if (smc_exit_on()) {
+        /* [EXP] the TB-start exit, with a flag: cpu_tb_exec_after. */
+        tcg_gen_st_i32(tcg_constant_i32(1), tcg_env,
+                       offsetof(CPUState, neg.smc_stale) - sizeof(CPUState));
+        tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
+    } else {
+        gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    }
     s->smc_stale = stale;
     tb->smc_inline = true;
 }
