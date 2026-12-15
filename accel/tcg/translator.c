@@ -1341,6 +1341,12 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
     tb->smc_crc = tb_code_sum(s->smc_buf, len);
     tb->smc_reject = reject;
     tb->smc_check = true;
+    /*
+     * The check may leave the TB before its first instruction, and the
+     * TB that replaces it may read what this one overwrote first: no
+     * predecessor may skip storing the chain-dead globals for it.
+     */
+    tb->chain_dead_in = false;
     tcg_cache_exclude(s, TCG_CACHE_X_SMC);
 
     s->emit_before_op = mark ? QTAILQ_NEXT(mark, link)
