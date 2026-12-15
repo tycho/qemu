@@ -3042,6 +3042,8 @@ void tcg_func_start(TCGContext *s)
     s->tso_run_emit = false;
     s->tso_dep = NULL;
     s->chain_dead_used = false;
+    s->smc_fault_base = NULL;
+    s->smc_fault_label = NULL;
     tcg_pool_reset(s);
     s->boundary_in = false;
     s->boundary_undef = 0;
@@ -7266,6 +7268,7 @@ bool tcg_cc_regs;
 bool tcg_cc_op_reg;
 bool tcg_nzcv;
 unsigned tcg_nzcv_retries;
+unsigned tcg_smc_fault_retries;
 
 bool tcg_nzcv_host(void)
 {
@@ -9408,6 +9411,8 @@ static void xblk_region_canon(TCGContext *s, TCGLabel *l)
     xblk_obligations(s, l->live_in);
 }
 
+static void tcg_smc_fault_compare(TCGContext *s);
+
 /*
  * At a conditional branch, we assume all temporaries are dead unless
  * explicitly live-across-conditional-branch; all globals and local
@@ -9417,20 +9422,31 @@ static void tcg_reg_alloc_cbranch(TCGContext *s, const TCGOp *op,
                                   TCGRegSet allocated_regs)
 {
     TCGLabel *l = s->xblk ? op_branch_label(op) : NULL;
+    bool smc = unlikely(s->smc_fault_label) &&
+               op_branch_label(op) == s->smc_fault_label;
 
     assert_carry_dead(s);
     assert_no_desc(s);
     if (l && l->xkind == XLBL_INHERIT && l->xbranch == op && l->ft_state) {
         l->snap = xblk_snap(s);
+        if (smc) {
+            tcg_smc_fault_compare(s);
+        }
         return;
     }
     if (l && l->xkind == XLBL_REGION) {
         /* Homes are in place (tcg_reg_alloc_op); the rest is in memory. */
+        if (smc) {
+            tcg_smc_fault_compare(s);
+        }
         return;
     }
     s->boundary_check = s->boundary_in;
     sync_globals(s, allocated_regs);
     s->boundary_check = false;
+    if (smc) {
+        tcg_smc_fault_compare(s);
+    }
 
     for (int i = s->nb_globals; i < s->nb_temps; i++) {
         TCGTemp *ts = &s->temps[i];
@@ -12718,6 +12734,59 @@ static void tcg_note_cond_link(TCGContext *s, int n)
 #endif
 }
 
+/*
+ * x-smc=check: the allocator's state of each global at the check's first
+ * load, against the state that its branch to the stale label hands the
+ * label (tcg_reg_alloc_cbranch: after its syncs, or the inherited
+ * label's snapshot), where a fault of the check's reads resumes.  The
+ * same state, or a register given up whose value memory also has, leaves
+ * nothing for the skipped code to have done; anything else (a store, a
+ * move, a load of a global) does not.
+ */
+static void tcg_smc_fault_snap(TCGContext *s)
+{
+    int n = s->nb_globals;
+
+    s->smc_fault_snap = tcg_malloc(4 * n);
+    for (int i = 0; i < n; i++) {
+        TCGTemp *ts = &s->temps[i];
+
+        s->smc_fault_snap[4 * i] = ts->val_type;
+        s->smc_fault_snap[4 * i + 1] = ts->reg;
+        s->smc_fault_snap[4 * i + 2] = ts->mem_coherent;
+        s->smc_fault_snap[4 * i + 3] = ts->desc;
+    }
+    s->smc_fault_seen = 1;
+}
+
+static void tcg_smc_fault_compare(TCGContext *s)
+{
+    if (s->smc_fault_seen != 1) {
+        s->smc_fault_unsafe = true;
+    }
+    for (int i = 0; s->smc_fault_seen == 1 && i < s->nb_globals; i++) {
+        TCGTemp *ts = &s->temps[i];
+        uint8_t *v = &s->smc_fault_snap[4 * i];
+
+        if (ts->kind == TEMP_FIXED) {
+            continue;
+        }
+        if (ts->desc != v[3]) {
+            s->smc_fault_unsafe = true;
+        } else if (v[0] == TEMP_VAL_MEM && ts->val_type == TEMP_VAL_MEM) {
+            continue;
+        } else if (ts->val_type == v[0] && ts->mem_coherent == v[2] &&
+                   (ts->val_type != TEMP_VAL_REG || ts->reg == v[1])) {
+            continue;
+        } else if (!(v[0] == TEMP_VAL_REG && v[2] &&
+                     ts->val_type == TEMP_VAL_MEM)) {
+            /* Not a register given up whose value memory also has. */
+            s->smc_fault_unsafe = true;
+        }
+    }
+    s->smc_fault_seen = 2;
+}
+
 int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
@@ -12938,8 +13007,17 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     s->carry_live = false;
     s->nzcv_valid = false;
     s->xblk_ft = true;          /* the TB's entry falls into its first op */
+    s->smc_fault_seen = 0;
+    s->smc_fault_unsafe = false;
     QTAILQ_FOREACH(op, &s->ops, link) {
         TCGOpcode opc = op->opc;
+
+        if (unlikely(s->smc_fault_base) && s->smc_fault_seen == 0 &&
+            tcg_op_defs[opc].nb_oargs == 1 &&
+            tcg_op_defs[opc].nb_iargs == 1 &&
+            arg_temp(op->args[1]) == s->smc_fault_base) {
+            tcg_smc_fault_snap(s);
+        }
 
         if (op == cold_first) {
             cold_seen = true;
@@ -13199,6 +13277,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             i = -5;
             goto fail;
         }
+        if (unlikely(s->smc_fault_unsafe)) {
+            i = -6;
+            goto fail;
+        }
         if (opc == INDEX_op_set_label && !s->lay_cold_now) {
             TCGLabel *l = arg_label(op->args[0]);
 
@@ -13230,6 +13312,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     assert_carry_dead(s);
     if (s->lay_cold_now) {
         tb_layout_switch(s, false, &hot, &cold_cur, &hot_hw);
+    }
+    if (unlikely(s->smc_fault_label && s->smc_fault_seen != 2)) {
+        /* The check's ops weren't found as emitted: don't rely on it. */
+        i = -6;
+        goto fail;
     }
 
     tcg_debug_assert(num_insns + 1 == s->gen_tb->icount);
@@ -13314,6 +13401,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         /* A reader's flags changed: the same TB again without them. */
         s->nzcv_retry = true;
         return -5;
+    }
+    if (i == -6) {
+        /* The code check's faults can't resume at its stale label. */
+        s->smc_fault_retry = true;
+        return -6;
     }
     if (hot && i == -2) {
         /*

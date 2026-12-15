@@ -1297,7 +1297,8 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
 
     s->emit_before_op = mark ? QTAILQ_NEXT(mark, link)
                              : QTAILQ_FIRST(&s->ops);
-    if (reject || tcg_smc_call || len > SMC_INLINE_MAX ||
+    if (reject || tcg_smc_call || s->smc_fault_retry ||
+        len > SMC_INLINE_MAX ||
         !tcg_op_supported(INDEX_op_crc32c, TCG_TYPE_I64, 0)) {
         gen_helper_tb_smc_check(tcg_env, tcg_constant_ptr(tb));
         s->emit_before_op = NULL;
@@ -1312,6 +1313,9 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
     tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
     tcg_temp_free_i64(sum);
     s->emit_before_op = NULL;
+    /* Its faults resume at stale: tcg_gen_code checks they can. */
+    s->smc_fault_base = tcgv_ptr_temp(base);
+    s->smc_fault_label = stale;
 
     /* At the TB's end: a mismatch, or a fault of the reads above. */
     gen_set_label(stale);
