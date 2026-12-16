@@ -2324,8 +2324,7 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-smc-entry",
         "With x-smc=check, how a TB's emitted check is built: call (a "
         "mismatch calls a helper) or lean (a mismatch leaves through the "
-        "TB-start exit, and the code's address is built in place; user "
-        "mode only)");
+        "TB-start exit; user mode only)");
 
     object_class_property_add(oc, "x-smc-loop", "uint32", &uint32_type_info,
                               tcg_get_smc_loop, tcg_set_smc_loop, NULL, NULL);
