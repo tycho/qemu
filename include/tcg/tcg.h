@@ -710,6 +710,29 @@ struct TCGContext {
      * insn's, set by tcg_gen_code.
      */
     TCGLabel *smc_stale;
+    /*
+     * A constant the backend builds in place rather than loading it from
+     * the TB's constant pool, when it loads it before the TB's first
+     * guest instruction (x-smc-entry=lean: the code check's address).
+     * movi_no_pool tells the backend's tcg_out_movi.
+     */
+    TCGTemp *movi_inline;
+    bool movi_no_pool;
+    /*
+     * x-smc=check emitted in the TB: the check's base address (a constant
+     * temp; its first load is the first that may fault) and its stale
+     * label.  A fault of the check's reads resumes at that label, skipping
+     * what the check's code had left to do, so every global must be where
+     * the label expects it from the first load on (tcg_smc_fault_*):
+     * smc_fault_unsafe if not.
+     */
+    TCGTemp *smc_fault_base;
+    TCGLabel *smc_fault_label;
+    uint8_t *smc_fault_snap;
+    int smc_fault_seen;
+    bool smc_fault_unsafe;
+    /* Set for a TB's retry with the check as a helper call. */
+    bool smc_fault_retry;
     uint16_t insn0_off;
 
     /* Tells which temporary holds a given register.

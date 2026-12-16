@@ -35,6 +35,9 @@
 #include "exec/page-protection.h"
 #include "exec/mmap-lock.h"
 #include "user/host-mman.h"
+#ifdef CONFIG_USER_ONLY
+#include "user/page-protection.h"
+#endif
 #include "exec/translation-block.h"
 #include "exec/cputlb.h"
 #include "tcg/tcg.h"
@@ -1020,6 +1023,9 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
 #ifdef CONFIG_DEBUG_TCG
     /* x-retalign: no landing above 0 outside generated code. */
     tcg_retstack_check(cpu);
+#ifdef CONFIG_USER_ONLY
+    tcg_debug_assert(!cpu->neg.smc_stale);
+#endif
 #endif
     qemu_thread_jit_execute();
     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
@@ -1061,6 +1067,14 @@ TranslationBlock *cpu_tb_exec_after(CPUState *cpu, uintptr_t ret,
          */
         const CPUClass *cc = cpu->cc;
         const TCGCPUOps *tcg_ops = cc->tcg_ops;
+
+#ifdef CONFIG_USER_ONLY
+        /* x-smc-entry=lean: the TB's code check failed. */
+        if (unlikely(cpu->neg.smc_stale)) {
+            cpu->neg.smc_stale = 0;
+            tb_smc_stale_exit(cpu, last_tb);
+        }
+#endif
 
         if (tcg_ops->synchronize_from_tb) {
             tcg_ops->synchronize_from_tb(cpu, last_tb);
@@ -1121,6 +1135,7 @@ void cpu_exec_longjmp_cleanup(CPUState *cpu)
 #ifdef CONFIG_USER_ONLY
     clear_helper_retaddr();
     cpu->smc_check_tb = NULL;
+    cpu->neg.smc_stale = 0;
     tb_gen_abort();
     mmap_lock_reset();
 #else
