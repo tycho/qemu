@@ -1259,6 +1259,9 @@ static void smc_gen_sum(TCGv_i64 sum, TCGv_ptr base, uint32_t len)
  * lane up to A bytes, two up to B, three above (default 24,40).
  *
  * XTCG_SMC_EXACT=N (N <= 8): code of up to N bytes compared exactly.
+ *
+ * XTCG_SMC_LDP=1: aligned pairs of 8-byte words loaded together (one
+ * LDP), in the serial sum or the lanes.
  */
 typedef struct SmcPiece {
     uint32_t off;
@@ -1311,6 +1314,17 @@ static uint32_t smc_sum_exact(void)
         n = MIN(smc_env_int("XTCG_SMC_EXACT", 0), 8);
     }
     return n;
+}
+
+static bool smc_sum_ldp(void)
+{
+    static int m = -1;
+
+    if (m < 0) {
+        m = smc_env_int("XTCG_SMC_LDP", 0) &&
+            tcg_op_supported(INDEX_op_ld2, TCG_TYPE_I64, 0);
+    }
+    return m;
 }
 
 /* The pieces tb_code_sum reads, in order. */
@@ -1370,6 +1384,31 @@ static uint32_t smc_crc_unshift(uint32_t c, unsigned bits)
     return c;
 }
 
+/* The pieces' CRC steps, dealt to lanes LANE[0..K-1] in turn. */
+static void smc_gen_steps(TCGv_i64 *lane, int k, TCGv_ptr base,
+                          const SmcPiece *pc, int n)
+{
+    for (int m = 0; m < n; m++) {
+        if (smc_sum_ldp() && m + 1 < n &&
+            pc[m].size == MO_64 && !pc[m].shift &&
+            pc[m + 1].size == MO_64 && !pc[m + 1].shift &&
+            pc[m + 1].off == pc[m].off + 8) {
+            TCGv_i64 a = tcg_temp_ebb_new_i64();
+            TCGv_i64 b = tcg_temp_ebb_new_i64();
+            TCGv_i64 la = lane[m % k], lb = lane[(m + 1) % k];
+
+            tcg_gen_ld2_i64(a, b, base, pc[m].off);
+            tcg_gen_crc32c_i64(la, la, a, MO_64);
+            tcg_gen_crc32c_i64(lb, lb, b, MO_64);
+            tcg_temp_free_i64(a);
+            tcg_temp_free_i64(b);
+            m++;
+            continue;
+        }
+        smc_gen_crc(lane[m % k], base, pc[m].off, pc[m].size, pc[m].shift);
+    }
+}
+
 static void smc_gen_lanes(TCGv_ptr base, const uint8_t *buf, uint32_t len,
                           TCGLabel *stale)
 {
@@ -1400,9 +1439,7 @@ static void smc_gen_lanes(TCGv_ptr base, const uint8_t *buf, uint32_t len,
         lane[j] = tcg_temp_ebb_new_i64();
         tcg_gen_movi_i64(lane[j], seed[j]);
     }
-    for (int m = 0; m < n; m++) {
-        smc_gen_crc(lane[m % k], base, pc[m].off, pc[m].size, pc[m].shift);
-    }
+    smc_gen_steps(lane, k, base, pc, n);
     for (int j = 1; j < k; j++) {
         tcg_gen_or_i64(lane[0], lane[0], lane[j]);
         tcg_temp_free_i64(lane[j]);
@@ -1513,6 +1550,13 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
         smc_gen_exact(base, s->smc_buf, len, stale);
     } else if (smc_sum_rs()) {
         smc_gen_lanes(base, s->smc_buf, len, stale);
+    } else if (smc_sum_ldp()) {
+        SmcPiece pc[SMC_INLINE_MAX / 8 + 1];
+        int n = smc_pieces(len, pc);
+
+        tcg_gen_movi_i64(sum, 0xffffffff);
+        smc_gen_steps(&sum, 1, base, pc, n);
+        tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
     } else {
         smc_gen_sum(sum, base, len);
         tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);

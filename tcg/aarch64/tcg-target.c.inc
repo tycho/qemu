@@ -1646,6 +1646,26 @@ static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret,
     tcg_out_ldst(s, insn, ret, base, ofs, lgsz);
 }
 
+/* Two 64-bit loads, an LDP where the offset allows it. */
+static void tgen_ld2(TCGContext *s, TCGType type, TCGReg d0, TCGReg d1,
+                     TCGReg base, intptr_t ofs)
+{
+    if (!(ofs & 7) && ofs >= -0x200 && ofs + 8 < 0x200) {
+        tcg_out_insn(s, ldstpair, LDP, d0, d1, base, ofs, 1, 0);
+    } else if (d0 == base) {
+        tcg_out_ld(s, TCG_TYPE_I64, d1, base, ofs + 8);
+        tcg_out_ld(s, TCG_TYPE_I64, d0, base, ofs);
+    } else {
+        tcg_out_ld(s, TCG_TYPE_I64, d0, base, ofs);
+        tcg_out_ld(s, TCG_TYPE_I64, d1, base, ofs + 8);
+    }
+}
+
+static const TCGOutOpLoad2 outop_ld2 = {
+    .base.static_constraint = C_O2_I1(r, r, r),
+    .out = tgen_ld2,
+};
+
 static void tcg_out_st(TCGContext *s, TCGType type, TCGReg src,
                        TCGReg base, intptr_t ofs)
 {

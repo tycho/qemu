@@ -1307,6 +1307,12 @@ typedef struct TCGOutOpLoad {
                 TCGReg base, intptr_t offset);
 } TCGOutOpLoad;
 
+typedef struct TCGOutOpLoad2 {
+    TCGOutOp base;
+    void (*out)(TCGContext *s, TCGType type, TCGReg d0, TCGReg d1,
+                TCGReg base, intptr_t offset);
+} TCGOutOpLoad2;
+
 typedef struct TCGOutOpMovcond {
     TCGOutOp base;
     void (*out)(TCGContext *s, TCGType type, TCGCond cond,
@@ -1852,6 +1858,7 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
     OUTOP(INDEX_op_extrl_i64_i32, TCGOutOpUnary, outop_extrl_i64_i32),
     OUTOP(INDEX_op_extu_i32_i64, TCGOutOpUnary, outop_extu_i32_i64),
     OUTOP(INDEX_op_ld, TCGOutOpLoad, outop_ld),
+    OUTOP(INDEX_op_ld2, TCGOutOpLoad2, outop_ld2),
     OUTOP(INDEX_op_ld8s, TCGOutOpLoad, outop_ld8s),
     OUTOP(INDEX_op_ld8u, TCGOutOpLoad, outop_ld8u),
     OUTOP(INDEX_op_ld16s, TCGOutOpLoad, outop_ld16s),
@@ -3608,6 +3615,12 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_qemu_st_x:
     case INDEX_op_qemu_atomic:
         tcg_debug_assert(type <= TCG_TYPE_REG);
+        goto do_lookup;
+
+    case INDEX_op_ld2:
+        if (type != TCG_TYPE_I64) {
+            return false;
+        }
         goto do_lookup;
 
     case INDEX_op_add:
@@ -7332,6 +7345,7 @@ bool tcg_op_may_set_nzcv(const TCGOp *op)
     case INDEX_op_ld32u:
     case INDEX_op_ld32s:
     case INDEX_op_ld:
+    case INDEX_op_ld2:
     case INDEX_op_st8:
     case INDEX_op_st16:
     case INDEX_op_st32:
@@ -10515,6 +10529,16 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         }
         break;
 
+    case INDEX_op_ld2:
+        {
+            const TCGOutOpLoad2 *out = &outop_ld2;
+
+            tcg_debug_assert(!const_args[2]);
+            out->out(s, type, new_args[0], new_args[1], new_args[2],
+                     new_args[3]);
+        }
+        break;
+
     case INDEX_op_muls2:
     case INDEX_op_mulu2:
         {
@@ -12390,6 +12414,7 @@ static bool narrow32_low_inputs(const TCGOp *u)
     case INDEX_op_ld32u:
     case INDEX_op_ld32s:
     case INDEX_op_ld:
+    case INDEX_op_ld2:
     case INDEX_op_st8:
     case INDEX_op_st16:
     case INDEX_op_st32:
@@ -13017,9 +13042,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         TCGOpcode opc = op->opc;
 
         if (unlikely(s->smc_fault_base) && s->smc_fault_seen == 0 &&
-            tcg_op_defs[opc].nb_oargs == 1 &&
-            tcg_op_defs[opc].nb_iargs == 1 &&
-            arg_temp(op->args[1]) == s->smc_fault_base) {
+            ((tcg_op_defs[opc].nb_oargs == 1 &&
+              tcg_op_defs[opc].nb_iargs == 1 &&
+              arg_temp(op->args[1]) == s->smc_fault_base) ||
+             (opc == INDEX_op_ld2 &&
+              arg_temp(op->args[2]) == s->smc_fault_base))) {
             tcg_smc_fault_snap(s);
         }
 

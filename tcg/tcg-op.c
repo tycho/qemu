@@ -1665,6 +1665,17 @@ void tcg_gen_ld32u_i64(TCGv_i64 ret, TCGv_ptr arg2, tcg_target_long offset)
     tcg_gen_ldst_op_i64(INDEX_op_ld32u, ret, arg2, offset);
 }
 
+/*
+ * Two 64-bit host loads, of BASE + OFFSET and the word after it, where
+ * the backend can pair them (tcg_op_supported(INDEX_op_ld2)).
+ */
+void tcg_gen_ld2_i64(TCGv_i64 r0, TCGv_i64 r1, TCGv_ptr base,
+                     tcg_target_long offset)
+{
+    tcg_gen_op4(INDEX_op_ld2, TCG_TYPE_I64, tcgv_i64_arg(r0),
+                tcgv_i64_arg(r1), tcgv_ptr_arg(base), offset);
+}
+
 void tcg_gen_ld32s_i64(TCGv_i64 ret, TCGv_ptr arg2, tcg_target_long offset)
 {
     tcg_gen_ldst_op_i64(INDEX_op_ld32s, ret, arg2, offset);

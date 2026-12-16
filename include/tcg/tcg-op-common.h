@@ -282,6 +282,8 @@ void tcg_gen_st32_i64(TCGv_i64 arg1, TCGv_ptr arg2, tcg_target_long offset);
 
 QEMU_ARG_NONNULL
 void tcg_gen_ld32u_i64(TCGv_i64 ret, TCGv_ptr arg2, tcg_target_long offset);
+void tcg_gen_ld2_i64(TCGv_i64 r0, TCGv_i64 r1, TCGv_ptr base,
+                     tcg_target_long offset);
 QEMU_ARG_NONNULL
 void tcg_gen_ld32s_i64(TCGv_i64 ret, TCGv_ptr arg2, tcg_target_long offset);
 
