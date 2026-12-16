@@ -1258,7 +1258,7 @@ static void smc_gen_sum(TCGv_i64 sum, TCGv_ptr base, uint32_t len)
  * lane is a CRC32C of its own bytes.  XTCG_SMC_LANES=A,B (or A/B): one
  * lane up to A bytes, two up to B, three above (default 24,40).
  *
- * XTCG_SMC_EXACT=N (N <= 16): code of up to N bytes compared exactly.
+ * XTCG_SMC_EXACT=N (N <= 64): code of up to N bytes compared exactly.
  *
  * XTCG_SMC_LDP=1: aligned pairs of 8-byte words loaded together (one
  * LDP), in the serial sum or the lanes.
@@ -1311,7 +1311,7 @@ static uint32_t smc_sum_exact(void)
     static int n = -1;
 
     if (n < 0) {
-        n = MIN(smc_env_int("XTCG_SMC_EXACT", 0), 16);
+        n = MIN(smc_env_int("XTCG_SMC_EXACT", 0), 64);
     }
     return n;
 }
@@ -1448,7 +1448,11 @@ static void smc_gen_lanes(TCGv_ptr base, const uint8_t *buf, uint32_t len,
     tcg_temp_free_i64(lane[0]);
 }
 
-/* Code of up to 16 bytes, compared exactly: one or two loads. */
+/*
+ * Code of up to 64 bytes, compared exactly: up to 8 bytes in one or two
+ * loads; above, 8-byte words, the last at the end, each XORed with its
+ * value, ORed together.
+ */
 static void smc_gen_exact(TCGv_ptr base, const uint8_t *buf, uint32_t len,
                           TCGLabel *stale)
 {
@@ -1466,8 +1470,9 @@ static void smc_gen_exact(TCGv_ptr base, const uint8_t *buf, uint32_t len,
         want = (uint16_t)lduw_le_p(buf);
         break;
     case 3:
-        tcg_gen_ld16u_i64(v, base, 0);
+        /* The second first: the base is free for the first's result. */
         tcg_gen_ld16u_i64(w, base, 1);
+        tcg_gen_ld16u_i64(v, base, 0);
         tcg_gen_deposit_i64(v, v, w, 16, 16);
         want = (uint16_t)lduw_le_p(buf) |
                (uint64_t)(uint16_t)lduw_le_p(buf + 1) << 16;
@@ -1493,9 +1498,21 @@ static void smc_gen_exact(TCGv_ptr base, const uint8_t *buf, uint32_t len,
         tcg_gen_or_i64(v, v, w);
         want = 0;
         break;
+    case 17 ... 64:
+        tcg_gen_ld_i64(v, base, 0);
+        tcg_gen_xori_i64(v, v, ldq_le_p(buf));
+        for (uint32_t off = 8; off < len; off += 8) {
+            uint32_t o = MIN(off, len - 8);
+
+            tcg_gen_ld_i64(w, base, o);
+            tcg_gen_xori_i64(w, w, ldq_le_p(buf + o));
+            tcg_gen_or_i64(v, v, w);
+        }
+        want = 0;
+        break;
     default:
-        tcg_gen_ld32u_i64(v, base, 0);
         tcg_gen_ld32u_i64(w, base, len - 4);
+        tcg_gen_ld32u_i64(v, base, 0);
         tcg_gen_deposit_i64(v, v, w, 32, 32);
         want = (uint32_t)ldl_le_p(buf) |
                (uint64_t)(uint32_t)ldl_le_p(buf + len - 4) << 32;
