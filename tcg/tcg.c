@@ -12804,7 +12804,7 @@ static void tcg_smc_fault_compare(TCGContext *s)
  */
 static __thread bool smc_nops_next;
 
-static int smc_nops(void)
+static int G_GNUC_UNUSED smc_nops(void)
 {
     static int n = -1;
 
