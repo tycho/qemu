@@ -1518,9 +1518,9 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
 
     /*
      * Built in place in cold code (tcg_tblayout), whose pool could be out
-     * of LDR's reach.
+     * of LDR's reach, or where asked (movi_no_pool).
      */
-    if (s->lay_cold_now) {
+    if (s->lay_cold_now || s->movi_no_pool) {
         uint16_t m = 1;
 
         for (int sh = 16; sh < 64; sh += 16) {

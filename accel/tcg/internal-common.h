@@ -133,6 +133,14 @@ extern uint32_t tcg_smc_loop;
 extern bool tcg_smc_call;
 
 /*
+ * x-smc-entry=lean (user mode, with x-smc=check): a TB's emitted check
+ * leaves through the TB-start exit with neg.smc_stale set, rather than by
+ * a call, and builds the code's host address in place, not from the TB's
+ * constant pool.
+ */
+extern bool tcg_smc_lean;
+
+/*
  * x-smc=check: the checksum of a TB's guest code bytes, taken when it is
  * translated and again at its entry.  It reads exactly LEN bytes from P,
  * no more (the code may end at an unmapped page), in little-endian words,
