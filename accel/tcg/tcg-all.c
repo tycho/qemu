@@ -153,6 +153,8 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-zext32", "on" },
         /* A store-free loop checks its code every 64th iteration. */
         { "x-smc-loop", "64" },
+        /* A failing check leaves through the TB-start exit. */
+        { "x-smc-entry", "lean" },
 #ifndef _WIN32
         /*
          * Self-modifying code found by checksums, and EFLAGS at a guest
@@ -160,8 +162,6 @@ static void xtcg_fork_defaults(Object *obj)
          */
         { "x-smc", "check" },
         { "x-faultflags", "auto" },
-        /* A failing check leaves through the TB-start exit. */
-        { "x-smc-entry", "lean" },
 #endif
 #ifndef _WIN32
         /*
