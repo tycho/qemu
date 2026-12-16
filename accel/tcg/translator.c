@@ -1182,13 +1182,18 @@ static bool smc_ops_may_store(TCGOp *op, TCGOp *end)
  */
 /*
  * The check emitted in the TB, where the backend has crc32c, for code of
- * up to SMC_INLINE_MAX bytes: tb_code_sum of the bytes, read by host loads
- * at their host address (a constant in user mode), not as guest accesses.
- * A mismatch branches to the TB's stale path, at its end, which discards
- * the TB with every global stored, as the helper does.  So does a fault
- * of these reads, before any guest insn (tb_smc_inline_fault).
+ * up to SMC_INLINE_MAX bytes: the bytes themselves up to SMC_EXACT_MAX
+ * bytes, else tb_code_sum of them, read by host loads at their host
+ * address (a constant in user mode), not as guest accesses.  A mismatch
+ * branches to the TB's stale path, at its end, which discards the TB with
+ * every global stored, as the helper does.  So does a fault of these
+ * reads, before any guest insn (tb_smc_inline_fault).  Comparing short
+ * code exactly misses no change, and takes fewer and cheaper host insns
+ * than the CRC steps it replaces; longer, the compare's constants cost
+ * more than the steps.
  */
 #define SMC_INLINE_MAX 256
+#define SMC_EXACT_MAX 16
 
 /* A CRC32C step of the word at OFF, shifted right by SHIFT bits. */
 static void smc_gen_crc(TCGv_i64 sum, TCGv_ptr base, uint32_t off,
@@ -1247,6 +1252,68 @@ static void smc_gen_sum(TCGv_i64 sum, TCGv_ptr base, uint32_t len)
     }
 }
 
+/*
+ * Branch to STALE unless the LEN bytes at BASE, at most SMC_EXACT_MAX,
+ * are those of BUF: one or two loads compared with a constant.
+ */
+static void smc_gen_exact(TCGv_ptr base, const uint8_t *buf, uint32_t len,
+                          TCGLabel *stale)
+{
+    TCGv_i64 v = tcg_temp_ebb_new_i64();
+    TCGv_i64 w = tcg_temp_ebb_new_i64();
+    uint64_t want;
+
+    /*
+     * Where two loads are joined, the second is loaded first: the base
+     * is then free for the first's result, which the deposit writes.
+     */
+    switch (len) {
+    case 1:
+        tcg_gen_ld8u_i64(v, base, 0);
+        want = buf[0];
+        break;
+    case 2:
+        tcg_gen_ld16u_i64(v, base, 0);
+        want = lduw_le_p(buf);
+        break;
+    case 3:
+        tcg_gen_ld16u_i64(w, base, 1);
+        tcg_gen_ld16u_i64(v, base, 0);
+        tcg_gen_deposit_i64(v, v, w, 16, 16);
+        want = lduw_le_p(buf) | (uint64_t)lduw_le_p(buf + 1) << 16;
+        break;
+    case 4:
+        tcg_gen_ld32u_i64(v, base, 0);
+        want = (uint32_t)ldl_le_p(buf);
+        break;
+    case 5 ... 7:
+        /* Two words, the second ending at the code's end. */
+        tcg_gen_ld32u_i64(w, base, len - 4);
+        tcg_gen_ld32u_i64(v, base, 0);
+        tcg_gen_deposit_i64(v, v, w, 32, 32);
+        want = (uint32_t)ldl_le_p(buf) |
+               (uint64_t)(uint32_t)ldl_le_p(buf + len - 4) << 32;
+        break;
+    case 8:
+        tcg_gen_ld_i64(v, base, 0);
+        want = ldq_le_p(buf);
+        break;
+    default:
+        /* As 5 to 7 with 8-byte words, each XORed with its value. */
+        tcg_debug_assert(len <= SMC_EXACT_MAX);
+        tcg_gen_ld_i64(v, base, 0);
+        tcg_gen_ld_i64(w, base, len - 8);
+        tcg_gen_xori_i64(v, v, ldq_le_p(buf));
+        tcg_gen_xori_i64(w, w, ldq_le_p(buf + len - 8));
+        tcg_gen_or_i64(v, v, w);
+        want = 0;
+        break;
+    }
+    tcg_gen_brcondi_i64(TCG_COND_NE, v, want, stale);
+    tcg_temp_free_i64(v);
+    tcg_temp_free_i64(w);
+}
+
 static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
                           TCGOp *mark)
 {
@@ -1293,11 +1360,16 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
 
     TCGLabel *stale = gen_new_label();
     TCGv_ptr base = tcg_constant_ptr(g2h_untagged_vaddr(db->pc_first));
-    TCGv_i64 sum = tcg_temp_ebb_new_i64();
 
-    smc_gen_sum(sum, base, len);
-    tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
-    tcg_temp_free_i64(sum);
+    if (len <= SMC_EXACT_MAX) {
+        smc_gen_exact(base, s->smc_buf, len, stale);
+    } else {
+        TCGv_i64 sum = tcg_temp_ebb_new_i64();
+
+        smc_gen_sum(sum, base, len);
+        tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+        tcg_temp_free_i64(sum);
+    }
     s->emit_before_op = NULL;
 
     /* At the TB's end: a mismatch, or a fault of the reads above. */
