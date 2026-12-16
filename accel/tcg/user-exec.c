@@ -797,6 +797,12 @@ void HELPER(tb_smc_stale)(CPUArchState *env, void *ptr)
     tb_smc_stale(env_cpu(env), ptr);
 }
 
+/* The same, left through the TB-start exit (x-smc-entry=lean). */
+void tb_smc_stale_exit(CPUState *cpu, TranslationBlock *tb)
+{
+    tb_smc_stale(cpu, tb);
+}
+
 uintptr_t tb_smc_inline_fault(uintptr_t host_pc, uintptr_t host_addr)
 {
     TranslationBlock *tb;

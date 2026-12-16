@@ -1284,7 +1284,8 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
 
     s->emit_before_op = mark ? QTAILQ_NEXT(mark, link)
                              : QTAILQ_FIRST(&s->ops);
-    if (reject || tcg_smc_call || len > SMC_INLINE_MAX ||
+    if (reject || tcg_smc_call || s->smc_fault_retry ||
+        len > SMC_INLINE_MAX ||
         !tcg_op_supported(INDEX_op_crc32c, TCG_TYPE_I64, 0)) {
         gen_helper_tb_smc_check(tcg_env, tcg_constant_ptr(tb));
         s->emit_before_op = NULL;
@@ -1295,14 +1296,33 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
     TCGv_ptr base = tcg_constant_ptr(g2h_untagged_vaddr(db->pc_first));
     TCGv_i64 sum = tcg_temp_ebb_new_i64();
 
+    if (tcg_smc_lean) {
+        s->movi_inline = tcgv_ptr_temp(base);
+    }
+
     smc_gen_sum(sum, base, len);
     tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
     tcg_temp_free_i64(sum);
     s->emit_before_op = NULL;
+    /* Its faults resume at stale: tcg_gen_code checks they can. */
+    s->smc_fault_base = tcgv_ptr_temp(base);
+    s->smc_fault_label = stale;
 
     /* At the TB's end: a mismatch, or a fault of the reads above. */
     gen_set_label(stale);
-    gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    if (tcg_smc_lean) {
+        /*
+         * The TB-start exit, with the TB marked stale: the guest state is
+         * that at the TB's start, as for an exit request there, and
+         * cpu_tb_exec_after discards the TB (tb_smc_stale_exit).
+         */
+        tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
+                        offsetof(CPUState, neg.smc_stale) -
+                        sizeof(CPUState));
+        tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
+    } else {
+        gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    }
     s->smc_stale = stale;
     tb->smc_inline = true;
 }
