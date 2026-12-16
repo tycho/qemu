@@ -159,6 +159,8 @@ static void xtcg_fork_defaults(Object *obj)
          */
         { "x-smc", "check" },
         { "x-faultflags", "auto" },
+        /* A failing check leaves through the TB-start exit. */
+        { "x-smc-entry", "lean" },
 #endif
 #ifndef _WIN32
         /*
