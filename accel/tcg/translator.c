@@ -1247,6 +1247,215 @@ static void smc_gen_sum(TCGv_i64 sum, TCGv_ptr base, uint32_t len)
     }
 }
 
+/*
+ * [EXP] Alternatives to the emitted check's serial CRC, for measurement.
+ * The helper's sum (tb->smc_crc, tb_code_sum) is unchanged.
+ *
+ * XTCG_SMC_SUM=rs: the pieces tb_code_sum reads, dealt to independent
+ * CRC32C lanes in turn, each lane seeded so that it ends at zero on the
+ * bytes translated; the lanes are ORed and the result branched on.  A
+ * change is missed only if every lane it touches misses it, and each
+ * lane is a CRC32C of its own bytes.  XTCG_SMC_LANES=A,B (or A/B): one
+ * lane up to A bytes, two up to B, three above (default 24,40).
+ *
+ * XTCG_SMC_EXACT=N (N <= 8): code of up to N bytes compared exactly.
+ */
+typedef struct SmcPiece {
+    uint32_t off;
+    MemOp size;
+    unsigned shift;
+} SmcPiece;
+
+static int smc_env_int(const char *name, int dflt)
+{
+    const char *p = getenv(name);
+
+    return p ? atoi(p) : dflt;
+}
+
+static bool smc_sum_rs(void)
+{
+    static int m = -1;
+
+    if (m < 0) {
+        const char *p = getenv("XTCG_SMC_SUM");
+
+        m = p && !strcmp(p, "rs");
+    }
+    return m;
+}
+
+static int smc_sum_lanes(uint32_t len)
+{
+    static int a = -1, b = -1;
+
+    if (a < 0) {
+        const char *p = getenv("XTCG_SMC_LANES");
+
+        a = 24;
+        b = 40;
+        if (p) {
+            a = atoi(p);
+            p = strpbrk(p, ",/");
+            b = p ? atoi(p + 1) : a;
+        }
+    }
+    return len <= a ? 1 : len <= b ? 2 : 3;
+}
+
+static uint32_t smc_sum_exact(void)
+{
+    static int n = -1;
+
+    if (n < 0) {
+        n = MIN(smc_env_int("XTCG_SMC_EXACT", 0), 8);
+    }
+    return n;
+}
+
+/* The pieces tb_code_sum reads, in order. */
+static int smc_pieces(uint32_t len, SmcPiece *pc)
+{
+    int n = 0;
+    uint32_t off;
+
+    if (len < 4) {
+        if (len & 2) {
+            pc[n++] = (SmcPiece){ 0, MO_16, 0 };
+        }
+        if (len & 1) {
+            pc[n++] = (SmcPiece){ len & 2, MO_8, 0 };
+        }
+        return n;
+    }
+    if (len < 8) {
+        pc[n++] = (SmcPiece){ 0, MO_32, 0 };
+        if (len > 4) {
+            pc[n++] = (SmcPiece){ len - 4, MO_32, 8 * (8 - len) };
+        }
+        return n;
+    }
+    for (off = 0; off + 8 <= len; off += 8) {
+        pc[n++] = (SmcPiece){ off, MO_64, 0 };
+    }
+    if (off < len) {
+        pc[n++] = (SmcPiece){ len - 8, MO_64, 8 * (8 - (len - off)) };
+    }
+    return n;
+}
+
+static uint32_t smc_piece_crc(uint32_t c, const uint8_t *buf,
+                              const SmcPiece *pc)
+{
+    const uint8_t *p = buf + pc->off;
+
+    switch (pc->size) {
+    case MO_8:
+        return crc32c_u8(c, ldub_p(p) >> pc->shift);
+    case MO_16:
+        return crc32c_u16(c, (uint16_t)lduw_le_p(p) >> pc->shift);
+    case MO_32:
+        return crc32c_u32(c, (uint32_t)ldl_le_p(p) >> pc->shift);
+    default:
+        return crc32c_u64(c, ldq_le_p(p) >> pc->shift);
+    }
+}
+
+/* The inverse of BITS CRC32C steps of zero data. */
+static uint32_t smc_crc_unshift(uint32_t c, unsigned bits)
+{
+    while (bits--) {
+        c = c & 0x80000000u ? ((c ^ 0x82f63b78u) << 1) | 1 : c << 1;
+    }
+    return c;
+}
+
+static void smc_gen_lanes(TCGv_ptr base, const uint8_t *buf, uint32_t len,
+                          TCGLabel *stale)
+{
+    SmcPiece pc[SMC_INLINE_MAX / 8 + 1];
+    int n = smc_pieces(len, pc);
+    int k = MIN(smc_sum_lanes(len), n);
+    uint32_t seed[3] = { 0, 0, 0 };
+    TCGv_i64 lane[3] = { NULL, NULL, NULL };
+
+    /* Each lane's seed: its pieces undone from zero, last first. */
+    for (int m = n - 1; m >= 0; m--) {
+        uint32_t *c = &seed[m % k];
+
+        *c = smc_crc_unshift(*c ^ smc_piece_crc(0, buf, &pc[m]),
+                             8 << pc[m].size);
+    }
+#ifdef CONFIG_DEBUG_TCG
+    for (int j = 0; j < k; j++) {
+        uint32_t c = seed[j];
+
+        for (int m = j; m < n; m += k) {
+            c = smc_piece_crc(c, buf, &pc[m]);
+        }
+        g_assert(c == 0);
+    }
+#endif
+    for (int j = 0; j < k; j++) {
+        lane[j] = tcg_temp_ebb_new_i64();
+        tcg_gen_movi_i64(lane[j], seed[j]);
+    }
+    for (int m = 0; m < n; m++) {
+        smc_gen_crc(lane[m % k], base, pc[m].off, pc[m].size, pc[m].shift);
+    }
+    for (int j = 1; j < k; j++) {
+        tcg_gen_or_i64(lane[0], lane[0], lane[j]);
+        tcg_temp_free_i64(lane[j]);
+    }
+    tcg_gen_brcondi_i64(TCG_COND_NE, lane[0], 0, stale);
+    tcg_temp_free_i64(lane[0]);
+}
+
+/* Code of up to 8 bytes, compared exactly: one or two loads. */
+static void smc_gen_exact(TCGv_ptr base, const uint8_t *buf, uint32_t len,
+                          TCGLabel *stale)
+{
+    TCGv_i64 v = tcg_temp_ebb_new_i64();
+    TCGv_i64 w = tcg_temp_ebb_new_i64();
+    uint64_t want;
+
+    switch (len) {
+    case 1:
+        tcg_gen_ld8u_i64(v, base, 0);
+        want = buf[0];
+        break;
+    case 2:
+        tcg_gen_ld16u_i64(v, base, 0);
+        want = (uint16_t)lduw_le_p(buf);
+        break;
+    case 3:
+        tcg_gen_ld16u_i64(v, base, 0);
+        tcg_gen_ld16u_i64(w, base, 1);
+        tcg_gen_deposit_i64(v, v, w, 16, 16);
+        want = (uint16_t)lduw_le_p(buf) |
+               (uint64_t)(uint16_t)lduw_le_p(buf + 1) << 16;
+        break;
+    case 4:
+        tcg_gen_ld32u_i64(v, base, 0);
+        want = (uint32_t)ldl_le_p(buf);
+        break;
+    case 8:
+        tcg_gen_ld_i64(v, base, 0);
+        want = ldq_le_p(buf);
+        break;
+    default:
+        tcg_gen_ld32u_i64(v, base, 0);
+        tcg_gen_ld32u_i64(w, base, len - 4);
+        tcg_gen_deposit_i64(v, v, w, 32, 32);
+        want = (uint32_t)ldl_le_p(buf) |
+               (uint64_t)(uint32_t)ldl_le_p(buf + len - 4) << 32;
+        break;
+    }
+    tcg_gen_brcondi_i64(TCG_COND_NE, v, want, stale);
+    tcg_temp_free_i64(v);
+    tcg_temp_free_i64(w);
+}
+
 static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
                           TCGOp *mark)
 {
@@ -1300,8 +1509,14 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
         s->movi_inline = tcgv_ptr_temp(base);
     }
 
-    smc_gen_sum(sum, base, len);
-    tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+    if (len <= smc_sum_exact()) {
+        smc_gen_exact(base, s->smc_buf, len, stale);
+    } else if (smc_sum_rs()) {
+        smc_gen_lanes(base, s->smc_buf, len, stale);
+    } else {
+        smc_gen_sum(sum, base, len);
+        tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+    }
     tcg_temp_free_i64(sum);
     s->emit_before_op = NULL;
     /* Its faults resume at stale: tcg_gen_code checks they can. */
