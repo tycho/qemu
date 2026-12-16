@@ -36,39 +36,40 @@ extern bool tcg_smc_call;
 /*
  * x-smc=check: the checksum of a TB's guest code bytes, taken when it is
  * translated and again at its entry.  It reads exactly LEN bytes from P,
- * no more (the code may end at an unmapped page), in overlapping
- * little-endian words: two CRC32C steps for up to 16 bytes, and for
- * longer code three independent chains over interleaved 8-byte words,
- * folded into one at the end.  Any change confined to one chain changes
- * the result.
+ * no more (the code may end at an unmapped page), in little-endian words,
+ * each byte into one CRC32C step only: 8-byte steps, then the code's last
+ * 8 bytes shifted right past the bytes already summed (up to 8 bytes: a
+ * 2- and a 1-byte step, or two 4-byte steps the same way).  So the sum is
+ * a standard CRC32C of the bytes followed by a few zero bytes, and it
+ * keeps that code's guarantees: any change of up to 32 consecutive bits,
+ * of 3 bits or fewer, or of an odd number of bits changes it.
  */
 static inline uint32_t tb_code_sum(const uint8_t *p, uint32_t len)
 {
-    uint32_t c0 = 0xffffffff, c1 = 0xffffffff, c2 = 0xffffffff;
-    const uint8_t *last;
+    uint32_t c = 0xffffffff;
+    uint32_t i;
 
     if (len < 4) {
         if (len & 2) {
-            c0 = crc32c_u16(c0, lduw_le_p(p));
-            p += 2;
+            c = crc32c_u16(c, lduw_le_p(p));
         }
-        return len & 1 ? crc32c_u8(c0, *p) : c0;
+        return len & 1 ? crc32c_u8(c, p[len & 2]) : c;
     }
-    if (len <= 8) {
-        c0 = crc32c_u32(c0, ldl_le_p(p));
-        return crc32c_u32(c0, ldl_le_p(p + len - 4));
+    if (len < 8) {
+        c = crc32c_u32(c, ldl_le_p(p));
+        if (len > 4) {
+            c = crc32c_u32(c, (uint32_t)ldl_le_p(p + len - 4) >>
+                              (8 * (8 - len)));
+        }
+        return c;
     }
-    last = p + len - 8;
-    for (; p + 24 <= last; p += 24) {
-        c0 = crc32c_u64(c0, ldq_le_p(p));
-        c1 = crc32c_u64(c1, ldq_le_p(p + 8));
-        c2 = crc32c_u64(c2, ldq_le_p(p + 16));
+    for (i = 0; i + 8 <= len; i += 8) {
+        c = crc32c_u64(c, ldq_le_p(p + i));
     }
-    for (; p < last; p += 8) {
-        c0 = crc32c_u64(c0, ldq_le_p(p));
+    if (i < len) {
+        c = crc32c_u64(c, ldq_le_p(p + len - 8) >> (8 * (8 - (len - i))));
     }
-    c0 = crc32c_u64(c0, ldq_le_p(last));
-    return len < 32 ? c0 : crc32c_u32(crc32c_u32(c0, c1), c2);
+    return c;
 }
 
 extern bool icount_align_option;

@@ -240,14 +240,13 @@ static bool smc_ops_may_store(TCGOp *op)
  * at their host address (a constant in user mode), not as guest accesses.
  * A mismatch branches to the TB's stale path, at its end, which discards
  * the TB with every global stored, as the helper does.  So does a fault
- * of these reads, before any guest insn (tb_smc_inline_fault).  The three
- * chains are emitted one after another, each folded as soon as it is
- * complete, so that few registers are live at the TB's entry.
+ * of these reads, before any guest insn (tb_smc_inline_fault).
  */
 #define SMC_INLINE_MAX 256
 
+/* A CRC32C step of the word at OFF, shifted right by SHIFT bits. */
 static void smc_gen_crc(TCGv_i64 sum, TCGv_ptr base, uint32_t off,
-                        MemOp size)
+                        MemOp size, unsigned shift)
 {
     TCGv_i64 w = tcg_temp_ebb_new_i64();
 
@@ -265,52 +264,40 @@ static void smc_gen_crc(TCGv_i64 sum, TCGv_ptr base, uint32_t off,
         tcg_gen_ld_i64(w, base, off);
         break;
     }
+    if (shift) {
+        tcg_gen_shri_i64(w, w, shift);
+    }
     tcg_gen_crc32c_i64(sum, sum, w, size);
     tcg_temp_free_i64(w);
 }
 
-/* As tb_code_sum, with its chains in sequence. */
-static void smc_gen_sum(TCGv_i64 c0, TCGv_ptr base, uint32_t len)
+/* As tb_code_sum. */
+static void smc_gen_sum(TCGv_i64 sum, TCGv_ptr base, uint32_t len)
 {
-    uint32_t last, steps;
+    uint32_t off;
 
-    tcg_gen_movi_i64(c0, 0xffffffff);
+    tcg_gen_movi_i64(sum, 0xffffffff);
     if (len < 4) {
         if (len & 2) {
-            smc_gen_crc(c0, base, 0, MO_16);
+            smc_gen_crc(sum, base, 0, MO_16, 0);
         }
         if (len & 1) {
-            smc_gen_crc(c0, base, len & 2, MO_8);
+            smc_gen_crc(sum, base, len & 2, MO_8, 0);
         }
         return;
     }
-    if (len <= 8) {
-        smc_gen_crc(c0, base, 0, MO_32);
-        smc_gen_crc(c0, base, len - 4, MO_32);
-        return;
-    }
-
-    last = len - 8;
-    steps = last / 24;
-    for (uint32_t i = 0; i < steps; i++) {
-        smc_gen_crc(c0, base, i * 24, MO_64);
-    }
-    for (uint32_t off = steps * 24; off < last; off += 8) {
-        smc_gen_crc(c0, base, off, MO_64);
-    }
-    smc_gen_crc(c0, base, last, MO_64);
-    if (len < 32) {
-        return;
-    }
-    for (int k = 1; k <= 2; k++) {
-        TCGv_i64 c = tcg_temp_ebb_new_i64();
-
-        tcg_gen_movi_i64(c, 0xffffffff);
-        for (uint32_t i = 0; i < steps; i++) {
-            smc_gen_crc(c, base, i * 24 + k * 8, MO_64);
+    if (len < 8) {
+        smc_gen_crc(sum, base, 0, MO_32, 0);
+        if (len > 4) {
+            smc_gen_crc(sum, base, len - 4, MO_32, 8 * (8 - len));
         }
-        tcg_gen_crc32c_i64(c0, c0, c, MO_32);
-        tcg_temp_free_i64(c);
+        return;
+    }
+    for (off = 0; off + 8 <= len; off += 8) {
+        smc_gen_crc(sum, base, off, MO_64, 0);
+    }
+    if (off < len) {
+        smc_gen_crc(sum, base, len - 8, MO_64, 8 * (8 - (len - off)));
     }
 }
 
