@@ -1258,7 +1258,7 @@ static void smc_gen_sum(TCGv_i64 sum, TCGv_ptr base, uint32_t len)
  * lane is a CRC32C of its own bytes.  XTCG_SMC_LANES=A,B (or A/B): one
  * lane up to A bytes, two up to B, three above (default 24,40).
  *
- * XTCG_SMC_EXACT=N (N <= 8): code of up to N bytes compared exactly.
+ * XTCG_SMC_EXACT=N (N <= 16): code of up to N bytes compared exactly.
  *
  * XTCG_SMC_LDP=1: aligned pairs of 8-byte words loaded together (one
  * LDP), in the serial sum or the lanes.
@@ -1311,7 +1311,7 @@ static uint32_t smc_sum_exact(void)
     static int n = -1;
 
     if (n < 0) {
-        n = MIN(smc_env_int("XTCG_SMC_EXACT", 0), 8);
+        n = MIN(smc_env_int("XTCG_SMC_EXACT", 0), 16);
     }
     return n;
 }
@@ -1448,7 +1448,7 @@ static void smc_gen_lanes(TCGv_ptr base, const uint8_t *buf, uint32_t len,
     tcg_temp_free_i64(lane[0]);
 }
 
-/* Code of up to 8 bytes, compared exactly: one or two loads. */
+/* Code of up to 16 bytes, compared exactly: one or two loads. */
 static void smc_gen_exact(TCGv_ptr base, const uint8_t *buf, uint32_t len,
                           TCGLabel *stale)
 {
@@ -1479,6 +1479,19 @@ static void smc_gen_exact(TCGv_ptr base, const uint8_t *buf, uint32_t len,
     case 8:
         tcg_gen_ld_i64(v, base, 0);
         want = ldq_le_p(buf);
+        break;
+    case 9 ... 16:
+        /* Two words, the second at the end, overlapping the first. */
+        if (len == 16 && smc_sum_ldp()) {
+            tcg_gen_ld2_i64(v, w, base, 0);
+        } else {
+            tcg_gen_ld_i64(v, base, 0);
+            tcg_gen_ld_i64(w, base, len - 8);
+        }
+        tcg_gen_xori_i64(v, v, ldq_le_p(buf));
+        tcg_gen_xori_i64(w, w, ldq_le_p(buf + len - 8));
+        tcg_gen_or_i64(v, v, w);
+        want = 0;
         break;
     default:
         tcg_gen_ld32u_i64(v, base, 0);
