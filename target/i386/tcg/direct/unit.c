@@ -1007,7 +1007,7 @@ static void flag_effects(XtdInsn *in)
         in->fdef = F_ALL & ~F_Z;        /* ZF kept; all but CF undefined */
         break;
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
-    case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR:
+    case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR: case XTD_ANDN:
     case XTD_UCOMI: case XTD_COMI: case XTD_PTEST: case XTD_VTESTP:
         in->fdef = F_ALL;
         break;
@@ -1168,6 +1168,16 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
         return XTD_NONE;
     }
     if ((op == XTD_VPGATHERD || op == XTD_VPGATHERQ) && dt_off("gather")) {
+        return XTD_NONE;
+    }
+    if (op >= XTD_PADDSB && op <= XTD_PSUBUSW && dt_off("qaddsub")) {
+        return XTD_NONE;
+    }
+    if (op == XTD_PMADDUBSW && dt_off("maddubs")) {
+        return XTD_NONE;
+    }
+    if (op >= XTD_SHA256RNDS2 && op <= XTD_SHA256MSG2 &&
+        (!(cpuinfo & CPUINFO_SHA2) || dt_off("sha256"))) {
         return XTD_NONE;
     }
     if ((op == XTD_STMXCSR || op == XTD_LDMXCSR) && dt_off("mxcsr")) {
@@ -1833,9 +1843,13 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         }
         break;
     case XTD_PSHUFB: case XTD_PADDD: case XTD_SHA1MSG1: case XTD_SHA1MSG2:
-    case XTD_INSERTPS:
+    case XTD_INSERTPS: case XTD_SHA256MSG1: case XTD_SHA256MSG2:
         *def = xbit(d);
         *use = xbit(d) | xbit(xreg(&o[2]));
+        break;
+    case XTD_SHA256RNDS2:
+        *def = xbit(d);
+        *use = xbit(d) | xbit(xreg(&o[2])) | xbit(0);
         break;
     case XTD_EXTRACTPS:
         *use = xbit(xreg(&o[1]));
@@ -2044,6 +2058,7 @@ static void vprefs(XtdUnit *u)
                 cur[xreg(&o[1])] = VF_R;
             }
             break;
+        case XTD_SHA256RNDS2 ... XTD_SHA256MSG2:
         case XTD_MOVQ ... XTD_FMA_LAST:
             /* In x86 order: what they read is wanted so. */
             if (d >= 0) {
@@ -4605,6 +4620,53 @@ static bool lower_bextr(XtdUnit *u, XtdInsn *in)
     return true;
 }
 
+/*
+ * ANDN: the second source and not the first (VEX.vvvv).  The flags as a
+ * logic result's (as gen_ANDN's: CF and OF 0, AF undefined), set by BICS.
+ */
+static bool lower_andn(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    uint8_t live = in->flive & in->fdef;
+    int r = greg(u, in, in->d.op[0].n, ot), a, b;
+    bool simm;
+    uint64_t sval;
+
+    if (ot < MO_32 || r < 0 || in->d.op[0].has_ea ||
+        !operand(u, in, 1, XTD_T1, &a, &simm, &sval) || simm ||
+        !operand(u, in, 2, XTD_T2, &b, &simm, &sval) || simm) {
+        return NO(u);
+    }
+    if (live & F_NZCV) {
+        emit(u, a64_bics(sf, r, b, a));
+        u->c_normal = true;
+    } else {
+        emit(u, a64_bic(sf, r, b, a));
+    }
+    if (live & F_P) {
+        emit(u, a64_mov_r(false, XTD_PF, r));
+    }
+    return true;
+}
+
+/* RORX: the source rotated right by the immediate; no flags. */
+static bool lower_rorx(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    int r = greg(u, in, in->d.op[0].n, ot), s;
+    bool simm;
+    uint64_t sval;
+
+    if (ot < MO_32 || r < 0 || in->d.op[0].has_ea ||
+        !operand(u, in, 1, XTD_T1, &s, &simm, &sval) || simm) {
+        return NO(u);
+    }
+    emit(u, a64_ror_i(sf, r, s, in->d.immediate & (sf ? 63 : 31)));
+    return true;
+}
+
 /* BSWAP r32/r64 (MOVBE, gen_MOVBE's other forms, declined). */
 static bool lower_bswap(XtdUnit *u, XtdInsn *in)
 {
@@ -6217,6 +6279,66 @@ static void cvtt_si(XtdUnit *u, bool dbl, bool sf, int l, int c)
  */
 static int vtemp(XtdUnit *u, int r);
 
+/*
+ * SHA256MSG1 is Arm's SHA256SU0 as it is: both keep W0 to W3 in elements 0
+ * to 3 and take W4 from element 0 of the second source.  SHA256MSG2 is
+ * SHA256SU1 with a zero second operand and a third of 0, 0, W14, W15: it
+ * adds to the first the zero's elements 1-3, the third's element 0 (both
+ * zero) and sigma1 of W14, W15 and its own first two results.
+ *
+ * SHA256RNDS2: x86 keeps A, B, E, F in elements 3 to 0 of the source and
+ * C, D, G, H in those of the destination; SHA256H and SHA256H2 take a, b,
+ * c, d and e, f, g, h in elements 0 to 3, and four message words from XMM0,
+ * whose first two are WK0 and WK1.  Each round makes a new a and e and
+ * shifts the others down, so after four rounds the two hold a4, a3, a2, a1
+ * and e4, e3, e2, e1; rounds 3 and 4, whatever their message words, can't
+ * have changed a2, a1, e2 or e1.  x86's result after two rounds, A, B, E,
+ * F, is a2, a1, e2, e1: F, E, B, A in elements 0 to 3 is the upper halves
+ * of the e and a results, each half reversed.
+ */
+static void lower_sha256(XtdUnit *u, const XtdInsn *in, int d, int s)
+{
+    int r, t, z, wk;
+
+    vconv(u, d, VF_X);
+    vconv(u, s, VF_X);
+    if (in->op == XTD_SHA256MSG1) {
+        r = vown(u, d);
+        emit(u, a64_sha256su0(r, u->vs.x[s].loc));
+        vwrite(u, d, r, VF_X);
+        return;
+    }
+    if (in->op == XTD_SHA256MSG2) {
+        z = vcache_lit(u, 0, 0);
+        emit(u, a64_zip(true, 3, XTD_VT0, z, u->vs.x[s].loc));
+        r = vown(u, d);
+        emit(u, a64_sha1_3(6, r, z, XTD_VT0));
+        vwrite(u, d, r, VF_X);
+        return;
+    }
+    vconv(u, 0, VF_X);
+    if (u->vfail) {
+        return;
+    }
+    /* VT0 = a, b, c, d; VT1 = e, f, g, h: the halves paired, reversed. */
+    emit(u, a64_zip(true, 3, XTD_VT0, u->vs.x[s].loc, u->vs.x[d].loc));
+    emit(u, a64_rev64_4s(XTD_VT0, XTD_VT0));
+    emit(u, a64_zip(false, 3, XTD_VT1, u->vs.x[s].loc, u->vs.x[d].loc));
+    emit(u, a64_rev64_4s(XTD_VT1, XTD_VT1));
+    r = vdest(u, d);
+    t = vtemp(u, r);
+    if (u->vfail) {
+        return;
+    }
+    wk = u->vs.x[0].loc;
+    emit(u, a64_vmov(t, XTD_VT0));
+    emit(u, a64_sha1_3(4, t, XTD_VT1, wk));
+    emit(u, a64_sha1_3(5, XTD_VT1, XTD_VT0, wk));
+    emit(u, a64_zip(true, 3, r, XTD_VT1, t));
+    emit(u, a64_rev64_4s(r, r));
+    vwrite(u, d, r, VF_X);
+}
+
 static int vbase(XtdUnit *u, int d, int a, int l)
 {
     int r;
@@ -7261,6 +7383,13 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         emit(u, a64_sha1su1(l, u->vs.x[s].loc));
         vwrite(u, d, l, VF_R);
         break;
+    case XTD_SHA256RNDS2 ... XTD_SHA256MSG2:
+        s = xreg(&o[2]);
+        if (d < 0 || s < 0 || xreg(&o[1]) != d) {
+            return NO(u);
+        }
+        lower_sha256(u, in, d, s);
+        break;
     case XTD_PUNPCKLBW ... XTD_SHUF: {
         /*
          * d = d OP s, in x86 order: ZIP1/ZIP2, CMEQ, CMGT, SQXTN/SQXTUN,
@@ -7920,6 +8049,30 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_v3(0, rd, rd, t3));
         break;
     }
+    case XTD_PADDSB ... XTD_PSUBUSW: {
+        int j = op - XTD_PADDSB;
+
+        emit(u, a64_qaddsub(j & 2, j >= 4, j & 1, rd, rn, rm));
+        break;
+    }
+    case XTD_PMADDUBSW:
+        /*
+         * RN's unsigned bytes times RM's signed ones, each product a word,
+         * the even and odd products added with signed saturation: the odd
+         * bytes by a word shift right (USHR, SSHR), the even by a shift
+         * left and right; each product fits the word.  Z is a second free
+         * register.  RM is read before RD is written.
+         */
+        emit(u, a64_vshift_i(1, 1, t2, rn, 8));
+        emit(u, a64_vshift_i(2, 1, z, rm, 8));
+        emit(u, a64_vmul(1, t2, t2, z));
+        emit(u, a64_vshift_i(0, 1, z, rm, 8));
+        emit(u, a64_vshift_i(2, 1, z, z, 8));
+        emit(u, a64_vshift_i(0, 1, rd, rn, 8));
+        emit(u, a64_vshift_i(1, 1, rd, rd, 8));
+        emit(u, a64_vmul(1, rd, rd, z));
+        emit(u, a64_sqadd(1, rd, rd, t2));
+        break;
     case XTD_PAVGB: case XTD_PAVGW:
         emit(u, a64_urhadd(op - XTD_PAVGB, rd, rn, rm));
         break;
@@ -8076,6 +8229,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     bool aes = in->op >= XTD_AESENC && in->op <= XTD_AESDECLAST;
     bool blend = in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB;
     bool sign = in->op >= XTD_PSIGNB && in->op <= XTD_PSIGND;
+    bool two = sign || in->op == XTD_PMADDUBSW;
     bool shiftv = in->op >= XTD_PSLLV && in->op <= XTD_PSRAV;
     bool shufps = in->op == XTD_SHUF && !(in->ds.prefix & PREFIX_DATA);
     unsigned i8 = in->d.immediate & 0xff;
@@ -8146,12 +8300,12 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     }
     al = u->vs.x[a].loc;
     r = vdest(u, d);
-    if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || sign || blend ||
+    if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || two || blend ||
         (in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R) ||
         in->op == XTD_PMULHRSW || shiftv || (shufps && k >= 0)) {
         t2 = vtemp(u, r);
-        if (sign) {
-            k = vtemp(u, r);    /* PSIGN's second scratch */
+        if (two) {
+            k = vtemp(u, r);    /* PSIGN's, PMADDUBSW's second scratch */
             if (k == t2) {
                 for (k = XTD_VFIRST; k <= XTD_VLAST; k++) {
                     if (k != r && k != t2 && !vreg_used(u, k, -1)) {
@@ -9673,7 +9827,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_LZCNT] = "bitscan", [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
-        [XTD_BEXTR] = "bextr",
+        [XTD_BEXTR] = "bextr", [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
     };
 
     if (in->op < ARRAY_SIZE(off_name) && off_name[in->op] &&
@@ -9794,6 +9948,10 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_bswap(u, in);
     case XTD_BEXTR:
         return lower_bextr(u, in);
+    case XTD_RORX:
+        return lower_rorx(u, in);
+    case XTD_ANDN:
+        return lower_andn(u, in);
     case XTD_MUL: case XTD_IMUL1:
         return lower_mul(u, in);
     case XTD_DIV: case XTD_IDIV:
@@ -11418,6 +11576,7 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
                 (ot == MO_64 ? 63 : 31);
         return cnt ? undef & ~(F_C | F_O) : undef;
     case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST: case XTD_BEXTR:
+    case XTD_ANDN:
         return F_A;
     case XTD_INC: case XTD_DEC:
         return undef & F_C;
