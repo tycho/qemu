@@ -1240,6 +1240,22 @@ static void tcg_set_direct(Object *obj, bool value, Error **errp)
     tcg_direct = value;
 }
 
+static char *tcg_get_direct_exec(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_direct_stay ? "stay" : "leave");
+}
+
+static void tcg_set_direct_exec(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "leave")) {
+        tcg_direct_stay = false;
+    } else if (!strcmp(value, "stay")) {
+        tcg_direct_stay = true;
+    } else {
+        error_setg(errp, "x-direct-exec must be leave or stay");
+    }
+}
+
 static bool tcg_get_direct_cache(Object *obj, Error **errp)
 {
     return tcg_direct_cache;
@@ -1869,6 +1885,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-direct",
         "In the x64 Windows module: run guest code with the direct "
         "translator where it can, TCG the rest");
+
+    object_class_property_add_str(oc, "x-direct-exec", tcg_get_direct_exec,
+                                  tcg_set_direct_exec);
+    object_class_property_set_description(oc, "x-direct-exec",
+        "With x-direct: where TCG's code reaches code the direct translator "
+        "runs, run it from TCG's main loop (stay) or leave the loop for it "
+        "(leave)");
 
     object_class_property_add_bool(oc, "x-direct-cache",
                                    tcg_get_direct_cache,

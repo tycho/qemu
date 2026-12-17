@@ -891,6 +891,17 @@ extern bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
 extern const void *(*tcg_foreign_goto)(CPUState *cpu);
 
 /*
+ * tcg_foreign_run: after tcg_foreign_pc has prepared an exit, from the main
+ * loop's lookup or from helper_lookup_tb_ptr's, the front end may run the
+ * code itself without leaving cpu_exec: true if it did, with the exit
+ * consumed (exception_index -1) and the CPU's state where that code left
+ * it, from which the main loop goes on; false to leave with the exit.
+ * Set by the front end only where it wants the exits run in place
+ * (x-direct-exec=stay).
+ */
+extern bool (*tcg_foreign_run)(CPUState *cpu);
+
+/*
  * tcg_direct (x-direct, user mode): the front end's direct translator runs
  * guest code where it can, TCG the rest.  tcg_direct_ok: set by a front
  * end that has one, whether the host can run it; x-direct=on needs it.
@@ -905,6 +916,12 @@ extern bool tcg_direct;
  * fingerprint.
  */
 extern bool tcg_direct_cache;
+/*
+ * x-direct-exec: with x-direct, whether the direct translator's code runs
+ * from cpu_exec's main loop where a lookup finds it (stay, through
+ * tcg_foreign_run), or after cpu_exec has returned for it (leave).
+ */
+extern bool tcg_direct_stay;
 extern bool (*tcg_direct_ok)(void);
 extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 
