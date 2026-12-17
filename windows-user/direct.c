@@ -207,6 +207,11 @@ static unsigned xtd_ndeclined;
  */
 enum { XTD_BOUNCE_PAGE, XTD_BOUNCE_TCG, XTD_BOUNCE_ALL };
 static unsigned xtd_bounce_min = 512;
+/*
+ * [EXP] XTCG_DIRECT_EARLY=N: a unit whose first N activations bounced
+ * (7 in 8 of them) becomes TCG-resident at the Nth; 0, no early check.
+ */
+static unsigned xtd_early;
 static int xtd_bounce_ends = XTD_BOUNCE_PAGE;
 static uint64_t xtd_resident_ticks;
 static uint64_t xtd_cntfrq;
@@ -320,6 +325,7 @@ static struct {
     uint64_t join_entries, stops_unit, joins_full;
     uint64_t kept, refills;
     uint64_t natives, first_entries, exec_activations;
+    uint64_t resident_early;
     uint64_t links_built, links_published, unlinks, links_dropped;
     uint64_t ring_pops;
     uint64_t kept_departs, kept_resumes, native_returns;
@@ -621,6 +627,9 @@ static bool xtd_ok(void)
      */
     if (getenv("XTCG_DIRECT_BOUNCE")) {
         xtd_bounce_min = atoi(getenv("XTCG_DIRECT_BOUNCE"));
+    }
+    if (getenv("XTCG_DIRECT_EARLY")) {
+        xtd_early = MIN(atoi(getenv("XTCG_DIRECT_EARLY")), 1023);
     }
     /*
      * Development: XTCG_DIRECT_BOUNCE_ENDS=page|tcg|all, the endings that
@@ -1879,7 +1888,7 @@ static bool ucache_env_ok(const char *name)
 {
     static const char *const ok[] = {
         "XTCG_DIRECT_STATS", "XTCG_DIRECT_PROF", "XTCG_DIRECT_COUNT",
-        "XTCG_DIRECT_MAP",
+        "XTCG_DIRECT_MAP", "XTCG_DIRECT_EARLY",
     };
 
     if (!g_str_has_prefix(name, "XTCG_DIRECT_") &&
@@ -2630,7 +2639,11 @@ static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
         }
     }
 
-    if (!(n & 1023)) {
+    if (xtd_early && n == xtd_early && xtd_bounce_min &&
+        b * 8 >= n * 7) {
+        qatomic_inc(&xtd_stats.resident_early);
+        make_resident(ui);
+    } else if (!(n & 1023)) {
         if (xtd_bounce_min && b >= xtd_bounce_min) {
             qatomic_inc(&xtd_stats.resident_bounce);
             make_resident(ui);
@@ -3379,7 +3392,7 @@ void xt_direct_print_stats(void)
             "); to TCG once %"
             PRIu64 "; retired %"
             PRIu64 "; TCG-resident %" PRIu64 " (bounced %" PRIu64
-            "); rings recentred %" PRIu64
+            ", early %" PRIu64 "); rings recentred %" PRIu64
             "; threads %" PRIu64
             " (freed %" PRIu64 "); code %zu KiB\n",
             xtd_stats.builds, xtd_stats.insns, xtd_stats.words,
@@ -3390,7 +3403,7 @@ void xt_direct_print_stats(void)
             xtd_stats.entries, xtd_stats.faults, xtd_stats.crosses,
             xtd_stats.pairs, xtd_stats.tcg_once, xtd_stats.retired,
             xtd_stats.resident, xtd_stats.resident_bounce,
-            xtd_stats.recentred,
+            xtd_stats.resident_early, xtd_stats.recentred,
             xtd_stats.threads,
             xtd_stats.threads_freed, xtd_code_used / KiB);
     fprintf(stderr, "direct: joins %u (map full %" PRIu64 "), entered at a"
