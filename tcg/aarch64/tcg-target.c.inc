@@ -4116,6 +4116,20 @@ static bool tcg_cond_link_reloc(int type)
  * Point slot @n's conditional branch at the TB the slot is now linked to
  * (@d_addr), when in range; else, and when unlinked, at the slot.
  */
+/*
+ * Synchronize the icache with a slot's patched insn: a link (@linked)
+ * may wait, its unlinked form still leading to the slot's exit; an
+ * unlink may not.
+ */
+static void tb_jmp_sync(uintptr_t rx, uintptr_t rw, bool linked)
+{
+    if (linked) {
+        flush_idcache_range_lazy(rx, rw, 4);
+    } else {
+        flush_idcache_range(rx, rw, 4);
+    }
+}
+
 static void tb_set_cond_link(const TranslationBlock *tb, int n, bool linked,
                              uintptr_t d_addr, uintptr_t jmp_rx,
                              uintptr_t jmp_rw, bool flush)
@@ -4130,7 +4144,7 @@ static void tb_set_cond_link(const TranslationBlock *tb, int n, bool linked,
     }
     qatomic_set((uint32_t *)c_rw, deposit32(insn, 5, 19, off >> 2));
     if (flush) {
-        flush_idcache_range(c_rx, c_rw, 4);
+        tb_jmp_sync(c_rx, c_rw, linked);
     }
 }
 
@@ -4163,7 +4177,7 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
         }
         qatomic_set((uint32_t *)jmp_rw, insn);
         if (flush) {
-            flush_idcache_range(jmp_rx, jmp_rw, 4);
+            tb_jmp_sync(jmp_rx, jmp_rw, d_addr != reset);
         }
         return;
     }
@@ -4185,7 +4199,7 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
         }
         qatomic_set((uint32_t *)jmp_rw, insn);
         if (flush) {
-            flush_idcache_range(jmp_rx, jmp_rw, 4);
+            tb_jmp_sync(jmp_rx, jmp_rw, d_addr != reset);
         }
         if (tb->jmp[n].cond) {
             tb_set_cond_link(tb, n, d_addr != reset, d_addr, jmp_rx, jmp_rw,
@@ -4206,7 +4220,8 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
     }
     qatomic_set((uint32_t *)jmp_rw, insn);
     if (flush) {
-        flush_idcache_range(jmp_rx, jmp_rw, 4);
+        tb_jmp_sync(jmp_rx, jmp_rw,
+                    d_addr != (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset);
     }
     if (tb->jmp[n].cond) {
         uintptr_t reset = (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset;

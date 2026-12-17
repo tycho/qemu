@@ -13621,12 +13621,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     if (hot) {
         s->cap_cold = cold_start;
         s->cap_cold_end = cold_cur;
-        /* tcg_tblayout: the cold part's new cursor, its code flushed. */
-#ifndef CONFIG_TCG_INTERPRETER
-        flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(cold_start),
-                            (uintptr_t)cold_start,
-                            tcg_ptr_byte_diff(cold_cur, cold_start));
-#endif
+        /* tcg_tblayout: the cold part's new cursor; flushed with the hot. */
         s->lay_cold = (void *)ROUND_UP((uintptr_t)cold_cur, 16);
     }
 
@@ -13643,10 +13638,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     }
 
 #ifndef CONFIG_TCG_INTERPRETER
-    /* flush instruction cache */
-    flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
-                        (uintptr_t)s->code_buf,
-                        tcg_ptr_byte_diff(s->code_ptr, s->code_buf));
+    /* flush instruction cache: the TB's code, and its cold part if any */
+    flush_idcache_range2((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
+                         (uintptr_t)s->code_buf,
+                         tcg_ptr_byte_diff(s->code_ptr, s->code_buf),
+                         (uintptr_t)tcg_splitwx_to_rx(cold_start),
+                         (uintptr_t)cold_start,
+                         hot ? tcg_ptr_byte_diff(cold_cur, cold_start) : 0);
 #endif
 
     return tcg_current_code_size(s);

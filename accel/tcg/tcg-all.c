@@ -24,6 +24,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cacheflush.h"
 #include "qemu/cutils.h"
 #include "qemu/timer.h"
 #include "host/counter.h"
@@ -205,6 +206,11 @@ static void tcg_follow_settings(void)
 
     /* x-smc=check: a failing check leaves through the TB-start exit */
     tcg_smc_lean = tcg_smc_check;
+
+    /* Windows: code patches synchronized in batches, each a system call */
+#if defined(HOST_AARCH64) && defined(CONFIG_WIN32)
+    qemu_icache_batch = true;
+#endif
 
     /* x-regcache: guest registers pinned across TBs */
     tcg_pin = tcg_dse;

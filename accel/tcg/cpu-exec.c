@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cacheflush.h"
 #include "qemu/memalign.h"
 #include "qemu/qemu-print.h"
 #include "qapi/error.h"
@@ -1253,7 +1254,15 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
     old = qatomic_cmpxchg(&tb->jmp[n].dest, (uintptr_t)NULL,
                           (uintptr_t)tb_next);
     if (old) {
-        goto out_unlock_next;
+        qemu_spin_unlock(&tb_next->jmp_lock);
+        /*
+         * Linked to tb_next already, yet left through the slot: the old
+         * insn, its link's synchronization still waiting.
+         */
+        if (old == (uintptr_t)tb_next) {
+            flush_idcache_pending();
+        }
+        return;
     }
 
     /* patch the native jump address */

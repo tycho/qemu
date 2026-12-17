@@ -11,6 +11,8 @@
 #include "qemu/bitops.h"
 #include "qemu/host-utils.h"
 #include "qemu/atomic.h"
+#include "qemu/thread.h"
+#include "qemu/units.h"
 
 
 int qemu_icache_linesize = 0;
@@ -280,6 +282,83 @@ void flush_idcache_range(uintptr_t rx, uintptr_t rw, size_t len)
  */
 #ifdef CONFIG_WIN32
 bool qemu_icache_test_fallback;
+bool qemu_icache_batch;
+
+/*
+ * A FlushInstructionCache costs about the same for any range up to this
+ * span, and more beyond it with other threads of the process running:
+ * with qemu_icache_batch, ranges that fit in it go in one call.
+ */
+#define ICACHE_SPAN (64 * MiB)
+
+/* Ranges flush_idcache_range_lazy left waiting: [lo, hi), empty if hi 0. */
+static QemuSpin icache_lock;
+static uintptr_t icache_lo, icache_hi;
+
+static void icache_call(uintptr_t lo, uintptr_t hi)
+{
+    FlushInstructionCache(GetCurrentProcess(), (void *)lo, hi - lo);
+}
+
+/* The waiting range, taken: false if there is none. */
+static bool icache_take(uintptr_t *lo, uintptr_t *hi)
+{
+    if (!qatomic_read(&icache_hi)) {
+        return false;
+    }
+    qemu_spin_lock(&icache_lock);
+    *lo = icache_lo;
+    *hi = icache_hi;
+    icache_lo = 0;
+    qatomic_set(&icache_hi, 0);
+    qemu_spin_unlock(&icache_lock);
+    return *hi != 0;
+}
+
+/*
+ * N ranges and the waiting one, in as few calls as fit ICACHE_SPAN each:
+ * each range joins the first group it fits in.
+ */
+static void icache_sync_batch(const uintptr_t *rx, const uintptr_t *rw,
+                              const size_t *len, int n)
+{
+    uintptr_t lo[5], hi[5];
+    int groups = 0;
+
+    assert(n <= 2);
+    for (int i = 0; i < 2 * n + 1; i++) {
+        uintptr_t a, b;
+        int g;
+
+        if (i == 2 * n) {
+            if (!icache_take(&a, &b)) {
+                continue;
+            }
+        } else {
+            int r = i >> 1;
+
+            if (!len[r] || ((i & 1) && rw[r] == rx[r])) {
+                continue;
+            }
+            a = i & 1 ? rw[r] : rx[r];
+            b = a + len[r];
+        }
+        for (g = 0; g < groups; g++) {
+            if (MAX(hi[g], b) - MIN(lo[g], a) <= ICACHE_SPAN) {
+                lo[g] = MIN(lo[g], a);
+                hi[g] = MAX(hi[g], b);
+                break;
+            }
+        }
+        if (g == groups) {
+            lo[groups] = a;
+            hi[groups++] = b;
+        }
+    }
+    for (int g = 0; g < groups; g++) {
+        icache_call(lo[g], hi[g]);
+    }
+}
 #endif
 
 static void sync_cache_ranges(const uintptr_t *rx, const uintptr_t *rw,
@@ -301,6 +380,10 @@ static void sync_cache_ranges(const uintptr_t *rx, const uintptr_t *rw,
      */
     if ((ctr_el0 & (CTR_IDC | CTR_DIC)) != (CTR_IDC | CTR_DIC) ||
         qemu_icache_test_fallback) {
+        if (qemu_icache_batch) {
+            icache_sync_batch(rx, rw, len, n);
+            return;
+        }
         for (int i = 0; i < n; i++) {
             if (!len[i]) {
                 continue;
@@ -362,6 +445,50 @@ void flush_idcache_range(uintptr_t rx, uintptr_t rw, size_t len)
 {
     sync_cache_ranges(&rx, &rw, &len, 1);
 }
+
+#ifdef CONFIG_WIN32
+void flush_idcache_range_lazy(uintptr_t rx, uintptr_t rw, size_t len)
+{
+    const unsigned CTR_IDC = 1u << 28;
+    const unsigned CTR_DIC = 1u << 29;
+    uintptr_t lo = 0, hi = 0;
+
+    if (!qemu_icache_batch || rw != rx || !len ||
+        ((save_ctr_el0 & (CTR_IDC | CTR_DIC)) == (CTR_IDC | CTR_DIC) &&
+         !qemu_icache_test_fallback)) {
+        flush_idcache_range(rx, rw, len);
+        return;
+    }
+    qemu_spin_lock(&icache_lock);
+    if (icache_hi &&
+        MAX(icache_hi, rx + len) - MIN(icache_lo, rx) > ICACHE_SPAN) {
+        /* Too far from the waiting range: that goes now, this waits. */
+        lo = icache_lo;
+        hi = icache_hi;
+        icache_lo = rx;
+        qatomic_set(&icache_hi, rx + len);
+    } else if (icache_hi) {
+        icache_lo = MIN(icache_lo, rx);
+        qatomic_set(&icache_hi, MAX(icache_hi, rx + len));
+    } else {
+        icache_lo = rx;
+        qatomic_set(&icache_hi, rx + len);
+    }
+    qemu_spin_unlock(&icache_lock);
+    if (hi) {
+        icache_call(lo, hi);
+    }
+}
+
+void flush_idcache_pending(void)
+{
+    uintptr_t lo, hi;
+
+    if (icache_take(&lo, &hi)) {
+        icache_call(lo, hi);
+    }
+}
+#endif
 
 void flush_idcache_range2(uintptr_t rx0, uintptr_t rw0, size_t len0,
                           uintptr_t rx1, uintptr_t rw1, size_t len1)
