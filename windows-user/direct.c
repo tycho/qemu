@@ -1377,6 +1377,43 @@ static struct {
     uint64_t units[2], dup, resid[2], resid_dup, learn[2], learn_dup;
 } xtd_cc;
 
+/*
+ * Census (XTCG_DIRECT_TEST_CENSUS=DIR): a line per private unit built, and
+ * build, invalidation and page-decline totals.
+ */
+static HANDLE xtd_census;
+static uint64_t xtd_census_seq;
+static struct {
+    uint64_t build_ticks[2], builds[2], fails[2], pub_ticks[2];
+    uint64_t inval_calls, inval_ticks, inval_priv;
+    uint64_t decl_write, decl_worg, decl_noexec, decl_ec, decl_high;
+} xtd_cs;
+
+static void census_line(vaddr pc, uint32_t hflags, size_t size,
+                        const uint8_t *bytes, vaddr base,
+                        const XtdUnitView *v, uint64_t ticks)
+{
+    char line[400];
+    size_t off = pc - base, pend = MIN(off + 32, TARGET_PAGE_SIZE);
+    uint64_t ph = tcg_cache_hash64(0, bytes, TARGET_PAGE_SIZE);
+    uint64_t nh = size > TARGET_PAGE_SIZE ?
+        tcg_cache_hash64(0, bytes + TARGET_PAGE_SIZE, TARGET_PAGE_SIZE) : 0;
+    uint64_t sh = tcg_cache_hash64(0, bytes + (v->lo - base), v->hi - v->lo);
+    uint64_t fh = tcg_cache_hash64(0, bytes + off, pend - off);
+    int n;
+    DWORD w;
+
+    n = snprintf(line, sizeof(line),
+                 "U %lu %" PRIu64 " %" PRIx64 " %x %zu %016" PRIx64
+                 " %016" PRIx64 " %zu %" PRId64 " %" PRId64 " %016" PRIx64
+                 " %016" PRIx64 " %d %d %d %d %d %" PRIu64 "\n",
+                 GetCurrentThreadId(), xtd_census_seq++, (uint64_t)pc,
+                 hflags, size, ph, nh, off, (int64_t)(v->lo - base),
+                 (int64_t)(v->hi - base), sh, fh, v->insns, v->words,
+                 v->nrec, v->nstop_unit, v->nkept, ticks);
+    WriteFile(xtd_census, line, n, &w, NULL);
+}
+
 /* Whether KEY was seen at another PC (inserted at PC if new). */
 static bool cc_seen(typeof(xtd_cc_built[0]) *tab, uint64_t key, vaddr pc)
 {
@@ -2178,6 +2215,8 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
     XtdJoin *j;
     uintptr_t host;
     XtdSync y = { 0 };
+    bool priv, built;
+    uint64_t t_build;
 
     r = route_find(pc, true);
     if (!r) {
@@ -2233,8 +2272,20 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
         corpus_rec('E', hflags, pc, base + size - pc, NULL);
     }
     xtd_build_hflags = hflags;
-    if (!xtd_build(env, hflags, pc, bytes, base, size, excl, nexcl,
-                   join_query, &b)) {
+    {
+        TCGCacheImage cim;
+
+        priv = !tcg_cache_host ||
+               !tcg_cache_host->page_image(base, &cim);
+    }
+    t_build = ticks_now();
+    built = xtd_build(env, hflags, pc, bytes, base, size, excl, nexcl,
+                      join_query, &b);
+    t_build = ticks_now() - t_build;
+    xtd_cs.build_ticks[priv] += t_build;
+    xtd_cs.builds[priv] += built;
+    xtd_cs.fails[priv] += !built;
+    if (!built) {
         decline_note(bytes + (pc - base), base + size - pc);
         xtd_stats.declined_build++;
         xtd_stats.why[!strcmp(b.why, "entry") ? 0 : !strcmp(b.why, "size")
@@ -2244,13 +2295,18 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
         return XTD_TCG;
     }
     view_built(&v, &b, pc, hflags);
+    if (priv && xtd_census) {
+        census_line(pc, hflags, size, bytes, base, &v, t_build);
+    }
     if (xtd_test_rt) {
         host = roundtrip(r, &v, bytes + (b.lo - base));
         if (host) {
             return host;
         }
     }
+    t_build = ticks_now();
     host = publish(r, &v, &b);
+    xtd_cs.pub_ticks[priv] += ticks_now() - t_build;
     if (host != XTD_TCG && !nexcl && ucache_on()) {
         ucache_put(&v, bytes + (b.lo - base));
     }
@@ -2292,6 +2348,20 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
         bool ok;
 
         if (!page_eligible(pc & TARGET_PAGE_MASK)) {
+            vaddr pg = pc & TARGET_PAGE_MASK;
+            int f = pg > guest_addr_max ? 0 : page_get_flags(pg);
+
+            if (pg > guest_addr_max) {
+                xtd_cs.decl_high++;
+            } else if (xt_is_ec_code(pg)) {
+                xtd_cs.decl_ec++;
+            } else if (f & PAGE_WRITE) {
+                xtd_cs.decl_write++;
+            } else if (f & PAGE_WRITE_ORG) {
+                xtd_cs.decl_worg++;
+            } else {
+                xtd_cs.decl_noexec++;
+            }
             xtd_stats.declined_page++;
             *why = XTD_END_PAGE;
             return 0;
@@ -2559,6 +2629,7 @@ static void direct_invalidate(vaddr start, vaddr last)
     bool any = false;
     XtdSync y = { 0 };
     CPUState *cs;
+    uint64_t t_inv = ticks_now();
 
     for (unsigned i = 0; i < n; i++) {
         XtdUnitInfo *ui = &xtd_units[i];
@@ -2582,6 +2653,7 @@ static void direct_invalidate(vaddr start, vaddr last)
         }
         lut_clear_unit(ui);
         xtd_stats.retired++;
+        xtd_cs.inval_priv += ui->priv;
     }
     /* No core follows a link into the retired units after this. */
     link_sync(&y, false);
@@ -2595,6 +2667,8 @@ static void direct_invalidate(vaddr start, vaddr last)
             cpu_exit(cs);
         }
     }
+    xtd_cs.inval_calls++;
+    xtd_cs.inval_ticks += ticks_now() - t_inv;
 }
 
 /*
@@ -3452,6 +3526,22 @@ void xt_direct_print_stats(void)
         for (unsigned i = 0; i < xtd_nunits; i++) {
             acts[xtd_units[i].priv] += xtd_units[i].acts;
         }
+        fprintf(stderr, "direct census: xtd_build image %" PRIu64 " (failed %"
+                PRIu64 ") %.1f ms, private %" PRIu64 " (failed %" PRIu64
+                ") %.1f ms; publish image %.1f ms private %.1f ms;"
+                " invalidations %" PRIu64 " %.1f ms (private units retired %"
+                PRIu64 "); page declines: writable %" PRIu64 ", written"
+                " before %" PRIu64 ", not executable %" PRIu64 ", EC %"
+                PRIu64 ", high %" PRIu64 "\n",
+                xtd_cs.builds[0], xtd_cs.fails[0],
+                xtd_cs.build_ticks[0] * 1e3 / xtd_cntfrq,
+                xtd_cs.builds[1], xtd_cs.fails[1],
+                xtd_cs.build_ticks[1] * 1e3 / xtd_cntfrq,
+                xtd_cs.pub_ticks[0] * 1e3 / xtd_cntfrq,
+                xtd_cs.pub_ticks[1] * 1e3 / xtd_cntfrq,
+                xtd_cs.inval_calls, xtd_cs.inval_ticks * 1e3 / xtd_cntfrq,
+                xtd_cs.inval_priv, xtd_cs.decl_write, xtd_cs.decl_worg,
+                xtd_cs.decl_noexec, xtd_cs.decl_ec, xtd_cs.decl_high);
         fprintf(stderr, "direct copies: units image %" PRIu64 " private %"
                 PRIu64 " (seen at another address %" PRIu64 "); resident"
                 " image %" PRIu64 " (learning activations %" PRIu64
@@ -3561,6 +3651,8 @@ void xt_direct_init(void)
 {
     corpus_open();
     xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
+    xtd_census = out_open(getenv("XTCG_DIRECT_TEST_CENSUS"), "xtd-census",
+                          "txt");
     tcg_direct_ok = xtd_ok;
     tcg_direct_invalidate = direct_invalidate;
     tcg_cache_kind_validate[TCG_CACHE_KIND_UNIT] = ucache_valid;
