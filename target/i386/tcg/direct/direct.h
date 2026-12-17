@@ -186,6 +186,7 @@ typedef enum XtdOp {
     XTD_PSUBSW,
     XTD_PSUBUSB,
     XTD_PSUBUSW,
+    XTD_PMADDUBSW,
     XTD_PAVGB,          /* PAVGB, PAVGW */
     XTD_PAVGW,
     XTD_PSLLW_R,        /* shifts by an XMM's or m128's low quadword */

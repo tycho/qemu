@@ -1173,6 +1173,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op >= XTD_PADDSB && op <= XTD_PSUBUSW && dt_off("qaddsub")) {
         return XTD_NONE;
     }
+    if (op == XTD_PMADDUBSW && dt_off("maddubs")) {
+        return XTD_NONE;
+    }
     if ((op == XTD_STMXCSR || op == XTD_LDMXCSR) && dt_off("mxcsr")) {
         return XTD_NONE;
     }
@@ -7946,6 +7949,24 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_qaddsub(j & 2, j >= 4, j & 1, rd, rn, rm));
         break;
     }
+    case XTD_PMADDUBSW:
+        /*
+         * RN's unsigned bytes times RM's signed ones, each product a word,
+         * the even and odd products added with signed saturation: the odd
+         * bytes by a word shift right (USHR, SSHR), the even by a shift
+         * left and right; each product fits the word.  Z is a second free
+         * register.  RM is read before RD is written.
+         */
+        emit(u, a64_vshift_i(1, 1, t2, rn, 8));
+        emit(u, a64_vshift_i(2, 1, z, rm, 8));
+        emit(u, a64_vmul(1, t2, t2, z));
+        emit(u, a64_vshift_i(0, 1, z, rm, 8));
+        emit(u, a64_vshift_i(2, 1, z, z, 8));
+        emit(u, a64_vshift_i(0, 1, rd, rn, 8));
+        emit(u, a64_vshift_i(1, 1, rd, rd, 8));
+        emit(u, a64_vmul(1, rd, rd, z));
+        emit(u, a64_sqadd(1, rd, rd, t2));
+        break;
     case XTD_PAVGB: case XTD_PAVGW:
         emit(u, a64_urhadd(op - XTD_PAVGB, rd, rn, rm));
         break;
@@ -8102,6 +8123,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     bool aes = in->op >= XTD_AESENC && in->op <= XTD_AESDECLAST;
     bool blend = in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB;
     bool sign = in->op >= XTD_PSIGNB && in->op <= XTD_PSIGND;
+    bool two = sign || in->op == XTD_PMADDUBSW;
     bool shiftv = in->op >= XTD_PSLLV && in->op <= XTD_PSRAV;
     bool shufps = in->op == XTD_SHUF && !(in->ds.prefix & PREFIX_DATA);
     unsigned i8 = in->d.immediate & 0xff;
@@ -8172,12 +8194,12 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     }
     al = u->vs.x[a].loc;
     r = vdest(u, d);
-    if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || sign || blend ||
+    if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || two || blend ||
         (in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R) ||
         in->op == XTD_PMULHRSW || shiftv || (shufps && k >= 0)) {
         t2 = vtemp(u, r);
-        if (sign) {
-            k = vtemp(u, r);    /* PSIGN's second scratch */
+        if (two) {
+            k = vtemp(u, r);    /* PSIGN's, PMADDUBSW's second scratch */
             if (k == t2) {
                 for (k = XTD_VFIRST; k <= XTD_VLAST; k++) {
                     if (k != r && k != t2 && !vreg_used(u, k, -1)) {
