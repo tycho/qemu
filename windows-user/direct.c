@@ -130,6 +130,20 @@ typedef struct XtdUnitInfo {
 #define XTD_PCS         (2 * 1024 * 1024)
 #define XTD_INS         (8 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
+
+/*
+ * [EXP] Where the residency counters live (XTCG_DIRECT_RESID): 0, in the
+ * unit's info, beside what lookups read; 1, a cache line of their own per
+ * unit; 2, in the unit's info, updated for one activation in 16 of each
+ * thread's (chosen at random), with a weight of 16.
+ */
+typedef struct XtdResid {
+    uint32_t acts, bounces;
+    uint64_t ticks;
+} XtdResid;
+static unsigned xtd_resid_mode;
+static char *xtd_resid;
+static __thread uint32_t xtd_resid_rng;
 static unsigned xtd_nunits;
 /*
  * For each 256-byte granule of the code buffer, 1 + the first unit that
@@ -531,6 +545,13 @@ static bool xtd_ok(void)
                        PAGE_READWRITE);
     xtd_routes = g_new0(XtdRoute, 1u << XTD_ROUTE_BITS);
     xtd_units = g_new0(XtdUnitInfo, XTD_UNITS);
+    if (getenv("XTCG_DIRECT_RESID")) {
+        xtd_resid_mode = atoi(getenv("XTCG_DIRECT_RESID"));
+    }
+    if (xtd_resid_mode == 1) {
+        xtd_resid = VirtualAlloc(NULL, (size_t)XTD_UNITS * 64,
+                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    }
     xtd_grain = VirtualAlloc(NULL, (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
@@ -2611,26 +2632,53 @@ static bool end_tcg(int end)
  */
 static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
 {
-    uint32_t n, b;
+    uint32_t *pa = &ui->acts, *pb = &ui->bounces;
+    uint64_t *pt = &ui->ticks;
+    uint32_t n, n0, b, w = 1;
     uint64_t sum;
+    bool due;
+
+    if (xtd_resid_mode == 1) {
+        XtdResid *r = (XtdResid *)(xtd_resid + (ui - xtd_units) * 64);
+
+        pa = &r->acts;
+        pb = &r->bounces;
+        pt = &r->ticks;
+    } else if (xtd_resid_mode == 2) {
+        uint32_t x = xtd_resid_rng ? xtd_resid_rng
+                                   : (uint32_t)(uintptr_t)&xtd_resid_rng | 1;
+
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        xtd_resid_rng = x;
+        if (x & 15) {
+            return;
+        }
+        w = 16;
+    }
 
     if (xtd_trim & XTD_TRIM_RESID) {
-        n = qatomic_read(&ui->acts) + 1;
-        sum = qatomic_read(&ui->ticks) + dt;
-        b = qatomic_read(&ui->bounces) + bounce;
-        qatomic_set(&ui->acts, n);
-        qatomic_set(&ui->ticks, sum);
-        qatomic_set(&ui->bounces, n & 1023 ? b : 0);
+        n0 = qatomic_read(pa);
+        n = n0 + w;
+        sum = qatomic_read(pt) + dt * w;
+        b = qatomic_read(pb) + bounce * w;
+        due = (n ^ n0) & ~1023u;
+        qatomic_set(pa, n);
+        qatomic_set(pt, sum);
+        qatomic_set(pb, due ? 0 : b);
     } else {
-        n = qatomic_fetch_inc(&ui->acts) + 1;
-        sum = qatomic_fetch_add(&ui->ticks, dt) + dt;
-        b = qatomic_fetch_add(&ui->bounces, bounce) + bounce;
-        if (!(n & 1023)) {
-            qatomic_set(&ui->bounces, 0);
+        n0 = qatomic_fetch_add(pa, w);
+        n = n0 + w;
+        sum = qatomic_fetch_add(pt, dt * w) + dt * w;
+        b = qatomic_fetch_add(pb, bounce * w) + bounce * w;
+        due = (n ^ n0) & ~1023u;
+        if (due) {
+            qatomic_set(pb, 0);
         }
     }
 
-    if (!(n & 1023)) {
+    if (due) {
         if (xtd_bounce_min && b >= xtd_bounce_min) {
             qatomic_inc(&xtd_stats.resident_bounce);
             make_resident(ui);
