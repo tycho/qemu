@@ -73,4 +73,39 @@ static inline void flush_idcache_range2(uintptr_t rx0, uintptr_t rw0,
 
 #endif
 
+/**
+ * flush_idcache_range_lazy:
+ * @rx, @rw, @len: as for flush_idcache_range
+ *
+ * As flush_idcache_range, for a patch after which the old instructions
+ * remain correct to execute (a branch linked where its unlinked form
+ * also leads on).  Where synchronizing costs a system call and
+ * qemu_icache_batch is set, the range waits for the next
+ * synchronization, or for flush_idcache_pending.
+ *
+ * flush_idcache_pending:
+ *
+ * Synchronize the ranges flush_idcache_range_lazy left waiting, if any.
+ */
+#if defined(HOST_AARCH64) && defined(CONFIG_WIN32)
+
+extern bool qemu_icache_batch;
+
+void flush_idcache_range_lazy(uintptr_t rx, uintptr_t rw, size_t len);
+void flush_idcache_pending(void);
+
+#else
+
+static inline void flush_idcache_range_lazy(uintptr_t rx, uintptr_t rw,
+                                            size_t len)
+{
+    flush_idcache_range(rx, rw, len);
+}
+
+static inline void flush_idcache_pending(void)
+{
+}
+
+#endif
+
 #endif /* QEMU_CACHEFLUSH_H */
