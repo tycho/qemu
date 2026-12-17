@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cacheflush.h"
 #include "qemu/cutils.h"
 #include "qemu/units.h"
 #include "cpu.h"
@@ -12204,6 +12205,7 @@ static uintptr_t landing_for(uint64_t rip)
     memcpy(l + 4, &rip, 8);
     l[6] = (uint32_t)(uintptr_t)xtd_exit_hit_asm;
     l[7] = (uint32_t)((uintptr_t)xtd_exit_hit_asm >> 32);
+    QEMU_FLUSH_SITE(QFL_UNIT_MISC);
     __builtin___clear_cache((char *)l, (char *)(l + 8));
     return (uintptr_t)l;
 }
@@ -12334,6 +12336,7 @@ static uint32_t *link_unit(XtdUnit *u)
             b[atoi(m)] ^= 1;
         }
     }
+    QEMU_FLUSH_SITE(QFL_UNIT_MISC);
     __builtin___clear_cache((char *)b, (char *)(b + w));
     return b;
 }
@@ -12619,6 +12622,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                 }
                 rec_was = code[at];
                 code[at] = a64_b((u->rec_word[rk] - at) * 4);
+                QEMU_FLUSH_SITE(QFL_UNIT_MISC);
                 __builtin___clear_cache((char *)(code + at),
                                         (char *)(code + at + 1));
                 rs.rec_reached += stopped;
@@ -12678,6 +12682,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             if (mode == 3) {
                 /* As linked: XTCG_DT_MUTATE's change kept. */
                 code[u->rec_at[rk]] = rec_was;
+                QEMU_FLUSH_SITE(QFL_UNIT_MISC);
                 __builtin___clear_cache((char *)(code + u->rec_at[rk]),
                                         (char *)(code + u->rec_at[rk] + 1));
             }

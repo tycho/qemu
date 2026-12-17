@@ -4126,6 +4126,7 @@ static void tb_jmp_sync(uintptr_t rx, uintptr_t rw, bool linked)
     if (linked) {
         flush_idcache_range_lazy(rx, rw, 4);
     } else {
+        QEMU_FLUSH_SITE(QFL_UNLINK);
         flush_idcache_range(rx, rw, 4);
     }
 }

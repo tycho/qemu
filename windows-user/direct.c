@@ -1100,16 +1100,20 @@ static void link_sync(XtdSync *y, bool lazy)
             size_t len = 4 * (y->hi - y->lo + 1);
 
             if (lazy) {
+                QEMU_FLUSH_SITE(QFL_UNIT_LINK);
                 flush_idcache_range_lazy(lo, lo, len);
             } else {
+                QEMU_FLUSH_SITE(QFL_UNIT_MISC);
                 flush_idcache_range(lo, lo, len);
             }
         }
     } else if (y->n > ARRAY_SIZE(y->site)) {
+        QEMU_FLUSH_SITE(QFL_UNIT_LINK);
         FlushInstructionCache(GetCurrentProcess(), y->lo,
                               4 * (y->hi - y->lo + 1));
     } else {
         for (unsigned i = 0; i < y->n; i++) {
+            QEMU_FLUSH_SITE(QFL_UNIT_LINK);
             FlushInstructionCache(GetCurrentProcess(), y->site[i], 4);
         }
     }
@@ -1401,6 +1405,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     }
     t1 = ticks_now();
     pt[0] += t1 - t0;
+    QEMU_FLUSH_SITE(QFL_UNIT_INSTALL);
     if (qemu_icache_batch) {
         flush_idcache_range((uintptr_t)dst, (uintptr_t)dst, 4 * v->words);
     } else {

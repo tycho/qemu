@@ -476,6 +476,7 @@ void flush_idcache_range_lazy(uintptr_t rx, uintptr_t rw, size_t len)
     }
     qemu_spin_unlock(&icache_lock);
     if (hi) {
+        QEMU_FLUSH_SITE(QFL_LINK_COLD);
         icache_call(lo, hi);
     }
 }
@@ -485,6 +486,7 @@ void flush_idcache_pending(void)
     uintptr_t lo, hi;
 
     if (icache_take(&lo, &hi)) {
+        QEMU_FLUSH_SITE(QFL_LINK);
         icache_call(lo, hi);
     }
 }

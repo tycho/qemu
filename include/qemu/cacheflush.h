@@ -8,6 +8,23 @@
 #ifndef QEMU_CACHEFLUSH_H
 #define QEMU_CACHEFLUSH_H
 
+/*
+ * [EXP] XTCG_FLUSH_STATS: which caller asked for each FlushInstructionCache
+ * (the Windows modules), counted where the call is made.
+ */
+enum {
+    QFL_OTHER, QFL_TB_HOT, QFL_TB_COLD, QFL_CACHE_INSTALL, QFL_TB_DISCARD,
+    QFL_LINK_COND, QFL_LINK_CALL, QFL_LINK_COLD, QFL_LINK, QFL_UNLINK,
+    QFL_UNIT_LINK, QFL_UNIT_INSTALL, QFL_UNIT_MISC, QFL_SETUP, QFL_GUEST,
+    QFL_N
+};
+#ifdef _WIN32
+extern __thread int qemu_flush_site;
+#define QEMU_FLUSH_SITE(x) (qemu_flush_site = (x))
+#else
+#define QEMU_FLUSH_SITE(x) ((void)0)
+#endif
+
 /**
  * flush_idcache_range:
  * @rx: instruction address

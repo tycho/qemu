@@ -303,9 +303,22 @@ WINBOOL WINAPI CloseHandle(HANDLE h)
     return NtClose(h) >= 0;
 }
 
+/* [EXP] XTCG_FLUSH_STATS: calls and ticks by the caller's tag. */
+__thread int qemu_flush_site;
+unsigned long long qemu_flush_calls[16], qemu_flush_ticks[16], qemu_flush_bytes[16];
+
 WINBOOL WINAPI FlushInstructionCache(HANDLE proc, LPCVOID addr, SIZE_T len)
 {
-    return NtFlushInstructionCache(proc, (PVOID)addr, len) >= 0;
+    int site = qemu_flush_site & 15;
+    unsigned long long t0 = __builtin_arm_rsr64("CNTVCT_EL0"), t1;
+    NTSTATUS st = NtFlushInstructionCache(proc, (PVOID)addr, len);
+
+    t1 = __builtin_arm_rsr64("CNTVCT_EL0");
+    __atomic_fetch_add(&qemu_flush_calls[site], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&qemu_flush_ticks[site], t1 - t0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&qemu_flush_bytes[site], len, __ATOMIC_RELAXED);
+    qemu_flush_site = 0;
+    return st >= 0;
 }
 
 /*

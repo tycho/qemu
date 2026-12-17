@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/cacheflush.h"
 #include "qemu/units.h"
 #include "qemu/atomic.h"
 #include "qemu/rcu.h"
@@ -2314,6 +2315,27 @@ static void ec_process_term(HANDLE h, BOOL after, NTSTATUS status)
         xt_ec_stub_inject_report();
         if (xt_exit_report || getenv("XTCG_DIRECT_STATS")) {
             xt_direct_print_stats();
+        }
+        if (getenv("XTCG_FLUSH_STATS")) {
+            /* [EXP] FlushInstructionCache by caller (runtime/kernel32.c). */
+            extern unsigned long long qemu_flush_calls[16];
+            extern unsigned long long qemu_flush_ticks[16];
+            extern unsigned long long qemu_flush_bytes[16];
+            static const char *const nm[QFL_N] = {
+                "other", "tb-hot", "tb-cold", "cache-install", "tb-discard",
+                "link-cond", "link-call", "link-cold", "link", "unlink",
+                "unit-link", "unit-install", "unit-misc", "setup", "guest",
+            };
+            uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+
+            for (int i = 0; i < QFL_N; i++) {
+                if (qemu_flush_calls[i]) {
+                    fprintf(stderr, "flushstats %s calls %llu bytes %llu "
+                            "us %llu\n", nm[i], qemu_flush_calls[i],
+                            qemu_flush_bytes[i],
+                            qemu_flush_ticks[i] * 1000000ull / frq);
+                }
+            }
         }
         if (xt_exit_report && tcg_ecfast) {
             char line[160];
