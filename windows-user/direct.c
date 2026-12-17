@@ -641,36 +641,43 @@ static bool xtd_ok(void)
      * poll, the jump; a miss or a poll goes out, to the exit.
      */
     w = (uint32_t *)xtd_code;
-    w[0] = a64_ldr_lit(12, 40);
-    w[1] = a64_bitfield(1, true, 12, 10, 60, XTD_LUT_BITS - 1);
-    w[2] = a64_ldp(12, 13, 12);
-    w[3] = a64_addsub_r(2, true, 12, 12, 10, A64_LSL, 0);
-    w[4] = a64_cb(true, true, 12, 16);
-    w[5] = a64_ldur(2, true, 11, 28, xtd_poll_off());
-    w[6] = a64_tb(true, 11, 31, 8);
-    w[7] = a64_br(13);
+    if (xtd_lut_shift) {
+        w[0] = a64_logic_rs(2, true, 13, 10, 10, 1, XTD_LUT_BITS);
+        w[2] = a64_bitfield(1, true, 12, 13, 60, XTD_LUT_BITS - 1);
+    } else {
+        w[0] = a64_nop();
+        w[2] = a64_bitfield(1, true, 12, 10, 60, XTD_LUT_BITS - 1);
+    }
+    w[1] = a64_ldr_lit(12, 44);
+    w[3] = a64_ldp(12, 13, 12);
+    w[4] = a64_addsub_r(2, true, 12, 12, 10, A64_LSL, 0);
+    w[5] = a64_cb(true, true, 12, 16);
+    w[6] = a64_ldur(2, true, 11, 28, xtd_poll_off());
+    w[7] = a64_tb(true, 11, 31, 8);
+    w[8] = a64_br(13);
     if (getenv("XTCG_DIRECT_COUNT")) {
         /* A hit counts itself first (an atomic add), at w[16]. */
         uint64_t hits = (uintptr_t)&xtd_disp_hits;
 
-        w[7] = a64_b(9 * 4);
+        w[8] = a64_b(8 * 4);
         w[16] = a64_ldr_lit(11, 6 * 4);
         w[17] = 0xd2800020 | 12;                /* mov x12, #1 */
         w[18] = 0xf820001f | 12 << 16 | 11 << 5;  /* stadd x12, [x11] */
         w[19] = a64_br(13);
         memcpy(w + 22, &hits, 8);
     }
-    w[8] = a64_ldr_lit(11, 16);         /* out: */
-    w[9] = a64_br(11);
-    memcpy(w + 10, &xtd_lut_base, 8);
+    w[9] = a64_ldr_lit(11, 20);         /* out: */
+    w[10] = a64_br(11);
+    w[11] = a64_nop();
+    memcpy(w + 12, &xtd_lut_base, 8);
     {
         uint64_t exit_addr = (uintptr_t)xtd_mod_out;
 
-        memcpy(w + 12, &exit_addr, 8);
+        memcpy(w + 14, &exit_addr, 8);
     }
     xtd_disp = (uintptr_t)w;
-    xtd_out = (uintptr_t)(w + 8);
-    xtd_exit_lit = w + 12;
+    xtd_out = (uintptr_t)(w + 9);
+    xtd_exit_lit = w + 14;
     xtd_code_used = 96;
     FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     for (unsigned i = 0; i < 2u << XTD_LUT_BITS; i += 2) {
@@ -740,7 +747,7 @@ static void lut_store(uint64_t *e, vaddr pc, uintptr_t host)
 
 static void lut_set(vaddr pc, uintptr_t host)
 {
-    lut_store(xtd_lut + 2 * (pc & ((1u << XTD_LUT_BITS) - 1)), pc, host);
+    lut_store(xtd_lut + 2 * xtd_lut_idx(pc), pc, host);
 }
 
 /*
@@ -795,7 +802,7 @@ static void lut_clear_unit(const XtdUnitInfo *ui)
     }
     for (unsigned k = 0; k < ui->npcs; k++) {
         vaddr pc = xtd_pcs[ui->pcs + k];
-        uint64_t *e = xtd_lut + 2 * (pc & ((1u << XTD_LUT_BITS) - 1));
+        uint64_t *e = xtd_lut + 2 * xtd_lut_idx(pc);
         uintptr_t h = qatomic_read(&e[1]);
 
         if (qatomic_read(&e[0]) == pc && h >= ui->start && h < ui->end) {
@@ -1592,7 +1599,8 @@ static uint64_t urec_fp(void)
         uint64_t f = tcg_cache_hash64(XTD_UREC_MAGIC, tcg_cache_fingerprint,
                                       sizeof(tcg_cache_fingerprint));
 
-        f ^= (uint64_t)XTD_LUT_BITS << 8 | 1 << 1 | 1;
+        f ^= (uint64_t)XTD_LUT_BITS << 8 | (uint64_t)xtd_lut_shift << 16 |
+             1 << 1 | 1;
         qatomic_set(&fp, f ? f : 1);
     }
     return qatomic_read(&fp);
@@ -1879,7 +1887,7 @@ static bool ucache_env_ok(const char *name)
 {
     static const char *const ok[] = {
         "XTCG_DIRECT_STATS", "XTCG_DIRECT_PROF", "XTCG_DIRECT_COUNT",
-        "XTCG_DIRECT_MAP",
+        "XTCG_DIRECT_MAP", "XTCG_DIRECT_LUTHASH",
     };
 
     if (!g_str_has_prefix(name, "XTCG_DIRECT_") &&
@@ -2237,7 +2245,7 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
     r = route_find(pc, false);
     host = r ? qatomic_load_acquire(&r->host) : 0;
     if (host > XTD_TCG &&
-        qatomic_read(&xtd_lut[2 * (pc & ((1u << XTD_LUT_BITS) - 1))]) != pc) {
+        qatomic_read(&xtd_lut[2 * xtd_lut_idx(pc)]) != pc) {
         /* The table missed (another RIP took the entry): refill it. */
         lut_refill(t, r, pc);
     }
@@ -3489,6 +3497,8 @@ void xt_direct_print_stats(void)
 
 void xt_direct_init(void)
 {
+    xtd_lut_shift = getenv("XTCG_DIRECT_LUTHASH") &&
+                    atoi(getenv("XTCG_DIRECT_LUTHASH")) ? XTD_LUT_BITS : 0;
     corpus_open();
     xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
     tcg_direct_ok = xtd_ok;

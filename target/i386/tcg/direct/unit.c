@@ -5770,6 +5770,7 @@ static void address_after(XtdUnit *u, const XtdInsn *in, int words_before)
  * indexed by the RIP's low bits.
  */
 uint64_t xtd_lut_base;
+int xtd_lut_shift;
 
 /*
  * Every flag computed and in the convention, every XMM in its place in x86
@@ -5812,7 +5813,14 @@ static void lookup(XtdUnit *u)
     }
     add_fix(u, 3, -1, -1, u->lut_lit < 0 ? 0 : u->lut_lit);
     emit(u, a64_ldr_lit(XTD_T2, 0));
-    emit(u, a64_bitfield(1, true, XTD_T2, XTD_T0, 60, XTD_LUT_BITS - 1));
+    if (xtd_lut_shift) {
+        /* eor x13, x10, x10, lsr #bits; bfi x12, x13, #4, #bits */
+        emit(u, a64_logic_rs(2, true, XTD_T3, XTD_T0, XTD_T0, 1,
+                             XTD_LUT_BITS));
+        emit(u, a64_bitfield(1, true, XTD_T2, XTD_T3, 60, XTD_LUT_BITS - 1));
+    } else {
+        emit(u, a64_bitfield(1, true, XTD_T2, XTD_T0, 60, XTD_LUT_BITS - 1));
+    }
     emit(u, a64_ldp(XTD_T2, XTD_T3, XTD_T2));
     emit(u, a64_addsub_r(2, true, XTD_T2, XTD_T2, XTD_T0, A64_LSL, 0));
     add_fix(u, 1, -1, st, -1);
@@ -12793,7 +12801,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
              */
             {
                 const XtdInsn *li = last >= 0 ? &u->insn[last] : NULL;
-                uint64_t *e = lut + 2 * (t.rip & ((1u << XTD_LUT_BITS) - 1));
+                uint64_t *e = lut + 2 * xtd_lut_idx(t.rip);
 
                 owed = (mode == 1 || mode == 2) && li && t.rip != 0 &&
                        ((li->op == XTD_RET && d.ring != in.ring) ||
@@ -12829,7 +12837,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                 }
             }
             {
-                uint64_t *e = lut + 2 * (d.rip & ((1u << XTD_LUT_BITS) - 1));
+                uint64_t *e = lut + 2 * xtd_lut_idx(d.rip);
 
                 e[0] = d.rip;
                 e[1] = landing_for(d.rip);

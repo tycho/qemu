@@ -371,6 +371,17 @@ G_NORETURN void xtd_corpus_tool(CPUX86State *env, const char *file);
  * before the first build.
  */
 #define XTD_LUT_BITS    18
+/*
+ * XTCG_DIRECT_LUTHASH: the index is the RIP's low bits xored with the
+ * next ones (copies of code at bases 2^XTD_LUT_BITS apart don't share
+ * entries); xtd_lut_shift is XTD_LUT_BITS then, else 0 (low bits alone).
+ */
+extern int xtd_lut_shift;
+static inline unsigned xtd_lut_idx(uint64_t rip)
+{
+    return (rip ^ (xtd_lut_shift ? rip >> XTD_LUT_BITS : 0)) &
+           ((1u << XTD_LUT_BITS) - 1);
+}
 extern uint64_t xtd_lut_base;
 
 /*
