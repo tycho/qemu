@@ -1170,6 +1170,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if ((op == XTD_VPGATHERD || op == XTD_VPGATHERQ) && dt_off("gather")) {
         return XTD_NONE;
     }
+    if (op >= XTD_PADDSB && op <= XTD_PSUBUSW && dt_off("qaddsub")) {
+        return XTD_NONE;
+    }
     if ((op == XTD_STMXCSR || op == XTD_LDMXCSR) && dt_off("mxcsr")) {
         return XTD_NONE;
     }
@@ -7935,6 +7938,12 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_v3(2, rd, rn, t2));
         emit(u, a64_vsub(sz, rd, rd, t2));
         emit(u, a64_v3(0, rd, rd, t3));
+        break;
+    }
+    case XTD_PADDSB ... XTD_PSUBUSW: {
+        int j = op - XTD_PADDSB;
+
+        emit(u, a64_qaddsub(j & 2, j >= 4, j & 1, rd, rn, rm));
         break;
     }
     case XTD_PAVGB: case XTD_PAVGW:

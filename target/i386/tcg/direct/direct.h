@@ -178,6 +178,14 @@ typedef enum XtdOp {
     XTD_PSIGNB,
     XTD_PSIGNW,
     XTD_PSIGND,
+    XTD_PADDSB,         /* saturating: PADDS B, W; PADDUS; PSUBS; PSUBUS */
+    XTD_PADDSW,
+    XTD_PADDUSB,
+    XTD_PADDUSW,
+    XTD_PSUBSB,
+    XTD_PSUBSW,
+    XTD_PSUBUSB,
+    XTD_PSUBUSW,
     XTD_PAVGB,          /* PAVGB, PAVGW */
     XTD_PAVGW,
     XTD_PSLLW_R,        /* shifts by an XMM's or m128's low quadword */

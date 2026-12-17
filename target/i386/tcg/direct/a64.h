@@ -1115,6 +1115,17 @@ static inline uint32_t a64_sqadd(int size, int rd, int rn, int rm)
 }
 
 /*
+ * SQADD/UQADD/SQSUB/UQSUB (U, SUB) Vd, Vn, Vm, 128-bit: SIZE as a64_zip,
+ * saturated to the elements' signed or unsigned range
+ */
+static inline uint32_t a64_qaddsub(bool u, bool sub, int size, int rd, int rn,
+                                   int rm)
+{
+    return 0x4e200c00 | ((uint32_t)u << 29) | ((uint32_t)sub << 13) |
+           (size << 22) | (rm << 16) | (rn << 5) | rd;
+}
+
+/*
  * FRINT, of .4s or .2d (VEC, DBL) or Sd/Dd: MODE 0 FRINTN, 1 FRINTM, 2 FRINTP,
  * 3 FRINTZ (x86's rounding control's order), 4 FRINTI (FPCR's mode), 5 FRINTX
  * (FPCR's mode, inexact signalled)
