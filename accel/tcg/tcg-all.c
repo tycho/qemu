@@ -170,6 +170,10 @@ static void xtcg_fork_defaults(Object *obj)
          */
         { "x-ccentry", "on" },
 #endif
+#ifdef _WIN32
+        /* Code patches synchronized in batches: each is a system call. */
+        { "x-icache", "batch" },
+#endif
 #endif
         { "x-sysret", "on" },
         { "x-xpage", "stub" },
