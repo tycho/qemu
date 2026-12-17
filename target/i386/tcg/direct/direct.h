@@ -90,6 +90,9 @@ typedef enum XtdOp {
     XTD_SHA1NEXTE,
     XTD_SHA1MSG1,
     XTD_SHA1MSG2,
+    XTD_SHA256RNDS2,
+    XTD_SHA256MSG1,
+    XTD_SHA256MSG2,
     XTD_MOVQ,       /* MOVQ xmm, xmm/m64 and MOVQ xmm/m64, xmm */
     XTD_MOVD_FROM,  /* MOVD/MOVQ r/m, xmm */
     XTD_PUNPCKLBW,  /* PUNPCKL* then PUNPCKH*, each BW, WD, DQ, QDQ */

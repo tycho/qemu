@@ -1148,7 +1148,11 @@ static inline uint32_t a64_umaxp_4s(int rd, int rn, int rm)
     return 0x6ea0a400 | (rm << 16) | (rn << 5) | rd;
 }
 
-/* SHA1C/SHA1P/SHA1M Qd, Sn, Vm.4s: OP 0 c, 1 p, 2 m; SHA1SU0 is OP 3 */
+/*
+ * SHA1C/SHA1P/SHA1M Qd, Sn, Vm.4s: OP 0 c, 1 p, 2 m; SHA1SU0 is OP 3.  The
+ * same encoding's OP 4 is SHA256H Qd, Qn, Vm.4s, 5 SHA256H2, 6 SHA256SU1
+ * Vd.4s, Vn.4s, Vm.4s.
+ */
 static inline uint32_t a64_sha1_3(int op, int rd, int rn, int rm)
 {
     return 0x5e000000 | (rm << 16) | (op << 12) | (rn << 5) | rd;
@@ -1164,6 +1168,12 @@ static inline uint32_t a64_sha1h(int rd, int rn)
 static inline uint32_t a64_sha1su1(int rd, int rn)
 {
     return 0x5e281800 | (rn << 5) | rd;
+}
+
+/* SHA256SU0 Vd.4s, Vn.4s */
+static inline uint32_t a64_sha256su0(int rd, int rn)
+{
+    return 0x5e282800 | (rn << 5) | rd;
 }
 
 #endif
