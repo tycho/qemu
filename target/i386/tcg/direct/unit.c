@@ -4605,6 +4605,23 @@ static bool lower_bextr(XtdUnit *u, XtdInsn *in)
     return true;
 }
 
+/* RORX: the source rotated right by the immediate; no flags. */
+static bool lower_rorx(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    int r = greg(u, in, in->d.op[0].n, ot), s;
+    bool simm;
+    uint64_t sval;
+
+    if (ot < MO_32 || r < 0 || in->d.op[0].has_ea ||
+        !operand(u, in, 1, XTD_T1, &s, &simm, &sval) || simm) {
+        return NO(u);
+    }
+    emit(u, a64_ror_i(sf, r, s, in->d.immediate & (sf ? 63 : 31)));
+    return true;
+}
+
 /* BSWAP r32/r64 (MOVBE, gen_MOVBE's other forms, declined). */
 static bool lower_bswap(XtdUnit *u, XtdInsn *in)
 {
@@ -9673,7 +9690,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_LZCNT] = "bitscan", [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
-        [XTD_BEXTR] = "bextr",
+        [XTD_BEXTR] = "bextr", [XTD_RORX] = "rorx",
     };
 
     if (in->op < ARRAY_SIZE(off_name) && off_name[in->op] &&
@@ -9794,6 +9811,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_bswap(u, in);
     case XTD_BEXTR:
         return lower_bextr(u, in);
+    case XTD_RORX:
+        return lower_rorx(u, in);
     case XTD_MUL: case XTD_IMUL1:
         return lower_mul(u, in);
     case XTD_DIV: case XTD_IDIV:
