@@ -5655,6 +5655,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_PADDUSB, XTD_PADDUSB }, { gen_PADDUSW, XTD_PADDUSW },
         { gen_PSUBSB, XTD_PSUBSB }, { gen_PSUBSW, XTD_PSUBSW },
         { gen_PSUBUSB, XTD_PSUBUSB }, { gen_PSUBUSW, XTD_PSUBUSW },
+        { gen_PMADDUBSW, XTD_PMADDUBSW },
         { gen_BLENDVPS, XTD_BLENDVPS }, { gen_VBLENDVPS, XTD_BLENDVPS },
         { gen_BLENDVPD, XTD_BLENDVPD }, { gen_VBLENDVPD, XTD_BLENDVPD },
         { gen_PBLENDVB, XTD_PBLENDVB }, { gen_VPBLENDVB, XTD_PBLENDVB },
