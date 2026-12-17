@@ -101,6 +101,12 @@ typedef struct XtdRoute {
 } XtdRoute;
 static XtdRoute *xtd_routes;
 static unsigned xtd_nroutes;
+/*
+ * [EXP] Per route, set when its unit became TCG-resident with
+ * XTCG_DIRECT_DUAL: TCG's hand-over declines it, units still enter it.
+ */
+static uint8_t *xtd_route_res;
+static bool xtd_dual;
 
 /*
  * Units, in the order (and so at the addresses) they were made, with
@@ -530,6 +536,8 @@ static bool xtd_ok(void)
     lut = VirtualAlloc(NULL, 32u << XTD_LUT_BITS, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
     xtd_routes = g_new0(XtdRoute, 1u << XTD_ROUTE_BITS);
+    xtd_route_res = g_new0(uint8_t, 1u << XTD_ROUTE_BITS);
+    xtd_dual = getenv("XTCG_DIRECT_DUAL") && atoi(getenv("XTCG_DIRECT_DUAL"));
     xtd_units = g_new0(XtdUnitInfo, XTD_UNITS);
     xtd_grain = VirtualAlloc(NULL, (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -2302,6 +2310,13 @@ bool xt_direct_routes(XtThread *t, vaddr pc)
         d->tcg_once = 0;
         return false;           /* TCG runs it first */
     }
+    if (xtd_dual) {
+        XtdRoute *r = route_find(pc, false);
+
+        if (r && qatomic_read(&xtd_route_res[r - xtd_routes])) {
+            return false;       /* TCG-resident: TCG runs it */
+        }
+    }
     yes = route(t, pc, &why) != 0;
 
     if (xtd_prof && d) {
@@ -2560,6 +2575,21 @@ static void make_resident(XtdUnitInfo *ui)
         XtdSync y = { 0 };
 
         if (ui->retired) {
+            break;
+        }
+        if (xtd_dual) {
+            for (unsigned k = 0; k < ui->npcs; k++) {
+                XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+
+                if (r) {
+                    uintptr_t h = qatomic_read(&r->host);
+
+                    if (h >= ui->start && h < ui->end) {
+                        qatomic_set(&xtd_route_res[r - xtd_routes], 1);
+                    }
+                }
+            }
+            xtd_stats.resident++;
             break;
         }
         unlink_unit(ui, &y);
