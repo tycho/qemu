@@ -2695,23 +2695,26 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
 /*
  * Whether the instruction at PC is one a unit leaves for TCG to run
  * (XTD_RIP_TCG): DIV or IDIV r/m (F6 or F7 /6, /7), LDMXCSR m32 (0F AE /2,
- * or VEX's), or a gather (VEX 0F38 90-93).  Not so, the RIP is the
- * guest's own, non-canonical.
+ * or VEX's), a gather (VEX 0F38 90-93), or STOS (AA, AB), with any legacy
+ * prefixes (operand size included: DIV r/m16, STOSW).  Not so, the RIP is
+ * the guest's own, non-canonical.
  */
 static bool once_exit(vaddr pc)
 {
-    uint8_t b[12] = { 0 };
+    /* An instruction's 15 bytes at most, and zeros the tests may read. */
+    uint8_t b[20] = { 0 };
     int i = 0;
 
-    /* The bytes it may read, or those up to the page's end. */
-    if (tcg_cache_gcopy(b, (void *)(uintptr_t)pc, sizeof(b)) &&
+    /* The instruction's bytes, or those up to the page's end. */
+    if (tcg_cache_gcopy(b, (void *)(uintptr_t)pc, 15) &&
         tcg_cache_gcopy(b, (void *)(uintptr_t)pc,
-                        MIN(sizeof(b), 4096 - (pc & 4095)))) {
+                        MIN(15, 4096 - (pc & 4095)))) {
         return false;
     }
-    while (i < 4 && (b[i] == 0x26 || b[i] == 0x2e || b[i] == 0x36 ||
-                     b[i] == 0x3e || b[i] == 0x64 || b[i] == 0x65 ||
-                     b[i] == 0x67 || b[i] == 0xf2 || b[i] == 0xf3)) {
+    while (i < 14 && (b[i] == 0x26 || b[i] == 0x2e || b[i] == 0x36 ||
+                      b[i] == 0x3e || b[i] == 0x64 || b[i] == 0x65 ||
+                      b[i] == 0x66 || b[i] == 0x67 || b[i] == 0xf2 ||
+                      b[i] == 0xf3)) {
         i++;
     }
     if (b[i] == 0xc5) {
@@ -2731,6 +2734,9 @@ static bool once_exit(vaddr pc)
     if (b[i] == 0x0f) {
         return b[i + 1] == 0xae && ((b[i + 2] >> 3) & 7) == 2 &&
                (b[i + 2] >> 6) != 3;
+    }
+    if (b[i] == 0xaa || b[i] == 0xab) {
+        return true;
     }
     return (b[i] == 0xf6 || b[i] == 0xf7) && ((b[i + 1] >> 3) & 7) >= 6;
 }
