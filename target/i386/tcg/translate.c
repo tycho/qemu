@@ -5609,6 +5609,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_INC, XTD_INC }, { gen_DEC, XTD_DEC },
         { gen_NEG, XTD_NEG }, { gen_NOT, XTD_NOT },
         { gen_IMUL3, XTD_IMUL3 }, { gen_BEXTR, XTD_BEXTR },
+        { gen_RORX, XTD_RORX },
         { gen_SHL, XTD_SHL }, { gen_SHR, XTD_SHR }, { gen_SAR, XTD_SAR },
         { gen_Jcc, XTD_JCC }, { gen_JMP, XTD_JMP },
         { gen_PUSH, XTD_PUSH }, { gen_POP, XTD_POP },
