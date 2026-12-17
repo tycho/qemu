@@ -1401,7 +1401,7 @@ static void census_line(vaddr pc, uint32_t hflags, size_t size,
     uint64_t sh = tcg_cache_hash64(0, bytes + (v->lo - base), v->hi - v->lo);
     uint64_t fh = tcg_cache_hash64(0, bytes + off, pend - off);
     int n;
-    DWORD w;
+    IO_STATUS_BLOCK io;
 
     n = snprintf(line, sizeof(line),
                  "U %lu %" PRIu64 " %" PRIx64 " %x %zu %016" PRIx64
@@ -1411,7 +1411,7 @@ static void census_line(vaddr pc, uint32_t hflags, size_t size,
                  hflags, size, ph, nh, off, (int64_t)(v->lo - base),
                  (int64_t)(v->hi - base), sh, fh, v->insns, v->words,
                  v->nrec, v->nstop_unit, v->nkept, ticks);
-    WriteFile(xtd_census, line, n, &w, NULL);
+    NtWriteFile(xtd_census, NULL, NULL, NULL, &io, line, n, NULL, NULL);
 }
 
 /* Whether KEY was seen at another PC (inserted at PC if new). */
