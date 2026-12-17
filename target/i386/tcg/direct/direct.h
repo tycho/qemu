@@ -64,6 +64,7 @@ typedef enum XtdOp {
     XTD_SHRD,
     XTD_BEXTR,      /* BEXTR r32/64, r/m, r */
     XTD_RORX,       /* RORX r32/64, r/m, imm8 */
+    XTD_ANDN,       /* ANDN r32/64, r, r/m */
     XTD_XADD,       /* LOCK XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_XCHG,       /* XCHG r/m, r (with memory, locked) */

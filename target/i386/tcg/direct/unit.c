@@ -1007,7 +1007,7 @@ static void flag_effects(XtdInsn *in)
         in->fdef = F_ALL & ~F_Z;        /* ZF kept; all but CF undefined */
         break;
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
-    case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR:
+    case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR: case XTD_ANDN:
     case XTD_UCOMI: case XTD_COMI: case XTD_PTEST: case XTD_VTESTP:
         in->fdef = F_ALL;
         break;
@@ -4613,6 +4613,36 @@ static bool lower_bextr(XtdUnit *u, XtdInsn *in)
         u->c_normal = true;
     } else {
         emit(u, a64_bic(sf, r, XTD_T2, XTD_T0));
+    }
+    if (live & F_P) {
+        emit(u, a64_mov_r(false, XTD_PF, r));
+    }
+    return true;
+}
+
+/*
+ * ANDN: the second source and not the first (VEX.vvvv).  The flags as a
+ * logic result's (as gen_ANDN's: CF and OF 0, AF undefined), set by BICS.
+ */
+static bool lower_andn(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    uint8_t live = in->flive & in->fdef;
+    int r = greg(u, in, in->d.op[0].n, ot), a, b;
+    bool simm;
+    uint64_t sval;
+
+    if (ot < MO_32 || r < 0 || in->d.op[0].has_ea ||
+        !operand(u, in, 1, XTD_T1, &a, &simm, &sval) || simm ||
+        !operand(u, in, 2, XTD_T2, &b, &simm, &sval) || simm) {
+        return NO(u);
+    }
+    if (live & F_NZCV) {
+        emit(u, a64_bics(sf, r, b, a));
+        u->c_normal = true;
+    } else {
+        emit(u, a64_bic(sf, r, b, a));
     }
     if (live & F_P) {
         emit(u, a64_mov_r(false, XTD_PF, r));
@@ -9797,7 +9827,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_LZCNT] = "bitscan", [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
-        [XTD_BEXTR] = "bextr", [XTD_RORX] = "rorx",
+        [XTD_BEXTR] = "bextr", [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
     };
 
     if (in->op < ARRAY_SIZE(off_name) && off_name[in->op] &&
@@ -9920,6 +9950,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_bextr(u, in);
     case XTD_RORX:
         return lower_rorx(u, in);
+    case XTD_ANDN:
+        return lower_andn(u, in);
     case XTD_MUL: case XTD_IMUL1:
         return lower_mul(u, in);
     case XTD_DIV: case XTD_IDIV:
@@ -11544,6 +11576,7 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
                 (ot == MO_64 ? 63 : 31);
         return cnt ? undef & ~(F_C | F_O) : undef;
     case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST: case XTD_BEXTR:
+    case XTD_ANDN:
         return F_A;
     case XTD_INC: case XTD_DEC:
         return undef & F_C;
