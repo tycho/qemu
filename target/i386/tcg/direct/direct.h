@@ -63,6 +63,8 @@ typedef enum XtdOp {
     XTD_SHLD,       /* SHLD/SHRD r/m, r, imm */
     XTD_SHRD,
     XTD_BEXTR,      /* BEXTR r32/64, r/m, r */
+    XTD_RORX,       /* RORX r32/64, r/m, imm8 */
+    XTD_ANDN,       /* ANDN r32/64, r, r/m */
     XTD_XADD,       /* LOCK XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_XCHG,       /* XCHG r/m, r (with memory, locked) */
@@ -89,6 +91,9 @@ typedef enum XtdOp {
     XTD_SHA1NEXTE,
     XTD_SHA1MSG1,
     XTD_SHA1MSG2,
+    XTD_SHA256RNDS2,
+    XTD_SHA256MSG1,
+    XTD_SHA256MSG2,
     XTD_MOVQ,       /* MOVQ xmm, xmm/m64 and MOVQ xmm/m64, xmm */
     XTD_MOVD_FROM,  /* MOVD/MOVQ r/m, xmm */
     XTD_PUNPCKLBW,  /* PUNPCKL* then PUNPCKH*, each BW, WD, DQ, QDQ */
@@ -177,6 +182,15 @@ typedef enum XtdOp {
     XTD_PSIGNB,
     XTD_PSIGNW,
     XTD_PSIGND,
+    XTD_PADDSB,         /* saturating: PADDS B, W; PADDUS; PSUBS; PSUBUS */
+    XTD_PADDSW,
+    XTD_PADDUSB,
+    XTD_PADDUSW,
+    XTD_PSUBSB,
+    XTD_PSUBSW,
+    XTD_PSUBUSB,
+    XTD_PSUBUSW,
+    XTD_PMADDUBSW,
     XTD_PAVGB,          /* PAVGB, PAVGW */
     XTD_PAVGW,
     XTD_PSLLW_R,        /* shifts by an XMM's or m128's low quadword */
