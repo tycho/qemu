@@ -859,6 +859,7 @@ extern uint8_t xtd_out_fast;
 void xt_direct_exit_lean(void);
 bool xt_direct_routes(XtThread *t, vaddr pc);
 int xt_direct_run(XtThread *t, bool entry);
+bool xt_direct_in_exec(CPUState *cs);
 /*
  * A direct activation kept across a call to native code (xt_direct_run's
  * call-out): whether T's is still resumable (the engine's generation as at

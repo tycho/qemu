@@ -319,7 +319,7 @@ static struct {
     uint64_t why[4];
     uint64_t join_entries, stops_unit, joins_full;
     uint64_t kept, refills;
-    uint64_t natives, first_entries;
+    uint64_t natives, first_entries, exec_activations;
     uint64_t links_built, links_published, unlinks, links_dropped;
     uint64_t ring_pops;
     uint64_t kept_departs, kept_resumes, native_returns;
@@ -2787,6 +2787,29 @@ static uintptr_t ring_pop(XtDirectThread *d, vaddr pc)
  * TF or RF) and the loop's poll found no request; a one-shot cflags is
  * cpu_exec's to consume.
  */
+/*
+ * EFLAGS inside cpu_exec for units (xt_direct_in_exec): whole in
+ * env->eflags, as cpu_exec's exit leaves it (x86_cpu_exec_exit, but for
+ * the host FP state, which stays the guest's); then back in TCG's lazy
+ * form, as cpu_exec's entry puts it (x86_cpu_exec_enter), with the thread
+ * TCG's again for the fault handler and suspension (t->active).
+ */
+static void direct_exec_in(CPUX86State *env)
+{
+    env->eflags = cpu_compute_eflags(env);
+    env_archcpu(env)->eflags_in_tcg = false;
+}
+
+static void direct_exec_out(XtThread *t, CPUX86State *env)
+{
+    CC_SRC = env->eflags & (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    env->df = 1 - (2 * ((env->eflags >> 10) & 1));
+    CC_OP = CC_OP_EFLAGS;
+    env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    env_archcpu(env)->eflags_in_tcg = true;
+    t->active = XT_ACT_EXEC;
+}
+
 static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
 {
     if (!xtd_calls || cs->cflags_next_tb != -1 || !xt_is_ec_code(pc)) {
@@ -2914,11 +2937,23 @@ void xt_direct_resume(XtThread *t)
     siglongjmp(t->direct->keep, 1);
 }
 
-int xt_direct_run(XtThread *t, bool entry)
+/*
+ * An activation's units from env->eip (PRE: the first's host address, if
+ * known), until one leaves for a RIP no unit runs, a poll, or a fault:
+ * -1 for TCG, XT_EXCP_NATIVE for native code (its departure the caller's),
+ * a fault's trap by cpu_loop_exit_sigsegv into cs->jmp_env.  IN_EXEC
+ * (xt_direct_in_exec): inside cpu_exec, whose state is put back for the
+ * fault's recovery (direct_exec_out), and always -1: an ending at native
+ * code is TCG's, whose lookup leaves for it, and counts as a bounce as
+ * TCG's code does.  The lean form's round trip keeps cpu_exec's frames
+ * below the unit's, as a TB's call-out keeps them (x-ecinline): holding
+ * nothing while the thread is out (no exclusive section, no RCU read
+ * section), and discarded with the kept frame by any other entry.
+ */
+static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
+                             XtDirectThread *d, struct rcu_reader_data *rr,
+                             uintptr_t pre, bool in_exec)
 {
-    CPUState *cs = t->cpu;
-    CPUX86State *env = t->env;
-    XtDirectThread *d = direct_thread(t);
     XtDirectState st QEMU_ALIGNED(16);
     XtdUnitInfo *first = NULL;
     XtdProfEnt *pstart = NULL;
@@ -2926,46 +2961,9 @@ int xt_direct_run(XtThread *t, bool entry)
     bool fast = (xtd_trim & XTD_TRIM_TIMER) && !xtd_prof;
     bool timed = !fast || xtd_resident_ticks;
     uint64_t t0 = !timed ? 0 : fast ? ticks_fast() : ticks_now(), ut = 0;
-    struct rcu_reader_data *rr = (xtd_trim & XTD_TRIM_RCU) && t->rcu_reader ?
-                                 t->rcu_reader : get_ptr_rcu_reader();
-    uintptr_t pre = 0;
     unsigned nent = 0;
     int ret = -1, end = XTD_END_POLL;
 
-    t->active = XT_ACT_DIRECT;
-    cpu_exec_start(cs);
-    rcu_read_lock_reader(rr);
-    if (d->gen != qatomic_read(&xtd_gen)) {
-        d->gen = qatomic_read(&xtd_gen);
-        d->top = ring_reset(d);
-    }
-    pre = ring_pop(d, env->eip);
-    if (entry) {
-        pre = direct_entry(t, cs, d, pre);
-        if (!pre) {
-            rcu_read_unlock_reader(rr);
-            cpu_exec_end(cs);
-            t->active = XT_ACT_NONE;
-            return -1;
-        }
-        act_inc(&xtd_stats.first_entries);
-    }
-    d->entry_sp = entry ? env->regs[R_ESP] : 0;
-    act_inc(&xtd_stats.activations);
-    if (sigsetjmp(cs->jmp_env, 0) != 0) {
-        /* The guest's fault, raised below (cpu_loop_exit_sigsegv). */
-        cpu_exec_longjmp_cleanup(cs);
-        ret = cs->exception_index;
-        cs->exception_index = -1;
-        goto out;
-    }
-    /*
-     * Units run guest floating point on the host FPU in the guest's FP
-     * mode, as TCG's code does inside cpu_exec: the host FP state is the
-     * guest's for the activation (host-fpenv.h), and its C code, which
-     * runs no FP of its own, obeys host-fp.h's rules as TCG's C does.
-     */
-    x86_host_fp_enter(env);
     d->tcg_once = 0;
     for (;;) {
         uintptr_t host;
@@ -2984,7 +2982,8 @@ int xt_direct_run(XtThread *t, bool entry)
         host = pre ? pre : route(t, env->eip, &end);
         pre = 0;
         if (!host) {
-            if (end == XTD_END_PAGE && direct_native(t, cs, env->eip)) {
+            if (end == XTD_END_PAGE && !in_exec &&
+                direct_native(t, cs, env->eip)) {
                 /*
                  * Leaving one slot above where native code called in is
                  * the return to it (or a jump with that slot popped):
@@ -3086,6 +3085,9 @@ int xt_direct_run(XtThread *t, bool entry)
             prof_end(d, pstart, env->eip, XTD_END_FAULT, nent,
                      ticks_now() - t0, ut);
         }
+        if (in_exec) {
+            direct_exec_out(t, env);
+        }
         cpu_loop_exit_sigsegv(cs, d->f.addr, d->f.access, d->f.maperr, 0);
     }
     if (first && (timed || xtd_bounce_min)) {
@@ -3097,12 +3099,98 @@ int xt_direct_run(XtThread *t, bool entry)
         resident_check(first, dt, nent == 1 && ret != XT_EXCP_NATIVE &&
                                   end_tcg(end));
     }
+    return ret;
+}
+
+int xt_direct_run(XtThread *t, bool entry)
+{
+    CPUState *cs = t->cpu;
+    CPUX86State *env = t->env;
+    XtDirectThread *d = direct_thread(t);
+    struct rcu_reader_data *rr = (xtd_trim & XTD_TRIM_RCU) && t->rcu_reader ?
+                                 t->rcu_reader : get_ptr_rcu_reader();
+    uintptr_t pre = 0;
+    int ret = -1;
+
+    t->active = XT_ACT_DIRECT;
+    cpu_exec_start(cs);
+    rcu_read_lock_reader(rr);
+    if (d->gen != qatomic_read(&xtd_gen)) {
+        d->gen = qatomic_read(&xtd_gen);
+        d->top = ring_reset(d);
+    }
+    pre = ring_pop(d, env->eip);
+    if (entry) {
+        pre = direct_entry(t, cs, d, pre);
+        if (!pre) {
+            rcu_read_unlock_reader(rr);
+            cpu_exec_end(cs);
+            t->active = XT_ACT_NONE;
+            return -1;
+        }
+        act_inc(&xtd_stats.first_entries);
+    }
+    d->entry_sp = entry ? env->regs[R_ESP] : 0;
+    act_inc(&xtd_stats.activations);
+    if (sigsetjmp(cs->jmp_env, 0) != 0) {
+        /* The guest's fault, raised by direct_activation. */
+        cpu_exec_longjmp_cleanup(cs);
+        ret = cs->exception_index;
+        cs->exception_index = -1;
+        goto out;
+    }
+    /*
+     * Units run guest floating point on the host FPU in the guest's FP
+     * mode, as TCG's code does inside cpu_exec: the host FP state is the
+     * guest's for the activation (host-fpenv.h), and its C code, which
+     * runs no FP of its own, obeys host-fp.h's rules as TCG's C does.
+     */
+    x86_host_fp_enter(env);
+    ret = direct_activation(t, cs, env, d, rr, pre, false);
 out:
     x86_host_fp_exit(env);
     rcu_read_unlock_reader(rr);
     cpu_exec_end(cs);
     t->active = XT_ACT_NONE;
     return ret;
+}
+
+/*
+ * x-direct-exec=stay (tcg_foreign_run): cpu_exec's lookup found a RIP the
+ * units run (ec_foreign_pc's XT_EXCP_DIRECT); run them here, in cpu_exec,
+ * whose exclusive section, RCU read section, recovery point and host FP
+ * state (the guest's, from its entry) are what xt_direct_run would set up.
+ * Only EFLAGS differs: TCG keeps it lazy inside cpu_exec, the units take
+ * and leave it whole (direct_exec_in, direct_exec_out).  True with the
+ * units' state in env for TCG to go on from; false to leave cpu_exec with
+ * XT_EXCP_DIRECT, for xt_direct_run, where the host FP state isn't the
+ * guest's or anything waits on the thread.
+ */
+bool xt_direct_in_exec(CPUState *cs)
+{
+    XtThread *t = cs->opaque;
+    CPUX86State *env = t->env;
+    XtDirectThread *d;
+
+    if (cs->exception_index != XT_EXCP_DIRECT || !cs->host_fp_guest ||
+        cs->host_fp_suspended || t->fault.busy || cs->cflags_next_tb != -1) {
+        return false;
+    }
+    d = direct_thread(t);
+    cs->exception_index = -1;
+    t->active = XT_ACT_DIRECT;
+    direct_exec_in(env);
+    if (d->gen != qatomic_read(&xtd_gen)) {
+        d->gen = qatomic_read(&xtd_gen);
+        d->top = ring_reset(d);
+    }
+    d->entry_sp = 0;
+    act_inc(&xtd_stats.activations);
+    act_inc(&xtd_stats.exec_activations);
+    direct_activation(t, cs, env, d, t->rcu_reader, ring_pop(d, env->eip),
+                      true);
+    direct_exec_out(t, env);
+    return true;
 }
 
 void xt_direct_thread_end(XtThread *t)
@@ -3285,7 +3373,8 @@ void xt_direct_print_stats(void)
             ", words %" PRIu64 ", records %" PRIu64 ", landings %" PRIu64
             "); declined: by the build %" PRIu64 " (entry %" PRIu64
             ", size %" PRIu64 ", other %" PRIu64 "), by the page %" PRIu64
-            ", full %" PRIu64 "; activations %" PRIu64 ", unit entries %"
+            ", full %" PRIu64 "; activations %" PRIu64 " (in cpu_exec %"
+            PRIu64 "), unit entries %"
             PRIu64 "; faults %" PRIu64 " (crossings %" PRIu64 ", pairs %" PRIu64
             "); to TCG once %"
             PRIu64 "; retired %"
@@ -3297,6 +3386,7 @@ void xt_direct_print_stats(void)
             xtd_stats.recs, xtd_stats.landings, xtd_stats.declined_build,
             xtd_stats.why[0], xtd_stats.why[1], xtd_stats.why[2],
             xtd_stats.declined_page, xtd_stats.full, xtd_stats.activations,
+            xtd_stats.exec_activations,
             xtd_stats.entries, xtd_stats.faults, xtd_stats.crosses,
             xtd_stats.pairs, xtd_stats.tcg_once, xtd_stats.retired,
             xtd_stats.resident, xtd_stats.resident_bounce,
