@@ -451,6 +451,8 @@ typedef struct XtdProfEnt {
     vaddr a, b;
     uint32_t cls;
     uint64_t n, x, y;
+    /* [EXP] starts: of its activations, one entry; ended at a page; bounced */
+    uint64_t one, page, bounced;
 } XtdProfEnt;
 typedef struct XtdProfTab {
     XtdProfEnt *e;
@@ -2367,7 +2369,8 @@ static XtdProfEnt *prof_start(XtDirectThread *d, vaddr pc, uintptr_t host,
 
 /* The activation that began at START ends at PC, for CLS, after DT. */
 static void prof_end(XtDirectThread *d, XtdProfEnt *start, vaddr pc,
-                     int cls, unsigned nent, uint64_t dt, uint64_t ut)
+                     int cls, unsigned nent, uint64_t dt, uint64_t ut,
+                     bool bounce)
 {
     XtdProfEnt *e;
 
@@ -2380,6 +2383,9 @@ static void prof_end(XtDirectThread *d, XtdProfEnt *start, vaddr pc,
     if (start) {
         start->x += dt;
         start->y += nent;
+        start->one += nent == 1;
+        start->page += cls == XTD_END_PAGE;
+        start->bounced += bounce;
     }
     e = prof_ent(&xtd_p.ends, pc, 0, cls);
     if (e) {
@@ -3083,7 +3089,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
         t->gfault.code = d->f.code;
         if (xtd_prof && first) {
             prof_end(d, pstart, env->eip, XTD_END_FAULT, nent,
-                     ticks_now() - t0, ut);
+                     ticks_now() - t0, ut, false);
         }
         if (in_exec) {
             direct_exec_out(t, env);
@@ -3093,11 +3099,12 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
     if (first && (timed || xtd_bounce_min)) {
         uint64_t dt = !timed ? 0 : (fast ? ticks_fast() : ticks_now()) - t0;
 
+        bool bounce = nent == 1 && ret != XT_EXCP_NATIVE && end_tcg(end);
+
         if (xtd_prof) {
-            prof_end(d, pstart, env->eip, end, nent, dt, ut);
+            prof_end(d, pstart, env->eip, end, nent, dt, ut, bounce);
         }
-        resident_check(first, dt, nent == 1 && ret != XT_EXCP_NATIVE &&
-                                  end_tcg(end));
+        resident_check(first, dt, bounce);
     }
     return ret;
 }
@@ -3288,9 +3295,11 @@ static void prof_top(const char *title, XtdProfTab *t, int kind)
                     (double)e->x * 1e6 / xtd_cntfrq / e->n, wa);
         } else if (kind == 1) {
             fprintf(stderr, "  %10" PRIu64 " %" VADDR_PRIx " %.2f us,"
-                    " entries/act %.2f: %s\n", e->n, e->a,
+                    " entries/act %.2f, one entry %.0f%%, ended at a page"
+                    " %.0f%%, bounced %.0f%%: %s\n", e->n, e->a,
                     (double)e->x * 1e6 / xtd_cntfrq / e->n,
-                    (double)e->y / e->n, wa);
+                    (double)e->y / e->n, 100.0 * e->one / e->n,
+                    100.0 * e->page / e->n, 100.0 * e->bounced / e->n, wa);
         } else {
             prof_where(e->b, wb, sizeof(wb));
             fprintf(stderr, "  %10" PRIu64 " %" VADDR_PRIx " -> %" VADDR_PRIx
