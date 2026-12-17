@@ -35,6 +35,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cacheflush.h"
 #include "qemu/atomic.h"
 #include "qemu/units.h"
 #include "qemu/rcu.h"
@@ -1086,9 +1087,25 @@ static void link_point(XtdSync *y, uint32_t *site, uintptr_t to)
     y->n++;
 }
 
-static void link_sync(XtdSync *y)
+/*
+ * With x-icache=batch, one synchronization for their range; links
+ * (@lazy: each a branch whose unlinked form reaches the dispatcher) may
+ * wait for the next.
+ */
+static void link_sync(XtdSync *y, bool lazy)
 {
-    if (y->n > ARRAY_SIZE(y->site)) {
+    if (qemu_icache_batch) {
+        if (y->n) {
+            uintptr_t lo = (uintptr_t)y->lo;
+            size_t len = 4 * (y->hi - y->lo + 1);
+
+            if (lazy) {
+                flush_idcache_range_lazy(lo, lo, len);
+            } else {
+                flush_idcache_range(lo, lo, len);
+            }
+        }
+    } else if (y->n > ARRAY_SIZE(y->site)) {
         FlushInstructionCache(GetCurrentProcess(), y->lo,
                               4 * (y->hi - y->lo + 1));
     } else {
@@ -1384,7 +1401,11 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     }
     t1 = ticks_now();
     pt[0] += t1 - t0;
-    FlushInstructionCache(GetCurrentProcess(), dst, 4 * v->words);
+    if (qemu_icache_batch) {
+        flush_idcache_range((uintptr_t)dst, (uintptr_t)dst, 4 * v->words);
+    } else {
+        FlushInstructionCache(GetCurrentProcess(), dst, 4 * v->words);
+    }
     t0 = ticks_now();
     pt[1] += t0 - t1;
 
@@ -1444,7 +1465,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
             }
         }
     }
-    link_sync(&y);
+    link_sync(&y, true);
     xtd_stats.landings += ui->npcs - 1;
     for (int k = 0; k < v->njoin; k++) {
         vaddr rip = v->join_rip[k];
@@ -2113,7 +2134,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
         xtd_stats.join_entries++;
         if (xtd_link) {
             link_pending(pc, host, &y);
-            link_sync(&y);
+            link_sync(&y, true);
         }
         return host;
     }
@@ -2500,7 +2521,7 @@ static void direct_invalidate(vaddr start, vaddr last)
         xtd_stats.retired++;
     }
     /* No core follows a link into the retired units after this. */
-    link_sync(&y);
+    link_sync(&y, false);
     if (any) {
         /*
          * A thread inside a retired unit stops at its next poll; rings
@@ -2526,7 +2547,7 @@ static void make_resident(XtdUnitInfo *ui)
             break;
         }
         unlink_unit(ui, &y);
-        link_sync(&y);
+        link_sync(&y, false);
         ui->retired = true;
         for (unsigned k = 0; k < ui->npcs; k++) {
             XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
