@@ -123,6 +123,8 @@ typedef struct XtdUnitInfo {
     uint32_t acts;          /* activations it began (entered from TCG) */
     uint64_t ticks;         /* their time, in counter ticks */
     uint32_t bounces;       /* of its last acts % 1024, those that bounced */
+    uint8_t priv;           /* not in an image */
+    uint64_t key;           /* private: its entry page's hash and offset */
 } XtdUnitInfo;
 #define XTD_UNITS       (128 * 1024)
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
@@ -1367,6 +1369,50 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
  * records, landings and joins listed.  Its entry, or XTD_TCG if there is
  * no room.  B, a build's, for the map.
  */
+/* Counting: units in private copies of code, by content. */
+#define XTD_CC_BITS 17
+static struct { uint64_t key; vaddr pc; } xtd_cc_built[1 << XTD_CC_BITS],
+    xtd_cc_resid[1 << XTD_CC_BITS];
+static struct {
+    uint64_t units[2], dup, resid[2], resid_dup, learn[2], learn_dup;
+} xtd_cc;
+
+/* Whether KEY was seen at another PC (inserted at PC if new). */
+static bool cc_seen(typeof(xtd_cc_built[0]) *tab, uint64_t key, vaddr pc)
+{
+    unsigned m = (1u << XTD_CC_BITS) - 1, i = (key * 0x9e3779b97f4a7c15ull) >> 47;
+
+    for (unsigned n = 0; n <= m; n++, i = (i + 1) & m) {
+        if (!tab[i & m].key) {
+            tab[i & m].key = key;
+            tab[i & m].pc = pc;
+            return false;
+        }
+        if (tab[i & m].key == key) {
+            return tab[i & m].pc != pc;
+        }
+    }
+    return false;
+}
+
+static void cc_classify(XtdUnitInfo *ui, vaddr pc)
+{
+    static uint8_t page[TARGET_PAGE_SIZE];
+    TCGCacheImage im;
+
+    ui->priv = !tcg_cache_host ||
+        !tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &im);
+    ui->key = 0;
+    xtd_cc.units[ui->priv]++;
+    if (ui->priv &&
+        !tcg_cache_gcopy(page, (void *)(uintptr_t)(pc & TARGET_PAGE_MASK),
+                         TARGET_PAGE_SIZE)) {
+        ui->key = tcg_cache_hash64(pc & ~TARGET_PAGE_MASK, page,
+                                   TARGET_PAGE_SIZE) | 1;
+        xtd_cc.dup += cc_seen(xtd_cc_built, ui->key, pc);
+    }
+}
+
 static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
 {
     size_t need = ROUND_UP(4 * (size_t)v->words, 16);
@@ -1440,6 +1486,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     ui->hflags = v->hflags;
     ui->retired = false;
     ui->in = 0;
+    cc_classify(ui, v->pc);
     for (int k = 0; k < v->nrec; k++) {
         XtdRec *rc = &xtd_recs[xtd_nrecs + k];
 
@@ -2578,6 +2625,12 @@ static void make_resident(XtdUnitInfo *ui)
         }
         lut_clear_unit(ui);
         xtd_stats.resident++;
+        xtd_cc.resid[ui->priv]++;
+        xtd_cc.learn[ui->priv] += ui->acts;
+        if (ui->key && cc_seen(xtd_cc_resid, ui->key, xtd_pcs[ui->pcs])) {
+            xtd_cc.resid_dup++;
+            xtd_cc.learn_dup += ui->acts;
+        }
     }
 }
 
@@ -3393,6 +3446,23 @@ void xt_direct_print_stats(void)
             xtd_stats.recentred,
             xtd_stats.threads,
             xtd_stats.threads_freed, xtd_code_used / KiB);
+    {
+        uint64_t acts[2] = { 0, 0 };
+
+        for (unsigned i = 0; i < xtd_nunits; i++) {
+            acts[xtd_units[i].priv] += xtd_units[i].acts;
+        }
+        fprintf(stderr, "direct copies: units image %" PRIu64 " private %"
+                PRIu64 " (seen at another address %" PRIu64 "); resident"
+                " image %" PRIu64 " (learning activations %" PRIu64
+                ") private %" PRIu64 " (seen resident at another address %"
+                PRIu64 "; learning activations %" PRIu64 ", of those %"
+                PRIu64 "); activations image %" PRIu64 " private %" PRIu64
+                "\n", xtd_cc.units[0], xtd_cc.units[1], xtd_cc.dup,
+                xtd_cc.resid[0], xtd_cc.learn[0], xtd_cc.resid[1],
+                xtd_cc.resid_dup, xtd_cc.learn[1], xtd_cc.learn_dup,
+                acts[0], acts[1]);
+    }
     fprintf(stderr, "direct: joins %u (map full %" PRIu64 "), entered at a"
             " join %" PRIu64 ", paths ended at a unit's join %" PRIu64
             " (kept past one %" PRIu64 "); dispatcher hits %" PRIu64
