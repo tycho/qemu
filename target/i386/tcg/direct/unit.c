@@ -1176,6 +1176,10 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op == XTD_PMADDUBSW && dt_off("maddubs")) {
         return XTD_NONE;
     }
+    if (op >= XTD_SHA256RNDS2 && op <= XTD_SHA256MSG2 &&
+        (!(cpuinfo & CPUINFO_SHA2) || dt_off("sha256"))) {
+        return XTD_NONE;
+    }
     if ((op == XTD_STMXCSR || op == XTD_LDMXCSR) && dt_off("mxcsr")) {
         return XTD_NONE;
     }
@@ -1839,9 +1843,13 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         }
         break;
     case XTD_PSHUFB: case XTD_PADDD: case XTD_SHA1MSG1: case XTD_SHA1MSG2:
-    case XTD_INSERTPS:
+    case XTD_INSERTPS: case XTD_SHA256MSG1: case XTD_SHA256MSG2:
         *def = xbit(d);
         *use = xbit(d) | xbit(xreg(&o[2]));
+        break;
+    case XTD_SHA256RNDS2:
+        *def = xbit(d);
+        *use = xbit(d) | xbit(xreg(&o[2])) | xbit(0);
         break;
     case XTD_EXTRACTPS:
         *use = xbit(xreg(&o[1]));
@@ -2050,6 +2058,7 @@ static void vprefs(XtdUnit *u)
                 cur[xreg(&o[1])] = VF_R;
             }
             break;
+        case XTD_SHA256RNDS2 ... XTD_SHA256MSG2:
         case XTD_MOVQ ... XTD_FMA_LAST:
             /* In x86 order: what they read is wanted so. */
             if (d >= 0) {
@@ -6240,6 +6249,66 @@ static void cvtt_si(XtdUnit *u, bool dbl, bool sf, int l, int c)
  */
 static int vtemp(XtdUnit *u, int r);
 
+/*
+ * SHA256MSG1 is Arm's SHA256SU0 as it is: both keep W0 to W3 in elements 0
+ * to 3 and take W4 from element 0 of the second source.  SHA256MSG2 is
+ * SHA256SU1 with a zero second operand and a third of 0, 0, W14, W15: it
+ * adds to the first the zero's elements 1-3, the third's element 0 (both
+ * zero) and sigma1 of W14, W15 and its own first two results.
+ *
+ * SHA256RNDS2: x86 keeps A, B, E, F in elements 3 to 0 of the source and
+ * C, D, G, H in those of the destination; SHA256H and SHA256H2 take a, b,
+ * c, d and e, f, g, h in elements 0 to 3, and four message words from XMM0,
+ * whose first two are WK0 and WK1.  Each round makes a new a and e and
+ * shifts the others down, so after four rounds the two hold a4, a3, a2, a1
+ * and e4, e3, e2, e1; rounds 3 and 4, whatever their message words, can't
+ * have changed a2, a1, e2 or e1.  x86's result after two rounds, A, B, E,
+ * F, is a2, a1, e2, e1: F, E, B, A in elements 0 to 3 is the upper halves
+ * of the e and a results, each half reversed.
+ */
+static void lower_sha256(XtdUnit *u, const XtdInsn *in, int d, int s)
+{
+    int r, t, z, wk;
+
+    vconv(u, d, VF_X);
+    vconv(u, s, VF_X);
+    if (in->op == XTD_SHA256MSG1) {
+        r = vown(u, d);
+        emit(u, a64_sha256su0(r, u->vs.x[s].loc));
+        vwrite(u, d, r, VF_X);
+        return;
+    }
+    if (in->op == XTD_SHA256MSG2) {
+        z = vcache_lit(u, 0, 0);
+        emit(u, a64_zip(true, 3, XTD_VT0, z, u->vs.x[s].loc));
+        r = vown(u, d);
+        emit(u, a64_sha1_3(6, r, z, XTD_VT0));
+        vwrite(u, d, r, VF_X);
+        return;
+    }
+    vconv(u, 0, VF_X);
+    if (u->vfail) {
+        return;
+    }
+    /* VT0 = a, b, c, d; VT1 = e, f, g, h: the halves paired, reversed. */
+    emit(u, a64_zip(true, 3, XTD_VT0, u->vs.x[s].loc, u->vs.x[d].loc));
+    emit(u, a64_rev64_4s(XTD_VT0, XTD_VT0));
+    emit(u, a64_zip(false, 3, XTD_VT1, u->vs.x[s].loc, u->vs.x[d].loc));
+    emit(u, a64_rev64_4s(XTD_VT1, XTD_VT1));
+    r = vdest(u, d);
+    t = vtemp(u, r);
+    if (u->vfail) {
+        return;
+    }
+    wk = u->vs.x[0].loc;
+    emit(u, a64_vmov(t, XTD_VT0));
+    emit(u, a64_sha1_3(4, t, XTD_VT1, wk));
+    emit(u, a64_sha1_3(5, XTD_VT1, XTD_VT0, wk));
+    emit(u, a64_zip(true, 3, r, XTD_VT1, t));
+    emit(u, a64_rev64_4s(r, r));
+    vwrite(u, d, r, VF_X);
+}
+
 static int vbase(XtdUnit *u, int d, int a, int l)
 {
     int r;
@@ -7283,6 +7352,13 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         l = vown(u, d);
         emit(u, a64_sha1su1(l, u->vs.x[s].loc));
         vwrite(u, d, l, VF_R);
+        break;
+    case XTD_SHA256RNDS2 ... XTD_SHA256MSG2:
+        s = xreg(&o[2]);
+        if (d < 0 || s < 0 || xreg(&o[1]) != d) {
+            return NO(u);
+        }
+        lower_sha256(u, in, d, s);
         break;
     case XTD_PUNPCKLBW ... XTD_SHUF: {
         /*
