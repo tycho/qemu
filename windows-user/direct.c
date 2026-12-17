@@ -106,7 +106,7 @@ static unsigned xtd_nroutes;
  * XTCG_DIRECT_DUAL: TCG's hand-over declines it, units still enter it.
  */
 static uint8_t *xtd_route_res;
-static bool xtd_dual;
+static int xtd_dual;
 
 /*
  * Units, in the order (and so at the addresses) they were made, with
@@ -537,7 +537,7 @@ static bool xtd_ok(void)
                        PAGE_READWRITE);
     xtd_routes = g_new0(XtdRoute, 1u << XTD_ROUTE_BITS);
     xtd_route_res = g_new0(uint8_t, 1u << XTD_ROUTE_BITS);
-    xtd_dual = getenv("XTCG_DIRECT_DUAL") && atoi(getenv("XTCG_DIRECT_DUAL"));
+    xtd_dual = getenv("XTCG_DIRECT_DUAL") ? atoi(getenv("XTCG_DIRECT_DUAL")) : 0;
     xtd_units = g_new0(XtdUnitInfo, XTD_UNITS);
     xtd_grain = VirtualAlloc(NULL, (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -792,7 +792,7 @@ static void lut_refill(XtThread *t, XtdRoute *r, vaddr pc)
  * set only for a RIP whose route leads into a unit, and every such RIP is
  * in that unit's list (its entry, landings and joins).
  */
-static void lut_clear_unit(const XtdUnitInfo *ui)
+static void lut_clear_unit_from(const XtdUnitInfo *ui, unsigned k0)
 {
     /* The routes into UI changed first: wait out the refills (lut_refill). */
     smp_mb();
@@ -801,7 +801,7 @@ static void lut_clear_unit(const XtdUnitInfo *ui)
             cpu_relax();
         }
     }
-    for (unsigned k = 0; k < ui->npcs; k++) {
+    for (unsigned k = k0; k < ui->npcs; k++) {
         vaddr pc = xtd_pcs[ui->pcs + k];
         uint64_t *e = xtd_lut + 2 * (pc & ((1u << XTD_LUT_BITS) - 1));
         uintptr_t h = qatomic_read(&e[1]);
@@ -810,6 +810,11 @@ static void lut_clear_unit(const XtdUnitInfo *ui)
             lut_store(e, 0, xtd_out);
         }
     }
+}
+
+static void lut_clear_unit(const XtdUnitInfo *ui)
+{
+    lut_clear_unit_from(ui, 0);
 }
 
 /*
@@ -2578,16 +2583,29 @@ static void make_resident(XtdUnitInfo *ui)
             break;
         }
         if (xtd_dual) {
+            /*
+             * 1: every route of the unit TCG-side only.  2: its entry so;
+             * its landings and joins TCG's, so that a return into code
+             * TCG runs for it ends the activation (its callees bounce).
+             */
             for (unsigned k = 0; k < ui->npcs; k++) {
                 XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
 
                 if (r) {
                     uintptr_t h = qatomic_read(&r->host);
 
-                    if (h >= ui->start && h < ui->end) {
+                    if (h < ui->start || h >= ui->end) {
+                        continue;
+                    }
+                    if (k == 0 || xtd_dual == 1) {
                         qatomic_set(&xtd_route_res[r - xtd_routes], 1);
+                    } else {
+                        route_tcg(r, XTD_END_RESIDENT);
                     }
                 }
+            }
+            if (xtd_dual == 2) {
+                lut_clear_unit_from(ui, 1);
             }
             xtd_stats.resident++;
             break;
