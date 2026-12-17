@@ -123,6 +123,7 @@ typedef struct XtdUnitInfo {
     uint32_t acts;          /* activations it began (entered from TCG) */
     uint64_t ticks;         /* their time, in counter ticks */
     uint32_t bounces;       /* of its last acts % 1024, those that bounced */
+    uint32_t page_bounces;  /* [EXP] of its first acts, bounces at a page */
 } XtdUnitInfo;
 #define XTD_UNITS       (128 * 1024)
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
@@ -212,6 +213,11 @@ static unsigned xtd_bounce_min = 512;
  * (7 in 8 of them) becomes TCG-resident at the Nth; 0, no early check.
  */
 static unsigned xtd_early;
+/*
+ * [EXP] XTCG_DIRECT_EARLY_PAGE=1: the early check counts only bounces that
+ * ended at a page units decline (JIT code), not at TCG-resident units.
+ */
+static bool xtd_early_page;
 static int xtd_bounce_ends = XTD_BOUNCE_PAGE;
 static uint64_t xtd_resident_ticks;
 static uint64_t xtd_cntfrq;
@@ -631,6 +637,7 @@ static bool xtd_ok(void)
     if (getenv("XTCG_DIRECT_EARLY")) {
         xtd_early = MIN(atoi(getenv("XTCG_DIRECT_EARLY")), 1023);
     }
+    xtd_early_page = getenv("XTCG_DIRECT_EARLY_PAGE") != NULL;
     /*
      * Development: XTCG_DIRECT_BOUNCE_ENDS=page|tcg|all, the endings that
      * bounce.
@@ -1888,7 +1895,7 @@ static bool ucache_env_ok(const char *name)
 {
     static const char *const ok[] = {
         "XTCG_DIRECT_STATS", "XTCG_DIRECT_PROF", "XTCG_DIRECT_COUNT",
-        "XTCG_DIRECT_MAP", "XTCG_DIRECT_EARLY",
+        "XTCG_DIRECT_MAP", "XTCG_DIRECT_EARLY", "XTCG_DIRECT_EARLY_PAGE",
     };
 
     if (!g_str_has_prefix(name, "XTCG_DIRECT_") &&
@@ -2618,7 +2625,8 @@ static bool end_tcg(int end)
  * An activation that began at UI and took DT ticks (0 when the duration
  * test is off), BOUNCE whether it bounced.
  */
-static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
+static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce,
+                           bool page)
 {
     uint32_t n, b;
     uint64_t sum;
@@ -2639,8 +2647,11 @@ static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
         }
     }
 
+    if (xtd_early_page && n <= xtd_early && bounce && page) {
+        qatomic_set(&ui->page_bounces, qatomic_read(&ui->page_bounces) + 1);
+    }
     if (xtd_early && n == xtd_early && xtd_bounce_min &&
-        b * 8 >= n * 7) {
+        (xtd_early_page ? qatomic_read(&ui->page_bounces) : b) * 8 >= n * 7) {
         qatomic_inc(&xtd_stats.resident_early);
         make_resident(ui);
     } else if (!(n & 1023)) {
@@ -3110,7 +3121,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
             prof_end(d, pstart, env->eip, end, nent, dt, ut);
         }
         resident_check(first, dt, nent == 1 && ret != XT_EXCP_NATIVE &&
-                                  end_tcg(end));
+                                  end_tcg(end), end == XTD_END_PAGE);
     }
     return ret;
 }
