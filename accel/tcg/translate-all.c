@@ -1550,6 +1550,7 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
         g_free(art);
         if (itb) {
             memset(gen_code_buf, 0, gen_code_size);
+            QEMU_FLUSH_SITE(QFL_TB_DISCARD);
             flush_idcache_range((uintptr_t)tb->tc.ptr,
                                 (uintptr_t)gen_code_buf, gen_code_size);
             if (tcg_ctx->cap_cold) {
@@ -1557,6 +1558,7 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
                            - (uint8_t *)tcg_ctx->cap_cold;
 
                 memset(tcg_ctx->cap_cold, 0, n);
+                QEMU_FLUSH_SITE(QFL_TB_DISCARD);
                 flush_idcache_range(
                     (uintptr_t)tcg_splitwx_to_rx(tcg_ctx->cap_cold),
                     (uintptr_t)tcg_ctx->cap_cold, n);

@@ -2850,6 +2850,7 @@ static void tb_layout_chunk(TCGContext *s)
         s->code_ptr = s->lay_cold;
         s->lay_cold_now = true;
         tcg_out_slow_thunk(s);
+        QEMU_FLUSH_SITE(QFL_SETUP);
         flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->lay_cold),
                             (uintptr_t)s->lay_cold,
                             tcg_ptr_byte_diff(s->code_ptr, s->lay_cold));
@@ -2981,6 +2982,7 @@ void tcg_prologue_init(void)
     perf_report_prologue(s->code_gen_ptr, prologue_size);
 
 #ifndef CONFIG_TCG_INTERPRETER
+    QEMU_FLUSH_SITE(QFL_SETUP);
     flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
                         (uintptr_t)s->code_buf, prologue_size);
 #endif
@@ -13361,6 +13363,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         s->cap_cold_end = cold_cur;
         /* tcg_tblayout: the cold part's new cursor, its code flushed. */
 #ifndef CONFIG_TCG_INTERPRETER
+        QEMU_FLUSH_SITE(QFL_TB_COLD);
         flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(cold_start),
                             (uintptr_t)cold_start,
                             tcg_ptr_byte_diff(cold_cur, cold_start));
@@ -13382,6 +13385,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
 #ifndef CONFIG_TCG_INTERPRETER
     /* flush instruction cache */
+    QEMU_FLUSH_SITE(QFL_TB_HOT);
     flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
                         (uintptr_t)s->code_buf,
                         tcg_ptr_byte_diff(s->code_ptr, s->code_buf));

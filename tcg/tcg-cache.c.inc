@@ -1429,6 +1429,7 @@ void tcg_cache_commit(TCGContext *s, const TCGCacheRes *r)
     size_t cold_len = r->split ? (uint8_t *)r->lay_cold - (uint8_t *)r->cold
                                : 0;
 
+    QEMU_FLUSH_SITE(QFL_CACHE_INSTALL);
     flush_idcache_range2((uintptr_t)tcg_splitwx_to_rx(r->hot),
                          (uintptr_t)r->hot,
                          (uint8_t *)r->code_gen_ptr - (uint8_t *)r->hot,

@@ -4130,6 +4130,7 @@ static void tb_set_cond_link(const TranslationBlock *tb, int n, bool linked,
     }
     qatomic_set((uint32_t *)c_rw, deposit32(insn, 5, 19, off >> 2));
     if (flush) {
+        QEMU_FLUSH_SITE(QFL_LINK_COND);
         flush_idcache_range(c_rx, c_rw, 4);
     }
 }
@@ -4163,6 +4164,7 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
         }
         qatomic_set((uint32_t *)jmp_rw, insn);
         if (flush) {
+            QEMU_FLUSH_SITE(QFL_LINK_CALL);
             flush_idcache_range(jmp_rx, jmp_rw, 4);
         }
         return;
@@ -4185,6 +4187,7 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
         }
         qatomic_set((uint32_t *)jmp_rw, insn);
         if (flush) {
+            QEMU_FLUSH_SITE(QFL_LINK_COLD);
             flush_idcache_range(jmp_rx, jmp_rw, 4);
         }
         if (tb->jmp[n].cond) {
@@ -4206,6 +4209,8 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
     }
     qatomic_set((uint32_t *)jmp_rw, insn);
     if (flush) {
+        QEMU_FLUSH_SITE(d_addr == (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset
+                        ? QFL_UNLINK : QFL_LINK);
         flush_idcache_range(jmp_rx, jmp_rw, 4);
     }
     if (tb->jmp[n].cond) {

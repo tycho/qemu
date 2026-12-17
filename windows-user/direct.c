@@ -35,6 +35,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cacheflush.h"
 #include "qemu/atomic.h"
 #include "qemu/units.h"
 #include "qemu/rcu.h"
@@ -661,6 +662,7 @@ static bool xtd_ok(void)
     xtd_out = (uintptr_t)(w + 8);
     xtd_exit_lit = w + 12;
     xtd_code_used = 96;
+    QEMU_FLUSH_SITE(QFL_SETUP);
     FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     for (unsigned i = 0; i < 2u << XTD_LUT_BITS; i += 2) {
         xtd_lut[i] = 0;                 /* empty: {0, the miss path} */
@@ -681,6 +683,7 @@ void xt_direct_exit_lean(void)
 
     if (xtd_exit_lit) {
         memcpy(xtd_exit_lit, &exit_addr, 8);
+        QEMU_FLUSH_SITE(QFL_SETUP);
         FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     }
 }
@@ -1089,10 +1092,12 @@ static void link_point(XtdSync *y, uint32_t *site, uintptr_t to)
 static void link_sync(XtdSync *y)
 {
     if (y->n > ARRAY_SIZE(y->site)) {
+        QEMU_FLUSH_SITE(QFL_UNIT_LINK);
         FlushInstructionCache(GetCurrentProcess(), y->lo,
                               4 * (y->hi - y->lo + 1));
     } else {
         for (unsigned i = 0; i < y->n; i++) {
+            QEMU_FLUSH_SITE(QFL_UNIT_LINK);
             FlushInstructionCache(GetCurrentProcess(), y->site[i], 4);
         }
     }
@@ -1384,6 +1389,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     }
     t1 = ticks_now();
     pt[0] += t1 - t0;
+    QEMU_FLUSH_SITE(QFL_UNIT_INSTALL);
     FlushInstructionCache(GetCurrentProcess(), dst, 4 * v->words);
     t0 = ticks_now();
     pt[1] += t0 - t1;
