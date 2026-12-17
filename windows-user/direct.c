@@ -35,6 +35,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cacheflush.h"
 #include "qemu/atomic.h"
 #include "qemu/units.h"
 #include "qemu/rcu.h"
@@ -57,18 +58,19 @@
 #include "xtajit.h"
 #include "arm64ec.h"
 
-/* The state a unit is entered with and leaves with (xtd_mod_enter's). */
+/*
+ * What a unit is entered with and leaves with (xtd_mod_enter's) besides
+ * env's GPRs, XMM registers and RIP, which direct-asm.S loads and stores
+ * in place: the flags as the direct ABI holds them, and x17.
+ */
 typedef struct XtDirectState {
-    uint64_t r[16];
-    uint64_t rip, nzcv, pf, af;
+    uint64_t nzcv, pf, af;
     uint64_t ring;                  /* x17, the direct ring's top */
-    uint64_t pad;
-    uint64_t x[32];                 /* XMM0-15, low quadword first */
 } XtDirectState;
 
-QEMU_BUILD_BUG_ON(offsetof(XtDirectState, rip) != 128);
-QEMU_BUILD_BUG_ON(offsetof(XtDirectState, ring) != 160);
-QEMU_BUILD_BUG_ON(offsetof(XtDirectState, x) != 176);
+QEMU_BUILD_BUG_ON(offsetof(XtDirectState, nzcv) != 0);
+QEMU_BUILD_BUG_ON(offsetof(XtDirectState, ring) != 24);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs) != 0);
 
 
 
@@ -129,6 +131,13 @@ typedef struct XtdUnitInfo {
 #define XTD_INS         (8 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
 static unsigned xtd_nunits;
+/*
+ * For each 256-byte granule of the code buffer, 1 + the first unit that
+ * ends above its start, or 0: unit_at's index (units are in address
+ * order, so the unit holding an address is that one or a later one).
+ */
+#define XTD_GRAIN_SHIFT 8
+static uint32_t *xtd_grain;
 static XtdRec *xtd_recs;
 static unsigned xtd_recs_committed;
 static unsigned xtd_nrecs;
@@ -522,13 +531,15 @@ static bool xtd_ok(void)
                        PAGE_READWRITE);
     xtd_routes = g_new0(XtdRoute, 1u << XTD_ROUTE_BITS);
     xtd_units = g_new0(XtdUnitInfo, XTD_UNITS);
+    xtd_grain = VirtualAlloc(NULL, (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
+                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
                             PAGE_READWRITE);
     xtd_pcs = g_new0(vaddr, XTD_PCS);
     xtd_ins = g_new0(uint16_t, XTD_INS);
     xtd_joins = VirtualAlloc(NULL, sizeof(XtdJoin) << XTD_JOIN_BITS,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!xtd_code || !lut || !xtd_recs || !xtd_joins) {
+    if (!xtd_code || !lut || !xtd_recs || !xtd_joins || !xtd_grain) {
         return false;
     }
     if (getenv("XTCG_DIRECT_CALLS") && !atoi(getenv("XTCG_DIRECT_CALLS"))) {
@@ -1086,9 +1097,25 @@ static void link_point(XtdSync *y, uint32_t *site, uintptr_t to)
     y->n++;
 }
 
-static void link_sync(XtdSync *y)
+/*
+ * With x-icache=batch, one synchronization for their range; links
+ * (@lazy: each a branch whose unlinked form reaches the dispatcher) may
+ * wait for the next.
+ */
+static void link_sync(XtdSync *y, bool lazy)
 {
-    if (y->n > ARRAY_SIZE(y->site)) {
+    if (qemu_icache_batch) {
+        if (y->n) {
+            uintptr_t lo = (uintptr_t)y->lo;
+            size_t len = 4 * (y->hi - y->lo + 1);
+
+            if (lazy) {
+                flush_idcache_range_lazy(lo, lo, len);
+            } else {
+                flush_idcache_range(lo, lo, len);
+            }
+        }
+    } else if (y->n > ARRAY_SIZE(y->site)) {
         FlushInstructionCache(GetCurrentProcess(), y->lo,
                               4 * (y->hi - y->lo + 1));
     } else {
@@ -1384,7 +1411,11 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     }
     t1 = ticks_now();
     pt[0] += t1 - t0;
-    FlushInstructionCache(GetCurrentProcess(), dst, 4 * v->words);
+    if (qemu_icache_batch) {
+        flush_idcache_range((uintptr_t)dst, (uintptr_t)dst, 4 * v->words);
+    } else {
+        FlushInstructionCache(GetCurrentProcess(), dst, 4 * v->words);
+    }
     t0 = ticks_now();
     pt[1] += t0 - t1;
 
@@ -1421,6 +1452,12 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         map_unit(dst, b, pc);
     }
     xtd_pcs[xtd_npcs++] = pc;
+    for (size_t g = (ui->start - (uintptr_t)xtd_code) >> XTD_GRAIN_SHIFT;
+         g <= (ui->end - 1 - (uintptr_t)xtd_code) >> XTD_GRAIN_SHIFT; g++) {
+        if (!xtd_grain[g]) {
+            qatomic_set(&xtd_grain[g], xtd_nunits + 1);
+        }
+    }
     qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
 
     host = (uintptr_t)dst;
@@ -1444,7 +1481,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
             }
         }
     }
-    link_sync(&y);
+    link_sync(&y, true);
     xtd_stats.landings += ui->npcs - 1;
     for (int k = 0; k < v->njoin; k++) {
         vaddr rip = v->join_rip[k];
@@ -2113,7 +2150,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
         xtd_stats.join_entries++;
         if (xtd_link) {
             link_pending(pc, host, &y);
-            link_sync(&y);
+            link_sync(&y, true);
         }
         return host;
     }
@@ -2416,17 +2453,17 @@ bool xt_direct_pc(uintptr_t pc)
 /* The unit holding host PC, or NULL. */
 static XtdUnitInfo *unit_at(uintptr_t pc)
 {
-    unsigned lo = 0, hi = qatomic_load_acquire(&xtd_nunits);
+    unsigned n = qatomic_load_acquire(&xtd_nunits);
+    uintptr_t off = pc - (uintptr_t)xtd_code;
+    unsigned i;
 
-    while (lo < hi) {
-        unsigned mid = (lo + hi) / 2;
-
-        if (pc < xtd_units[mid].start) {
-            hi = mid;
-        } else if (pc >= xtd_units[mid].end) {
-            lo = mid + 1;
-        } else {
-            return &xtd_units[mid];
+    if (!xtd_code || off >= XTD_CODE_SIZE) {
+        return NULL;
+    }
+    i = qatomic_read(&xtd_grain[off >> XTD_GRAIN_SHIFT]);
+    for (i = i ? i - 1 : n; i < n && xtd_units[i].start <= pc; i++) {
+        if (pc < xtd_units[i].end) {
+            return &xtd_units[i];
         }
     }
     return NULL;
@@ -2500,7 +2537,7 @@ static void direct_invalidate(vaddr start, vaddr last)
         xtd_stats.retired++;
     }
     /* No core follows a link into the retired units after this. */
-    link_sync(&y);
+    link_sync(&y, false);
     if (any) {
         /*
          * A thread inside a retired unit stops at its next poll; rings
@@ -2526,7 +2563,7 @@ static void make_resident(XtdUnitInfo *ui)
             break;
         }
         unlink_unit(ui, &y);
-        link_sync(&y);
+        link_sync(&y, false);
         ui->retired = true;
         for (unsigned k = 0; k < ui->npcs; k++) {
             XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
@@ -2625,23 +2662,18 @@ static void state_in(CPUX86State *env, XtDirectThread *d,
 {
     uint64_t ef = env->eflags;
 
-    memcpy(st->r, env->regs, sizeof(st->r));
-    st->rip = env->eip;
     st->nzcv = (ef & CC_S ? 1ull << 31 : 0) | (ef & CC_Z ? 1ull << 30 : 0) |
                (ef & CC_C ? 0 : 1ull << 29) | (ef & CC_O ? 1ull << 28 : 0);
     /* PF: even parity of x9's low byte; AF: bit 4 of x24 ^ x9. */
     st->pf = ef & CC_P ? 0 : 1;
     st->af = (ef & CC_A ? 16 : 0) ^ st->pf;
     st->ring = d->top;
-    for (int i = 0; i < 16; i++) {
-        st->x[2 * i] = env->xmm_regs[i].ZMM_Q(0);
-        st->x[2 * i + 1] = env->xmm_regs[i].ZMM_Q(1);
-    }
 }
 
 /*
- * The state a unit left back into env; LIVE: the flags it defines (as
- * the unit compiler's F_* bits), the rest staying env's.
+ * The flags a unit left back into env (its registers are there already);
+ * LIVE: the flags it defines (as the unit compiler's F_* bits), the rest
+ * staying env's.
  */
 static void state_out(const XtDirectState *st, XtDirectThread *d,
                       CPUX86State *env, uint8_t live)
@@ -2656,13 +2688,7 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
                     (live & 4 ? CC_A : 0) | (live & 8 ? CC_Z : 0) |
                     (live & 16 ? CC_S : 0) | (live & 32 ? CC_O : 0);
 
-    memcpy(env->regs, st->r, sizeof(st->r));
-    env->eip = st->rip;
     env->eflags = (env->eflags & ~keep) | (ef & keep);
-    for (int i = 0; i < 16; i++) {
-        env->xmm_regs[i].ZMM_Q(0) = st->x[2 * i];
-        env->xmm_regs[i].ZMM_Q(1) = st->x[2 * i + 1];
-    }
     d->top = st->ring;
 }
 

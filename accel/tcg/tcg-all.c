@@ -24,6 +24,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cacheflush.h"
 #include "qemu/cutils.h"
 #include "qemu/timer.h"
 #include "host/counter.h"
@@ -169,6 +170,10 @@ static void xtcg_fork_defaults(Object *obj)
          * modules' cache than the keys save there.
          */
         { "x-ccentry", "on" },
+#endif
+#ifdef _WIN32
+        /* Code patches synchronized in batches: each is a system call. */
+        { "x-icache", "batch" },
 #endif
 #endif
         { "x-sysret", "on" },
@@ -1675,6 +1680,28 @@ static void tcg_set_smc(Object *obj, const char *value, Error **errp)
     }
 }
 
+static bool tcg_icache_batch;
+
+static char *tcg_get_icache(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_icache_batch ? "batch" : "each");
+}
+
+static void tcg_set_icache(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "each")) {
+        tcg_icache_batch = false;
+    } else if (!strcmp(value, "batch")) {
+        tcg_icache_batch = true;
+    } else {
+        error_setg(errp, "x-icache must be each or batch");
+        return;
+    }
+#if defined(HOST_AARCH64) && defined(CONFIG_WIN32)
+    qemu_icache_batch = tcg_icache_batch;
+#endif
+}
+
 static char *tcg_get_smc_entry(Object *obj, Error **errp)
 {
     return g_strdup(tcg_smc_lean ? "lean" : "call");
@@ -2318,6 +2345,15 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "and TBs of code that may change end after each insn that may "
         "store; user mode only) or check-call (the same, the CRC always "
         "by a helper call)");
+
+    object_class_property_add_str(oc, "x-icache", tcg_get_icache,
+                                  tcg_set_icache);
+    object_class_property_set_description(oc, "x-icache",
+        "Where synchronizing the icache with new code takes a system call "
+        "(Windows on aarch64 without CTR_EL0.IDC and DIC): each (a call "
+        "for each range and each patched branch) or batch (a call for each "
+        "translation, links synchronized with the next call); elsewhere "
+        "no effect");
 
     object_class_property_add_str(oc, "x-smc-entry", tcg_get_smc_entry,
                                   tcg_set_smc_entry);
