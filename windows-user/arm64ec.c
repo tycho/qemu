@@ -1297,19 +1297,41 @@ static DWORD ec_thread_id(HANDLE h)
     return (DWORD)(uintptr_t)tbi.ClientId.UniqueThread;
 }
 
-/* Whether TID is a registered internal thread's (one not yet ended). */
-static bool ec_is_internal(DWORD tid)
+/*
+ * Whether the thread behind H, with TID (0 if unknown) and its gate G, if
+ * the caller has it, is one of the engine's internal threads, exempt from
+ * the freeze: a registered one's id (a thread not yet out of the
+ * registry), or else its start, which an internal thread has from its
+ * creation, before the registry may have its id.  Started so, it is exempt
+ * until it is done with the registry, parked or out of it (its gate's
+ * INTERNAL_DONE, set after that): a gate it hasn't made yet, or made but
+ * not yet marked INTERNAL, or one another thread made for it (a
+ * termination's), doesn't end it.  Its identity unknown, it isn't exempt.
+ */
+static bool ec_is_internal(HANDLE h, DWORD tid, XtGate *g)
 {
     int n;
     const XtInternal *r = xt_internal_threads(&n);
+    uint32_t gtid;
+    uint64_t create_time;
 
     for (int i = 0; i < n; i++) {
-        if (qatomic_load_acquire(&r[i].state) != XT_INTERNAL_FREE &&
+        if (tid && qatomic_load_acquire(&r[i].state) != XT_INTERNAL_FREE &&
             qatomic_read(&r[i].tid) == tid) {
             return true;
         }
     }
-    return false;
+    if (!h || !xt_internal_thread(h)) {
+        return false;
+    }
+    XT_TP(XT_TP_INTERNAL_BY_START, NULL, tid);
+    if (!g) {
+        if (!xt_gate_identity(h, &gtid, &create_time)) {
+            return false;
+        }
+        g = xt_gate_lookup(gtid, create_time);
+    }
+    return !g || !qatomic_load_acquire(&g->internal_done);
 }
 
 static bool ec_is_frozen(GArray *frozen, DWORD tid)
@@ -1518,7 +1540,7 @@ static void ec_freeze(DWORD me, GArray *frozen, GArray *reads)
                 }
                 continue;
             }
-            if (f.tid == me || ec_is_internal(f.tid) ||
+            if (f.tid == me || ec_is_internal(h, f.tid, NULL) ||
                 ec_is_frozen(frozen, f.tid) ||
                 ec_is_frozen(pending, f.tid)) {
                 continue;
@@ -1816,7 +1838,7 @@ static void ec_term_other(HANDLE own, DWORD tid, XtGate *me, uint32_t level,
         return;
     }
     XT_TP(XT_TP_TERM_CLOSED, g, tid);
-    if (qatomic_read(&g->internal) || ec_is_internal(tid)) {
+    if (qatomic_read(&g->internal) || ec_is_internal(own, g->tid, g)) {
         /* Its creator registers it before it runs: startup included. */
         xt_gate_quarantine(g);
         ec_unsafe_term(tid, STATUS_UNSUCCESSFUL);

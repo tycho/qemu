@@ -52,6 +52,7 @@ NTSTATUS NTAPI NtAlertThread(HANDLE);
  * creation that did is counted for the end (xt_internal_admit_lapses).
  */
 #define XT_INTERNAL_MAX 64
+#define THREAD_QUERY_SET_WIN32_START_ADDRESS 9
 #define XT_ADMIT_MS 5000            /* a creation's wait for admission */
 
 static XtInternal internals[XT_INTERNAL_MAX];
@@ -148,6 +149,23 @@ bool xt_internal_stopping(void)
     return qatomic_read(&internal_stop);
 }
 
+static NTSTATUS NTAPI thread_start(void *p);
+
+/*
+ * Whether the thread behind H (open to query its information) started as
+ * one of the engine's internal threads: at thread_start, where only they
+ * start.  Known so from its creation, its id published or not; but it
+ * stays so after the thread has left the registry.
+ */
+bool xt_internal_thread(HANDLE h)
+{
+    void *start;
+
+    return NtQueryInformationThread(h, THREAD_QUERY_SET_WIN32_START_ADDRESS,
+                                    &start, sizeof(start), NULL) >= 0 &&
+           start == (void *)thread_start;
+}
+
 /*
  * The calling internal thread's slot: its own, which its start recorded,
  * or else found by id.
@@ -182,10 +200,14 @@ void xt_internal_park(void)
 #ifdef TARGET_X86_64
     /* No longer exempt from a closed gate: parked, it enters nothing. */
     xt_gate_end_internal();
+    XT_TP(XT_TP_INTERNAL_PARKING, NULL, slot ? slot - internals : -1);
 #endif
     if (slot) {
         qatomic_store_release(&slot->state, XT_INTERNAL_PARKED);
     }
+#ifdef TARGET_X86_64
+    xt_gate_internal_done();
+#endif
     for (;;) {
         NtDelayExecution(FALSE, &forever);
     }
@@ -198,6 +220,10 @@ static NTSTATUS NTAPI thread_start(void *p)
 
 #ifdef TARGET_X86_64
     XT_TP(XT_TP_INTERNAL_START, NULL, s.slot - internals);
+    /* Its id, if its creator couldn't read it, before its gate is made. */
+    if (!qatomic_read(&s.slot->tid)) {
+        qatomic_set(&s.slot->tid, GetCurrentThreadId());
+    }
     /* Its gate before anything that could call back into the module. */
     xt_gate_install_internal();
 #endif
@@ -224,6 +250,9 @@ static NTSTATUS NTAPI thread_start(void *p)
         s.slot->h = NULL;
     }
     qatomic_store_release(&s.slot->state, XT_INTERNAL_FREE);
+#ifdef TARGET_X86_64
+    xt_gate_internal_done();
+#endif
     RtlExitUserThread(code);
     return 0;
 }
