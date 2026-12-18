@@ -920,11 +920,17 @@ extern bool (*tcg_foreign_run)(CPUState *cpu);
 extern bool tcg_direct;
 /*
  * x-direct-cache: with x-direct and x-cache=files, the direct translator's
- * units kept in the translation cache's files and installed from them.  A
- * setting of what is kept, not of what is emitted: outside the files'
- * fingerprint.
+ * units kept in the translation cache's files and installed from them:
+ * units of image code (on), and also units of code outside any image,
+ * found by its page's content at the same address (copies).  A setting of
+ * what is kept, not of what is emitted: outside the files' fingerprint.
  */
-extern bool tcg_direct_cache;
+enum {
+    TCG_DIRECT_CACHE_OFF,
+    TCG_DIRECT_CACHE_ON,
+    TCG_DIRECT_CACHE_COPIES,
+};
+extern int tcg_direct_cache;
 /*
  * x-direct-exec: with x-direct, whether the direct translator's code runs
  * from cpu_exec's main loop where a lookup finds it (stay, through
