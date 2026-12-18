@@ -2176,10 +2176,14 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         /*
          * RIP-relative: a constant (the decoder has added the RIP), from
          * the pool into x14, the constant register, where a later access
-         * whose address is in reach of its offset finds it.
+         * whose address is in reach of its offset finds it.  Not with GS,
+         * whose base this path doesn't add.
          */
         int k;
 
+        if (in->ds.override == R_GS) {
+            return NO(u);
+        }
         *ordered = true;
         if (dt_off("ripk")) {
             k = add_lit(u, disp);
