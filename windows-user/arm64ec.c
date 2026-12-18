@@ -1505,6 +1505,7 @@ static void ec_freeze(DWORD me, GArray *frozen, GArray *reads)
             ec_exit_outcome |= EC_EXIT_CREATING;
             return;
         }
+        XT_TP(XT_TP_FREEZE_PASS, NULL, ec_exit_passes);
         /*
          * Every new thread asked to suspend, and the doorbells rung at
          * once: a thread in the engine leaves it at its next consistent

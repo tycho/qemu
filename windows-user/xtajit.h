@@ -408,12 +408,15 @@ typedef enum XtTpId {
     XT_TP_EXIT_ELECTED = 32,
     XT_TP_FREEZE_CERT,              /* ec_certify, between the words: its try */
     XT_TP_EXIT_SELF,                /* the owner's, before its check */
+    XT_TP_FREEZE_PASS,              /* a pass's creations waited for: pass */
     XT_TP_REAP_PASS = 40,           /* a gate taken for retirement */
     XT_TP_RETIRE_CLAIMED,           /* RETIRING won */
     XT_TP_RETIRE_INVALIDATED,       /* a root's range invalidated */
     XT_TP_INTERNAL_START = 48,      /* before its gate */
     XT_TP_INTERNAL_BODY,
     XT_TP_INTERNAL_END,
+    XT_TP_INTERNAL_ADMIT,           /* _beginthreadex's, before it: routine */
+    XT_TP_INTERNAL_CREATED,         /* the thread made, its id unpublished */
     XT_TP_ENGINE_STARTING = 56,     /* the engine's bring-up, state 1 */
     XT_TP_ENGINE_ELECTED,           /* its starter's handle out, state 0 */
     XT_TP_ENGINE_WAIT,              /* a waiter, the state it read */
@@ -436,6 +439,7 @@ typedef enum XtTpFail {
     XT_TPF_CONTINUE,                /* ec_continue_level's continuation */
     XT_TPF_TERMACCESS,              /* ThreadTerm's access check passes */
     XT_TPF_DUP_STARTER,             /* the bring-up's handle (ec_engine_up) */
+    XT_TPF_INTERNAL_TID,            /* an internal thread's id, its creator's */
 } XtTpFail;
 
 /* The notes: KIND, the thread, and A, B, C. */
@@ -468,6 +472,7 @@ typedef enum XtTpAddr {
     XT_TPA_ENGINE_STATE,            /* int */
     XT_TPA_RECORD_USERS,            /* int */
     XT_TPA_APC_END,                 /* a native APC routine ending its thread */
+    XT_TPA_EXIT_THREAD,             /* a native thread's: the process's end */
 } XtTpAddr;
 
 extern struct XtTpBlock *xt_tp_block;

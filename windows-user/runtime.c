@@ -135,7 +135,7 @@ static NTSTATUS NTAPI thread_start(void *p)
     unsigned code;
 
 #ifdef TARGET_X86_64
-    XT_TP(XT_TP_INTERNAL_START, NULL, 0);
+    XT_TP(XT_TP_INTERNAL_START, NULL, s.slot - internals);
     /* Its gate before anything that could call back into the module. */
     xt_gate_install_internal();
 #endif
@@ -182,6 +182,7 @@ uintptr_t __cdecl _beginthreadex(void *security, unsigned stack,
     DWORD id = 0;
     HANDLE h;
 
+    XT_TP(XT_TP_INTERNAL_ADMIT, NULL, (uintptr_t)fn);
     for (int i = 0; i < XT_INTERNAL_MAX && !slot; i++) {
         if (qatomic_cmpxchg(&internals[i].state, XT_INTERNAL_FREE,
                             XT_INTERNAL_CREATING) == XT_INTERNAL_FREE) {
@@ -207,7 +208,9 @@ uintptr_t __cdecl _beginthreadex(void *security, unsigned stack,
         qatomic_store_release(&slot->state, XT_INTERNAL_FREE);
         return 0;
     }
-    if (NtQueryInformationThread(h, 0, &tbi, sizeof(tbi), NULL) >= 0) {
+    XT_TP(XT_TP_INTERNAL_CREATED, NULL, slot - internals);
+    if (!XT_TP_FAIL(XT_TPF_INTERNAL_TID) &&
+        NtQueryInformationThread(h, 0, &tbi, sizeof(tbi), NULL) >= 0) {
         id = (DWORD)(uintptr_t)tbi.ClientId.UniqueThread;
     }
     qatomic_set(&slot->tid, id);
