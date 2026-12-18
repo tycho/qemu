@@ -10169,6 +10169,8 @@ static void compile(XtdUnit *u, vaddr entry)
                 u->excl_line[u->nexcl] = u->no_line;
                 u->excl[u->nexcl++] = in->pc;
                 u->redo = true;
+            } else {
+                u->overflow = true;     /* no room to leave it out: none */
             }
             return;
         }
