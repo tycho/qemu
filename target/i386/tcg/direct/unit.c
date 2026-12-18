@@ -3325,11 +3325,18 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
         }
         bval &= mask;
         src = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
+        /*
+         * Into x6 (which the address doesn't use) from x14, which it may:
+         * RIP-relative, or a wide offset.
+         */
         if (op == XTD_SUB) {
             emit(u, a64_addsub_r(2, true, 6, A64_ZR, src, A64_LSL, 0));
             src = 6;
         } else if (op == XTD_AND) {
             emit(u, a64_orn(true, 6, A64_ZR, src));
+            src = 6;
+        } else if (src == XTD_K) {
+            emit(u, a64_mov_r(true, 6, XTD_K));
             src = 6;
         }
         if (!atomic_rmw(u, in, ot, lse[op], src, XTD_T1)) {
