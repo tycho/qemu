@@ -340,7 +340,9 @@ void xt_invalidate(vaddr start, vaddr len);
 
 /*
  * The engine's internal threads (runtime.c), registered: their slots, in
- * XT_INTERNAL_* states; a stop request for all of them, which each meets
+ * XT_INTERNAL_* states; the admission of their creations, which the
+ * end's freeze holds while it walks the process's threads; a stop
+ * request for all of them, which each meets
  * by parking for good where it holds nothing (xt_internal_park); whether
  * the calling one can be woken from an alertable sleep for it (its slot
  * holds its handle: xt_internal_alertable); and the calling thread's mark.
@@ -360,6 +362,9 @@ enum {
 };
 
 const XtInternal *xt_internal_threads(int *n);
+bool xt_internal_admit(int ms);
+void xt_internal_admit_end(void);
+uint32_t xt_internal_admit_lapses(void);
 void xt_internal_stop(void);
 void xt_internal_alert(void);
 bool xt_internal_stopping(void);
@@ -408,7 +413,7 @@ typedef enum XtTpId {
     XT_TP_EXIT_ELECTED = 32,
     XT_TP_FREEZE_CERT,              /* ec_certify, between the words: its try */
     XT_TP_EXIT_SELF,                /* the owner's, before its check */
-    XT_TP_FREEZE_PASS,              /* a pass's creations waited for: pass */
+    XT_TP_FREEZE_PASS,              /* a pass, admission held: its number */
     XT_TP_REAP_PASS = 40,           /* a gate taken for retirement */
     XT_TP_RETIRE_CLAIMED,           /* RETIRING won */
     XT_TP_RETIRE_INVALIDATED,       /* a root's range invalidated */

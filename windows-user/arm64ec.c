@@ -1227,10 +1227,10 @@ static void ec_ring_doorbells(void);
  *   sooner, and certified from its gate (ec_certify), with no context
  *   read; those still inside the module are let go to finish, for up to
  *   EC_STOP_ACTIVE_MS.  A read one is in is taken over.  Passes repeat
- *   until one finds no thread it hasn't certified.  A slot of the
- *   registry still being created is waited for first, so that an internal
- *   thread is never mistaken for another.  A budget (EC_FREEZE_MS) is
- *   checked after each pass.
+ *   until one finds no thread it hasn't certified.  Each pass's walk
+ *   holds the internal threads' admission (runtime.c), so that an internal
+ *   thread is never mistaken for another, nor its creator stopped partway.
+ *   A budget (EC_FREEZE_MS) is checked after each pass.
  * - Then the doorbell watcher and the region sampler park, and every
  *   registered thread must be parked, or be call_rcu's worker.
  * - Every translation goes: a native thread may have written code with
@@ -1247,6 +1247,7 @@ static void ec_ring_doorbells(void);
  */
 #define EC_FREEZE_MS 30000
 #define EC_PARK_MS 1000
+#define EC_ADMIT_MS 5000
 #define EC_WRITER_MS 2000
 
 enum {
@@ -1308,23 +1309,6 @@ static bool ec_is_internal(DWORD tid)
         }
     }
     return false;
-}
-
-/* Until DEADLINE: no slot of the registry still being created. */
-static bool ec_wait_creations(int64_t deadline)
-{
-    int n;
-    const XtInternal *r = xt_internal_threads(&n);
-
-    for (int i = 0; i < n; i++) {
-        while (qatomic_load_acquire(&r[i].state) == XT_INTERNAL_CREATING) {
-            if (get_clock() > deadline) {
-                return false;
-            }
-            NtYieldExecution();
-        }
-    }
-    return true;
 }
 
 static bool ec_is_frozen(GArray *frozen, DWORD tid)
@@ -1500,7 +1484,12 @@ static void ec_freeze(DWORD me, GArray *frozen, GArray *reads)
         int64_t until;
 
         ec_exit_passes++;
-        if (!ec_wait_creations(deadline)) {
+        /*
+         * The walk within the internal threads' admission: their
+         * creations under way are done, and no creator is suspended
+         * partway (runtime.c).
+         */
+        if (!xt_internal_admit(EC_ADMIT_MS)) {
             ec_exit_outcome |= EC_EXIT_CREATING;
             return;
         }
@@ -1559,6 +1548,7 @@ static void ec_freeze(DWORD me, GArray *frozen, GArray *reads)
             NtClose(h);
             h = NULL;
         }
+        xt_internal_admit_end();
         ec_ring_doorbells();
         /*
          * Each certified from its gate, no context read; those still
@@ -2182,6 +2172,10 @@ static void ec_exit_begin(void)
     qatomic_set(&watcher_fast, true);
     xt_internal_alert();
     ec_freeze(me, frozen, reads);
+    /* A creation unadmitted may have met the freeze partway. */
+    if (xt_internal_admit_lapses()) {
+        ec_exit_outcome |= EC_EXIT_CREATING;
+    }
     ec_exit_phase[0] = get_clock() - t0;
     if (qatomic_read(&ec_unsafe_terms)) {
         ec_exit_outcome |= EC_EXIT_UNSAFE;
