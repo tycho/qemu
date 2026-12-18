@@ -43,6 +43,7 @@ NTSTATUS NTAPI NtAlertThread(HANDLE);
 static XtInternal internals[XT_INTERNAL_MAX];
 static bool internal_stop;
 __thread bool xt_internal_self;
+static __thread XtInternal *internal_slot;      /* the thread's own */
 
 typedef struct ThreadStart {
     unsigned (__stdcall *fn)(void *);
@@ -85,17 +86,30 @@ bool xt_internal_stopping(void)
     return qatomic_read(&internal_stop);
 }
 
-/* The calling internal thread's slot: found by id (a thread knows its own). */
+/*
+ * The calling internal thread's slot: its own, which its start recorded,
+ * or else found by id.
+ */
 static XtInternal *internal_mine(void)
 {
     DWORD me = GetCurrentThreadId();
 
+    if (internal_slot) {
+        return internal_slot;
+    }
     for (int i = 0; i < XT_INTERNAL_MAX; i++) {
         if (qatomic_read(&internals[i].tid) == me) {
             return &internals[i];
         }
     }
     return NULL;
+}
+
+bool xt_internal_alertable(void)
+{
+    XtInternal *slot = internal_mine();
+
+    return slot && qatomic_read(&slot->h);
 }
 
 void xt_internal_park(void)
@@ -127,6 +141,7 @@ static NTSTATUS NTAPI thread_start(void *p)
 #endif
     xt_tls_attach();
     xt_internal_self = true;
+    internal_slot = s.slot;
     xt_crt_thread_init();
     g_free(p);
     xt_placement("internal thread stack", &s);

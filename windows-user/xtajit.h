@@ -341,8 +341,9 @@ void xt_invalidate(vaddr start, vaddr len);
 /*
  * The engine's internal threads (runtime.c), registered: their slots, in
  * XT_INTERNAL_* states; a stop request for all of them, which each meets
- * by parking for good where it holds nothing (xt_internal_park); and the
- * calling thread's mark.
+ * by parking for good where it holds nothing (xt_internal_park); whether
+ * the calling one can be woken from an alertable sleep for it (its slot
+ * holds its handle: xt_internal_alertable); and the calling thread's mark.
  */
 typedef struct XtInternal {
     uint32_t state;
@@ -362,6 +363,7 @@ const XtInternal *xt_internal_threads(int *n);
 void xt_internal_stop(void);
 void xt_internal_alert(void);
 bool xt_internal_stopping(void);
+bool xt_internal_alertable(void);
 G_NORETURN void xt_internal_park(void);
 extern __thread bool xt_internal_self;
 
