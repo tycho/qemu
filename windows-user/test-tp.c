@@ -26,6 +26,7 @@ NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
 NTSTATUS NTAPI LdrGetProcedureAddress(PVOID module, PANSI_STRING name,
                                       ULONG ordinal, void **address);
 VOID NTAPI RtlInitAnsiString(PANSI_STRING, PCSZ);
+G_NORETURN VOID NTAPI RtlExitUserProcess(NTSTATUS);
 NTSTATUS NTAPI NtMapViewOfSection(HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T,
                                   PLARGE_INTEGER, PSIZE_T, DWORD, ULONG,
                                   ULONG);
@@ -80,6 +81,18 @@ static void tp_apc(ULONG_PTR gen, ULONG_PTR unused1, ULONG_PTR unused2)
 static void tp_apc_end(ULONG_PTR code, ULONG_PTR unused1, ULONG_PTR unused2)
 {
     NtTerminateThread(GetCurrentThread(), (NTSTATUS)code);
+}
+
+/*
+ * A native thread's routine for the controller (its CreateRemoteThread):
+ * it ends the process through ntdll, exit code CODE, as a native thread's
+ * ExitProcess does, with the module's notifications of the end.  It never
+ * enters the engine, so it can end a process whose engine is still being
+ * brought up.
+ */
+static DWORD WINAPI tp_thread_exit(void *code)
+{
+    RtlExitUserProcess((NTSTATUS)(uintptr_t)code);
 }
 
 /*
@@ -420,6 +433,7 @@ void xt_tp_process_init(void)
     b->live_layout = 2;
     if (tp_full) {
         b->addr[XT_TPA_APC_END] = (uintptr_t)tp_apc_end;
+        b->addr[XT_TPA_EXIT_THREAD] = (uintptr_t)tp_thread_exit;
         RtlAddVectoredExceptionHandler(1, tp_veh);
     }
     qatomic_store_release(&xt_tp_block, b);
