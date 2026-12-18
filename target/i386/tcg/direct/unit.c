@@ -186,7 +186,15 @@ typedef struct XtdUnit {
     XtdFix fix[XTD_MAX_CODE];
     int nfix;
     uint64_t lit[XTD_MAX_LIT];
-    int nlit;
+    /*
+     * With xtd_build_reloc, whether literal K moves with the unit: the
+     * address of the unit's code, an instruction or a branch's target,
+     * rather than a constant of the guest's bytes.
+     */
+    bool lit_mv[XTD_MAX_LIT];
+    int mov_at[XTD_MAX_LIT];    /* after emission: each moving one's word */
+    int nlit, nmov;
+    int pool_at;            /* after emission: the pool's first word */
     int records;
 
     /* The flags' representation while emitting. */
@@ -204,8 +212,8 @@ typedef struct XtdUnit {
     bool dfr_bimm;
     uint64_t dfr_imm;
     int dfr_nsh;            /* 8/16-bit: the operands' shift to bit 31 */
-    /* x14 holds a wide constant while k_valid. */
-    bool k_valid;
+    /* x14 holds a wide constant while k_valid (one that moves: k_mv). */
+    bool k_valid, k_mv;
     uint64_t k_val;
     /* A MOV elided into the next instruction: read FUSE_SRC for FUSE_REG. */
     int fuse_reg, fuse_src;
@@ -328,10 +336,15 @@ static void emit(XtdUnit *u, uint32_t w)
     }
 }
 
-static int add_lit(XtdUnit *u, uint64_t v)
+/*
+ * A literal of value V, moving with the unit if MV (xtd_build_reloc): one
+ * slot per value and kind, apart from the lookup table's.
+ */
+static int add_lit_mv(XtdUnit *u, uint64_t v, bool mv)
 {
+    mv &= xtd_build_reloc;
     for (int i = 0; i < u->nlit; i++) {
-        if (u->lit[i] == v && i != u->lut_lit) {
+        if (u->lit[i] == v && i != u->lut_lit && u->lit_mv[i] == mv) {
             return i;
         }
     }
@@ -340,7 +353,20 @@ static int add_lit(XtdUnit *u, uint64_t v)
         return 0;
     }
     u->lit[u->nlit] = v;
+    u->lit_mv[u->nlit] = mv;
     return u->nlit++;
+}
+
+/* A constant of the guest's bytes. */
+static int add_lit(XtdUnit *u, uint64_t v)
+{
+    return add_lit_mv(u, v, false);
+}
+
+/* An address that moves with the unit: a guest RIP, or RIP-relative. */
+static int add_rip_lit(XtdUnit *u, vaddr v)
+{
+    return add_lit_mv(u, v, true);
 }
 
 static void add_fix(XtdUnit *u, int kind, int to_insn, int to_stub,
@@ -359,6 +385,7 @@ static void add_fix(XtdUnit *u, int kind, int to_insn, int to_stub,
 static XtdUnit *xtd_cur;
 bool xtd_build_linkable;
 bool xtd_build_counter;
+bool xtd_build_reloc;
 
 /*
  * Where units poll (CH-105-design §6).  By default as Prism does: back
@@ -433,7 +460,7 @@ static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
 {
     for (int i = 0; i + 1 < u->nlit; i++) {
         if (u->lit[i] == lo && u->lit[i + 1] == hi && i != u->lut_lit &&
-            i + 1 != u->lut_lit) {
+            i + 1 != u->lut_lit && !u->lit_mv[i] && !u->lit_mv[i + 1]) {
             return i;
         }
     }
@@ -443,6 +470,7 @@ static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
     }
     u->lit[u->nlit] = lo;
     u->lit[u->nlit + 1] = hi;
+    u->lit_mv[u->nlit] = u->lit_mv[u->nlit + 1] = false;
     u->nlit += 2;
     return u->nlit - 2;
 }
@@ -2186,7 +2214,7 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         }
         *ordered = true;
         if (dt_off("ripk")) {
-            k = add_lit(u, disp);
+            k = add_rip_lit(u, disp);
             u->a_valid = false;
             add_fix(u, 3, -1, -1, k);
             emit(u, a64_ldr_lit(XTD_T0, 0));
@@ -2194,16 +2222,17 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
             *off_out = 0;
             return true;
         }
-        if (u->k_valid && plain_off(plain ? scale : -1,
-                                    disp - (target_long)u->k_val)) {
+        if (u->k_valid && (u->k_mv || !xtd_build_reloc) &&
+            plain_off(plain ? scale : -1, disp - (target_long)u->k_val)) {
             *base_out = XTD_K;
             *off_out = disp - (target_long)u->k_val;
             return true;
         }
-        k = add_lit(u, disp);
+        k = add_rip_lit(u, disp);
         add_fix(u, 3, -1, -1, k);
         emit(u, a64_ldr_lit(XTD_K, 0));
         u->k_valid = true;
+        u->k_mv = true;
         u->k_val = disp;
         *base_out = XTD_K;
         *off_out = 0;
@@ -2258,9 +2287,11 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
             emit(u, a64_addsub_i(2, true, XTD_T0, base, -disp, false));
         } else {
             /* Through the constant register (x14). */
-            if (!u->k_valid || u->k_val != (uint64_t)disp) {
+            if (!u->k_valid || u->k_val != (uint64_t)disp ||
+                (u->k_mv && xtd_build_reloc)) {
                 movi(u, XTD_K, disp);
                 u->k_valid = true;
+                u->k_mv = false;
                 u->k_val = disp;
             }
             emit(u, a64_addsub_r(0, true, XTD_T0, base, XTD_K, A64_LSL, 0));
@@ -2927,9 +2958,10 @@ static int const_reg(XtdUnit *u, int t, uint64_t v)
         movi(u, t, v);
         return t;
     }
-    if (!u->k_valid || u->k_val != v) {
+    if (!u->k_valid || u->k_val != v || (u->k_mv && xtd_build_reloc)) {
         movi(u, XTD_K, v);
         u->k_valid = true;
+        u->k_mv = false;
         u->k_val = v;
     }
     return XTD_K;
@@ -3885,7 +3917,7 @@ static bool lower_lea(XtdUnit *u, XtdInsn *in)
     }
     if (m->base == -2 && ot == MO_64) {
         /* RIP-relative: the constant, from the pool, straight into r. */
-        add_fix(u, 3, -1, -1, add_lit(u, m->disp));
+        add_fix(u, 3, -1, -1, add_rip_lit(u, m->disp));
         emit(u, a64_ldr_lit(r, 0));
         return true;
     }
@@ -5481,7 +5513,7 @@ static void vout(XtdUnit *u)
  */
 static void stub_exit(XtdUnit *u, const XtdStub *st)
 {
-    int k = add_lit(u, st->rip);
+    int k = add_rip_lit(u, st->rip);
 
     if (u->ndisp == ARRAY_SIZE(u->disp_at) || u->nlink == XTD_MAX_STUBS) {
         u->overflow = true;
@@ -5537,7 +5569,7 @@ static void stub_exit(XtdUnit *u, const XtdStub *st)
 static bool stub_in_place(XtdUnit *u, vaddr rip, bool c_normal)
 {
     XtdStub st;
-    bool cn = u->c_normal, k_valid = u->k_valid;
+    bool cn = u->c_normal, k_valid = u->k_valid, k_mv = u->k_mv;
     uint8_t dfr = u->dfr;
     XtdVState vs = u->vs;
     uint16_t xver[16];
@@ -5552,6 +5584,7 @@ static bool stub_in_place(XtdUnit *u, vaddr rip, bool c_normal)
     stub_exit(u, &st);
     u->c_normal = cn;
     u->k_valid = k_valid;
+    u->k_mv = k_mv;
     u->dfr = dfr;
     u->vs = vs;
     memcpy(u->xver, xver, sizeof(xver));
@@ -5581,7 +5614,7 @@ static void branch_exit(XtdUnit *u, int kind, int cond, vaddr rip)
  */
 static void poll_back(XtdUnit *u, int t)
 {
-    int k = add_lit(u, u->insn[t].pc);
+    int k = add_rip_lit(u, u->insn[t].pc);
 
     if (!u->bst_set[t]) {
         vjoin_of(u, &u->bst[t]);    /* what this loop head could expect */
@@ -5671,7 +5704,7 @@ static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
     }
     if (t >= 0 && t <= i) {
         /* The fall-through state is the state here: saved across. */
-        bool c_normal = u->c_normal, k_valid = u->k_valid;
+        bool c_normal = u->c_normal, k_valid = u->k_valid, k_mv = u->k_mv;
         uint8_t dfr = u->dfr;
         XtdVState vs = u->vs;
         int fix;
@@ -5695,6 +5728,7 @@ static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
         u->c_normal = c_normal;
         u->dfr = dfr;
         u->k_valid = k_valid;
+        u->k_mv = k_mv;
         u->vs = vs;
         u->a_valid = false;     /* the poll's exit used x10 */
         return true;
@@ -5818,6 +5852,7 @@ static void lookup(XtdUnit *u)
             u->overflow = true;
         } else {
             u->lut_lit = u->nlit;
+            u->lit_mv[u->nlit] = false;
             u->lit[u->nlit++] = xtd_lut_base;
         }
     }
@@ -5863,7 +5898,7 @@ static bool target_x10(XtdUnit *u, XtdInsn *in)
 static void call_push(XtdUnit *u, XtdInsn *in, int i)
 {
     vaddr ret = in->pc + in->len;
-    int k = add_lit(u, ret);
+    int k = add_rip_lit(u, ret);
 
     add_fix(u, 3, -1, -1, k);
     emit(u, a64_ldr_lit(XTD_T1, 0));
@@ -10081,7 +10116,7 @@ static void compile(XtdUnit *u, vaddr entry)
     xtd_nstub = 0;
     xtd_cur = u;
     u->fuse_reg = u->fuse_src = -1;
-    u->nc = u->nfix = u->nlit = u->records = 0;
+    u->nc = u->nfix = u->nlit = u->nmov = u->records = 0;
     u->ndisp = u->nback = u->nflt = u->nlink = 0;
     u->lut_lit = u->lut_at = -1;
     u->cur = NULL;
@@ -10234,7 +10269,7 @@ static void compile(XtdUnit *u, vaddr entry)
              * A record's recovery: as an exit to the instruction's own RIP,
              * the elided MOV before it completed, to the fault exit.
              */
-            k = add_lit(u, st->rip);
+            k = add_rip_lit(u, st->rip);
             stub_word[s] = u->nc;
             vout(u);
             if (st->dfr) {
@@ -10296,9 +10331,12 @@ static void compile(XtdUnit *u, vaddr entry)
     if (u->nc & 1) {
         emit(u, 0xd503201f);        /* NOP, to align the pool */
     }
-    lit_word = u->nc;
+    lit_word = u->pool_at = u->nc;
     u->lut_at = u->lut_lit < 0 ? -1 : lit_word + 2 * u->lut_lit;
     for (int k = 0; k < u->nlit; k++) {
+        if (u->lit_mv[k]) {
+            u->mov_at[u->nmov++] = u->nc;
+        }
         emit(u, (uint32_t)u->lit[k]);
         emit(u, (uint32_t)(u->lit[k] >> 32));
     }
@@ -10485,6 +10523,17 @@ const uint32_t *xtd_build_code(const int **disp, int *ndisp,
     *nflt = u->nflt;
     *lut_at = u->lut_at;
     return u->code;
+}
+
+/*
+ * The words of the moving literals of the unit just built (*N of them),
+ * and its literal pool's first word (*POOL), which ends the code.
+ */
+const int *xtd_build_moving(int *n, int *pool)
+{
+    *n = xtd_built.nmov;
+    *pool = xtd_built.pool_at;
+    return xtd_built.mov_at;
 }
 
 /* Record K of the unit just built. */

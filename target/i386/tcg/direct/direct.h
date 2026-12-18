@@ -441,6 +441,21 @@ extern bool xtd_build_linkable;
  * reads it (QueryPerformanceCounter); without it, INT is TCG's.
  */
 extern bool xtd_build_counter;
+/*
+ * With xtd_build_reloc, the unit's code depends on where it is only
+ * through its moving literals, each a 64-bit word pair at a word of
+ * xtd_build_moving's, in the literal pool that ends the code: a build of
+ * the same bytes D bytes on, D a multiple of the page size, with the same
+ * hflags, guest CPU (its features decide decoding), settings,
+ * instructions left out (each D on) and answers from IS_JOIN (asked D
+ * on), its entry's page and the next both from 4 GiB to 2^47, is the same
+ * code with D added to each of them, and its RIPs D more.  The lookup
+ * table's literal (xtd_lut_base, the process's) isn't one of them: it is
+ * the same in both.  Without the flag, the code is as it always was (no
+ * moving literals).
+ */
+extern bool xtd_build_reloc;
+const int *xtd_build_moving(int *n, int *pool);
 void xtd_build_link(int k, int *word, vaddr *rip);
 void xtd_build_join(int k, vaddr *rip, int *word);
 /* The RIP of the unit's instruction K, of B->insns, in address order. */
