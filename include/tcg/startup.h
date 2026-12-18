@@ -946,6 +946,12 @@ extern bool tcg_direct_stay;
  * changes when pages fault, not what is kept or emitted.
  */
 extern bool tcg_direct_prefault;
+/*
+ * x-direct-resident: with x-direct, what a unit's TCG residency refuses:
+ * every entry into it, the unit retired (all), or only TCG's entries, the
+ * units that call it still running it (entry).
+ */
+extern bool tcg_direct_resident_entry;
 extern bool (*tcg_direct_ok)(void);
 extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 
