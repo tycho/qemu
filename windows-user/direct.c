@@ -526,14 +526,15 @@ static int xtd_poll_off(void)
  * files (1; reads, guarded), the units' code buffer's first
  * XTCG_DIRECT_TEST_PREFAULT_MB (40) MiB past what's used (2), and the
  * route, join, pending-link and lookup tables (4); the last two by atomic
- * adds of 0, which leave a concurrent store's value.
+ * adds of 0, which leave a concurrent store's value.  It stops at a stop
+ * request, and parks.
  */
 static unsigned xtd_prefault;
 static QemuThread xtd_prefault_thread;
 
 static void prefault_rw(void *base, size_t size)
 {
-    for (size_t o = 0; o < size; o += 4096) {
+    for (size_t o = 0; o < size && !xt_internal_stopping(); o += 4096) {
         qatomic_fetch_add((uint32_t *)((uint8_t *)base + o), 0);
     }
 }
@@ -555,7 +556,8 @@ static void *prefault_main(void *arg)
                 const uint8_t *m = snap->f[i].map;
                 uint64_t v;
 
-                for (size_t o = 0; o < snap->f[i].size; o += 4096) {
+                for (size_t o = 0; o < snap->f[i].size &&
+                     !xt_internal_stopping(); o += 4096) {
                     if (tcg_cache_gcopy(&v, m + o, 1)) {
                         break;
                     }
@@ -578,7 +580,8 @@ static void *prefault_main(void *arg)
         fprintf(stderr, "direct: prefault %u done in %.1f ms\n", xtd_prefault,
                 (ticks_now() - t0) * 1e3 / xtd_cntfrq);
     }
-    return NULL;
+    /* An internal thread: it parks, which the process's end waits for. */
+    xt_internal_park();
 }
 
 static void prefault_start(void)
