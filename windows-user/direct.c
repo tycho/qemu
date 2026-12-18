@@ -211,11 +211,18 @@ static int xtd_bounce_ends = XTD_BOUNCE_PAGE;
 static uint64_t xtd_resident_ticks;
 static uint64_t xtd_cntfrq;
 
+/* Experiment: XTCG_DIRECT_TEST_NOISB=1 reads the counter unordered. */
+static bool xtd_noisb;
+
 static inline uint64_t ticks_now(void)
 {
     uint64_t v;
 
-    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    if (xtd_noisb) {
+        asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    } else {
+        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    }
     return v;
 }
 
@@ -513,6 +520,79 @@ static int xtd_poll_off(void)
     return (int)(offsetof(CPUState, neg.icount_decr.u32) - sizeof(CPUState));
 }
 
+/*
+ * Experiment: XTCG_DIRECT_TEST_PREFAULT=BITS, a thread that touches, ahead
+ * of their first use, each 4 KiB page of: the translation cache's mapped
+ * files (1; reads, guarded), the units' code buffer's first
+ * XTCG_DIRECT_TEST_PREFAULT_MB (40) MiB past what's used (2), and the
+ * route, join, pending-link and lookup tables (4); the last two by atomic
+ * adds of 0, which leave a concurrent store's value.
+ */
+static unsigned xtd_prefault;
+static QemuThread xtd_prefault_thread;
+
+static void prefault_rw(void *base, size_t size)
+{
+    for (size_t o = 0; o < size; o += 4096) {
+        qatomic_fetch_add((uint32_t *)((uint8_t *)base + o), 0);
+    }
+}
+
+static void *prefault_main(void *arg)
+{
+    const char *mb = getenv("XTCG_DIRECT_TEST_PREFAULT_MB");
+    size_t ahead = (mb ? atoi(mb) : 40) * MiB;
+    uint64_t t0 = ticks_now();
+
+    if (xtd_prefault & 1) {
+        for (int k = 0; k < 2000 && !qatomic_read(&tcg_cache_snap); k++) {
+            g_usleep(100);
+        }
+        WITH_RCU_READ_LOCK_GUARD() {
+            TCGCacheSnap *snap = qatomic_rcu_read(&tcg_cache_snap);
+
+            for (int i = 0; snap && i < snap->n; i++) {
+                const uint8_t *m = snap->f[i].map;
+                uint64_t v;
+
+                for (size_t o = 0; o < snap->f[i].size; o += 4096) {
+                    if (tcg_cache_gcopy(&v, m + o, 1)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (xtd_prefault & 2) {
+        size_t from = ROUND_UP(qatomic_read(&xtd_code_used), 4096) + 4096;
+
+        prefault_rw(xtd_code + from, MIN(ahead, XTD_CODE_SIZE - from));
+    }
+    if (xtd_prefault & 4) {
+        prefault_rw(xtd_routes, sizeof(XtdRoute) << XTD_ROUTE_BITS);
+        prefault_rw(xtd_joins, sizeof(XtdJoin) << XTD_JOIN_BITS);
+        prefault_rw(xtd_pend, sizeof(uint32_t) << XTD_PEND_BITS);
+        prefault_rw((void *)(uintptr_t)xtd_lut_base, 32u << XTD_LUT_BITS);
+    }
+    if (getenv("XTCG_DIRECT_STATS")) {
+        fprintf(stderr, "direct: prefault %u done in %.1f ms\n", xtd_prefault,
+                (ticks_now() - t0) * 1e3 / xtd_cntfrq);
+    }
+    return NULL;
+}
+
+static void prefault_start(void)
+{
+    const char *e = getenv("XTCG_DIRECT_TEST_PREFAULT");
+
+    xtd_noisb = getenv("XTCG_DIRECT_TEST_NOISB") != NULL;
+    xtd_prefault = e ? atoi(e) : 0;
+    if (xtd_prefault) {
+        qemu_thread_create(&xtd_prefault_thread, "xtd-prefault",
+                           prefault_main, NULL, QEMU_THREAD_DETACHED);
+    }
+}
+
 /* The host can run units, and the engine is set up: x-direct's check. */
 static bool xtd_ok(void)
 {
@@ -675,6 +755,7 @@ static bool xtd_ok(void)
     xtd_out = (uintptr_t)(w + 8);
     xtd_exit_lit = w + 12;
     xtd_code_used = 96;
+    prefault_start();
     FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     for (unsigned i = 0; i < 2u << XTD_LUT_BITS; i += 2) {
         xtd_lut[i] = 0;                 /* empty: {0, the miss path} */
