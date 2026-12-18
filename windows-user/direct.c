@@ -268,6 +268,19 @@ typedef struct XtDirectThread {
      * that entry (xt_run_exec), or 0.
      */
     uint64_t entry_sp;
+    /*
+     * The files' record for a route looked up before the mmap lock
+     * (ucache_early): XTD_EARLY_*, for UC_PC under UC_HFLAGS; when found,
+     * the envelope and its record in UC_BUF, and the entry page's image
+     * (UC_IMAGE) in UC_IMG.  UC_TICKS: the lookup's time.
+     */
+    uint8_t *uc_buf;
+    vaddr uc_pc;
+    uint32_t uc_hflags;
+    uint8_t uc_state;
+    bool uc_image;
+    TCGCacheImage uc_img;
+    uint64_t uc_ticks;
 } XtDirectThread;
 /* The assembly departure's (arm64ec.S's xtd_mod_out) */
 QEMU_BUILD_BUG_ON(offsetof(XtDirectThread, top) != 8);
@@ -333,6 +346,12 @@ static struct {
     /* Units outside images (x-direct-cache=copies), and hashing pages */
     uint64_t uc_copy_lookups, uc_copy_hits, uc_copy_unread, uc_copy_put;
     uint64_t uc_copy_put_bytes, uc_copy_hash_ticks;
+    /*
+     * Lookups before the lock (x-direct-early-lookup): found, of those
+     * refused under the lock, found nothing, left to the lock; their time
+     */
+    uint64_t uc_early, uc_early_refused, uc_early_miss, uc_early_left;
+    uint64_t uc_early_ticks;
     /* Ticks: a hit's lookup and checks; a miss's lookup; capture */
     uint64_t uc_hit_ticks, uc_check_ticks, uc_miss_ticks, uc_put_ticks;
     /* publish's parts, [0] installs, [1] builds: emit, flush, the rest */
@@ -2015,41 +2034,65 @@ typedef struct XtdUcUse {
     uint64_t t_use;
 } XtdUcUse;
 
+enum { XTD_FIT_OK, XTD_FIT_PAGES, XTD_FIT_DECLINED, XTD_FIT_BYTES };
+
+/*
+ * Whether the record of ENV applies at PC (its entry page in image IMG, or
+ * in none if NULL), with the mmap lock or the translators' shared lock
+ * held: XTD_FIT_OK with *V viewing it, else why not (*FAULT, for
+ * XTD_FIT_BYTES, tcg_cache_gcmp's result).
+ */
+static int ucache_fit(const TCGCacheEnv *env, const TCGCacheImage *img,
+                      vaddr pc, XtdUnitView *v, int64_t *fault)
+{
+    const uint8_t *rec = (const uint8_t *)(env + 1), *bytes;
+    vaddr base = pc & TARGET_PAGE_MASK;
+
+    urec_layout((const XtdURecHdr *)rec, rec, v, &bytes);
+    for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi;
+         p += TARGET_PAGE_SIZE) {
+        if (v->lo < base || v->hi > base + 2 * TARGET_PAGE_SIZE ||
+            !(img ? ucache_page(p, img) : page_eligible(p))) {
+            return XTD_FIT_PAGES;
+        }
+    }
+    for (unsigned i = 0; i < xtd_ndeclined; i++) {
+        if (xtd_declined[i] >= v->lo && xtd_declined[i] < v->hi) {
+            return XTD_FIT_DECLINED;
+        }
+    }
+    *fault = tcg_cache_gcmp(bytes, (const void *)(uintptr_t)v->lo,
+                            v->hi - v->lo);
+    return *fault ? XTD_FIT_BYTES : XTD_FIT_OK;
+}
+
 /* A validated candidate (tcg_cache_snap_select): installed if it applies. */
 static bool ucache_use(const TCGCacheEnv *env, void *opaque)
 {
     XtdUcUse *u = opaque;
-    const uint8_t *rec = (const uint8_t *)(env + 1), *bytes;
-    vaddr base = u->pc & TARGET_PAGE_MASK;
     uint64_t t0 = ticks_now();
     XtdUnitView v;
-    int64_t d;
+    int64_t d = 0;
+    int fit;
 
-    urec_layout((const XtdURecHdr *)rec, rec, &v, &bytes);
     if (xtd_test_uc == 1) {
+        const uint8_t *rec = (const uint8_t *)(env + 1), *bytes;
+
+        urec_layout((const XtdURecHdr *)rec, rec, &v, &bytes);
         *(uint8_t *)bytes ^= 1;
     }
-    for (vaddr p = v.lo & TARGET_PAGE_MASK; p < v.hi; p += TARGET_PAGE_SIZE) {
-        if (v.lo < base || v.hi > base + 2 * TARGET_PAGE_SIZE ||
-            !(u->img ? ucache_page(p, u->img) : page_eligible(p))) {
+    fit = ucache_fit(env, u->img, u->pc, &v, &d);
+    if (fit != XTD_FIT_OK) {
+        if (fit == XTD_FIT_PAGES) {
             xtd_stats.uc_stale_pages++;
-            u->t_use += ticks_now() - t0;
-            return false;
-        }
-    }
-    for (unsigned i = 0; i < xtd_ndeclined; i++) {
-        if (xtd_declined[i] >= v.lo && xtd_declined[i] < v.hi) {
+        } else if (fit == XTD_FIT_DECLINED) {
             xtd_stats.uc_declined++;
-            u->t_use += ticks_now() - t0;
-            return false;
+        } else {
+            if (d & TCG_CACHE_GFAULT) {
+                tcg_cache_host->fault(d);
+            }
+            xtd_stats.uc_stale_bytes++;
         }
-    }
-    d = tcg_cache_gcmp(bytes, (const void *)(uintptr_t)v.lo, v.hi - v.lo);
-    if (d) {
-        if (d & TCG_CACHE_GFAULT) {
-            tcg_cache_host->fault(d);
-        }
-        xtd_stats.uc_stale_bytes++;
         u->t_use += ticks_now() - t0;
         return false;
     }
@@ -2069,38 +2112,79 @@ static uint64_t ucache_copy_hash(const uint8_t *page)
     return h;
 }
 
+typedef struct XtdUcKey {
+    uint32_t kind;
+    uint64_t id, rva, cs_base;
+    TCGCacheImage img;      /* the entry page's image, for XTD_UCK_IMAGE */
+    uint64_t hash_ticks;
+} XtdUcKey;
+
+enum { XTD_UCK_IMAGE, XTD_UCK_COPY, XTD_UCK_NOIMAGE, XTD_UCK_UNREAD };
+
+/*
+ * The files' key for a unit at PC (*K, hflags aside), PAGE a page-sized
+ * buffer for its page's bytes if it's in no image: XTD_UCK_IMAGE or
+ * XTD_UCK_COPY, else why it has none.
+ */
+static int ucache_key(vaddr pc, uint8_t *page, XtdUcKey *k)
+{
+    uint64_t t0;
+
+    if (tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &k->img)) {
+        k->kind = TCG_CACHE_KIND_UNIT;
+        k->id = k->img.id;
+        k->rva = pc - k->img.base;
+        k->cs_base = k->img.base;
+        return XTD_UCK_IMAGE;
+    }
+    if (tcg_direct_cache != TCG_DIRECT_CACHE_COPIES) {
+        return XTD_UCK_NOIMAGE;
+    }
+    if (tcg_cache_gcopy(page, (void *)(uintptr_t)(pc & TARGET_PAGE_MASK),
+                        TARGET_PAGE_SIZE)) {
+        return XTD_UCK_UNREAD;
+    }
+    t0 = ticks_now();
+    k->kind = TCG_CACHE_KIND_UNIT_COPY;
+    k->id = XTD_COPY_ID;
+    k->rva = pc;
+    k->cs_base = tcg_cache_hash64(XTD_COPY_ID, page, TARGET_PAGE_SIZE);
+    k->hash_ticks = ticks_now() - t0;
+    return XTD_UCK_COPY;
+}
+
 /* Route R's unit for PC and HFLAGS from the files, or 0. */
 static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
 {
     static uint8_t page[TARGET_PAGE_SIZE];
-    TCGCacheImage img;
     TCGCacheSnap *snap;
-    XtdUcUse u = { .r = r, .img = &img, .pc = pc };
+    XtdUcKey k;
+    XtdUcUse u = { .r = r, .img = &k.img, .pc = pc };
     uint64_t t0 = ticks_now();
-    uint32_t kind = TCG_CACHE_KIND_UNIT;
+    uint32_t kind;
     uint64_t id, rva, cs_base;
 
     xtd_stats.uc_lookups++;
-    if (tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &img)) {
-        id = img.id;
-        rva = pc - img.base;
-        cs_base = img.base;
-    } else if (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
+    switch (ucache_key(pc, page, &k)) {
+    case XTD_UCK_IMAGE:
+        break;
+    case XTD_UCK_COPY:
         xtd_stats.uc_copy_lookups++;
-        if (tcg_cache_gcopy(page, (void *)(uintptr_t)(pc & TARGET_PAGE_MASK),
-                            TARGET_PAGE_SIZE)) {
-            xtd_stats.uc_copy_unread++;
-            return 0;
-        }
-        kind = TCG_CACHE_KIND_UNIT_COPY;
-        id = XTD_COPY_ID;
-        rva = pc;
-        cs_base = ucache_copy_hash(page);
+        xtd_stats.uc_copy_hash_ticks += k.hash_ticks;
         u.img = NULL;
-    } else {
+        break;
+    case XTD_UCK_UNREAD:
+        xtd_stats.uc_copy_lookups++;
+        xtd_stats.uc_copy_unread++;
+        return 0;
+    default:
         xtd_stats.uc_noimage++;
         return 0;
     }
+    kind = k.kind;
+    id = k.id;
+    rva = k.rva;
+    cs_base = k.cs_base;
     RCU_READ_LOCK_GUARD();
     snap = qatomic_rcu_read(&tcg_cache_snap);
     if (!snap || !snap->n) {
@@ -2189,6 +2273,137 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
     xtd_stats.uc_put_ticks += ticks_now() - t0;
 }
 
+/*
+ * x-direct-early-lookup: route's lookup of PC's record in the files before
+ * it takes the mmap lock, under the translators' shared lock (which every
+ * change to page flags, images and the declined list excludes), into
+ * thread T's buffer.  The first candidate that applies is kept
+ * (XTD_EARLY_FOUND); none passed means the files have nothing
+ * (XTD_EARLY_MISS); anything else is left to the lock (XTD_EARLY_NONE).
+ * Under the mmap lock, build_unit checks a found record against memory
+ * again before installing it (ucache_take): between the locks, pages,
+ * images and units may change.
+ */
+enum { XTD_EARLY_NONE, XTD_EARLY_FOUND, XTD_EARLY_MISS };
+
+static XtDirectThread *direct_thread(XtThread *t);
+
+typedef struct XtdUcEarly {
+    const TCGCacheImage *img;
+    vaddr pc;
+    int passed, refused;
+} XtdUcEarly;
+
+/* A validated candidate for ucache_early: kept if it applies now. */
+static bool ucache_early_use(const TCGCacheEnv *env, void *opaque)
+{
+    XtdUcEarly *e = opaque;
+    XtdUnitView v;
+    int64_t d = 0;
+
+    e->passed++;
+    if (ucache_fit(env, e->img, e->pc, &v, &d) != XTD_FIT_OK) {
+        e->refused++;
+        return false;
+    }
+    return true;
+}
+
+static uint32_t unit_hflags(CPUX86State *env)
+{
+    return env->hflags |
+        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
+}
+
+static void ucache_early(XtThread *t, vaddr pc)
+{
+    XtDirectThread *d = direct_thread(t);
+    uint64_t t0 = ticks_now();
+    XtdUcEarly e = { .pc = pc };
+    TCGCacheSnap *snap;
+    XtdUcKey k;
+    int key;
+
+    d->uc_state = XTD_EARLY_NONE;
+    if (qatomic_read(&xtd_uc_state) != 1) {
+        return;                 /* the cache is off, or not decided yet */
+    }
+    if (!d->uc_buf) {
+        d->uc_buf = g_malloc(sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX);
+    }
+    d->uc_pc = pc;
+    d->uc_hflags = unit_hflags(t->env);
+    mmap_lock_translation();
+    key = ucache_key(pc, d->uc_buf, &k);
+    if (key == XTD_UCK_IMAGE || key == XTD_UCK_COPY) {
+        d->uc_image = key == XTD_UCK_IMAGE;
+        d->uc_img = k.img;
+        e.img = d->uc_image ? &d->uc_img : NULL;
+        WITH_RCU_READ_LOCK_GUARD() {
+            snap = qatomic_rcu_read(&tcg_cache_snap);
+            if (snap && snap->n) {
+                tcg_cache_snap_select(snap, k.kind, k.id, k.rva, d->uc_hflags,
+                                      k.cs_base, 0, d->uc_buf,
+                                      sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
+                                      ucache_early_use, &e, NULL);
+                d->uc_state = e.passed > e.refused ? XTD_EARLY_FOUND :
+                              !e.passed ? XTD_EARLY_MISS : XTD_EARLY_NONE;
+            }
+        }
+    }
+    mmap_unlock_translation();
+    d->uc_ticks = ticks_now() - t0;
+}
+
+/*
+ * Under the mmap lock: route R's unit for PC from thread T's early lookup
+ * (ucache_early), if it was made for PC and HFLAGS: *HOST its entry, or 0
+ * if it found nothing.  False if it wasn't made, or its record no longer
+ * applies: the files are asked again.
+ */
+static bool ucache_take(XtThread *t, XtdRoute *r, vaddr pc, uint32_t hflags,
+                        uintptr_t *host)
+{
+    XtDirectThread *d = t->direct;
+    const TCGCacheEnv *env;
+    XtdUcUse u = { .r = r, .pc = pc };
+    uint64_t t0 = ticks_now();
+    int state;
+
+    if (!d || d->uc_state == XTD_EARLY_NONE || d->uc_pc != pc ||
+        d->uc_hflags != hflags) {
+        xtd_stats.uc_early_left++;
+        return false;
+    }
+    state = d->uc_state;
+    d->uc_state = XTD_EARLY_NONE;
+    xtd_stats.uc_early_ticks += d->uc_ticks;
+    env = (const TCGCacheEnv *)d->uc_buf;
+    if (state == XTD_EARLY_MISS) {
+        xtd_stats.uc_early_miss++;
+        xtd_stats.uc_lookups++;
+        qatomic_set(&tcg_cache_file_missed, true);
+        *host = 0;
+        return true;
+    }
+    xtd_stats.uc_early++;
+    u.img = d->uc_image ? &d->uc_img : NULL;
+    if (!ucache_use(env, &u)) {
+        xtd_stats.uc_early_refused++;
+        return false;
+    }
+    xtd_stats.uc_lookups++;
+    if (env->kind == TCG_CACHE_KIND_UNIT_COPY) {
+        xtd_stats.uc_copy_lookups++;
+        xtd_stats.uc_copy_hits += u.host != XTD_TCG;
+    }
+    xtd_stats.uc_hits += u.host != XTD_TCG;
+    xtd_stats.uc_full += u.host == XTD_TCG;
+    xtd_stats.uc_hit_ticks += ticks_now() - t0 - u.t_use;
+    *host = u.host;
+    return true;
+}
+
 static uintptr_t build_unit(XtThread *t, vaddr pc)
 {
     static uint8_t bytes[2 * TARGET_PAGE_SIZE];
@@ -2213,8 +2428,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
     if (host) {
         return host;
     }
-    hflags = env->hflags |
-        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
+    hflags = unit_hflags(env);
     j = join_find(pc, hflags);
     if (j) {
         host = xtd_units[j->unit].start + 4 * (uintptr_t)j->word;
@@ -2228,7 +2442,9 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
         return host;
     }
     if (ucache_on()) {
-        host = ucache_get(r, pc, hflags);
+        if (!ucache_take(t, r, pc, hflags, &host)) {
+            host = ucache_get(r, pc, hflags);
+        }
         if (host) {
             return host;
         }
@@ -2327,6 +2543,9 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
             xtd_stats.admit_forced++;
             xt_mem_forget(2, PAGE_EXECUTE_READ, pc & TARGET_PAGE_MASK,
                           TARGET_PAGE_SIZE);
+        }
+        if (tcg_direct_early_lookup) {
+            ucache_early(t, pc);
         }
         WITH_MMAP_LOCK_GUARD() {
             uint64_t t0 = ticks_now();
@@ -3273,6 +3492,7 @@ void xt_direct_thread_end(XtThread *t)
     if (d) {
         t->direct = NULL;
         VirtualFree(d->ring_base, 0, MEM_RELEASE);
+        g_free(d->uc_buf);
         g_free(d);
         qatomic_inc(&xtd_stats.threads_freed);
     }
@@ -3541,6 +3761,13 @@ void xt_direct_print_stats(void)
                     x->uc_copy_lookups, x->uc_copy_hits, x->uc_copy_unread,
                     x->uc_copy_put, x->uc_copy_put_bytes / 1e6,
                     x->uc_copy_hash_ticks * 1e3 / xtd_cntfrq);
+        }
+        if (tcg_direct_early_lookup) {
+            fprintf(stderr, "direct: unit cache before the lock: found %"
+                    PRIu64 " (refused under the lock %" PRIu64 "), nothing %"
+                    PRIu64 ", left to the lock %" PRIu64 "; %.1f ms\n",
+                    x->uc_early, x->uc_early_refused, x->uc_early_miss,
+                    x->uc_early_left, x->uc_early_ticks * 1e3 / xtd_cntfrq);
         }
     }
     for (int i = 0; i < 2; i++) {

@@ -937,6 +937,14 @@ extern int tcg_direct_cache;
  * tcg_foreign_run), or after cpu_exec has returned for it (leave).
  */
 extern bool tcg_direct_stay;
+/*
+ * x-direct-early-lookup: with x-direct-cache, a route's unit is looked up
+ * in the translation cache's files before the mmap lock is taken (under
+ * the translators' shared lock), so that the lock is held only to check
+ * the record against memory again and publish it.  Outside the files'
+ * fingerprint: it changes when a record is found, not what is kept.
+ */
+extern bool tcg_direct_early_lookup;
 extern bool (*tcg_direct_ok)(void);
 extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 
