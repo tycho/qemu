@@ -2385,7 +2385,7 @@ static bool ucache_env_ok(const char *name)
 {
     static const char *const ok[] = {
         "XTCG_DIRECT_STATS", "XTCG_DIRECT_PROF", "XTCG_DIRECT_COUNT",
-        "XTCG_DIRECT_MAP",
+        "XTCG_DIRECT_MAP", "XTCG_DIRECT_BOUNCE", "XTCG_DIRECT_BOUNCE_ENDS",
     };
 
     if (!g_str_has_prefix(name, "XTCG_DIRECT_") &&
