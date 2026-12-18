@@ -2075,10 +2075,16 @@ static bool urec_valid(const uint8_t *rec, size_t room, uint64_t fp,
     urec_layout(h, rec, v, bytes);
     *why = XTD_UREC_SHAPE;
     for (int k = 0; k < v->insns; k++) {
-        vaddr end = v->insn[k] + v->insn_len[k];
+        vaddr end;
 
+        /* Within lo .. hi before its end is taken, so that it can't wrap. */
         if (v->insn_len[k] == 0 || v->insn_len[k] > 15 ||
-            (k == 0 && v->insn[k] != v->lo) ||
+            v->insn[k] < v->lo || v->insn[k] >= v->hi ||
+            v->insn_len[k] > v->hi - v->insn[k]) {
+            return false;
+        }
+        end = v->insn[k] + v->insn_len[k];
+        if ((k == 0 && v->insn[k] != v->lo) ||
             (k + 1 < v->insns ? end > v->insn[k + 1] : end != v->hi)) {
             return false;
         }
