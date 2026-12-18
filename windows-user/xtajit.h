@@ -369,6 +369,7 @@ void xt_internal_stop(void);
 void xt_internal_alert(void);
 bool xt_internal_stopping(void);
 bool xt_internal_alertable(void);
+bool xt_internal_thread(HANDLE h);
 G_NORETURN void xt_internal_park(void);
 extern __thread bool xt_internal_self;
 
@@ -422,6 +423,8 @@ typedef enum XtTpId {
     XT_TP_INTERNAL_END,
     XT_TP_INTERNAL_ADMIT,           /* _beginthreadex's, before it: routine */
     XT_TP_INTERNAL_CREATED,         /* the thread made, its id unpublished */
+    XT_TP_INTERNAL_BY_START,        /* the freeze's judgement by start: tid */
+    XT_TP_INTERNAL_PARKING,         /* out of its exemption, not parked: slot */
     XT_TP_ENGINE_STARTING = 56,     /* the engine's bring-up, state 1 */
     XT_TP_ENGINE_ELECTED,           /* its starter's handle out, state 0 */
     XT_TP_ENGINE_WAIT,              /* a waiter, the state it read */
@@ -516,6 +519,7 @@ void *xt_alloc_direct(size_t len);
 /* An internal thread's gate (arm64ec-gate.c), first thing in its start. */
 void xt_gate_install_internal(void);
 void xt_gate_end_internal(void);
+void xt_gate_internal_done(void);
 #endif
 size_t xt_emutls_roots(void);
 
