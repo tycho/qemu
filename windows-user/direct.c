@@ -3003,10 +3003,11 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
             return 0;
         }
     }
-    if (host > XTD_TCG && tcg && xtd_test_resentry && xtd_route_why) {
-        r = r ? r : route_find(pc, false);
-        if (r && qatomic_read(&xtd_route_why[r - xtd_routes]) ==
-                 XTD_END_RESIDENT) {
+    if (host > XTD_TCG && tcg && xtd_test_resentry) {
+        /* Any RIP into the unit: its entry, a landing or a join. */
+        XtdUnitInfo *u = unit_at(host);
+
+        if (u && qatomic_read(&u->resident)) {
             act_inc(&xtd_stats.resentry_refused);
             *why = XTD_END_RESIDENT;
             return 0;
@@ -3297,21 +3298,9 @@ static void make_resident(XtdUnitInfo *ui)
         if (ui->retired || ui->resident) {
             break;
         }
-        if (xtd_test_resentry && xtd_route_why) {
+        if (xtd_test_resentry) {
             /* Only TCG's entries refused: routes, links and table stay. */
-            ui->resident = true;
-            for (unsigned k = 0; k < ui->npcs; k++) {
-                XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
-
-                if (r) {
-                    uintptr_t h = qatomic_read(&r->host);
-
-                    if (h >= ui->start && h < ui->end) {
-                        qatomic_set(&xtd_route_why[r - xtd_routes],
-                                    XTD_END_RESIDENT);
-                    }
-                }
-            }
+            qatomic_set(&ui->resident, true);
             xtd_stats.resident++;
             break;
         }
