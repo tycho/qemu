@@ -724,6 +724,7 @@ static int process_init(void)
           !_beginthreadex(NULL, 0, rcu_stress_watchdog, NULL, 0, NULL)))) {
         return -1;
     }
+    xt_direct_prefault_start();
     return 0;
 }
 

@@ -823,6 +823,8 @@ void xt_cache_files_init(CPUState *first);
  * activation); a ring push or pop into the ring's guard, recentred.
  */
 void xt_direct_init(void);
+/* x-direct-prefault's helper, started once the settings are applied. */
+void xt_direct_prefault_start(void);
 /*
  * direct-asm.S: enter a unit, STATE's guest state (XtDirectState) in the
  * direct ABI's registers and env in x28, at CODE.  Units leave through
