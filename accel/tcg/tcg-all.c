@@ -1212,6 +1212,16 @@ static void tcg_set_direct_exec(Object *obj, const char *value, Error **errp)
     }
 }
 
+static bool tcg_get_direct_prefault(Object *obj, Error **errp)
+{
+    return tcg_direct_prefault;
+}
+
+static void tcg_set_direct_prefault(Object *obj, bool value, Error **errp)
+{
+    tcg_direct_prefault = value;
+}
+
 static const char *const tcg_direct_cache_names[] = {
     [TCG_DIRECT_CACHE_OFF] = "off",
     [TCG_DIRECT_CACHE_ON] = "on",
@@ -2127,6 +2137,15 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "units in the translation cache's files, and install them from "
         "there: units of image code (on), or also of code outside any "
         "image, at the same address (copies)");
+
+    object_class_property_add_bool(oc, "x-direct-prefault",
+                                   tcg_get_direct_prefault,
+                                   tcg_set_direct_prefault);
+    object_class_property_set_description(oc, "x-direct-prefault",
+        "With x-direct: a helper thread touches, ahead of use, the cached "
+        "records of the images units are looked up in, the code buffer "
+        "past what is used, and the hash tables of programs with many "
+        "cached units");
 
     object_class_property_add_bool(oc, "x-ecfast", tcg_get_ecfast,
                                    tcg_set_ecfast);

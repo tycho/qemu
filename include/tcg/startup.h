@@ -937,6 +937,15 @@ extern int tcg_direct_cache;
  * tcg_foreign_run), or after cpu_exec has returned for it (leave).
  */
 extern bool tcg_direct_stay;
+/*
+ * x-direct-prefault: a helper thread touches, ahead of the threads that
+ * would fault on them, the pages x-direct is about to use: the records of
+ * the images it looks units up in, in the translation cache's files; a
+ * window of its code buffer past what is used; and, for a program with
+ * many cached units, its hash tables.  Outside the files' fingerprint: it
+ * changes when pages fault, not what is kept or emitted.
+ */
+extern bool tcg_direct_prefault;
 extern bool (*tcg_direct_ok)(void);
 extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 

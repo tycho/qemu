@@ -513,6 +513,350 @@ static int xtd_poll_off(void)
     return (int)(offsetof(CPUState, neg.icount_decr.u32) - sizeof(CPUState));
 }
 
+/*
+ * x-direct-prefault: a helper thread touches, ahead of the engine's
+ * threads, the pages they are about to take first-touch faults on, which
+ * they would otherwise take under the mmap lock:
+ *
+ * - the records of each image units are looked up in (the first lookup in
+ *   an image queues it): each page of the image's envelopes in each pack
+ *   of the translation cache's snapshot, once and in the file's order, and
+ *   each segment whole, once;
+ * - the code buffer's XTD_PF_WINDOW past what is used, moved on by
+ *   publish each XTD_PF_STEP;
+ * - the route, join and pending-link tables, whole, when the
+ *   XTD_PF_TABLES'th unit is published: hash tables, of which that many
+ *   units' entries touch most pages anyway.
+ *
+ * It changes no value.  File pages are read, guarded; the code buffer and
+ * tables, which the engine writes meanwhile, get atomic adds of 0 in
+ * assembly (FEAT_LSE; without it they are left alone): one indivisible
+ * read-modify-write of the same value, which a racing store lands before
+ * or after, and which isn't a C access to race with the engine's.
+ *
+ * The files are walked a chunk of XTD_PF_CHUNK index slots or pages at a
+ * time, each under the RCU read lock, against the snapshot's generation;
+ * an image's walk ends if the snapshot is replaced.  An image's pages are
+ * marked in a bitmap, then touched in order.  The files' reads are held
+ * to an allowance that grows with the code published, XTD_PF_FILES_STEP
+ * per XTD_PF_STEP from XTD_PF_FILES_BASE up to XTD_PF_FILES_MAX: a
+ * process that doesn't run much of an image's cached code doesn't read
+ * all its records.  The code window and the tables come before the next
+ * chunk.
+ *
+ * A chunk may overrun the allowance by up to a chunk.  A damaged index
+ * entry ends the listing of its file, whose pages marked so far are
+ * touched; a fault ends the touching of a file.
+ *
+ * The helper is created with the module's other internal threads, once
+ * the settings are applied (xt_direct_prefault_start), never later, so
+ * its creation can't race the process's end.  Requests are made under the
+ * mmap lock and stored with release, then the helper is alerted; it
+ * sleeps alertably, so an alert while it is awake ends its next sleep,
+ * and the process's end (xt_internal_alert) wakes it to park.  None is
+ * made once the process is ending.  The helper checks for a stop request
+ * at each index slot and page.  If the registry couldn't keep its handle,
+ * which that wake-up needs, it sleeps in XTD_PF_IDLE_MS slices instead.
+ */
+#define XTD_PF_IMGS         64
+#define XTD_PF_SEGS         32
+#define XTD_PF_WINDOW       (8 * MiB)
+#define XTD_PF_STEP         (2 * MiB)
+#define XTD_PF_TABLES       1024
+#define XTD_PF_CHUNK        256
+#define XTD_PF_IDLE_MS      50
+#define XTD_PF_FILES_BASE   (8 * MiB)
+#define XTD_PF_FILES_STEP   (8 * MiB)
+#define XTD_PF_FILES_MAX    (128 * MiB)
+
+NTSTATUS NTAPI NtAlertThread(HANDLE);
+NTSTATUS NTAPI NtDelayExecution(BOOLEAN, PLARGE_INTEGER);
+
+static HANDLE xtd_pf_thread;        /* set with qatomic_set */
+static uint64_t xtd_pf_img[XTD_PF_IMGS];
+static uint32_t xtd_pf_nimg;        /* stored with release, after the id */
+static uint64_t xtd_pf_seen;        /* the last image asked for */
+static bool xtd_pf_seen_ok;
+static size_t xtd_pf_code_end;      /* page-aligned, stored with release */
+static size_t xtd_pf_code_next;     /* SIZE_MAX: the helper is off */
+static bool xtd_pf_tables;          /* asked for: stored with release */
+/* The helper's, read with qatomic_read while it may run. */
+static struct {
+    uint64_t file_pages, file_bytes, code_pages, ticks;
+    uint32_t walked, stale, files, waits;
+    bool tables;
+} xtd_pf_stats;
+
+/* The helper's own: its walk through the images' records. */
+enum { PF_START, PF_LIST, PF_TOUCH };
+static struct {
+    uint32_t img;               /* the image walked, in xtd_pf_img */
+    bool active;
+    uint64_t gen;               /* the snapshot's it walks */
+    int file, phase;
+    uint32_t slot, slot_end;    /* PF_LIST: the index slots left */
+    uint32_t page, npages;      /* PF_TOUCH: the next page, the file's */
+    uint64_t spent;             /* the files' bytes read */
+    bool waiting;               /* for a larger allowance */
+    uint64_t segs[XTD_PF_SEGS]; /* the segments walked: header checksums */
+    int nseg;
+} pf;
+static unsigned long pf_bits[BITS_TO_LONGS(TCG_CACHE_FILE_PAGES)];
+
+/* The pages of [@base, @base + @size) touched: their count. */
+static uint64_t prefault_rw(void *base, size_t size)
+{
+    uint64_t n = 0;
+
+    for (size_t o = 0; o < size && !xt_internal_stopping(); o += 4096, n++) {
+        asm volatile(".arch_extension lse\n\tstadd wzr, [%0]"
+                     : : "r"((uint8_t *)base + o) : "memory");
+    }
+    return n;
+}
+
+/* A chunk of file @f's part of the walk; the next file once it's done. */
+static void prefault_file_chunk(const TCGCacheFile *f)
+{
+    uint32_t k = 0;
+
+    switch (pf.phase) {
+    case PF_START:
+        pf.npages = MIN(DIV_ROUND_UP(f->size, 4096), TCG_CACHE_FILE_PAGES);
+        pf.page = 0;
+        bitmap_zero(pf_bits, pf.npages);
+        if (f->hdr.magic != TCG_CACHE_PACK_MAGIC) {
+            bool seen = false;
+
+            for (int j = 0; j < pf.nseg && !seen; j++) {
+                seen = pf.segs[j] == f->hdr.check;
+            }
+            if (seen || pf.nseg == XTD_PF_SEGS) {
+                pf.file++;
+                break;
+            }
+            pf.segs[pf.nseg++] = f->hdr.check;
+            bitmap_set(pf_bits, 0, pf.npages);
+            pf.phase = PF_TOUCH;
+        } else {
+            uint32_t n = tcg_cache_file_img_slots(f, xtd_pf_img[pf.img],
+                                                  &pf.slot);
+
+            if (!n) {
+                pf.file++;
+                break;
+            }
+            pf.slot_end = pf.slot + n;
+            pf.phase = PF_LIST;
+        }
+        qatomic_inc(&xtd_pf_stats.files);
+        break;
+    case PF_LIST:
+        for (; k < XTD_PF_CHUNK && pf.slot < pf.slot_end &&
+             !xt_internal_stopping(); k++, pf.slot++) {
+            if (!tcg_cache_file_mark(f, pf.slot, pf_bits)) {
+                pf.slot = pf.slot_end;
+                break;
+            }
+        }
+        pf.spent += k * sizeof(TCGCacheIdx);
+        if (pf.slot >= pf.slot_end) {
+            pf.phase = PF_TOUCH;
+        }
+        break;
+    case PF_TOUCH:
+        for (; k < XTD_PF_CHUNK && !xt_internal_stopping(); k++) {
+            pf.page = find_next_bit(pf_bits, pf.npages, pf.page);
+            if (pf.page >= pf.npages ||
+                !tcg_cache_file_touch(f, (uint64_t)pf.page * 4096)) {
+                pf.page = pf.npages;
+                break;
+            }
+            pf.page++;
+        }
+        pf.spent += (uint64_t)k * 4096;
+        qatomic_add(&xtd_pf_stats.file_pages, k);
+        if (pf.page >= pf.npages) {
+            pf.file++;
+            pf.phase = PF_START;
+        }
+        break;
+    }
+}
+
+/* A chunk of the images' records' walk: false if there is none to do now. */
+static bool prefault_files_step(uint32_t nimg)
+{
+    size_t code = qatomic_read(&xtd_code_used);
+    uint64_t allow = MIN(XTD_PF_FILES_MAX, XTD_PF_FILES_BASE +
+                         code / XTD_PF_STEP * XTD_PF_FILES_STEP);
+    bool ended = false;
+
+    if (!pf.active && pf.img == nimg) {
+        return false;
+    }
+    if (pf.spent >= allow) {
+        if (!pf.waiting) {
+            qatomic_inc(&xtd_pf_stats.waits);
+        }
+        pf.waiting = true;
+        return false;
+    }
+    pf.waiting = false;
+    WITH_RCU_READ_LOCK_GUARD() {
+        TCGCacheSnap *snap = qatomic_rcu_read(&tcg_cache_snap);
+
+        if (!pf.active) {
+            pf.active = true;
+            pf.gen = snap ? snap->gen : 0;
+            pf.file = 0;
+            pf.phase = PF_START;
+        }
+        if (!snap || snap->gen != pf.gen) {
+            qatomic_inc(&xtd_pf_stats.stale);
+            ended = true;
+        } else if (pf.file >= snap->n) {
+            qatomic_inc(&xtd_pf_stats.walked);
+            ended = true;
+        } else {
+            prefault_file_chunk(&snap->f[pf.file]);
+        }
+    }
+    if (ended) {
+        pf.active = false;
+        pf.img++;
+    }
+    qatomic_set(&xtd_pf_stats.file_bytes, pf.spent);
+    return true;
+}
+
+static unsigned __stdcall prefault_main(void *arg)
+{
+    LARGE_INTEGER forever = { .QuadPart = INT64_MIN };
+    LARGE_INTEGER slice = { .QuadPart = -XTD_PF_IDLE_MS * 10000LL };
+    bool lse = cpuinfo & CPUINFO_LSE;
+    bool tables_done = false, alertable = xt_internal_alertable();
+    size_t code_done = 0;
+
+    if (xt_internal_stopping()) {
+        xt_internal_park();
+    }
+    xt_rcu_ensure();
+    for (;;) {
+        uint32_t nimg = qatomic_load_acquire(&xtd_pf_nimg);
+        size_t end = qatomic_load_acquire(&xtd_pf_code_end);
+        bool tables = !tables_done && qatomic_load_acquire(&xtd_pf_tables);
+        uint64_t t0 = ticks_now();
+
+        /* The process's end: here it holds nothing. */
+        if (xt_internal_stopping()) {
+            xt_internal_park();
+        }
+        if (tables) {
+            if (lse) {
+                size_t pages = ((sizeof(XtdRoute) << XTD_ROUTE_BITS) +
+                                (sizeof(XtdJoin) << XTD_JOIN_BITS) +
+                                (sizeof(uint32_t) << XTD_PEND_BITS)) / 4096;
+
+                pages -= prefault_rw(xtd_routes,
+                                     sizeof(XtdRoute) << XTD_ROUTE_BITS);
+                pages -= prefault_rw(xtd_joins,
+                                     sizeof(XtdJoin) << XTD_JOIN_BITS);
+                pages -= prefault_rw(xtd_pend,
+                                     sizeof(uint32_t) << XTD_PEND_BITS);
+                qatomic_set(&xtd_pf_stats.tables, pages == 0);
+            }
+            tables_done = true;
+        } else if (code_done < end) {
+            if (lse) {
+                /* From the first page with nothing in it. */
+                size_t from = ROUND_UP(qatomic_read(&xtd_code_used), 4096);
+
+                from = MAX(from, code_done);
+                if (from < end) {
+                    qatomic_add(&xtd_pf_stats.code_pages,
+                                prefault_rw(xtd_code + from, end - from));
+                }
+            }
+            code_done = end;
+        } else if (!prefault_files_step(nimg)) {
+            NtDelayExecution(TRUE, alertable ? &forever : &slice);
+            continue;
+        }
+        qatomic_add(&xtd_pf_stats.ticks, ticks_now() - t0);
+    }
+    return 0;
+}
+
+/* Whether requests are made: the helper runs, and the process isn't ending. */
+static bool prefault_ready(void)
+{
+    if (!xtd_pf_thread || xt_internal_stopping()) {
+        xtd_pf_code_next = SIZE_MAX;
+        return false;
+    }
+    return true;
+}
+
+/*
+ * The helper started, with x-direct-prefault, once the settings are
+ * applied (x-direct is set up before the others are), with the module's
+ * other internal threads.
+ */
+void xt_direct_prefault_start(void)
+{
+    if (tcg_direct && tcg_direct_prefault) {
+        qatomic_set(&xtd_pf_thread,
+                    (HANDLE)_beginthreadex(NULL, 0, prefault_main, NULL, 0,
+                                           NULL));
+    }
+}
+
+/* The code buffer's window moved on past what is used: under the lock. */
+static void prefault_code(void)
+{
+    if (!prefault_ready()) {
+        return;
+    }
+    /* At the step's boundaries, where the files' allowance grows too. */
+    xtd_pf_code_next = ROUND_UP(xtd_code_used + 1, XTD_PF_STEP);
+    qatomic_store_release(&xtd_pf_code_end,
+                          MIN(ROUND_UP(xtd_code_used + XTD_PF_WINDOW, 4096),
+                              XTD_CODE_SIZE));
+    NtAlertThread(xtd_pf_thread);
+}
+
+/* The tables asked for: under the lock. */
+static void prefault_tables(void)
+{
+    if (prefault_ready()) {
+        qatomic_store_release(&xtd_pf_tables, true);
+        NtAlertThread(xtd_pf_thread);
+    }
+}
+
+/* Image @id's records to be touched: under the mmap lock. */
+static void prefault_image(uint64_t id)
+{
+    uint32_t n = xtd_pf_nimg;
+
+    if ((xtd_pf_seen_ok && id == xtd_pf_seen) || !prefault_ready()) {
+        return;
+    }
+    xtd_pf_seen = id;
+    xtd_pf_seen_ok = true;
+    for (uint32_t i = 0; i < n; i++) {
+        if (xtd_pf_img[i] == id) {
+            return;
+        }
+    }
+    if (n < XTD_PF_IMGS) {
+        xtd_pf_img[n] = id;
+        qatomic_store_release(&xtd_pf_nimg, n + 1);
+        NtAlertThread(xtd_pf_thread);
+    }
+}
+
 /* The host can run units, and the engine is set up: x-direct's check. */
 static bool xtd_ok(void)
 {
@@ -674,7 +1018,7 @@ static bool xtd_ok(void)
     xtd_disp = (uintptr_t)w;
     xtd_out = (uintptr_t)(w + 8);
     xtd_exit_lit = w + 12;
-    xtd_code_used = 96;
+    qatomic_set(&xtd_code_used, 96);
     FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     for (unsigned i = 0; i < 2u << XTD_LUT_BITS; i += 2) {
         xtd_lut[i] = 0;                 /* empty: {0, the miss path} */
@@ -1397,7 +1741,10 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         route_tcg(r, XTD_END_FULL);
         return XTD_TCG;
     }
-    xtd_code_used += need;
+    qatomic_set(&xtd_code_used, xtd_code_used + need);
+    if (xtd_code_used >= xtd_pf_code_next) {
+        prefault_code();
+    }
     /* Its exits to published units linked before its code is visible. */
     for (int k = 0; xtd_link && k < v->nlink; k++) {
         vaddr rip = v->link_rip[k];
@@ -1462,6 +1809,9 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         }
     }
     qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
+    if (xtd_nunits == XTD_PF_TABLES) {
+        prefault_tables();
+    }
 
     host = (uintptr_t)dst;
     qatomic_store_release(&r->host, host);
@@ -2108,6 +2458,7 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
         qatomic_set(&tcg_cache_file_missed, true);
         return 0;
     }
+    prefault_image(id);
     tcg_cache_snap_select(snap, kind, id, rva, hflags, cs_base, 0, xtd_uc_buf,
                           sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
                           ucache_use, &u, xtd_stats.uc_rejects);
@@ -3555,6 +3906,21 @@ void xt_direct_print_stats(void)
                     xtd_stats.pub_ticks[i][1] * us,
                     xtd_stats.pub_ticks[i][2] * us);
         }
+    }
+    if (qatomic_read(&xtd_pf_thread)) {
+        fprintf(stderr, "direct: prefault: images asked %u, walked %u (ended "
+                "by a new snapshot %u; files %u), file pages %" PRIu64
+                " (%.1f MB read, waits for the allowance %u), code pages %"
+                PRIu64 ", tables %s, busy %.1f ms\n",
+                qatomic_read(&xtd_pf_nimg), qatomic_read(&xtd_pf_stats.walked),
+                qatomic_read(&xtd_pf_stats.stale),
+                qatomic_read(&xtd_pf_stats.files),
+                qatomic_read(&xtd_pf_stats.file_pages),
+                qatomic_read(&xtd_pf_stats.file_bytes) / 1e6,
+                qatomic_read(&xtd_pf_stats.waits),
+                qatomic_read(&xtd_pf_stats.code_pages),
+                qatomic_read(&xtd_pf_stats.tables) ? "touched" : "not touched",
+                qatomic_read(&xtd_pf_stats.ticks) * 1e3 / xtd_cntfrq);
     }
     fprintf(stderr, "direct: building (declines included) %" PRIu64 " ms\n",
             xtd_cntfrq ? xtd_stats.build_ticks * 1000 / xtd_cntfrq : 0);
