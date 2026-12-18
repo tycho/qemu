@@ -3235,35 +3235,60 @@ static const TCGOutOpLea outop_lea = {
  * - a copy of one input with up to two elements inserted (INS);
  * - TBL of one input, or TBL of one then TBX of the other, with index
  *   vectors from the constant pool.
+ *
+ * The list depends only on whether a1 and a2 are one register, so it is
+ * built once for each case, with operands named as inputs (0 for a1, 1
+ * for a2) and bound to registers when a candidate is emitted.
  */
 typedef struct PermCand {
-    void (*emit)(TCGContext *s, const struct PermCand *c, TCGReg rd);
+    void (*emit)(TCGContext *s, const struct PermCand *c, TCGReg rd,
+                 const TCGReg *reg);
     AArch64Insn insn;
-    unsigned size;              /* log2 of the element size in bytes */
-    TCGReg n, m;
-    unsigned imm;
+    uint8_t size;               /* log2 of the element size in bytes */
+    uint8_t n, m;               /* inputs: 0 for a1, 1 for a2 */
+    uint8_t imm;
     uint8_t bytes[16];          /* result, as indices into a1:a2 */
 } PermCand;
 
-static void perm_emit_rrr(TCGContext *s, const PermCand *c, TCGReg rd)
+#define PERM_MAX_CANDS 228
+
+/*
+ * The candidates for one or two input registers, in list order, and for
+ * each value of a candidate's first result byte, its candidates in list
+ * order: idx[first[b]] to idx[first[b + 1] - 1].
+ */
+typedef struct PermTable {
+    PermCand cand[PERM_MAX_CANDS];
+    unsigned count;
+    uint16_t first[33];
+    uint16_t idx[PERM_MAX_CANDS];
+} PermTable;
+
+static PermTable perm_tables[2];        /* one input register, two */
+
+static void perm_emit_rrr(TCGContext *s, const PermCand *c, TCGReg rd,
+                          const TCGReg *reg)
 {
-    tcg_out_insn_qrrr_e(s, c->insn, 1, c->size, rd, c->n, c->m);
+    tcg_out_insn_qrrr_e(s, c->insn, 1, c->size, rd, reg[c->n], reg[c->m]);
 }
 
-static void perm_emit_ext(TCGContext *s, const PermCand *c, TCGReg rd)
+static void perm_emit_ext(TCGContext *s, const PermCand *c, TCGReg rd,
+                          const TCGReg *reg)
 {
-    tcg_out32(s, Iqrrr_e_EXT | 1 << 30 | (c->m & 0x1f) << 16 | c->imm << 11
-              | (c->n & 0x1f) << 5 | (rd & 0x1f));
+    tcg_out32(s, Iqrrr_e_EXT | 1 << 30 | (reg[c->m] & 0x1f) << 16
+              | c->imm << 11 | (reg[c->n] & 0x1f) << 5 | (rd & 0x1f));
 }
 
-static void perm_emit_rr(TCGContext *s, const PermCand *c, TCGReg rd)
+static void perm_emit_rr(TCGContext *s, const PermCand *c, TCGReg rd,
+                         const TCGReg *reg)
 {
-    tcg_out_insn_qrr_e(s, c->insn, 1, c->size, rd, c->n);
+    tcg_out_insn_qrr_e(s, c->insn, 1, c->size, rd, reg[c->n]);
 }
 
-static void perm_emit_dup(TCGContext *s, const PermCand *c, TCGReg rd)
+static void perm_emit_dup(TCGContext *s, const PermCand *c, TCGReg rd,
+                          const TCGReg *reg)
 {
-    tcg_out_insn(s, simd_copy, DUP, 1, rd, c->n,
+    tcg_out_insn(s, simd_copy, DUP, 1, rd, reg[c->n],
                  (c->imm << (c->size + 1)) | (1 << c->size), 0);
 }
 
@@ -3294,17 +3319,19 @@ static unsigned perm_rrr_src(AArch64Insn insn, unsigned ne, unsigned e)
  * Record candidate c, whose result bytes are given in terms of its own
  * operands (0-15 for n, 16-31 for m), in a1:a2 terms.
  */
-static void perm_add(PermCand *list, unsigned *count, PermCand c,
-                     const uint8_t *opbytes, unsigned nx, unsigned mx)
+static void perm_add(PermTable *t, PermCand c, const uint8_t *opbytes)
 {
+    unsigned nx = 16 * c.n, mx = 16 * c.m;
+
     for (int i = 0; i < 16; i++) {
         c.bytes[i] = opbytes[i] < 16 ? nx + opbytes[i]
                                      : mx + opbytes[i] - 16;
     }
-    list[(*count)++] = c;
+    tcg_debug_assert(t->count < PERM_MAX_CANDS);
+    t->cand[t->count++] = c;
 }
 
-static unsigned perm_list(PermCand *list, TCGReg a1, TCGReg a2)
+static void perm_build(PermTable *t, int nsrc)
 {
     static const AArch64Insn rrr[] = {
         Iqrrr_e_ZIP1, Iqrrr_e_ZIP2, Iqrrr_e_UZP1,
@@ -3313,11 +3340,10 @@ static unsigned perm_list(PermCand *list, TCGReg a1, TCGReg a2)
     static const AArch64Insn rev[] = {
         Iqrr_e_REV64, Iqrr_e_REV32, Iqrr_e_REV16,
     };
-    TCGReg reg[2] = { a1, a2 };
-    int nsrc = a1 == a2 ? 1 : 2;
-    unsigned count = 0;
+    unsigned n[33] = { 0 };
     uint8_t b[16];
 
+    t->count = 0;
     for (int x = 0; x < nsrc; x++) {
         for (unsigned sz = 0; sz < 4; sz++) {
             unsigned w = 1 << sz;
@@ -3326,9 +3352,10 @@ static unsigned perm_list(PermCand *list, TCGReg a1, TCGReg a2)
                 for (int i = 0; i < 16; i++) {
                     b[i] = j * w + i % w;
                 }
-                perm_add(list, &count, (PermCand){
-                    .emit = perm_emit_dup, .size = sz, .n = reg[x], .imm = j,
-                }, b, 16 * x, 16 * x);
+                perm_add(t, (PermCand){
+                    .emit = perm_emit_dup, .size = sz, .n = x, .m = x,
+                    .imm = j,
+                }, b);
             }
         }
         for (int k = 0; k < ARRAY_SIZE(rev); k++) {
@@ -3341,10 +3368,10 @@ static unsigned perm_list(PermCand *list, TCGReg a1, TCGReg a2)
                     unsigned base = i / span * span, off = i % span;
                     b[i] = base + (span - w - off / w * w) + off % w;
                 }
-                perm_add(list, &count, (PermCand){
+                perm_add(t, (PermCand){
                     .emit = perm_emit_rr, .insn = rev[k], .size = sz,
-                    .n = reg[x],
-                }, b, 16 * x, 16 * x);
+                    .n = x, .m = x,
+                }, b);
             }
         }
         for (int y = 0; y < nsrc; y++) {
@@ -3359,23 +3386,59 @@ static unsigned perm_list(PermCand *list, TCGReg a1, TCGReg a2)
                             b[e * w + i] = src * w + i;
                         }
                     }
-                    perm_add(list, &count, (PermCand){
+                    perm_add(t, (PermCand){
                         .emit = perm_emit_rrr, .insn = rrr[k], .size = sz,
-                        .n = reg[x], .m = reg[y],
-                    }, b, 16 * x, 16 * y);
+                        .n = x, .m = y,
+                    }, b);
                 }
             }
             for (unsigned k = 1; k < 16; k++) {
                 for (int i = 0; i < 16; i++) {
                     b[i] = i + k;
                 }
-                perm_add(list, &count, (PermCand){
-                    .emit = perm_emit_ext, .n = reg[x], .m = reg[y], .imm = k,
-                }, b, 16 * x, 16 * y);
+                perm_add(t, (PermCand){
+                    .emit = perm_emit_ext, .n = x, .m = y, .imm = k,
+                }, b);
             }
         }
     }
-    return count;
+
+    /* The buckets by first result byte, each in list order. */
+    for (unsigned k = 0; k < t->count; k++) {
+        n[t->cand[k].bytes[0] + 1]++;
+    }
+    t->first[0] = 0;
+    for (int v = 0; v < 32; v++) {
+        t->first[v + 1] = t->first[v] + n[v + 1];
+        n[v + 1] = t->first[v];
+    }
+    for (unsigned k = 0; k < t->count; k++) {
+        t->idx[n[t->cand[k].bytes[0] + 1]++] = k;
+    }
+}
+
+static void perm_init(void)
+{
+    perm_build(&perm_tables[0], 1);
+    perm_build(&perm_tables[1], 2);
+}
+
+/* Whether candidate c gives len bytes of want (len 16 or 8: its low half). */
+static bool perm_match(const PermCand *c, const uint8_t *want, int len)
+{
+    uint64_t c0, w0, c1, w1;
+
+    memcpy(&c0, c->bytes, 8);
+    memcpy(&w0, want, 8);
+    if (c0 != w0) {
+        return false;
+    }
+    if (len == 8) {
+        return true;
+    }
+    memcpy(&c1, c->bytes + 8, 8);
+    memcpy(&w1, want + 8, 8);
+    return c1 == w1;
 }
 
 /* Load the 16-byte constant idx into TCG_VEC_TMP0. */
@@ -3424,8 +3487,8 @@ static unsigned perm_ins_cost(const uint8_t *want, unsigned sz, int bx,
 static void tcg_out_perm_vec(TCGContext *s, unsigned vece, TCGReg a0,
                              TCGReg a1, TCGReg a2, uint32_t pattern)
 {
-    PermCand list[320];
-    unsigned es = 1 << vece, ne = 16 >> vece, count;
+    const PermTable *t;
+    unsigned es = 1 << vece, ne = 16 >> vece;
     unsigned best = UINT_MAX, half_cost[2];
     uint8_t want[16];
     TCGReg reg[2] = { a1, a2 };
@@ -3467,21 +3530,23 @@ static void tcg_out_perm_vec(TCGContext *s, unsigned vece, TCGReg a0,
         }
     }
 
-    /* One instruction. */
-    count = perm_list(list, a1, a2);
-    tcg_debug_assert(count <= ARRAY_SIZE(list));
-    for (unsigned k = 0; k < count; k++) {
-        if (!memcmp(list[k].bytes, want, 16)) {
-            list[k].emit(s, &list[k], a0);
+    /* One instruction: the first in list order that gives the result. */
+    t = &perm_tables[a1 != a2];
+    for (unsigned j = t->first[want[0]]; j < t->first[want[0] + 1]; j++) {
+        const PermCand *c = &t->cand[t->idx[j]];
+
+        if (perm_match(c, want, 16)) {
+            c->emit(s, c, a0, reg);
             return;
         }
     }
 
     /*
      * Two halves.  For each, the cheapest register that has it in its low
-     * 64 bits: an input (half[h] = -2 - x, free) or a candidate (1).  If
-     * the high half is an input that a0 is, and the low half is computed
-     * into a0, the high half is copied first.
+     * 64 bits: an input (half[h] = -2 - x, free) or a candidate (1), the
+     * last in list order that has it.  If the high half is an input that
+     * a0 is, and the low half is computed into a0, the high half is copied
+     * first.
      */
     for (int h = 0; h < 2; h++) {
         half_cost[h] = UINT_MAX;
@@ -3496,10 +3561,15 @@ static void tcg_out_perm_vec(TCGContext *s, unsigned vece, TCGReg a0,
                 half[h] = -2 - x;
             }
         }
-        for (unsigned k = 0; k < count && half_cost[h]; k++) {
-            if (!memcmp(list[k].bytes, want + 8 * h, 8)) {
-                half_cost[h] = 1;
-                half[h] = k;
+        if (half_cost[h]) {
+            unsigned v = want[8 * h];
+
+            for (unsigned j = t->first[v + 1]; j-- > t->first[v]; ) {
+                if (perm_match(&t->cand[t->idx[j]], want + 8 * h, 8)) {
+                    half_cost[h] = 1;
+                    half[h] = t->idx[j];
+                    break;
+                }
             }
         }
     }
@@ -3556,7 +3626,7 @@ static void tcg_out_perm_vec(TCGContext *s, unsigned vece, TCGReg a0,
         TCGReg rl, rh;
 
         if (half[1] >= 0) {
-            list[half[1]].emit(s, &list[half[1]], TCG_VEC_TMP0);
+            t->cand[half[1]].emit(s, &t->cand[half[1]], TCG_VEC_TMP0, reg);
             rh = TCG_VEC_TMP0;
         } else {
             rh = reg[-2 - half[1]];
@@ -3566,7 +3636,7 @@ static void tcg_out_perm_vec(TCGContext *s, unsigned vece, TCGReg a0,
             }
         }
         if (half[0] >= 0) {
-            list[half[0]].emit(s, &list[half[0]], a0);
+            t->cand[half[0]].emit(s, &t->cand[half[0]], a0, reg);
             rl = a0;
         } else {
             rl = reg[-2 - half[0]];
@@ -4385,6 +4455,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
 
 static void tcg_target_init(TCGContext *s)
 {
+    perm_init();
+
     tcg_target_available_regs[TCG_TYPE_I32] = 0xffffffffu;
     tcg_target_available_regs[TCG_TYPE_I64] = 0xffffffffu;
     tcg_target_available_regs[TCG_TYPE_V64] = 0xffffffff00000000ull;
