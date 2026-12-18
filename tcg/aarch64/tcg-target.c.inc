@@ -5920,6 +5920,623 @@ static void tcg_out_perm_vec(TCGContext *s, unsigned vece, TCGReg a0,
     }
 }
 
+
+/* The old implementation, kept for the check below. */
+typedef struct PermCandOld {
+    void (*emit)(TCGContext *s, const struct PermCandOld *c, TCGReg rd);
+    AArch64Insn insn;
+    unsigned size;              /* log2 of the element size in bytes */
+    TCGReg n, m;
+    unsigned imm;
+    uint8_t bytes[16];          /* result, as indices into a1:a2 */
+} PermCandOld;
+
+static void perm_old_emit_rrr(TCGContext *s, const PermCandOld *c, TCGReg rd)
+{
+    tcg_out_insn_qrrr_e(s, c->insn, 1, c->size, rd, c->n, c->m);
+}
+
+static void perm_old_emit_ext(TCGContext *s, const PermCandOld *c, TCGReg rd)
+{
+    tcg_out32(s, Iqrrr_e_EXT | 1 << 30 | (c->m & 0x1f) << 16 | c->imm << 11
+              | (c->n & 0x1f) << 5 | (rd & 0x1f));
+}
+
+static void perm_old_emit_rr(TCGContext *s, const PermCandOld *c, TCGReg rd)
+{
+    tcg_out_insn_qrr_e(s, c->insn, 1, c->size, rd, c->n);
+}
+
+static void perm_old_emit_dup(TCGContext *s, const PermCandOld *c, TCGReg rd)
+{
+    tcg_out_insn(s, simd_copy, DUP, 1, rd, c->n,
+                 (c->imm << (c->size + 1)) | (1 << c->size), 0);
+}
+
+/* The element an instruction takes for element e, from n (0..ne-1) or m. */
+static unsigned perm_old_rrr_src(AArch64Insn insn, unsigned ne, unsigned e)
+{
+    unsigned h = ne / 2;
+
+    switch (insn) {
+    case Iqrrr_e_ZIP1:
+        return (e & 1 ? ne : 0) + e / 2;
+    case Iqrrr_e_ZIP2:
+        return (e & 1 ? ne : 0) + h + e / 2;
+    case Iqrrr_e_UZP1:
+        return e < h ? 2 * e : ne + 2 * (e - h);
+    case Iqrrr_e_UZP2:
+        return e < h ? 2 * e + 1 : ne + 2 * (e - h) + 1;
+    case Iqrrr_e_TRN1:
+        return e & 1 ? ne + e - 1 : e;
+    case Iqrrr_e_TRN2:
+        return e & 1 ? ne + e : e + 1;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+/*
+ * Record candidate c, whose result bytes are given in terms of its own
+ * operands (0-15 for n, 16-31 for m), in a1:a2 terms.
+ */
+static void perm_old_add(PermCandOld *list, unsigned *count, PermCandOld c,
+                     const uint8_t *opbytes, unsigned nx, unsigned mx)
+{
+    for (int i = 0; i < 16; i++) {
+        c.bytes[i] = opbytes[i] < 16 ? nx + opbytes[i]
+                                     : mx + opbytes[i] - 16;
+    }
+    list[(*count)++] = c;
+}
+
+static unsigned perm_old_list(PermCandOld *list, TCGReg a1, TCGReg a2)
+{
+    static const AArch64Insn rrr[] = {
+        Iqrrr_e_ZIP1, Iqrrr_e_ZIP2, Iqrrr_e_UZP1,
+        Iqrrr_e_UZP2, Iqrrr_e_TRN1, Iqrrr_e_TRN2,
+    };
+    static const AArch64Insn rev[] = {
+        Iqrr_e_REV64, Iqrr_e_REV32, Iqrr_e_REV16,
+    };
+    TCGReg reg[2] = { a1, a2 };
+    int nsrc = a1 == a2 ? 1 : 2;
+    unsigned count = 0;
+    uint8_t b[16];
+
+    for (int x = 0; x < nsrc; x++) {
+        for (unsigned sz = 0; sz < 4; sz++) {
+            unsigned w = 1 << sz;
+
+            for (unsigned j = 0; j < 16 / w; j++) {
+                for (int i = 0; i < 16; i++) {
+                    b[i] = j * w + i % w;
+                }
+                perm_old_add(list, &count, (PermCandOld){
+                    .emit = perm_old_emit_dup, .size = sz, .n = reg[x], .imm = j,
+                }, b, 16 * x, 16 * x);
+            }
+        }
+        for (int k = 0; k < ARRAY_SIZE(rev); k++) {
+            unsigned span = 8 >> k;     /* container: 8, 4, 2 bytes */
+
+            for (unsigned sz = 0; (1u << sz) < span; sz++) {
+                unsigned w = 1 << sz;
+
+                for (int i = 0; i < 16; i++) {
+                    unsigned base = i / span * span, off = i % span;
+                    b[i] = base + (span - w - off / w * w) + off % w;
+                }
+                perm_old_add(list, &count, (PermCandOld){
+                    .emit = perm_old_emit_rr, .insn = rev[k], .size = sz,
+                    .n = reg[x],
+                }, b, 16 * x, 16 * x);
+            }
+        }
+        for (int y = 0; y < nsrc; y++) {
+            for (unsigned sz = 0; sz < 4; sz++) {
+                unsigned w = 1 << sz, ne = 16 / w;
+
+                for (int k = 0; k < ARRAY_SIZE(rrr); k++) {
+                    for (unsigned e = 0; e < ne; e++) {
+                        unsigned src = perm_old_rrr_src(rrr[k], ne, e);
+
+                        for (unsigned i = 0; i < w; i++) {
+                            b[e * w + i] = src * w + i;
+                        }
+                    }
+                    perm_old_add(list, &count, (PermCandOld){
+                        .emit = perm_old_emit_rrr, .insn = rrr[k], .size = sz,
+                        .n = reg[x], .m = reg[y],
+                    }, b, 16 * x, 16 * y);
+                }
+            }
+            for (unsigned k = 1; k < 16; k++) {
+                for (int i = 0; i < 16; i++) {
+                    b[i] = i + k;
+                }
+                perm_old_add(list, &count, (PermCandOld){
+                    .emit = perm_old_emit_ext, .n = reg[x], .m = reg[y], .imm = k,
+                }, b, 16 * x, 16 * y);
+            }
+        }
+    }
+    return count;
+}
+
+/* Load the 16-byte constant idx into TCG_VEC_TMP0. */
+static void perm_old_load_index(TCGContext *s, const uint8_t *idx)
+{
+    uint64_t lo, hi;
+
+    memcpy(&lo, idx, 8);
+    memcpy(&hi, idx + 8, 8);
+    new_pool_l2(s, R_AARCH64_CONDBR19, s->code_ptr, 0, lo, hi);
+    tcg_out_insn(s, ldlit, LDR_v128, 0, TCG_VEC_TMP0);
+}
+
+/*
+ * A copy of input bx with the elements (of 1 << sz bytes) that differ
+ * inserted: the number of instructions, or UINT_MAX if more than three.
+ */
+static unsigned perm_old_ins_cost(const uint8_t *want, unsigned sz, int bx,
+                              TCGReg a0, const TCGReg *reg, bool *tmp)
+{
+    unsigned w = 1 << sz, cost = reg[bx] != a0, nd = 0;
+
+    *tmp = false;
+    for (unsigned e = 0; e < 16 / w; e++) {
+        unsigned first = want[e * w];
+
+        for (unsigned i = 0; i < w; i++) {
+            if (want[e * w + i] != first + i
+                || (sz && first % w)) {
+                return UINT_MAX;
+            }
+        }
+        if (first != 16 * bx + e * w) {
+            nd++;
+            /* A source a0 overwrites is read from a copy. */
+            if (reg[first >= 16] == a0 && !*tmp) {
+                *tmp = true;
+                cost++;
+            }
+        }
+    }
+    cost += nd;
+    return nd <= 2 && cost <= 3 ? cost : UINT_MAX;
+}
+
+static void tcg_out_perm_vec_old(TCGContext *s, unsigned vece, TCGReg a0,
+                             TCGReg a1, TCGReg a2, uint32_t pattern)
+{
+    PermCandOld list[320];
+    unsigned es = 1 << vece, ne = 16 >> vece, count;
+    unsigned best = UINT_MAX, half_cost[2];
+    uint8_t want[16];
+    TCGReg reg[2] = { a1, a2 };
+    bool from[2] = { false, false };
+    int half[2] = { -1, -1 };
+    int ins_sz = -1, ins_bx = 0;
+    bool ins_tmp = false;
+
+    for (unsigned e = 0; e < ne; e++) {
+        unsigned idx = (pattern >> (4 * e)) & 15;
+
+        tcg_debug_assert(idx < 2 * ne);
+        for (unsigned b = 0; b < es; b++) {
+            want[e * es + b] = idx * es + b;
+        }
+    }
+    /* The same register as both inputs: one source. */
+    if (a1 == a2) {
+        for (int i = 0; i < 16; i++) {
+            want[i] &= 15;
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        from[want[i] >= 16] = true;
+    }
+
+    /* An input as it is. */
+    for (int x = 0; x < 2; x++) {
+        bool same = true;
+
+        for (int i = 0; i < 16; i++) {
+            same &= want[i] == 16 * x + i;
+        }
+        if (same) {
+            if (reg[x] != a0) {
+                tcg_out_mov(s, TCG_TYPE_V128, a0, reg[x]);
+            }
+            return;
+        }
+    }
+
+    /* One instruction. */
+    count = perm_old_list(list, a1, a2);
+    tcg_debug_assert(count <= ARRAY_SIZE(list));
+    for (unsigned k = 0; k < count; k++) {
+        if (!memcmp(list[k].bytes, want, 16)) {
+            list[k].emit(s, &list[k], a0);
+            return;
+        }
+    }
+
+    /*
+     * Two halves.  For each, the cheapest register that has it in its low
+     * 64 bits: an input (half[h] = -2 - x, free) or a candidate (1).  If
+     * the high half is an input that a0 is, and the low half is computed
+     * into a0, the high half is copied first.
+     */
+    for (int h = 0; h < 2; h++) {
+        half_cost[h] = UINT_MAX;
+        for (int x = 0; x < 2; x++) {
+            bool same = true;
+
+            for (int i = 0; i < 8; i++) {
+                same &= want[8 * h + i] == 16 * x + i;
+            }
+            if (same) {
+                half_cost[h] = 0;
+                half[h] = -2 - x;
+            }
+        }
+        for (unsigned k = 0; k < count && half_cost[h]; k++) {
+            if (!memcmp(list[k].bytes, want + 8 * h, 8)) {
+                half_cost[h] = 1;
+                half[h] = k;
+            }
+        }
+    }
+    if (half_cost[0] != UINT_MAX && half_cost[1] != UINT_MAX) {
+        best = half_cost[0] + half_cost[1] + 1;
+        if (half[1] < 0 && reg[-2 - half[1]] == a0 && half[0] >= 0) {
+            best++;
+        }
+    }
+
+    /* INS into a copy of an input, at the widest element size that fits. */
+    for (int sz = 3; sz >= 0; sz--) {
+        for (int x = 0; x < 2; x++) {
+            bool tmp;
+            unsigned c = perm_old_ins_cost(want, sz, x, a0, reg, &tmp);
+
+            if (c < best) {
+                best = c;
+                ins_sz = sz;
+                ins_bx = x;
+                ins_tmp = tmp;
+            }
+        }
+    }
+
+    if (best <= 3 && ins_sz >= 0) {
+        unsigned w = 1 << ins_sz;
+        TCGReg src[2] = { a1, a2 };
+
+        if (ins_tmp) {
+            tcg_out_mov(s, TCG_TYPE_V128, TCG_VEC_TMP0, a0);
+            for (int x = 0; x < 2; x++) {
+                if (src[x] == a0) {
+                    src[x] = TCG_VEC_TMP0;
+                }
+            }
+        }
+        if (reg[ins_bx] != a0) {
+            tcg_out_mov(s, TCG_TYPE_V128, a0, src[ins_bx]);
+        }
+        for (unsigned e = 0; e < 16 / w; e++) {
+            unsigned f = want[e * w];
+
+            if (f != 16 * ins_bx + e * w) {
+                tcg_out_insn(s, simd_copy, INSE, 0, a0, src[f >= 16],
+                             (e << (ins_sz + 1)) | (1 << ins_sz),
+                             (f % 16 / w) << ins_sz);
+            }
+        }
+        return;
+    }
+    if (best <= 3) {
+        /* The high half first, into the scratch register if computed. */
+        TCGReg rl, rh;
+
+        if (half[1] >= 0) {
+            list[half[1]].emit(s, &list[half[1]], TCG_VEC_TMP0);
+            rh = TCG_VEC_TMP0;
+        } else {
+            rh = reg[-2 - half[1]];
+            if (rh == a0 && half[0] >= 0) {
+                tcg_out_mov(s, TCG_TYPE_V128, TCG_VEC_TMP0, rh);
+                rh = TCG_VEC_TMP0;
+            }
+        }
+        if (half[0] >= 0) {
+            list[half[0]].emit(s, &list[half[0]], a0);
+            rl = a0;
+        } else {
+            rl = reg[-2 - half[0]];
+        }
+        tcg_out_insn(s, qrrr_e, ZIP1, 1, MO_64, a0, rl, rh);
+        return;
+    }
+
+    /* TBL, one input; TBL then TBX, two (the input a0 overwrites first). */
+    if (!(from[0] && from[1])) {
+        uint8_t idx[16];
+
+        for (int i = 0; i < 16; i++) {
+            idx[i] = want[i] & 15;
+        }
+        perm_old_load_index(s, idx);
+        tcg_out_insn(s, qrrr_e, TBL, 1, 0, a0, from[0] ? a1 : a2,
+                     TCG_VEC_TMP0);
+    } else {
+        int first = a0 == a2 ? 1 : 0;
+
+        for (int pass = 0; pass < 2; pass++) {
+            int x = pass ? !first : first;
+            uint8_t idx[16];
+
+            for (int i = 0; i < 16; i++) {
+                idx[i] = (want[i] >= 16) == x ? want[i] & 15 : 0xff;
+            }
+            perm_old_load_index(s, idx);
+            if (pass) {
+                tcg_out_insn(s, qrrr_e, TBX, 1, 0, a0, reg[x], TCG_VEC_TMP0);
+            } else {
+                tcg_out_insn(s, qrrr_e, TBL, 1, 0, a0, reg[x], TCG_VEC_TMP0);
+            }
+        }
+    }
+}
+
+
+/*
+ * Check: the old and the new tcg_out_perm_vec emit the same code and pool
+ * entries for every pattern, register assignment and alias case.
+ * XTCG_PERMCHK=1 runs it at the first translation, then exits.
+ */
+typedef struct PermEmit {
+    uint32_t insn[64];
+    unsigned n;
+    struct {
+        ptrdiff_t at;
+        intptr_t addend;
+        int rtype;
+        unsigned nlong;
+        tcg_target_ulong data[2];
+    } pool[4];
+    unsigned npool;
+} PermEmit;
+
+static void perm_capture(TCGContext *s, PermEmit *e, bool old, unsigned vece,
+                         TCGReg a0, TCGReg a1, TCGReg a2, uint32_t pattern)
+{
+    static uint32_t buf[64];
+    tcg_insn_unit *save_ptr = s->code_ptr;
+    TCGLabelPoolData *save_pool = s->pool_labels;
+
+    memset(buf, 0, sizeof(buf));
+    s->code_ptr = (tcg_insn_unit *)buf;
+    s->pool_labels = NULL;
+    if (old) {
+        tcg_out_perm_vec_old(s, vece, a0, a1, a2, pattern);
+    } else {
+        tcg_out_perm_vec(s, vece, a0, a1, a2, pattern);
+    }
+    e->n = (uint32_t *)s->code_ptr - buf;
+    g_assert(e->n <= 64);
+    memcpy(e->insn, buf, e->n * 4);
+    e->npool = 0;
+    for (TCGLabelPoolData *p = s->pool_labels; p; p = p->next) {
+        unsigned k = e->npool++;
+
+        g_assert(k < 4 && p->nlong <= 2);
+        e->pool[k].at = (uint32_t *)p->label - buf;
+        e->pool[k].addend = p->addend;
+        e->pool[k].rtype = p->rtype;
+        e->pool[k].nlong = p->nlong;
+        memset(e->pool[k].data, 0, sizeof(e->pool[k].data));
+        memcpy(e->pool[k].data, p->data, p->nlong * sizeof(p->data[0]));
+    }
+    s->code_ptr = save_ptr;
+    s->pool_labels = save_pool;
+}
+
+static uint64_t perm_checked, perm_failed;
+
+static void perm_check1(TCGContext *s, unsigned vece, TCGReg a0, TCGReg a1,
+                        TCGReg a2, uint32_t pattern)
+{
+    PermEmit eo, en;
+
+    perm_capture(s, &eo, true, vece, a0, a1, a2, pattern);
+    perm_capture(s, &en, false, vece, a0, a1, a2, pattern);
+    perm_checked++;
+    if (eo.n != en.n || memcmp(eo.insn, en.insn, eo.n * 4)
+        || eo.npool != en.npool
+        || memcmp(eo.pool, en.pool, sizeof(eo.pool[0]) * eo.npool)) {
+        if (perm_failed++ < 20) {
+            fprintf(stderr, "PERMCHK differ: vece %u a0 %d a1 %d a2 %d "
+                    "pattern %#x: %u/%u insns, %u/%u pool\n", vece, a0, a1,
+                    a2, pattern, eo.n, en.n, eo.npool, en.npool);
+        }
+    }
+}
+
+/* Every alias case of the register triple (r0, r1, r2), all distinct. */
+static void perm_check_regs(TCGContext *s, unsigned vece, uint32_t pattern,
+                            TCGReg r0, TCGReg r1, TCGReg r2)
+{
+    perm_check1(s, vece, r0, r1, r2, pattern);
+    perm_check1(s, vece, r0, r1, r1, pattern);
+    perm_check1(s, vece, r1, r1, r2, pattern);
+    perm_check1(s, vece, r2, r1, r2, pattern);
+    perm_check1(s, vece, r1, r1, r1, pattern);
+}
+
+static void perm_check_pattern(TCGContext *s, unsigned vece, uint32_t pattern)
+{
+    static const TCGReg sets[][3] = {
+        { TCG_REG_V0, TCG_REG_V1, TCG_REG_V2 },
+        { TCG_REG_V17, TCG_REG_V3, TCG_REG_V30 },
+        { TCG_REG_V30, TCG_REG_V29, TCG_REG_V16 },
+    };
+
+    for (int k = 0; k < ARRAY_SIZE(sets); k++) {
+        perm_check_regs(s, vece, pattern, sets[k][0], sets[k][1], sets[k][2]);
+    }
+}
+
+/* The e16 pattern whose bytes are b (pairs 2k, 2k + 1), if there is one. */
+static bool perm_e16_of(const uint8_t *b, uint32_t *pattern)
+{
+    uint32_t p = 0;
+
+    for (int e = 0; e < 8; e++) {
+        if (b[2 * e] % 2 || b[2 * e + 1] != b[2 * e] + 1) {
+            return false;
+        }
+        p |= (uint32_t)(b[2 * e] / 2) << (4 * e);
+    }
+    *pattern = p;
+    return true;
+}
+
+/* As perm_e16_of, for e32 and e64 (elements of 1 << vece bytes). */
+static bool perm_pat_of(const uint8_t *b, unsigned vece, uint32_t *pattern)
+{
+    unsigned es = 1 << vece, ne = 16 >> vece;
+    uint32_t p = 0;
+
+    for (unsigned e = 0; e < ne; e++) {
+        if (b[e * es] % es) {
+            return false;
+        }
+        for (unsigned i = 1; i < es; i++) {
+            if (b[e * es + i] != b[e * es] + i) {
+                return false;
+            }
+        }
+        p |= (uint32_t)(b[e * es] / es) << (4 * e);
+    }
+    *pattern = p;
+    return true;
+}
+
+static void perm_check_tables(void)
+{
+    for (int nsrc = 1; nsrc <= 2; nsrc++) {
+        TCGReg a1 = TCG_REG_V5, a2 = nsrc == 2 ? TCG_REG_V9 : TCG_REG_V5;
+        TCGReg reg[2] = { a1, a2 };
+        PermCandOld list[320];
+        const PermTable *t = &perm_tables[nsrc - 1];
+        unsigned count = perm_old_list(list, a1, a2);
+
+        g_assert(count == t->count);
+        for (unsigned k = 0; k < count; k++) {
+            const PermCand *c = &t->cand[k];
+            const PermCandOld *o = &list[k];
+            bool same_emit =
+                (o->emit == perm_old_emit_rrr && c->emit == perm_emit_rrr) ||
+                (o->emit == perm_old_emit_ext && c->emit == perm_emit_ext) ||
+                (o->emit == perm_old_emit_rr && c->emit == perm_emit_rr) ||
+                (o->emit == perm_old_emit_dup && c->emit == perm_emit_dup);
+
+            g_assert(same_emit);
+            g_assert(o->insn == c->insn && o->size == c->size
+                     && o->imm == c->imm);
+            g_assert(o->n == reg[c->n]);
+            g_assert(c->emit == perm_emit_rr || c->emit == perm_emit_dup
+                     || o->m == reg[c->m]);
+            g_assert(!memcmp(o->bytes, c->bytes, 16));
+        }
+        fprintf(stderr, "PERMCHK tables: %d source(s), %u candidates same\n",
+                nsrc, count);
+    }
+}
+
+static void perm_selfcheck(TCGContext *s)
+{
+    static bool done;
+    const PermTable *t2 = &perm_tables[1];
+    uint64_t rnd = 0x9e3779b97f4a7c15ull;
+    uint8_t halves[PERM_MAX_CANDS + 4][8];
+    unsigned nh = 0;
+
+    if (done || !getenv("XTCG_PERMCHK")) {
+        return;
+    }
+    done = true;
+    perm_check_tables();
+
+    /* Every e64 and e32 pattern. */
+    for (uint32_t p = 0; p < 16; p++) {
+        perm_check_pattern(s, MO_64, p);
+    }
+    for (uint32_t p = 0; p < 4096; p++) {
+        perm_check_pattern(s, MO_32, p);
+    }
+    fprintf(stderr, "PERMCHK e64, e32: %" PRIu64 " checked, %" PRIu64
+            " differ\n", perm_checked, perm_failed);
+
+    /*
+     * Patterns built from the candidates: each candidate's whole result,
+     * and each pair of 64-bit halves from the candidates' low halves and
+     * the inputs' halves, at every element size they are valid for.
+     */
+    for (unsigned k = 0; k < t2->count; k++) {
+        memcpy(halves[nh++], t2->cand[k].bytes, 8);
+        for (unsigned vece = MO_16; vece <= MO_64; vece++) {
+            uint32_t p;
+
+            if (vece == MO_16 ? perm_e16_of(t2->cand[k].bytes, &p)
+                              : perm_pat_of(t2->cand[k].bytes, vece, &p)) {
+                perm_check_pattern(s, vece, p);
+            }
+        }
+    }
+    for (int x = 0; x < 2; x++) {
+        for (int h = 0; h < 2; h++) {
+            for (int i = 0; i < 8; i++) {
+                halves[nh][i] = 16 * x + 8 * h + i;
+            }
+            nh++;
+        }
+    }
+    for (unsigned i = 0; i < nh; i++) {
+        for (unsigned j = 0; j < nh; j++) {
+            uint8_t b[16];
+
+            memcpy(b, halves[i], 8);
+            memcpy(b + 8, halves[j], 8);
+            for (unsigned vece = MO_16; vece <= MO_64; vece++) {
+                uint32_t p;
+
+                if (vece == MO_16 ? perm_e16_of(b, &p)
+                                  : perm_pat_of(b, vece, &p)) {
+                    perm_check_pattern(s, vece, p);
+                }
+            }
+        }
+    }
+    fprintf(stderr, "PERMCHK candidate-built: %" PRIu64 " checked, %" PRIu64
+            " differ\n", perm_checked, perm_failed);
+
+    /* Random e16 patterns. */
+    for (int k = 0; k < 1000000; k++) {
+        rnd ^= rnd << 13;
+        rnd ^= rnd >> 7;
+        rnd ^= rnd << 17;
+        perm_check_regs(s, MO_16, (uint32_t)rnd, TCG_REG_V0, TCG_REG_V1,
+                        TCG_REG_V2);
+    }
+    fprintf(stderr, "PERMCHK done: %" PRIu64 " checked, %" PRIu64
+            " differ\n", perm_checked, perm_failed);
+    exit(perm_failed ? 1 : 0);
+}
+
 /*
  * narrow_vec: the low half of the result from a, then the high half from
  * b (the "2" forms keep the low half).  If rd is b, the first write would

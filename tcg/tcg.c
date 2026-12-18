@@ -12789,6 +12789,7 @@ static void tcg_smc_fault_compare(TCGContext *s)
 
 int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
+    perm_selfcheck(s);
     int i, num_insns;
     const void *nzcv_start;
     TCGOp *op;
