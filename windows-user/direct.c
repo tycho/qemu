@@ -119,6 +119,7 @@ typedef struct XtdUnitInfo {
     uint32_t ins, nins;     /* its instructions: offsets from lo, sorted */
     uint32_t hflags;        /* the build's */
     bool retired;
+    bool resident;          /* TCG-resident for TCG's entries alone */
     uint32_t in;            /* 1 + the first link into it (xtd_links), or 0 */
     uint32_t acts;          /* activations it began (entered from TCG) */
     uint64_t ticks;         /* their time, in counter ticks */
@@ -188,9 +189,10 @@ static vaddr xtd_declined[XTD_DECLINED];
 static unsigned xtd_ndeclined;
 
 /*
- * TCG residency: a unit whose routes go to TCG, which then runs its code
- * alone, for a unit whose activations cost more in their switches than
- * they gain.  Checked every 1024 activations the unit began:
+ * TCG residency: a decision that TCG's code, which keeps entering a unit
+ * only to have it leave for TCG again, run the unit's code itself, for a
+ * unit whose activations cost more in their switches than they gain.
+ * Checked every 1024 activations the unit began:
  *   - the bounce test: an activation bounces when, entered once, it
  *     leaves for guest code TCG runs for good (end_tcg: a page units
  *     don't take, such as JIT code on a writable page, a TCG-resident
@@ -199,6 +201,13 @@ static unsigned xtd_ndeclined;
  *     entry's work.  At xtd_bounce_min bounces of the 1024, it goes;
  *   - the duration test (xtd_resident_ticks, counter ticks; 0, never): it
  *     goes when the 1024 average under that long.
+ * With x-direct-resident=all, the unit is retired: every entry into it
+ * goes to TCG, units' too.  With entry, it is only marked, and TCG's
+ * entries are refused (route asked for TCG, which also decides a fresh
+ * activation's first code, ring_pop_fresh): units that call it keep
+ * running it, through their links, the table and the run loop's routes,
+ * with no crossing, since the test's case against it is TCG's entries
+ * alone.
  */
 /*
  * The endings that bounce: a page units decline, and a unit the bounce
@@ -318,7 +327,7 @@ static struct {
     uint64_t build_ticks;
     uint64_t why[4];
     uint64_t join_entries, stops_unit, joins_full;
-    uint64_t kept, refills;
+    uint64_t kept, refills, resident_refused;
     uint64_t natives, first_entries, exec_activations;
     uint64_t links_built, links_published, unlinks, links_dropped;
     uint64_t ring_pops;
@@ -1486,8 +1495,12 @@ static void link_sync(XtdSync *y, bool lazy)
     y->n = 0;
 }
 
-/* A record for the branch at SITE in unit OWNER, to RIP, in its chain. */
-static void link_add(uint32_t *site, uint32_t owner, vaddr rip,
+/*
+ * A record for the branch at SITE in unit OWNER, to RIP, in its chain:
+ * false when none can be made, the branch then to stay unpatched, since
+ * nothing could find it to unlink it.
+ */
+static bool link_add(uint32_t *site, uint32_t owner, vaddr rip,
                      uint32_t target)
 {
     XtdLink *l;
@@ -1498,7 +1511,7 @@ static void link_add(uint32_t *site, uint32_t owner, vaddr rip,
             !VirtualAlloc(xtd_links + xtd_links_cap,
                           XTD_LINKS_STEP * sizeof(XtdLink), MEM_COMMIT,
                           PAGE_READWRITE)) {
-            return;         /* the branch stays unlinked */
+            return false;
         }
         xtd_links_cap += XTD_LINKS_STEP;
     }
@@ -1510,6 +1523,7 @@ static void link_add(uint32_t *site, uint32_t owner, vaddr rip,
     head = target == XTD_UNLINKED ? pend_bucket(rip) : &xtd_units[target].in;
     l->next = *head;
     *head = ++xtd_nlinks;
+    return true;
 }
 
 /*
@@ -1771,9 +1785,12 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         uintptr_t to = link_host(rip, v->hflags, &y);
 
         if (to) {
-            dst[word] = a64_b((intptr_t)to - (intptr_t)(dst + word));
-            link_add(dst + word, xtd_nunits, rip, unit_at(to) - xtd_units);
-            xtd_stats.links_built++;
+            /* Patched only once recorded, so that unlinking finds it. */
+            if (link_add(dst + word, xtd_nunits, rip,
+                         unit_at(to) - xtd_units)) {
+                dst[word] = a64_b((intptr_t)to - (intptr_t)(dst + word));
+                xtd_stats.links_built++;
+            }
         } else {
             link_add(dst + word, xtd_nunits, rip, XTD_UNLINKED);
         }
@@ -1808,6 +1825,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     }
     ui->hflags = v->hflags;
     ui->retired = false;
+    ui->resident = false;
     ui->in = 0;
     for (int k = 0; k < v->nrec; k++) {
         XtdRec *rc = &xtd_recs[xtd_nrecs + k];
@@ -2927,10 +2945,6 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
     return host;
 }
 
-/*
- * The route for PC on thread T: its unit's entry, built if PC has none
- * yet; 0 where TCG runs it.
- */
 /* Whether the engine may run thread T's code now: its mode, no debugging. */
 static bool route_mode(XtThread *t)
 {
@@ -2942,7 +2956,30 @@ static bool route_mode(XtThread *t)
            QTAILQ_EMPTY(&cs->breakpoints);
 }
 
-static uintptr_t route(XtThread *t, vaddr pc, int *why)
+/*
+ * Whether HOST is in a unit TCG-resident for TCG's entries alone
+ * (x-direct-resident=entry): its entry, a landing or a join alike, since
+ * the mark is the unit's.  Read without the lock: an entry that races
+ * make_resident runs the unit once more, whose code is valid either way.
+ */
+static bool resident_for_tcg(uintptr_t host)
+{
+    XtdUnitInfo *u;
+
+    if (!tcg_direct_resident_entry || host <= XTD_TCG) {
+        return false;
+    }
+    u = unit_at(host);
+    return u && qatomic_read(&u->resident);
+}
+
+/*
+ * The route for PC on thread T: its unit's code, built if PC has none
+ * yet, or 0 with WHY the reason TCG runs it.  TCG asks when TCG's code is
+ * to leave for it; it is then refused a unit TCG-resident for TCG's
+ * entries.
+ */
+static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
 {
     XtdRoute *r;
     uintptr_t host;
@@ -2994,6 +3031,11 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
             return 0;
         }
     }
+    if (tcg && resident_for_tcg(host)) {
+        act_inc(&xtd_stats.resident_refused);
+        *why = XTD_END_RESIDENT;
+        return 0;
+    }
     if (host > XTD_TCG) {
         return host;
     }
@@ -3019,7 +3061,7 @@ bool xt_direct_routes(XtThread *t, vaddr pc)
         d->tcg_once = 0;
         return false;           /* TCG runs it first */
     }
-    yes = route(t, pc, &why) != 0;
+    yes = route(t, pc, &why, true) != 0;
 
     if (xtd_prof && d) {
         d->p_hooks++;
@@ -3268,15 +3310,25 @@ static void direct_invalidate(vaddr start, vaddr last)
 }
 
 /*
- * UI's routes to TCG and its table entries emptied: TCG runs its code from
- * now on.  Its code stays valid (nothing changed), so the rings keep it.
+ * UI made TCG-resident, by the bounce test if BOUNCE: under
+ * x-direct-resident=all, unlinked, its routes to TCG and its table
+ * entries emptied, so that TCG runs its code from now on; its code stays
+ * valid (nothing changed), so the rings keep it.  Under entry, only
+ * marked: TCG's entries are refused, units' are not.  Counted once, when
+ * it happens.
  */
-static void make_resident(XtdUnitInfo *ui)
+static void make_resident(XtdUnitInfo *ui, bool bounce)
 {
     WITH_MMAP_LOCK_GUARD() {
         XtdSync y = { 0 };
 
-        if (ui->retired) {
+        if (ui->retired || ui->resident) {
+            break;
+        }
+        xtd_stats.resident++;
+        xtd_stats.resident_bounce += bounce;
+        if (tcg_direct_resident_entry) {
+            qatomic_set(&ui->resident, true);
             break;
         }
         unlink_unit(ui, &y);
@@ -3294,15 +3346,16 @@ static void make_resident(XtdUnitInfo *ui)
             }
         }
         lut_clear_unit(ui);
-        xtd_stats.resident++;
     }
 }
 
 /*
  * Whether an activation's END bounces.  A page units decline is code that
  * TCG runs for good, and so is a unit the bounce test made TCG-resident for
- * it: its callers follow it.  Code a build declined is too, but a unit that
- * leaves for it is better kept: its callers would bounce at it instead.
+ * it: its callers follow it (with x-direct-resident=entry no activation
+ * ends there: units run it).  Code a build declined is too, but a unit
+ * that leaves for it is better kept: its callers would bounce at it
+ * instead.
  */
 static bool end_tcg(int end)
 {
@@ -3349,10 +3402,9 @@ static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
 
     if (!(n & 1023)) {
         if (xtd_bounce_min && b >= xtd_bounce_min) {
-            qatomic_inc(&xtd_stats.resident_bounce);
-            make_resident(ui);
+            make_resident(ui, true);
         } else if (sum / n < xtd_resident_ticks) {
-            make_resident(ui);
+            make_resident(ui, false);
         }
     }
 }
@@ -3479,7 +3531,7 @@ static uintptr_t direct_entry(XtThread *t, CPUState *cs, XtDirectThread *d,
         cpu_exec_tb_cached(cs, cpu_exec_tb_state(cs))) {
         return 0;
     }
-    return land && route_mode(t) ? land : route(t, pc, &why);
+    return land && route_mode(t) ? land : route(t, pc, &why, true);
 }
 
 /*
@@ -3501,6 +3553,20 @@ static uintptr_t ring_pop(XtDirectThread *d, vaddr pc)
     d->top += 16;
     act_inc(&xtd_stats.ring_pops);
     return e[1];
+}
+
+/*
+ * ring_pop for a fresh activation's first code.  Under
+ * x-direct-resident=entry the route decides it, as the foreign-code hook
+ * does: the ring's code (a landing, or a caller's exit stub linked on)
+ * could lead into a unit TCG-resident for TCG's entries.  The entry is
+ * popped either way, to keep the ring's depth.
+ */
+static uintptr_t ring_pop_fresh(XtDirectThread *d, vaddr pc)
+{
+    uintptr_t land = ring_pop(d, pc);
+
+    return tcg_direct_resident_entry ? 0 : land;
 }
 
 /*
@@ -3686,6 +3752,8 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
     uint64_t t0 = !timed ? 0 : fast ? ticks_fast() : ticks_now(), ut = 0;
     unsigned nent = 0;
     int ret = -1, end = XTD_END_POLL;
+    /* A fresh activation is subject to TCG's entry policy. */
+    bool from_tcg = true;
 
     d->tcg_once = 0;
     for (;;) {
@@ -3702,8 +3770,9 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
             end = XTD_END_POLL;
             break;
         }
-        host = pre ? pre : route(t, env->eip, &end);
+        host = pre ? pre : route(t, env->eip, &end, from_tcg);
         pre = 0;
+        from_tcg = false;
         if (!host) {
             if (end == XTD_END_PAGE && !in_exec &&
                 direct_native(t, cs, env->eip)) {
@@ -3842,7 +3911,7 @@ int xt_direct_run(XtThread *t, bool entry)
         d->gen = qatomic_read(&xtd_gen);
         d->top = ring_reset(d);
     }
-    pre = ring_pop(d, env->eip);
+    pre = ring_pop_fresh(d, env->eip);
     if (entry) {
         pre = direct_entry(t, cs, d, pre);
         if (!pre) {
@@ -3910,8 +3979,8 @@ bool xt_direct_in_exec(CPUState *cs)
     d->entry_sp = 0;
     act_inc(&xtd_stats.activations);
     act_inc(&xtd_stats.exec_activations);
-    direct_activation(t, cs, env, d, t->rcu_reader, ring_pop(d, env->eip),
-                      true);
+    direct_activation(t, cs, env, d, t->rcu_reader,
+                      ring_pop_fresh(d, env->eip), true);
     direct_exec_out(t, env);
     return true;
 }
@@ -4116,6 +4185,9 @@ void xt_direct_print_stats(void)
             xtd_stats.recentred,
             xtd_stats.threads,
             xtd_stats.threads_freed, xtd_code_used / KiB);
+    fprintf(stderr, "direct: route lookups for TCG refused at units"
+            " TCG-resident for its entries %" PRIu64 "\n",
+            xtd_stats.resident_refused);
     fprintf(stderr, "direct: joins %u (map full %" PRIu64 "), entered at a"
             " join %" PRIu64 ", paths ended at a unit's join %" PRIu64
             " (kept past one %" PRIu64 "); dispatcher hits %" PRIu64

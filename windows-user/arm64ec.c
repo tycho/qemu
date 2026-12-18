@@ -439,6 +439,8 @@ static bool ec_foreign_pc(CPUState *cs, vaddr pc, bool exit)
     XtThread *t = cs->opaque;
 
     if (!exit) {
+        /* Only this lookup's answer is the exit's to act on. */
+        t->direct_seen = 0;
         t->ec_seen = xt_is_ec_code(pc);
         t->ec_seen_pc = pc;
         if (unlikely(xt_susp_native) && t->ec_seen) {

@@ -1223,6 +1223,23 @@ static void tcg_set_direct_prefault(Object *obj, bool value, Error **errp)
     tcg_direct_prefault = value;
 }
 
+static char *tcg_get_direct_resident(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_direct_resident_entry ? "entry" : "all");
+}
+
+static void tcg_set_direct_resident(Object *obj, const char *value,
+                                    Error **errp)
+{
+    if (!strcmp(value, "all")) {
+        tcg_direct_resident_entry = false;
+    } else if (!strcmp(value, "entry")) {
+        tcg_direct_resident_entry = true;
+    } else {
+        error_setg(errp, "x-direct-resident must be all or entry");
+    }
+}
+
 static const char *const tcg_direct_cache_names[] = {
     [TCG_DIRECT_CACHE_OFF] = "off",
     [TCG_DIRECT_CACHE_ON] = "on",
@@ -2157,6 +2174,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "records of the images units are looked up in, the code buffer "
         "past what is used, and the hash tables of programs with many "
         "cached units");
+
+    object_class_property_add_str(oc, "x-direct-resident",
+                                  tcg_get_direct_resident,
+                                  tcg_set_direct_resident);
+    object_class_property_set_description(oc, "x-direct-resident",
+        "With x-direct: a unit made TCG-resident is retired, every entry "
+        "into it going to TCG (all), or keeps running for the units that "
+        "call it, only TCG's entries going to TCG (entry)");
 
     object_class_property_add_bool(oc, "x-ecfast", tcg_get_ecfast,
                                    tcg_set_ecfast);
