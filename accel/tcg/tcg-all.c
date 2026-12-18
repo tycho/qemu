@@ -2142,9 +2142,9 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
                                    tcg_get_direct_early_lookup,
                                    tcg_set_direct_early_lookup);
     object_class_property_set_description(oc, "x-direct-early-lookup",
-        "With x-direct-cache: look a unit up in the translation cache's "
-        "files before taking the mmap lock, which is then held only to "
-        "check the record against memory and install it");
+        "With x-direct-cache: look a unit of image code up in the "
+        "translation cache's files before taking the mmap lock, so that "
+        "a hit holds it only to check the record and install it");
 
     object_class_property_add_bool(oc, "x-ecfast", tcg_get_ecfast,
                                    tcg_set_ecfast);
