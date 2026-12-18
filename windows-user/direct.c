@@ -119,6 +119,7 @@ typedef struct XtdUnitInfo {
     uint32_t ins, nins;     /* its instructions: offsets from lo, sorted */
     uint32_t hflags;        /* the build's */
     bool retired;
+    bool resident;          /* TCG-resident for TCG's entries only */
     uint32_t in;            /* 1 + the first link into it (xtd_links), or 0 */
     uint32_t acts;          /* activations it began (entered from TCG) */
     uint64_t ticks;         /* their time, in counter ticks */
@@ -207,6 +208,13 @@ static unsigned xtd_ndeclined;
  */
 enum { XTD_BOUNCE_PAGE, XTD_BOUNCE_TCG, XTD_BOUNCE_ALL };
 static unsigned xtd_bounce_min = 512;
+/*
+ * Test: XTCG_DIRECT_TEST_RESENTRY=1 makes TCG residency refuse only TCG's
+ * entries into the unit (ec_foreign_pc's and a run's first), not units'
+ * (links, the lookup table, the run loop's routes): its callers that are
+ * units keep running it.
+ */
+static bool xtd_test_resentry;
 static int xtd_bounce_ends = XTD_BOUNCE_PAGE;
 static uint64_t xtd_resident_ticks;
 static uint64_t xtd_cntfrq;
@@ -318,7 +326,7 @@ static struct {
     uint64_t build_ticks;
     uint64_t why[4];
     uint64_t join_entries, stops_unit, joins_full;
-    uint64_t kept, refills;
+    uint64_t kept, refills, resentry_refused;
     uint64_t natives, first_entries, exec_activations;
     uint64_t links_built, links_published, unlinks, links_dropped;
     uint64_t ring_pops;
@@ -911,6 +919,7 @@ static bool xtd_ok(void)
     if (getenv("XTCG_DIRECT_TEST_RELOC")) {
         xtd_test_reloc = atoi(getenv("XTCG_DIRECT_TEST_RELOC"));
     }
+    xtd_test_resentry = getenv("XTCG_DIRECT_TEST_RESENTRY") != NULL;
     if (getenv("XTCG_DIRECT_TEST_ADMIT")) {
         xtd_test_admit = atoi(getenv("XTCG_DIRECT_TEST_ADMIT"));
     }
@@ -2942,7 +2951,7 @@ static bool route_mode(XtThread *t)
            QTAILQ_EMPTY(&cs->breakpoints);
 }
 
-static uintptr_t route(XtThread *t, vaddr pc, int *why)
+static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
 {
     XtdRoute *r;
     uintptr_t host;
@@ -2994,6 +3003,15 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why)
             return 0;
         }
     }
+    if (host > XTD_TCG && tcg && xtd_test_resentry && xtd_route_why) {
+        r = r ? r : route_find(pc, false);
+        if (r && qatomic_read(&xtd_route_why[r - xtd_routes]) ==
+                 XTD_END_RESIDENT) {
+            act_inc(&xtd_stats.resentry_refused);
+            *why = XTD_END_RESIDENT;
+            return 0;
+        }
+    }
     if (host > XTD_TCG) {
         return host;
     }
@@ -3019,7 +3037,7 @@ bool xt_direct_routes(XtThread *t, vaddr pc)
         d->tcg_once = 0;
         return false;           /* TCG runs it first */
     }
-    yes = route(t, pc, &why) != 0;
+    yes = route(t, pc, &why, true) != 0;
 
     if (xtd_prof && d) {
         d->p_hooks++;
@@ -3276,7 +3294,25 @@ static void make_resident(XtdUnitInfo *ui)
     WITH_MMAP_LOCK_GUARD() {
         XtdSync y = { 0 };
 
-        if (ui->retired) {
+        if (ui->retired || ui->resident) {
+            break;
+        }
+        if (xtd_test_resentry && xtd_route_why) {
+            /* Only TCG's entries refused: routes, links and table stay. */
+            ui->resident = true;
+            for (unsigned k = 0; k < ui->npcs; k++) {
+                XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+
+                if (r) {
+                    uintptr_t h = qatomic_read(&r->host);
+
+                    if (h >= ui->start && h < ui->end) {
+                        qatomic_set(&xtd_route_why[r - xtd_routes],
+                                    XTD_END_RESIDENT);
+                    }
+                }
+            }
+            xtd_stats.resident++;
             break;
         }
         unlink_unit(ui, &y);
@@ -3473,7 +3509,7 @@ static uintptr_t direct_entry(XtThread *t, CPUState *cs, XtDirectThread *d,
         cpu_exec_tb_cached(cs, cpu_exec_tb_state(cs))) {
         return 0;
     }
-    return land && route_mode(t) ? land : route(t, pc, &why);
+    return land && route_mode(t) ? land : route(t, pc, &why, true);
 }
 
 /*
@@ -3696,7 +3732,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
             end = XTD_END_POLL;
             break;
         }
-        host = pre ? pre : route(t, env->eip, &end);
+        host = pre ? pre : route(t, env->eip, &end, false);
         pre = 0;
         if (!host) {
             if (end == XTD_END_PAGE && !in_exec &&
@@ -4110,6 +4146,8 @@ void xt_direct_print_stats(void)
             xtd_stats.recentred,
             xtd_stats.threads,
             xtd_stats.threads_freed, xtd_code_used / KiB);
+    fprintf(stderr, "direct: TCG's entries refused at TCG-resident units"
+            " %" PRIu64 "\n", xtd_stats.resentry_refused);
     fprintf(stderr, "direct: joins %u (map full %" PRIu64 "), entered at a"
             " join %" PRIu64 ", paths ended at a unit's join %" PRIu64
             " (kept past one %" PRIu64 "); dispatcher hits %" PRIu64
