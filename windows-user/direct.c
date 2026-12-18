@@ -123,6 +123,7 @@ typedef struct XtdUnitInfo {
     uint32_t acts;          /* activations it began (entered from TCG) */
     uint64_t ticks;         /* their time, in counter ticks */
     uint32_t bounces;       /* of its last acts % 1024, those that bounced */
+    bool resident;          /* made TCG-resident (make_resident) */
 } XtdUnitInfo;
 #define XTD_UNITS       (128 * 1024)
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
@@ -315,6 +316,7 @@ static struct {
     uint64_t activations, entries, faults, crosses, pairs, retired, recentred;
     uint64_t tcg_once;
     uint64_t threads, threads_freed, resident, resident_bounce;
+    uint64_t presid_loaded, presid_routed, presid_saved;
     uint64_t build_ticks;
     uint64_t why[4];
     uint64_t join_entries, stops_unit, joins_full;
@@ -2189,6 +2191,8 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
     xtd_stats.uc_put_ticks += ticks_now() - t0;
 }
 
+static bool presid_routed(vaddr pc, uint32_t hflags);
+
 static uintptr_t build_unit(XtThread *t, vaddr pc)
 {
     static uint8_t bytes[2 * TARGET_PAGE_SIZE];
@@ -2226,6 +2230,10 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
             link_sync(&y, true);
         }
         return host;
+    }
+    if (presid_routed(pc, hflags)) {
+        route_tcg(r, XTD_END_RESIDENT);
+        return XTD_TCG;
     }
     if (ucache_on()) {
         host = ucache_get(r, pc, hflags);
@@ -2650,7 +2658,166 @@ static void make_resident(XtdUnitInfo *ui)
             }
         }
         lut_clear_unit(ui);
+        ui->resident = true;
         xtd_stats.resident++;
+    }
+}
+
+/*
+ * Experiment: XTCG_DIRECT_TEST_RESID=FILE keeps residency decisions across
+ * processes by address.  At start, FILE's routes go to TCG as resident at
+ * their first build (XTCG_DIRECT_TEST_RESID_IMG=1: only those in an image
+ * then); at exit, FILE gets them and every route of each unit made
+ * resident.  Records: XtdPresid.
+ */
+typedef struct XtdPresid {
+    uint64_t pc;
+    uint32_t hflags;
+    uint32_t image;
+} XtdPresid;
+#define XTD_PRESID_BITS 18
+static XtdPresid *xtd_presid;       /* open addressing; pc 0 free */
+static unsigned xtd_npresid;
+static bool xtd_presid_img;
+
+NTSTATUS NTAPI NtReadFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
+                          PVOID, ULONG, PLARGE_INTEGER, PULONG);
+
+static HANDLE presid_open(const char *file, bool write)
+{
+    HANDLE h;
+    WCHAR path[600];
+    char name[600];
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    int k;
+
+    snprintf(name, sizeof(name), "\\??\\%s", file);
+    for (k = 0; name[k] && k < ARRAY_SIZE(path) - 1; k++) {
+        path[k] = (unsigned char)name[k];
+    }
+    path[k] = 0;
+    us.Buffer = path;
+    us.Length = k * sizeof(WCHAR);
+    us.MaximumLength = us.Length + sizeof(WCHAR);
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NtCreateFile(&h, (write ? FILE_WRITE_DATA : FILE_READ_DATA) |
+                     SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+                     FILE_SHARE_READ, write ? FILE_OVERWRITE_IF : FILE_OPEN,
+                     FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0) < 0) {
+        return NULL;
+    }
+    return h;
+}
+
+static XtdPresid *presid_slot(vaddr pc, uint32_t hflags)
+{
+    unsigned mask = (1u << XTD_PRESID_BITS) - 1;
+    unsigned i = (unsigned)((pc * 0x9e3779b97f4a7c15ull) >> 40) & mask;
+
+    while (xtd_presid[i].pc &&
+           (xtd_presid[i].pc != pc || xtd_presid[i].hflags != hflags)) {
+        i = (i + 1) & mask;
+    }
+    return &xtd_presid[i];
+}
+
+static void presid_add(vaddr pc, uint32_t hflags, uint32_t image)
+{
+    XtdPresid *e;
+
+    if (xtd_npresid >= (1u << XTD_PRESID_BITS) / 2) {
+        return;
+    }
+    e = presid_slot(pc, hflags);
+    if (!e->pc) {
+        e->pc = pc;
+        e->hflags = hflags;
+        e->image = image;
+        xtd_npresid++;
+    }
+}
+
+static void presid_load(void)
+{
+    const char *file = getenv("XTCG_DIRECT_TEST_RESID");
+    XtdPresid buf[512];
+    IO_STATUS_BLOCK io;
+    HANDLE h;
+
+    if (!file || !*file) {
+        return;
+    }
+    xtd_presid_img = getenv("XTCG_DIRECT_TEST_RESID_IMG") != NULL;
+    xtd_presid = g_new0(XtdPresid, 1u << XTD_PRESID_BITS);
+    h = presid_open(file, false);
+    if (!h) {
+        return;
+    }
+    while (NtReadFile(h, NULL, NULL, NULL, &io, buf, sizeof(buf), NULL,
+                      NULL) >= 0 && io.Information >= sizeof(buf[0])) {
+        for (size_t k = 0; k < io.Information / sizeof(buf[0]); k++) {
+            presid_add(buf[k].pc, buf[k].hflags, buf[k].image);
+        }
+    }
+    NtClose(h);
+    xtd_stats.presid_loaded = xtd_npresid;
+}
+
+/* Under the mmap lock: whether PC's first build is to be resident. */
+static bool presid_routed(vaddr pc, uint32_t hflags)
+{
+    XtdPresid *e;
+
+    if (!xtd_presid || !xtd_npresid) {
+        return false;
+    }
+    e = presid_slot(pc, hflags);
+    if (!e->pc || (xtd_presid_img && !e->image)) {
+        return false;
+    }
+    xtd_stats.presid_routed++;
+    return true;
+}
+
+static void presid_save(void)
+{
+    const char *file = getenv("XTCG_DIRECT_TEST_RESID");
+    unsigned mask = (1u << XTD_PRESID_BITS) - 1;
+    IO_STATUS_BLOCK io;
+    TCGCacheImage img;
+    HANDLE h;
+
+    if (!xtd_presid) {
+        return;
+    }
+    WITH_MMAP_LOCK_GUARD() {
+        for (unsigned i = 0; i < xtd_nunits; i++) {
+            XtdUnitInfo *ui = &xtd_units[i];
+
+            if (!ui->resident) {
+                continue;
+            }
+            for (unsigned k = 0; k < ui->npcs; k++) {
+                vaddr pc = xtd_pcs[ui->pcs + k];
+
+                presid_add(pc, ui->hflags,
+                           tcg_cache_host->page_image(pc & TARGET_PAGE_MASK,
+                                                      &img));
+            }
+        }
+        h = presid_open(file, true);
+        if (h) {
+            for (unsigned i = 0; i <= mask; i++) {
+                if (xtd_presid[i].pc) {
+                    NtWriteFile(h, NULL, NULL, NULL, &io, &xtd_presid[i],
+                                sizeof(xtd_presid[i]), NULL, NULL);
+                    xtd_stats.presid_saved++;
+                }
+            }
+            NtClose(h);
+        }
     }
 }
 
@@ -3429,10 +3596,22 @@ static void prof_print(void)
     prof_top("an end, then the next start", &xtd_p.pairs, 2);
 }
 
+void xt_direct_exit_save(void)
+{
+    if (tcg_direct) {
+        presid_save();
+    }
+}
+
 void xt_direct_print_stats(void)
 {
     if (!tcg_direct) {
         return;
+    }
+    if (xtd_presid) {
+        fprintf(stderr, "direct: residency kept: loaded %" PRIu64 ", routed %"
+                PRIu64 ", saved %" PRIu64 "\n", xtd_stats.presid_loaded,
+                xtd_stats.presid_routed, xtd_stats.presid_saved);
     }
     if (xtd_corpus) {
         WITH_MMAP_LOCK_GUARD() {
@@ -3571,6 +3750,7 @@ void xt_direct_print_stats(void)
 void xt_direct_init(void)
 {
     corpus_open();
+    presid_load();
     xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
     tcg_direct_ok = xtd_ok;
     tcg_direct_invalidate = direct_invalidate;
