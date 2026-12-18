@@ -414,6 +414,7 @@ int tcg_cache_dump_line(char *buf, size_t size, uint64_t id, uint64_t rva,
 enum {
     TCG_CACHE_KIND_TB,
     TCG_CACHE_KIND_UNIT,    /* a unit of the x64 module's x-direct */
+    TCG_CACHE_KIND_UNIT_COPY, /* one of its units outside any image */
     TCG_CACHE_KINDS
 };
 
@@ -687,6 +688,24 @@ uint64_t tcg_cache_key_hash(uint32_t kind, uint64_t id, uint64_t rva,
  */
 int tcg_cache_file_find(const TCGCacheFile *f, uint64_t id, uint64_t kh,
                         TCGCacheIdx *out, int max);
+/*
+ * Touching a file's pages ahead of lookups, one bit of a bitmap of
+ * TCG_CACHE_FILE_PAGES per 4 KiB page.  Image @id's index slots in pack
+ * @f: the first in *@first, and their count (0 without the image, or in a
+ * segment).
+ */
+#define TCG_CACHE_FILE_PAGES    (TCG_CACHE_FILE_MAX / 4096)
+uint32_t tcg_cache_file_img_slots(const TCGCacheFile *f, uint64_t id,
+                                  uint32_t *first);
+/*
+ * Index slot @slot of @f read, guarded and not counted in tcg_cache_pages,
+ * and the pages of its envelope set in @bits: false at a fault or a
+ * damaged entry (an empty slot is true).
+ */
+bool tcg_cache_file_mark(const TCGCacheFile *f, uint32_t slot,
+                         unsigned long *bits);
+/* The byte at @off of @f read, guarded: false at a fault or past its end. */
+bool tcg_cache_file_touch(const TCGCacheFile *f, uint64_t off);
 /* An entry's envelope copied into @buf and checked against the key. */
 int tcg_cache_file_get(const TCGCacheFile *f, const TCGCacheIdx *e,
                        uint32_t kind, uint64_t id, uint64_t rva,
@@ -707,6 +726,7 @@ enum { TCG_CACHE_LEVEL_PACK, TCG_CACHE_LEVEL_PART, TCG_CACHE_LEVEL_SEG };
 
 typedef struct TCGCacheSnap {
     struct rcu_head rcu;
+    uint64_t gen;           /* set at publication, increasing: its identity */
     int n;
     TCGCacheFile f[TCG_CACHE_SNAP_FILES];
     void *os[TCG_CACHE_SNAP_FILES];     /* the back end's, per file */

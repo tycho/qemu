@@ -330,6 +330,7 @@ static bool tb_jmp_cache_global(CPUState *cpu, TranslationBlock *tb, vaddr pc)
  */
 bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
 const void *(*tcg_foreign_goto)(CPUState *cpu);
+bool (*tcg_foreign_run)(CPUState *cpu);
 bool (*tcg_foreign_code)(vaddr pc);
 bool tcg_cpu_bound;
 
@@ -1775,6 +1776,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             tb = tb_lookup(cpu, s, false);
             if (tb == NULL && unlikely(tcg_foreign_pc) &&
                 tcg_foreign_pc(cpu, s.pc, true)) {
+                if (unlikely(tcg_foreign_run) && tcg_foreign_run(cpu)) {
+                    last_tb = NULL;
+                    continue;
+                }
                 /* Out through cpu_handle_exception, no fault. */
                 break;
             }
@@ -1831,6 +1836,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              * with an exception pending.
              */
             if (unlikely(tcg_foreign_pc) && cpu->exception_index >= 0) {
+                if (unlikely(tcg_foreign_run) && tcg_foreign_run(cpu)) {
+                    last_tb = NULL;
+                    continue;
+                }
                 break;
             }
 

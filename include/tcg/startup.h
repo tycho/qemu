@@ -900,6 +900,17 @@ extern bool (*tcg_foreign_pc)(CPUState *cpu, vaddr pc, bool exit);
 extern const void *(*tcg_foreign_goto)(CPUState *cpu);
 
 /*
+ * tcg_foreign_run: after tcg_foreign_pc has prepared an exit, from the main
+ * loop's lookup or from helper_lookup_tb_ptr's, the front end may run the
+ * code itself without leaving cpu_exec: true if it did, with the exit
+ * consumed (exception_index -1) and the CPU's state where that code left
+ * it, from which the main loop goes on; false to leave with the exit.
+ * Set by the front end only where it wants the exits run in place
+ * (x-direct-exec=stay).
+ */
+extern bool (*tcg_foreign_run)(CPUState *cpu);
+
+/*
  * tcg_direct (x-direct, user mode): the front end's direct translator runs
  * guest code where it can, TCG the rest.  tcg_direct_ok: set by a front
  * end that has one, whether the host can run it; x-direct=on needs it.
@@ -909,11 +920,32 @@ extern const void *(*tcg_foreign_goto)(CPUState *cpu);
 extern bool tcg_direct;
 /*
  * x-direct-cache: with x-direct and x-cache=files, the direct translator's
- * units kept in the translation cache's files and installed from them.  A
- * setting of what is kept, not of what is emitted: outside the files'
- * fingerprint.
+ * units kept in the translation cache's files and installed from them:
+ * units of image code (on), and also units of code outside any image,
+ * found by its page's content at the same address (copies).  A setting of
+ * what is kept, not of what is emitted: outside the files' fingerprint.
  */
-extern bool tcg_direct_cache;
+enum {
+    TCG_DIRECT_CACHE_OFF,
+    TCG_DIRECT_CACHE_ON,
+    TCG_DIRECT_CACHE_COPIES,
+};
+extern int tcg_direct_cache;
+/*
+ * x-direct-exec: with x-direct, whether the direct translator's code runs
+ * from cpu_exec's main loop where a lookup finds it (stay, through
+ * tcg_foreign_run), or after cpu_exec has returned for it (leave).
+ */
+extern bool tcg_direct_stay;
+/*
+ * x-direct-prefault: a helper thread touches, ahead of the threads that
+ * would fault on them, the pages x-direct is about to use: the records of
+ * the images it looks units up in, in the translation cache's files; a
+ * window of its code buffer past what is used; and, for a program with
+ * many cached units, its hash tables.  Outside the files' fingerprint: it
+ * changes when pages fault, not what is kept or emitted.
+ */
+extern bool tcg_direct_prefault;
 extern bool (*tcg_direct_ok)(void);
 extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 

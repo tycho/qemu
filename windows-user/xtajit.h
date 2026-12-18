@@ -341,8 +341,9 @@ void xt_invalidate(vaddr start, vaddr len);
 /*
  * The engine's internal threads (runtime.c), registered: their slots, in
  * XT_INTERNAL_* states; a stop request for all of them, which each meets
- * by parking for good where it holds nothing (xt_internal_park); and the
- * calling thread's mark.
+ * by parking for good where it holds nothing (xt_internal_park); whether
+ * the calling one can be woken from an alertable sleep for it (its slot
+ * holds its handle: xt_internal_alertable); and the calling thread's mark.
  */
 typedef struct XtInternal {
     uint32_t state;
@@ -362,6 +363,7 @@ const XtInternal *xt_internal_threads(int *n);
 void xt_internal_stop(void);
 void xt_internal_alert(void);
 bool xt_internal_stopping(void);
+bool xt_internal_alertable(void);
 G_NORETURN void xt_internal_park(void);
 extern __thread bool xt_internal_self;
 
@@ -821,6 +823,8 @@ void xt_cache_files_init(CPUState *first);
  * activation); a ring push or pop into the ring's guard, recentred.
  */
 void xt_direct_init(void);
+/* x-direct-prefault's helper, started once the settings are applied. */
+void xt_direct_prefault_start(void);
 /*
  * direct-asm.S: enter a unit, STATE's guest state (XtDirectState) in the
  * direct ABI's registers and env in x28, at CODE.  Units leave through
@@ -859,6 +863,7 @@ extern uint8_t xtd_out_fast;
 void xt_direct_exit_lean(void);
 bool xt_direct_routes(XtThread *t, vaddr pc);
 int xt_direct_run(XtThread *t, bool entry);
+bool xt_direct_in_exec(CPUState *cs);
 /*
  * A direct activation kept across a call to native code (xt_direct_run's
  * call-out): whether T's is still resumable (the engine's generation as at

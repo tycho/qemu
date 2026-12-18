@@ -1327,13 +1327,9 @@ void tcg_cache_file_close(TCGCacheFile *f)
     f->img = NULL;
 }
 
-/* Index entry @i, copied out and bounds-checked: why not, or 0. */
-static int file_entry_r(const TCGCacheFile *f, uint32_t i, TCGCacheIdx *e)
+/* Index entry @e, copied out, within @f's data or empty: why not, or 0. */
+static int file_entry_ok(const TCGCacheFile *f, const TCGCacheIdx *e)
 {
-    if (!file_read(f, f->hdr.index_off + (uint64_t)i * sizeof(*e), e,
-                   sizeof(*e))) {
-        return TCG_CACHE_V_FAULT;
-    }
     if (e->khash == 0
         || (e->off >= f->hdr.data_off && e->len >= sizeof(TCGCacheEnv)
             && e->len <= sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX
@@ -1342,6 +1338,16 @@ static int file_entry_r(const TCGCacheFile *f, uint32_t i, TCGCacheIdx *e)
         return TCG_CACHE_V_OK;
     }
     return TCG_CACHE_V_LIMIT;
+}
+
+/* Index entry @i, copied out and bounds-checked: why not, or 0. */
+static int file_entry_r(const TCGCacheFile *f, uint32_t i, TCGCacheIdx *e)
+{
+    if (!file_read(f, f->hdr.index_off + (uint64_t)i * sizeof(*e), e,
+                   sizeof(*e))) {
+        return TCG_CACHE_V_FAULT;
+    }
+    return file_entry_ok(f, e);
 }
 
 static bool file_entry(const TCGCacheFile *f, uint32_t i, TCGCacheIdx *e)
@@ -1438,6 +1444,70 @@ int tcg_cache_file_find(const TCGCacheFile *f, uint64_t id, uint64_t kh,
         }
         return n;
     }
+}
+
+/* @len bytes at @off read, guarded; not counted as a lookup's pages. */
+static bool file_read_quiet(const TCGCacheFile *f, uint64_t off, void *dst,
+                            size_t len)
+{
+    int64_t r;
+
+    if (off > f->size || len > f->size - off) {
+        return false;
+    }
+    r = f->copy(dst, (const uint8_t *)f->map + off, len);
+    if (r) {
+        f->fault(r);
+        return false;
+    }
+    return true;
+}
+
+uint32_t tcg_cache_file_img_slots(const TCGCacheFile *f, uint64_t id,
+                                  uint32_t *first)
+{
+    const TCGCacheImg *img;
+
+    if (f->hdr.magic != TCG_CACHE_PACK_MAGIC || !f->img) {
+        return 0;
+    }
+    img = file_img(f, id);
+    if (!img) {
+        return 0;
+    }
+    *first = img->slot;
+    return img->n_slots;
+}
+
+bool tcg_cache_file_mark(const TCGCacheFile *f, uint32_t slot,
+                         unsigned long *bits)
+{
+    TCGCacheIdx e;
+    uint32_t lo, hi;
+
+    if (!file_read_quiet(f, f->hdr.index_off + (uint64_t)slot * sizeof(e),
+                         &e, sizeof(e)) ||
+        file_entry_ok(f, &e)) {
+        return false;
+    }
+    if (!e.khash) {
+        return true;
+    }
+    /* Within the data, and so the file: no wider than its limit. */
+    lo = e.off / 4096;
+    hi = (e.off + e.len - 1) / 4096;
+    if (hi >= TCG_CACHE_FILE_PAGES) {
+        return false;
+    }
+    bitmap_set(bits, lo, hi - lo + 1);
+    return true;
+}
+
+bool tcg_cache_file_touch(const TCGCacheFile *f, uint64_t off)
+{
+    uint8_t b;
+
+    return file_read_quiet(f, off, &b, 1);
 }
 
 int tcg_cache_file_get(const TCGCacheFile *f, const TCGCacheIdx *e,
@@ -1684,11 +1754,13 @@ static void snap_free(TCGCacheSnap *s)
 
 bool tcg_cache_snap_publish(TCGCacheSnap *s)
 {
+    static uint64_t gen;
     TCGCacheSnap *old;
 
     if (qatomic_read(&snap_retired)) {
         return false;
     }
+    s->gen = qatomic_inc_fetch(&gen);
     old = qatomic_xchg(&tcg_cache_snap, s);
     if (old) {
         qatomic_set(&snap_retired, true);
