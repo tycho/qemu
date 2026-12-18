@@ -330,6 +330,9 @@ static struct {
     uint64_t uc_stale_pages, uc_stale_bytes, uc_full;
     uint64_t uc_rejects[TCG_CACHE_V_MAX];
     uint64_t uc_put, uc_put_image, uc_put_big, uc_put_bytes;
+    /* Units outside images (x-direct-cache=copies), and hashing pages */
+    uint64_t uc_copy_lookups, uc_copy_hits, uc_copy_unread, uc_copy_put;
+    uint64_t uc_copy_put_bytes, uc_copy_hash_ticks;
     /* Ticks: a hit's lookup and checks; a miss's lookup; capture */
     uint64_t uc_hit_ticks, uc_check_ticks, uc_miss_ticks, uc_put_ticks;
     /* publish's parts, [0] installs, [1] builds: emit, flush, the rest */
@@ -1869,7 +1872,18 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v,
  * the files; a record is installed only if, under the mmap lock, every
  * page it covers is eligible and in the same image, and its guest bytes
  * are what memory holds.  Installed, it is an ordinary unit.
+ *
+ * With x-direct-cache=copies, units whose entry page is in no image (code
+ * a program wrote and made read-only, such as a copy of an image's code)
+ * are kept too, as TCG_CACHE_KIND_UNIT_COPY: keyed by the entry's address,
+ * a hash of its whole page's bytes and hflags, under one ID
+ * (XTD_COPY_ID).  The address is in the key because records hold guest
+ * addresses; the page's hash keeps different code at that address in
+ * other runs under other keys.  Such a record is installed where every
+ * page it covers is eligible, image or not, and its guest bytes are what
+ * memory holds.
  */
+#define XTD_COPY_ID 0x3159504f43445458ull       /* "XTDCOPY1" */
 static int xtd_uc_state;                /* 0 unknown, 1 on, 2 off */
 static uint8_t *xtd_uc_buf, *xtd_uc_wbuf;
 static size_t xtd_uc_wcap;
@@ -1977,7 +1991,8 @@ static int ucache_valid(const void *e)
         return v_of[why];
     }
     if (h->size != alen || h->hflags != env->flags || env->cflags ||
-        h->pc != env->cs_base + env->rva) {
+        (env->kind == TCG_CACHE_KIND_UNIT ? h->pc != env->cs_base + env->rva
+         : env->id != XTD_COPY_ID || h->pc != env->rva)) {
         return TCG_CACHE_V_KEY;
     }
     return TCG_CACHE_V_OK;
@@ -1994,7 +2009,7 @@ static bool ucache_page(vaddr p, const TCGCacheImage *img)
 
 typedef struct XtdUcUse {
     XtdRoute *r;
-    const TCGCacheImage *img;
+    const TCGCacheImage *img;   /* the entry's image; NULL: none */
     vaddr pc;
     uintptr_t host;
     uint64_t t_use;
@@ -2016,7 +2031,7 @@ static bool ucache_use(const TCGCacheEnv *env, void *opaque)
     }
     for (vaddr p = v.lo & TARGET_PAGE_MASK; p < v.hi; p += TARGET_PAGE_SIZE) {
         if (v.lo < base || v.hi > base + 2 * TARGET_PAGE_SIZE ||
-            !ucache_page(p, u->img)) {
+            !(u->img ? ucache_page(p, u->img) : page_eligible(p))) {
             xtd_stats.uc_stale_pages++;
             u->t_use += ticks_now() - t0;
             return false;
@@ -2044,16 +2059,45 @@ static bool ucache_use(const TCGCacheEnv *env, void *opaque)
     return true;
 }
 
+/* The hash of the bytes of a page outside images (PAGE, guest page bytes). */
+static uint64_t ucache_copy_hash(const uint8_t *page)
+{
+    uint64_t t0 = ticks_now();
+    uint64_t h = tcg_cache_hash64(XTD_COPY_ID, page, TARGET_PAGE_SIZE);
+
+    xtd_stats.uc_copy_hash_ticks += ticks_now() - t0;
+    return h;
+}
+
 /* Route R's unit for PC and HFLAGS from the files, or 0. */
 static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
 {
+    static uint8_t page[TARGET_PAGE_SIZE];
     TCGCacheImage img;
     TCGCacheSnap *snap;
     XtdUcUse u = { .r = r, .img = &img, .pc = pc };
     uint64_t t0 = ticks_now();
+    uint32_t kind = TCG_CACHE_KIND_UNIT;
+    uint64_t id, rva, cs_base;
 
     xtd_stats.uc_lookups++;
-    if (!tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &img)) {
+    if (tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &img)) {
+        id = img.id;
+        rva = pc - img.base;
+        cs_base = img.base;
+    } else if (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
+        xtd_stats.uc_copy_lookups++;
+        if (tcg_cache_gcopy(page, (void *)(uintptr_t)(pc & TARGET_PAGE_MASK),
+                            TARGET_PAGE_SIZE)) {
+            xtd_stats.uc_copy_unread++;
+            return 0;
+        }
+        kind = TCG_CACHE_KIND_UNIT_COPY;
+        id = XTD_COPY_ID;
+        rva = pc;
+        cs_base = ucache_copy_hash(page);
+        u.img = NULL;
+    } else {
         xtd_stats.uc_noimage++;
         return 0;
     }
@@ -2064,13 +2108,15 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
         qatomic_set(&tcg_cache_file_missed, true);
         return 0;
     }
-    tcg_cache_snap_select(snap, TCG_CACHE_KIND_UNIT, img.id, pc - img.base,
-                          hflags, img.base, 0, xtd_uc_buf,
+    tcg_cache_snap_select(snap, kind, id, rva, hflags, cs_base, 0, xtd_uc_buf,
                           sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
                           ucache_use, &u, xtd_stats.uc_rejects);
     if (u.host) {
         /* Published, or refused for want of room (routed to TCG). */
         xtd_stats.uc_hits += u.host != XTD_TCG;
+        if (kind == TCG_CACHE_KIND_UNIT_COPY) {
+            xtd_stats.uc_copy_hits += u.host != XTD_TCG;
+        }
         xtd_stats.uc_full += u.host == XTD_TCG;
         xtd_stats.uc_hit_ticks += ticks_now() - t0 - u.t_use;
         return u.host;
@@ -2080,36 +2126,63 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
     return 0;
 }
 
-/* A unit just built (V, from guest BYTES) kept in the files, if it can be. */
-static void ucache_put(const XtdUnitView *v, const uint8_t *bytes)
+/*
+ * A unit just built (V, from guest BYTES, the bytes of its entry's page
+ * at PAGE) kept in the files, if it can be.
+ */
+static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
+                       const uint8_t *page)
 {
     uint64_t t0 = ticks_now();
     TCGCacheImage img;
     TCGCacheEnv key;
+    bool copy = false;
     size_t n;
 
-    if (!tcg_cache_host->page_image(v->pc & TARGET_PAGE_MASK, &img)) {
-        return;
-    }
-    for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi; p += TARGET_PAGE_SIZE) {
-        if (!ucache_page(p, &img)) {
-            xtd_stats.uc_put_image++;
-            return;
+    if (tcg_cache_host->page_image(v->pc & TARGET_PAGE_MASK, &img)) {
+        for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi;
+             p += TARGET_PAGE_SIZE) {
+            if (!ucache_page(p, &img)) {
+                xtd_stats.uc_put_image++;
+                return;
+            }
         }
+    } else if (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
+        for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi;
+             p += TARGET_PAGE_SIZE) {
+            if (!page_eligible(p)) {
+                xtd_stats.uc_put_image++;
+                return;
+            }
+        }
+        copy = true;
+    } else {
+        return;
     }
     n = urec_write(v, bytes, &xtd_uc_wbuf, &xtd_uc_wcap);
     if (n > TCG_CACHE_ART_MAX) {
         xtd_stats.uc_put_big++;
         return;
     }
-    if (xtd_test_uc == 2) {
-        img.base += 0x10000;
+    if (copy) {
+        key = (TCGCacheEnv){
+            .kind = TCG_CACHE_KIND_UNIT_COPY,
+            .born = qatomic_read(&tcg_cache_born), .id = XTD_COPY_ID,
+            .rva = v->pc, .cs_base = ucache_copy_hash(page),
+            .flags = v->hflags,
+        };
+        xtd_stats.uc_copy_put++;
+        xtd_stats.uc_copy_put_bytes += n;
+    } else {
+        if (xtd_test_uc == 2) {
+            img.base += 0x10000;
+        }
+        key = (TCGCacheEnv){
+            .kind = TCG_CACHE_KIND_UNIT, .born = qatomic_read(&tcg_cache_born),
+            .id = img.id, .rva = v->pc - img.base, .cs_base = img.base,
+            .flags = v->hflags,
+        };
     }
-    key = (TCGCacheEnv){
-        .kind = TCG_CACHE_KIND_UNIT, .born = qatomic_read(&tcg_cache_born),
-        .id = img.id, .rva = v->pc - img.base, .cs_base = img.base,
-        .flags = v->hflags,
-    };
     tcg_cache_sink_put_key(&key, xtd_uc_wbuf, n, get_clock());
     xtd_stats.uc_put++;
     xtd_stats.uc_put_bytes += n;
@@ -2205,7 +2278,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
     }
     host = publish(r, &v, &b);
     if (host != XTD_TCG && !nexcl && ucache_on()) {
-        ucache_put(&v, bytes + (b.lo - base));
+        ucache_put(&v, bytes + (b.lo - base), bytes);
     }
     return host;
 }
@@ -3467,6 +3540,14 @@ void xt_direct_print_stats(void)
                 qatomic_read(&xtd_uc_invalid[XTD_UREC_FORMAT]),
                 qatomic_read(&xtd_uc_invalid[XTD_UREC_FP]),
                 qatomic_read(&xtd_uc_invalid[XTD_UREC_SHAPE]));
+        if (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
+            fprintf(stderr, "direct: unit cache outside images: lookups %"
+                    PRIu64 ", hits %" PRIu64 ", unreadable %" PRIu64
+                    ", kept %" PRIu64 " (%.1f MB); hashing pages %.1f ms\n",
+                    x->uc_copy_lookups, x->uc_copy_hits, x->uc_copy_unread,
+                    x->uc_copy_put, x->uc_copy_put_bytes / 1e6,
+                    x->uc_copy_hash_ticks * 1e3 / xtd_cntfrq);
+        }
     }
     for (int i = 0; i < 2; i++) {
         uint64_t n = xtd_stats.pub_n[i];
@@ -3500,4 +3581,5 @@ void xt_direct_init(void)
     tcg_direct_ok = xtd_ok;
     tcg_direct_invalidate = direct_invalidate;
     tcg_cache_kind_validate[TCG_CACHE_KIND_UNIT] = ucache_valid;
+    tcg_cache_kind_validate[TCG_CACHE_KIND_UNIT_COPY] = ucache_valid;
 }

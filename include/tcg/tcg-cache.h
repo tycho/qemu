@@ -414,6 +414,7 @@ int tcg_cache_dump_line(char *buf, size_t size, uint64_t id, uint64_t rva,
 enum {
     TCG_CACHE_KIND_TB,
     TCG_CACHE_KIND_UNIT,    /* a unit of the x64 module's x-direct */
+    TCG_CACHE_KIND_UNIT_COPY, /* one of its units outside any image */
     TCG_CACHE_KINDS
 };
 

@@ -1256,14 +1256,27 @@ static void tcg_set_direct_exec(Object *obj, const char *value, Error **errp)
     }
 }
 
-static bool tcg_get_direct_cache(Object *obj, Error **errp)
+static const char *const tcg_direct_cache_names[] = {
+    [TCG_DIRECT_CACHE_OFF] = "off",
+    [TCG_DIRECT_CACHE_ON] = "on",
+    [TCG_DIRECT_CACHE_COPIES] = "copies",
+};
+
+static char *tcg_get_direct_cache(Object *obj, Error **errp)
 {
-    return tcg_direct_cache;
+    return g_strdup(tcg_direct_cache_names[tcg_direct_cache]);
 }
 
-static void tcg_set_direct_cache(Object *obj, bool value, Error **errp)
+static void tcg_set_direct_cache(Object *obj, const char *value,
+                                 Error **errp)
 {
-    tcg_direct_cache = value;
+    for (int i = 0; i < ARRAY_SIZE(tcg_direct_cache_names); i++) {
+        if (!strcmp(value, tcg_direct_cache_names[i])) {
+            tcg_direct_cache = i;
+            return;
+        }
+    }
+    error_setg(errp, "x-direct-cache must be off, on or copies");
 }
 
 static bool tcg_get_ecinline(Object *obj, Error **errp)
@@ -1893,13 +1906,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "runs, run it from TCG's main loop (stay) or leave the loop for it "
         "(leave)");
 
-    object_class_property_add_bool(oc, "x-direct-cache",
-                                   tcg_get_direct_cache,
-                                   tcg_set_direct_cache);
+    object_class_property_add_str(oc, "x-direct-cache",
+                                  tcg_get_direct_cache,
+                                  tcg_set_direct_cache);
     object_class_property_set_description(oc, "x-direct-cache",
         "With x-direct and x-cache=files: keep the direct translator's "
         "units in the translation cache's files, and install them from "
-        "there");
+        "there: units of image code (on), or also of code outside any "
+        "image, at the same address (copies)");
 
     object_class_property_add_str(oc, "x-ncfpcr", tcg_get_ncfpcr,
                                   tcg_set_ncfpcr);
