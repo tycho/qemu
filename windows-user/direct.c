@@ -1486,8 +1486,12 @@ static void link_sync(XtdSync *y, bool lazy)
     y->n = 0;
 }
 
-/* A record for the branch at SITE in unit OWNER, to RIP, in its chain. */
-static void link_add(uint32_t *site, uint32_t owner, vaddr rip,
+/*
+ * A record for the branch at SITE in unit OWNER, to RIP, in its chain:
+ * false when none can be made, the branch then to stay unpatched, since
+ * nothing could find it to unlink it.
+ */
+static bool link_add(uint32_t *site, uint32_t owner, vaddr rip,
                      uint32_t target)
 {
     XtdLink *l;
@@ -1498,7 +1502,7 @@ static void link_add(uint32_t *site, uint32_t owner, vaddr rip,
             !VirtualAlloc(xtd_links + xtd_links_cap,
                           XTD_LINKS_STEP * sizeof(XtdLink), MEM_COMMIT,
                           PAGE_READWRITE)) {
-            return;         /* the branch stays unlinked */
+            return false;
         }
         xtd_links_cap += XTD_LINKS_STEP;
     }
@@ -1510,6 +1514,7 @@ static void link_add(uint32_t *site, uint32_t owner, vaddr rip,
     head = target == XTD_UNLINKED ? pend_bucket(rip) : &xtd_units[target].in;
     l->next = *head;
     *head = ++xtd_nlinks;
+    return true;
 }
 
 /*
@@ -1771,9 +1776,12 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         uintptr_t to = link_host(rip, v->hflags, &y);
 
         if (to) {
-            dst[word] = a64_b((intptr_t)to - (intptr_t)(dst + word));
-            link_add(dst + word, xtd_nunits, rip, unit_at(to) - xtd_units);
-            xtd_stats.links_built++;
+            /* Patched only once recorded, so that unlinking finds it. */
+            if (link_add(dst + word, xtd_nunits, rip,
+                         unit_at(to) - xtd_units)) {
+                dst[word] = a64_b((intptr_t)to - (intptr_t)(dst + word));
+                xtd_stats.links_built++;
+            }
         } else {
             link_add(dst + word, xtd_nunits, rip, XTD_UNLINKED);
         }
