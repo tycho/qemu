@@ -376,6 +376,9 @@ void page_init(void)
  * Isolate the portion of code gen which can setjmp/longjmp.
  * Return the size of the generated code, or negative on error.
  */
+extern int pt_on;
+void pt_rec(int k, uint64_t ticks, bool changed);
+
 static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
                            vaddr pc, void *host_pc,
                            int *max_insns, int64_t *ti)
@@ -389,7 +392,16 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
 
     CPUState *cs = env_cpu(env);
     tcg_ctx->cpu = cs;
-    cs->cc->tcg_ops->translate_code(cs, tb, max_insns, pc, host_pc);
+    {
+        uint64_t t0, t1;
+
+        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t0) : : "memory");
+        cs->cc->tcg_ops->translate_code(cs, tb, max_insns, pc, host_pc);
+        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t1) : : "memory");
+        if (pt_on > 0) {
+            pt_rec(0, t1 - t0, true);
+        }
+    }
 
     assert(tb->size != 0);
     tcg_ctx->cpu = NULL;

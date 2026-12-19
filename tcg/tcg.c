@@ -5091,6 +5091,116 @@ static void dse_write(DseSet *d, intptr_t lo, intptr_t hi)
 }
 
 /*
+ * [EXP] Per-pass time and whether each pass changed the op stream
+ * (XTCG_PASSTIME=1; printed every 2048 tcg_gen_code calls).
+ */
+enum {
+    PT_FRONT, PT_OPTIMIZE, PT_ALIGNFOLD, PT_DSE, PT_GOTOTBCOLD, PT_REGIONSTUB,
+    PT_REACHABLE, PT_LIVE0, PT_XBLKCLASS, PT_XBLKHOMES, PT_PINALIAS,
+    PT_LIVE1, PT_LIVE1B, PT_LIVE2, PT_PINFOLD1, PT_LDSTFOLD, PT_NARROW32,
+    PT_SHLADD, PT_PINFOLD2, PT_TLBPIN, PT_BACKEND, PT_PAFIX, PT_N
+};
+static const char *const pt_name[PT_N] = {
+    "front end", "tcg_optimize", "align_fold", "dead_env_store",
+    "goto_tb_cold", "region_stub", "reachable_code", "liveness_0",
+    "xblk_classify", "xblk_region_homes", "pinned_alias", "liveness_1",
+    "liveness_1 (loops)", "liveness_2 (+1)", "pinned_fold 1", "ldst_fold",
+    "narrow32", "shl_add_lea", "pinned_fold 2", "tlb_pin",
+    "tcg_gen_code total", "pinned_alias's loop",
+};
+static struct {
+    uint64_t calls[2], ticks[2], ops;
+} pt_stat[PT_N];
+static uint64_t pt_nops, pt_pa_iters, pt_labels;
+static uint64_t pt_tbs;
+int pt_on = -1;
+
+static inline uint64_t pt_ticks(void)
+{
+    uint64_t t;
+
+    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t) : : "memory");
+    return t;
+}
+
+static uint64_t pt_hash(TCGContext *s)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    TCGOp *op;
+
+    pt_nops = 0;
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        pt_nops++;
+        h = (h ^ (op->opc | op->nargs << 8 | op->param1 << 16
+                  | (uint64_t)op->param2 << 24)) * 0x100000001b3ull;
+        for (unsigned k = 0; k < op->nargs; k++) {
+            h = (h ^ op->args[k]) * 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+
+static void pt_report(void)
+{
+    uint64_t f;
+
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    fprintf(stderr, "PASSTIME tbs %" PRIu64 " pinned_alias loop iterations %"
+            PRIu64 " labels %" PRIu64 "\n", pt_tbs, pt_pa_iters, pt_labels);
+    for (int k = 0; k < PT_N; k++) {
+        uint64_t c = pt_stat[k].calls[0] + pt_stat[k].calls[1];
+        double ns0 = pt_stat[k].calls[0] ? 1e9 * pt_stat[k].ticks[0] / f
+                     / pt_stat[k].calls[0] : 0;
+        double ns1 = pt_stat[k].calls[1] ? 1e9 * pt_stat[k].ticks[1] / f
+                     / pt_stat[k].calls[1] : 0;
+        double ms = 1e3 * (pt_stat[k].ticks[0] + pt_stat[k].ticks[1]) / f;
+
+        if (!c) {
+            continue;
+        }
+        fprintf(stderr, "PASSTIME %-20s calls %7" PRIu64 " changed %5.1f%% "
+                "ns/unchanged %8.0f ns/changed %8.0f total_ms %8.2f "
+                "ops/call %6.1f\n",
+                pt_name[k], c, 100.0 * pt_stat[k].calls[1] / c, ns0, ns1, ms,
+                (double)pt_stat[k].ops / c);
+    }
+}
+
+void pt_rec(int k, uint64_t ticks, bool changed);
+void pt_rec(int k, uint64_t ticks, bool changed)
+{
+    pt_stat[k].calls[changed]++;
+    pt_stat[k].ticks[changed] += ticks;
+    if (k == PT_BACKEND && ++pt_tbs % 2048 == 0) {
+        pt_report();
+    }
+}
+
+static inline bool pt_enabled(void)
+{
+    if (pt_on < 0) {
+        const char *v = getenv("XTCG_PASSTIME");
+
+        pt_on = v ? (*v == '2' ? 2 : 1) : 0;
+    }
+    return pt_on;
+}
+
+#define PT(k, call) do {                                                \
+        if (pt_enabled()) {                                             \
+            uint64_t h0_ = pt_on == 1 ? pt_hash(s) : 0;                 \
+            uint64_t t0_;                                               \
+            pt_stat[k].ops += pt_on == 1 ? pt_nops : 0;                 \
+            t0_ = pt_ticks();                                           \
+            call;                                                       \
+            uint64_t t1_ = pt_ticks();                                  \
+            pt_rec(k, t1_ - t0_, pt_on == 1 && pt_hash(s) != h0_);      \
+        } else {                                                        \
+            call;                                                       \
+        }                                                               \
+    } while (0)
+
+/*
  * The bytes each op accesses at args[1] + args[2], by opcode: 0 for an op
  * that is no load or store, or a mark for a size the op itself gives.
  */
@@ -11627,8 +11737,10 @@ static void pinned_alias_pass(TCGContext *s)
      */
     memset(tb_from_env, 0, sizeof(bool) * s->nb_temps);
     tb_from_env[temp_idx(env)] = true;
+    uint64_t pa_t0 = pt_on > 0 ? pt_ticks() : 0;
     while (changed) {
         changed = false;
+        pt_pa_iters++;
         QTAILQ_FOREACH(op, &s->ops, link) {
             const TCGOpDef *def = &tcg_op_defs[op->opc];
 
@@ -11643,6 +11755,10 @@ static void pinned_alias_pass(TCGContext *s)
         }
     }
 
+    if (pt_on > 0) {
+        pt_stat[PT_PAFIX].calls[0]++;
+        pt_stat[PT_PAFIX].ticks[0] += pt_ticks() - pa_t0;
+    }
     memset(is_env, 0, sizeof(bool) * s->nb_temps);
     memcpy(from_env, tb_from_env, sizeof(bool) * s->nb_globals);
     memset(from_env + s->nb_globals, 0,
@@ -11654,6 +11770,7 @@ static void pinned_alias_pass(TCGContext *s)
         intptr_t lo = 0;
 
         if (op->opc == INDEX_op_set_label) {
+            pt_labels++;
             memset(is_env, 0, sizeof(bool) * s->nb_temps);
             for (int i = s->nb_globals; i < s->nb_temps; i++) {
                 from_env[i] = s->temps[i].kind == TEMP_TB && tb_from_env[i];
@@ -12795,7 +12912,26 @@ static void tcg_smc_fault_compare(TCGContext *s)
     s->smc_fault_seen = 2;
 }
 
+static int tcg_gen_code_in(TCGContext *s, TranslationBlock *tb,
+                           uint64_t pc_start);
+
 int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+{
+    uint64_t t0, h0;
+    int r;
+
+    if (!pt_enabled()) {
+        return tcg_gen_code_in(s, tb, pc_start);
+    }
+    h0 = 1;
+    t0 = pt_ticks();
+    r = tcg_gen_code_in(s, tb, pc_start);
+    pt_rec(PT_BACKEND, pt_ticks() - t0, h0 != 0);
+    return r;
+}
+
+static int tcg_gen_code_in(TCGContext *s, TranslationBlock *tb,
+                           uint64_t pc_start)
 {
     int i, num_insns;
     const void *nzcv_start;
@@ -12847,32 +12983,32 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     /* Do not reuse any EBB that may be allocated within the TB. */
     tcg_temp_ebb_reset_freed(s);
 
-    tcg_optimize(s);
+    PT(PT_OPTIMIZE, tcg_optimize(s));
     if (tcg_alignfold) {
-        align_fold_pass(s);
+        PT(PT_ALIGNFOLD, align_fold_pass(s));
     }
     if (tcg_dse) {
-        dead_env_store_pass(s);
+        PT(PT_DSE, dead_env_store_pass(s));
     }
 
     s->goto_tb_cold = tcg_goto_tb_cold;
     if (tcg_goto_tb_cold) {
-        goto_tb_cold_pass(s);
+        PT(PT_GOTOTBCOLD, goto_tb_cold_pass(s));
     }
     if (tcg_units) {
-        region_stub_pass(s);
+        PT(PT_REGIONSTUB, region_stub_pass(s));
     }
-    reachable_code_pass(s);
+    PT(PT_REACHABLE, reachable_code_pass(s));
 #ifdef TCG_TARGET_HAS_LDST_X
     /* ldst_fold_pass's zero index: no temp is made after liveness. */
     if (tcg_lean) {
         tcg_constant_internal(TCG_TYPE_I64, 0);
     }
 #endif
-    liveness_pass_0(s);
+    PT(PT_LIVE0, liveness_pass_0(s));
     s->xblk_region = false;
     s->nb_region_homes = 0;
-    s->xblk = tcg_region && xblk_classify(s);
+    PT(PT_XBLKCLASS, s->xblk = tcg_region && xblk_classify(s));
     s->xblk_pass = 1;
     s->xblk_home = NULL;
     if (s->xblk) {
@@ -12880,18 +13016,18 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         memset(s->xblk_home, -1, s->nb_temps);
     }
     if (s->xblk_region) {
-        xblk_region_homes(s);
+        PT(PT_XBLKHOMES, xblk_region_homes(s));
     }
     if (s->nb_pinned_vec) {
-        pinned_alias_pass(s);
+        PT(PT_PINALIAS, pinned_alias_pass(s));
     }
-    liveness_pass_1(s);
+    PT(PT_LIVE1, liveness_pass_1(s));
     if (s->xblk_region) {
         /* One pass: region labels need no fixpoint. */
     } else if (s->xblk && xblk_select_loops(s)) {
         /* The loop's globals stay live across its back edge. */
         s->xblk_pass = 2;
-        liveness_pass_1(s);
+        PT(PT_LIVE1B, liveness_pass_1(s));
     } else {
         s->xblk_home = NULL;
     }
@@ -12909,35 +13045,34 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         }
 
         /* Replace indirect temps with direct temps.  */
-        if (liveness_pass_2(s)) {
-            /* If changes were made, re-run liveness.  */
+        PT(PT_LIVE2, if (liveness_pass_2(s)) {
             la_find_globals(s);
             liveness_pass_1(s);
-        }
+        });
     }
 
     if (s->nb_pinned) {
-        pinned_fold_pass(s);
+        PT(PT_PINFOLD1, pinned_fold_pass(s));
     }
 
 #ifdef TCG_TARGET_HAS_LDST_X
     if (tcg_lean && s->addr_type == TCG_TYPE_I64 && tcg_target_ldst_x_ok()) {
-        ldst_fold_pass(s);
+        PT(PT_LDSTFOLD, ldst_fold_pass(s));
     }
 #endif
 #ifdef TCG_TARGET_I32_OPS_ZEXT
     if (tcg_lean) {
-        narrow32_pass(s);
+        PT(PT_NARROW32, narrow32_pass(s));
     }
 #endif
 #ifdef TCG_TARGET_SHL_ADD_LEA
     if (tcg_lean) {
-        shl_add_lea_pass(s);
+        PT(PT_SHLADD, shl_add_lea_pass(s));
     }
 #endif
     if (tcg_lean) {
         /* Again, for the ops the passes above made; any global. */
-        pinned_fold_pass(s);
+        PT(PT_PINFOLD2, pinned_fold_pass(s));
     }
 
     if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP_OPT)
@@ -12955,7 +13090,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     s->tlb_pin_idx = -1;
 #ifdef TCG_TARGET_HAS_TLB_PIN
     if (tcg_use_softmmu && tcg_tlbpin) {
-        tlb_pin_pass(s);
+        PT(PT_TLBPIN, tlb_pin_pass(s));
     }
 #endif
 
