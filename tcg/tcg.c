@@ -5090,31 +5090,31 @@ static void dse_write(DseSet *d, intptr_t lo, intptr_t hi)
     }
 }
 
-static int dse_access_size(TCGOp *op)
+/*
+ * The bytes each op accesses at args[1] + args[2], by opcode: 0 for an op
+ * that is no load or store, or a mark for a size the op itself gives.
+ */
+#define DSE_BY_TYPE 0xff
+#define DSE_BY_VECE 0xfe
+
+static const uint8_t dse_sizes[NB_OPS] = {
+    [INDEX_op_ld8u] = 1, [INDEX_op_ld8s] = 1, [INDEX_op_st8] = 1,
+    [INDEX_op_ld16u] = 2, [INDEX_op_ld16s] = 2, [INDEX_op_st16] = 2,
+    [INDEX_op_ld32u] = 4, [INDEX_op_ld32s] = 4, [INDEX_op_st32] = 4,
+    [INDEX_op_ld] = DSE_BY_TYPE, [INDEX_op_st] = DSE_BY_TYPE,
+    [INDEX_op_ld_vec] = DSE_BY_TYPE, [INDEX_op_st_vec] = DSE_BY_TYPE,
+    [INDEX_op_dupm_vec] = DSE_BY_VECE,
+};
+
+static inline int dse_access_size(TCGOp *op)
 {
-    switch (op->opc) {
-    case INDEX_op_ld8u:
-    case INDEX_op_ld8s:
-    case INDEX_op_st8:
-        return 1;
-    case INDEX_op_ld16u:
-    case INDEX_op_ld16s:
-    case INDEX_op_st16:
-        return 2;
-    case INDEX_op_ld32u:
-    case INDEX_op_ld32s:
-    case INDEX_op_st32:
-        return 4;
-    case INDEX_op_ld:
-    case INDEX_op_st:
-    case INDEX_op_ld_vec:
-    case INDEX_op_st_vec:
-        return tcg_type_size(TCGOP_TYPE(op));
-    case INDEX_op_dupm_vec:
-        return 1 << TCGOP_VECE(op);
-    default:
-        return 0;
+    unsigned k = dse_sizes[op->opc];
+
+    if (likely(k < DSE_BY_VECE)) {
+        return k;
     }
+    return k == DSE_BY_TYPE ? tcg_type_size(TCGOP_TYPE(op))
+                            : 1 << TCGOP_VECE(op);
 }
 
 static void __attribute__((noinline))
