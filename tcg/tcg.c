@@ -7439,9 +7439,27 @@ bool tcg_op_may_set_nzcv(const TCGOp *op)
     }
 }
 
+/* Decode the pending code: whether any of it sets the flags. */
+static bool tcg_nzcv_decode(TCGContext *s)
+{
+    for (int k = 0; k < s->nb_nzcv_pend && s->nzcv_valid; k++) {
+        const tcg_insn_unit *p = s->nzcv_pend[k][0], *e = s->nzcv_pend[k][1];
+
+        for (; p < e; p += 4 / sizeof(tcg_insn_unit)) {
+            if (tcg_target_insn_sets_nzcv(p)) {
+                s->nzcv_valid = false;
+                break;
+            }
+        }
+    }
+    s->nb_nzcv_pend = 0;
+    return s->nzcv_valid;
+}
+
 /*
  * After each op's code (start, end): whether the flags a reader takes are
- * still those of the last kept flag-setting op.
+ * still those of the last kept flag-setting op.  The code of the ops in
+ * between is decoded only once a reader comes, each op's own range.
  */
 static bool tcg_nzcv_check(TCGContext *s, const TCGOp *op,
                            const void *start, const void *end)
@@ -7452,6 +7470,7 @@ static bool tcg_nzcv_check(TCGContext *s, const TCGOp *op,
     if ((def->flags & TCG_OPF_NZCV_OUT) &&
         !(op->args[3] & TCG_NZCV_NOFLAGS)) {
         s->nzcv_valid = true;
+        s->nb_nzcv_pend = 0;
         return true;
     }
     if (!s->nzcv_valid && !(def->flags & TCG_OPF_NZCV_IN)) {
@@ -7459,15 +7478,16 @@ static bool tcg_nzcv_check(TCGContext *s, const TCGOp *op,
     }
     if (e < p || (const uint8_t *)e - (const uint8_t *)p > 4096) {
         s->nzcv_valid = false;      /* code in another part: unknown */
-    } else {
-        for (; p < e; p += 4 / sizeof(tcg_insn_unit)) {
-            if (tcg_target_insn_sets_nzcv(p)) {
-                s->nzcv_valid = false;
-                break;
-            }
+        s->nb_nzcv_pend = 0;
+    } else if (p < e) {
+        if (s->nb_nzcv_pend == ARRAY_SIZE(s->nzcv_pend)) {
+            tcg_nzcv_decode(s);
         }
+        s->nzcv_pend[s->nb_nzcv_pend][0] = p;
+        s->nzcv_pend[s->nb_nzcv_pend][1] = e;
+        s->nb_nzcv_pend++;
     }
-    return !(def->flags & TCG_OPF_NZCV_IN) || s->nzcv_valid;
+    return !(def->flags & TCG_OPF_NZCV_IN) || tcg_nzcv_decode(s);
 }
 
 static bool op_lazysync(TCGOpcode opc)
@@ -13135,6 +13155,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     s->gen_cur_insn = -1;
     s->carry_live = false;
     s->nzcv_valid = false;
+    s->nb_nzcv_pend = 0;
     s->xblk_ft = true;          /* the TB's entry falls into its first op */
     s->smc_fault_seen = 0;
     s->smc_fault_unsafe = false;

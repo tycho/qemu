@@ -683,6 +683,12 @@ struct TCGContext {
      * translated again without them (nzcv_retry).
      */
     bool nzcv_live, nzcv_valid, nzcv_retry;
+    /*
+     * While nzcv_valid: each op's code since the last kept flag-setting
+     * op, not yet decoded (tcg_nzcv_check).
+     */
+    int nb_nzcv_pend;
+    const void *nzcv_pend[16][2];
     /* tcg_alignfold: a guest access of this TB checks its alignment. */
     bool align_access;
 
