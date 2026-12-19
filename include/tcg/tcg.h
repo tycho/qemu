@@ -486,6 +486,14 @@ struct TCGContext {
     int nb_indirects;
     uint16_t *la_globals;       /* liveness: the globals the ops use */
     int nb_la_globals;
+    const unsigned long *la_named;  /* the same, as a bitmap */
+    /*
+     * The temps that may not be at rest (xblk_at_rest): every named temp
+     * that isn't is in the set; others may be too.  xblk_named: the named
+     * temps, from allocation's start.
+     */
+    TCGTempSet xblk_active;
+    TCGTempSet xblk_named;
     int nb_alias;                         /* env_alias globals */
     uint16_t alias_temp[TCG_MAX_ALIAS];   /* their temp indices */
     TCGTemp *alias_base;                  /* their base, and the span */

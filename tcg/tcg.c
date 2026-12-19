@@ -4064,6 +4064,12 @@ static void tcg_reg_alloc_start(TCGContext *s)
 
     memset(s->reg_to_temp, 0, sizeof(s->reg_to_temp));
     s->mapped_regs = 0;
+
+    /* The globals' coherence is the last TB's: all may be away from rest. */
+    memset(&s->xblk_named, 0, sizeof(s->xblk_named));
+    bitmap_copy(s->xblk_named.l, s->la_named, s->nb_globals);
+    bitmap_set(s->xblk_named.l, s->nb_globals, s->nb_temps - s->nb_globals);
+    s->xblk_active = s->xblk_named;
 }
 
 static char *tcg_get_arg_str_ptr(TCGContext *s, char *buf, int buf_size,
@@ -7278,6 +7284,7 @@ static void la_list_globals(TCGContext *s, const unsigned long *seen)
     int ng = s->nb_globals;
 
     s->la_globals = tcg_malloc(sizeof(uint16_t) * ng);
+    s->la_named = seen;
     s->nb_la_globals = 0;
     for (int i = find_first_bit(seen, ng); i < ng;
          i = find_next_bit(seen, ng, i + 1)) {
@@ -8443,9 +8450,16 @@ static void temp_allocate_frame(TCGContext *s, TCGTemp *ts)
     }
 }
 
+/* @ts may leave rest (xblk_at_rest). */
+static inline void xblk_mark(TCGContext *s, TCGTemp *ts)
+{
+    set_bit(temp_idx(ts), s->xblk_active.l);
+}
+
 /* Assign @reg to @ts, and update reg_to_temp[]. */
 static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
 {
+    xblk_mark(s, ts);
     ts->desc = 0;
     if (ts->val_type == TEMP_VAL_REG) {
         TCGReg old = ts->reg;
@@ -8467,6 +8481,25 @@ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
 static void set_temp_val_nonreg(TCGContext *s, TCGTemp *ts, TCGTempVal type)
 {
     tcg_debug_assert(type != TEMP_VAL_REG);
+    /*
+     * Mark what this leaves away from rest; a caller that then makes a
+     * description or an incoherent memory copy marks it itself.
+     */
+    switch (ts->kind) {
+    case TEMP_EBB:
+        if (type != TEMP_VAL_DEAD) {
+            xblk_mark(s, ts);
+        }
+        break;
+    case TEMP_TB:
+    case TEMP_GLOBAL:
+        if (type != TEMP_VAL_MEM || !ts->mem_coherent) {
+            xblk_mark(s, ts);
+        }
+        break;
+    default:
+        break;
+    }
     ts->desc = 0;
     if (ts->val_type == TEMP_VAL_REG) {
         TCGReg reg = ts->reg;
@@ -9216,6 +9249,7 @@ static void tcg_reg_alloc_bb_end(TCGContext *s, TCGRegSet allocated_regs)
 typedef struct XblkSnap {
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
     TCGRegSet mapped_regs;
+    TCGTempSet xblk_active;
     unsigned boundary_undef;
     struct {
         int64_t val;
@@ -9231,6 +9265,7 @@ static XblkSnap *xblk_snap(TCGContext *s)
 
     memcpy(sn->reg_to_temp, s->reg_to_temp, sizeof(sn->reg_to_temp));
     sn->mapped_regs = s->mapped_regs;
+    sn->xblk_active = s->xblk_active;
     sn->boundary_undef = s->boundary_undef;
     for (int k = 0; k < named_temps(s); k++) {
         int i = named_temp(s, k);
@@ -9248,6 +9283,9 @@ static void xblk_restore(TCGContext *s, const XblkSnap *sn)
 {
     memcpy(s->reg_to_temp, sn->reg_to_temp, sizeof(sn->reg_to_temp));
     s->mapped_regs = sn->mapped_regs;
+    /* What may be away from rest on either path. */
+    bitmap_or(s->xblk_active.l, s->xblk_active.l, sn->xblk_active.l,
+              s->nb_temps);
     s->boundary_undef = sn->boundary_undef;
     for (int k = 0; k < named_temps(s); k++) {
         int i = named_temp(s, k);
@@ -9261,15 +9299,50 @@ static void xblk_restore(TCGContext *s, const XblkSnap *sn)
 }
 
 /*
- * At the start of one side of a branch: store what liveness says this side
- * needs in memory, release what it does not need at all.
+ * A temp at rest: an EBB temp dead, a TB temp or global in memory and
+ * coherent, a constant not in a register, without a description.
+ * xblk_obligations and xblk_forget change nothing for one.
  */
-static void xblk_obligations(TCGContext *s, const uint8_t *state)
+static bool xblk_at_rest(const TCGTemp *ts)
+{
+    switch (ts->kind) {
+    case TEMP_EBB:
+        return ts->val_type == TEMP_VAL_DEAD && !ts->desc;
+    case TEMP_TB:
+    case TEMP_GLOBAL:
+        return ts->val_type == TEMP_VAL_MEM && ts->mem_coherent && !ts->desc;
+    case TEMP_CONST:
+        return ts->val_type != TEMP_VAL_REG;
+    default:
+        return true;
+    }
+}
+
+#ifdef CONFIG_DEBUG_TCG
+static void xblk_check_active(TCGContext *s)
 {
     for (int k = 0; k < named_temps(s); k++) {
         int i = named_temp(s, k);
-        TCGTemp *ts = &s->temps[i];
 
+        tcg_debug_assert(xblk_at_rest(&s->temps[i]) ||
+                         test_bit(i, s->xblk_active.l));
+    }
+}
+#else
+static inline void xblk_check_active(TCGContext *s)
+{
+}
+#endif
+
+/*
+ * One temp, @i its index: with @state, store what liveness says this side
+ * of a branch needs in memory and release what it does not need at all;
+ * without, forget it after an unconditional branch.
+ */
+static void xblk_settle(TCGContext *s, TCGTemp *ts, int i,
+                        const uint8_t *state)
+{
+    if (state) {
         switch (ts->kind) {
         case TEMP_GLOBAL:
         case TEMP_TB:
@@ -9293,37 +9366,69 @@ static void xblk_obligations(TCGContext *s, const uint8_t *state)
         default:
             break;
         }
+        return;
     }
+    switch (ts->kind) {
+    case TEMP_GLOBAL:
+    case TEMP_TB:
+        if (ts->val_type != TEMP_VAL_MEM) {
+            set_temp_val_nonreg(s, ts, TEMP_VAL_MEM);
+        }
+        ts->mem_coherent = 1;
+        break;
+    case TEMP_EBB:
+        if (ts->val_type != TEMP_VAL_DEAD) {
+            set_temp_val_nonreg(s, ts, TEMP_VAL_DEAD);
+        }
+        break;
+    case TEMP_CONST:
+        if (ts->val_type == TEMP_VAL_REG) {
+            set_temp_val_nonreg(s, ts, TEMP_VAL_CONST);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/*
+ * Settle the named temps away from rest, in index order as named_temp()
+ * lists them: for one side of a branch (@state, see xblk_obligations), or
+ * after an unconditional branch (NULL).  For a temp at rest neither
+ * changes anything; those it leaves at rest leave xblk_active.
+ */
+static void xblk_walk(TCGContext *s, const uint8_t *state)
+{
+    xblk_check_active(s);
+    for (int j = 0; j < BITS_TO_LONGS(s->nb_temps); j++) {
+        unsigned long w;
+
+        s->xblk_active.l[j] &= s->xblk_named.l[j];
+        for (w = s->xblk_active.l[j]; w; w &= w - 1) {
+            int i = j * BITS_PER_LONG + ctzl(w);
+            TCGTemp *ts = &s->temps[i];
+
+            xblk_settle(s, ts, i, state);
+            if (xblk_at_rest(ts)) {
+                clear_bit(i, s->xblk_active.l);
+            }
+        }
+    }
+}
+
+/*
+ * At the start of one side of a branch: store what liveness says this side
+ * needs in memory, release what it does not need at all.
+ */
+static void xblk_obligations(TCGContext *s, const uint8_t *state)
+{
+    xblk_walk(s, state);
 }
 
 /* After an unconditional branch: nothing falls through. */
 static void xblk_forget(TCGContext *s)
 {
-    for (int k = 0; k < named_temps(s); k++) {
-        TCGTemp *ts = &s->temps[named_temp(s, k)];
-
-        switch (ts->kind) {
-        case TEMP_GLOBAL:
-        case TEMP_TB:
-            if (ts->val_type != TEMP_VAL_MEM) {
-                set_temp_val_nonreg(s, ts, TEMP_VAL_MEM);
-            }
-            ts->mem_coherent = 1;
-            break;
-        case TEMP_EBB:
-            if (ts->val_type != TEMP_VAL_DEAD) {
-                set_temp_val_nonreg(s, ts, TEMP_VAL_DEAD);
-            }
-            break;
-        case TEMP_CONST:
-            if (ts->val_type == TEMP_VAL_REG) {
-                set_temp_val_nonreg(s, ts, TEMP_VAL_CONST);
-            }
-            break;
-        default:
-            break;
-        }
-    }
+    xblk_walk(s, NULL);
 }
 
 /* Before an XLBL_LOOP label: load the loop's globals into registers. */
@@ -9645,6 +9750,7 @@ static void tcg_reg_alloc_mov(TCGContext *s, const TCGOp *op)
             set_temp_val_nonreg(s, ots, TEMP_VAL_MEM);
         }
         ots->desc = 1;
+        xblk_mark(s, ots);
         ots->desc_src = ts->kind == TEMP_CONST ? NULL : ts;
         ots->val = ts->kind == TEMP_CONST ? ts->val : 0;
         if (IS_DEAD_ARG(1)) {
@@ -11042,6 +11148,7 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
         for (i = 0; i < nb_oargs; i++) {
             TCGTemp *ts = arg_temp(op->args[i]);
             ts->val_type = TEMP_VAL_MEM;
+            xblk_mark(s, ts);
         }
         break;
 
