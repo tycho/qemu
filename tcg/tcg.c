@@ -7051,11 +7051,12 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     s->lay_cold_now = false;
     if (s->lay_on && !s->lay_retry) {
         cold_start = cold_cur = s->lay_cold;
-        QTAILQ_FOREACH(op, &s->ops, link) {
+        QTAILQ_FOREACH_REVERSE(op, &s->ops, link) {
             if (op->opc == INDEX_op_insn_start) {
-                cold_first = NULL;
-            } else if (op->opc == INDEX_op_set_label && !cold_first &&
-                       arg_label(op->args[0])->cold) {
+                break;
+            }
+            if (op->opc == INDEX_op_set_label &&
+                arg_label(op->args[0])->cold) {
                 cold_first = op;
             }
         }
@@ -7066,6 +7067,21 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     /*
      * Reset the buffer pointers when restarting after overflow.
      * TODO: Move this into translate-all.c with the rest of the
+#ifdef CONFIG_DEBUG_TCG
+        {
+            TCGOp *fwd = NULL;
+
+            QTAILQ_FOREACH(op, &s->ops, link) {
+                if (op->opc == INDEX_op_insn_start) {
+                    fwd = NULL;
+                } else if (op->opc == INDEX_op_set_label && !fwd &&
+                           arg_label(op->args[0])->cold) {
+                    fwd = op;
+                }
+            }
+            tcg_debug_assert(fwd == cold_first);
+        }
+#endif
      * buffer management.  Having only this done here is confusing.
      */
     s->code_buf = tcg_splitwx_to_rw(tb->tc.ptr);
