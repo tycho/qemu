@@ -13018,8 +13018,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     }
 #endif
 #ifdef TCG_TARGET_SHL_ADD_LEA
+    /* It acts only at an add fed by a shl by a constant. */
     if (tcg_lean) {
-        shl_add_lea_pass(s);
+        if (s->op_facts & TCG_FACT_SHL) {
+            shl_add_lea_pass(s);
+        } else {
+            tcg_check_op_facts(s, TCG_FACT_SHL);
+        }
     }
 #endif
     if (tcg_lean) {
