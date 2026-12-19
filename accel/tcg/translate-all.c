@@ -1130,6 +1130,9 @@ int64_t tcg_cache_gcopy(void *dst, const void *src, size_t len)
 }
 #endif
 
+void tb_target_reset_fresh_jmp(const TranslationBlock *tb, int n,
+                               uintptr_t jmp_rx, uintptr_t jmp_rw);
+
 /*
  * In user mode, called with the translation lock held
  * (mmap_lock_translation): what it changes that the mmap lock protects,
@@ -1137,6 +1140,7 @@ int64_t tcg_cache_gcopy(void *dst, const void *src, size_t len)
  */
 static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
 {
+    static int slotskip = -1;
     CPUArchState *env = cpu_env(cpu);
     TranslationBlock *tb, *existing_tb;
     tb_page_addr_t phys_pc, phys_p2;
@@ -1567,6 +1571,9 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
     }
 #endif
 
+    if (slotskip < 0) {
+        slotskip = getenv("XTCG_SLOTSKIP") != NULL;
+    }
     /* init jump list */
     qemu_spin_init(&tb->jmp_lock);
     tb->jmp_list_head = (uintptr_t)NULL;
@@ -1575,7 +1582,19 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
         tb->jmp[n].dest = (uintptr_t)NULL;
         /* original jump addresses, set during tcg_gen_code() */
         if (tb->jmp[n].reset_offset != TB_JMP_OFFSET_INVALID) {
-            tb_reset_jump(tb, n);
+            if (slotskip) {
+                uintptr_t rx = (uintptr_t)tb->tc.ptr + tb->jmp[n].insn_offset;
+
+                tb->jmp[n].target_addr =
+                    (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset;
+                tb_target_reset_fresh_jmp(tcg_splitwx_to_rx(tb), n, rx,
+                                          rx - tcg_splitwx_diff);
+                if (unlikely(tcg_cache_trace)) {
+                    tcg_cache_trace_event("unlink", tb, n, NULL);
+                }
+            } else {
+                tb_reset_jump(tb, n);
+            }
         }
     }
 

@@ -4237,6 +4237,30 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
     tb_jmp_write(tb, n, jmp_rx, jmp_rw, true);
 }
 
+/*
+ * [EXP] Reset slot @n of a TB not yet published: write its unlinked
+ * insns, and synchronize the icache only for a word that changed.
+ */
+void tb_target_reset_fresh_jmp(const TranslationBlock *tb, int n,
+                               uintptr_t jmp_rx, uintptr_t jmp_rw);
+void tb_target_reset_fresh_jmp(const TranslationBlock *tb, int n,
+                               uintptr_t jmp_rx, uintptr_t jmp_rw)
+{
+    uint32_t *w = (uint32_t *)jmp_rw, w0 = *w;
+    uintptr_t c_rx = tb->jmp[n].cond
+                     ? (uintptr_t)tb->tc.ptr + tb->jmp[n].cond - 1 : 0;
+    uint32_t *c = c_rx ? (uint32_t *)(c_rx + (jmp_rw - jmp_rx)) : NULL;
+    uint32_t c0 = c ? *c : 0;
+
+    tb_jmp_write(tb, n, jmp_rx, jmp_rw, false);
+    if (*w != w0) {
+        flush_idcache_range(jmp_rx, jmp_rw, 4);
+    }
+    if (c && *c != c0) {
+        flush_idcache_range(c_rx, (uintptr_t)c, 4);
+    }
+}
+
 static void tgen_add(TCGContext *s, TCGType type,
                      TCGReg a0, TCGReg a1, TCGReg a2)
 {
