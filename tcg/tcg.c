@@ -3536,8 +3536,21 @@ bool tcg_faultflags;
 
 void tcg_global_fault_optional(TCGTemp *ts)
 {
+    TCGContext *s = tcg_ctx;
+    unsigned n = 0;
+
     tcg_debug_assert(ts->kind == TEMP_GLOBAL);
     ts->fault_optional = 1;
+
+    /* Bit n: the n-th fault-optional global by index, as flags_use's. */
+    s->fault_all = 0;
+    for (int i = 0; i < s->nb_globals; i++) {
+        TCGTemp *t = &s->temps[i];
+
+        t->fault_bit = t->fault_optional ? 1u << n++ : 0;
+        s->fault_all |= t->fault_bit;
+    }
+    assert(n <= 8);
 }
 
 bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
@@ -5988,6 +6001,32 @@ static bool la_access_drops(const TCGOp *op)
 }
 
 /*
+ * la_fault_readers: if @reads, mark exact the accesses of the insn whose
+ * insn_start is @first (NULL: the ops before the first one), which ends
+ * before @end: the @nb_acc in @acc, or with @overflow every one.
+ */
+static void la_fault_insn(TCGContext *s, TCGOp **acc, int nb_acc,
+                          bool overflow, bool reads, TCGOp *first, TCGOp *end)
+{
+    if (!reads) {
+        return;
+    }
+    if (overflow) {
+        TCGOp *a = first ? QTAILQ_NEXT(first, link) : QTAILQ_FIRST(&s->ops);
+
+        for (; a != end; a = QTAILQ_NEXT(a, link)) {
+            if (op_is_guest_access(a->opc)) {
+                TCGOP_FLAGS(a) |= TCGOP_LDST_EXACT;
+            }
+        }
+        return;
+    }
+    while (nb_acc) {
+        TCGOP_FLAGS(acc[--nb_acc]) |= TCGOP_LDST_EXACT;
+    }
+}
+
+/*
  * tcg_faultflags: mark exact the guest accesses whose fault-optional
  * globals a later insn may need from env: those of an insn that reads one
  * before writing it, or holds a flags_use (QEMU may restart an insn at its
@@ -5996,52 +6035,58 @@ static bool la_access_drops(const TCGOp *op)
  * runs that reader, which then reads them from env).  Liveness
  * keeps everything at an exact access; at the others it keeps only what a
  * later op reads in TCG.
+ *
+ * One backward walk.  Within an insn, @live holds the fault-optional
+ * globals live at the current op counting only the insn's own ops: at the
+ * insn's start, those it reads before writing.  @need holds those a later
+ * reader needs, across insns.  An insn's accesses are remembered until its
+ * insn_start (or the list's head, for the ops before the first one).
  */
 static void la_fault_readers(TCGContext *s)
 {
-    uint8_t *written = tcg_malloc(s->nb_globals);
-    uint8_t *bit = tcg_malloc(s->nb_globals);
     /* What is needed after each label, once seen; else every global. */
     uint16_t *at_label = tcg_malloc(s->nb_labels * sizeof(uint16_t));
-    TCGOp *op, *start = QTAILQ_FIRST(&s->ops);
-    unsigned all = 0, need = 0;
-    bool reads = false;
+    TCGOp *acc[16];
+    TCGOp *op, *grp_end = NULL;
+    unsigned all = s->fault_all, need = 0, live = 0;
+    int nb_acc = 0;
+    bool reads = false, overflow = false;
 
-    memset(written, 0, s->nb_globals);
-    memset(bit, 0, s->nb_globals);
     memset(at_label, 0xff, s->nb_labels * sizeof(uint16_t));
-    /* Bit n: the n-th fault-optional global, as in flags_use's mask. */
-    for (int i = 0, n = 0; i < s->nb_globals && n < 8; i++) {
-        if (s->temps[i].fault_optional) {
-            bit[i] = 1u << n++;
-            all |= bit[i];
-        }
-    }
 
-    /* Each insn that reads the incoming fault-optional values. */
-    QTAILQ_FOREACH(op, &s->ops, link) {
+    QTAILQ_FOREACH_REVERSE(op, &s->ops, link) {
         const TCGOpDef *def = &tcg_op_defs[op->opc];
         int nb_o, nb_i;
 
         if (op->opc == INDEX_op_insn_start) {
-            for (TCGOp *a = start; reads && a != op;
-                 a = QTAILQ_NEXT(a, link)) {
-                if (op_is_guest_access(a->opc)) {
-                    TCGOP_FLAGS(a) |= TCGOP_LDST_EXACT;
-                }
-            }
-            start = op;
+            la_fault_insn(s, acc, nb_acc, overflow, reads || live, op,
+                          grp_end);
+            grp_end = op;
+            nb_acc = 0;
+            overflow = false;
             reads = false;
-            memset(written, 0, s->nb_globals);
+            live = 0;
             continue;
         }
-        if (op_is_guest_access(op->opc)) {
-            TCGOP_FLAGS(op) &= ~TCGOP_LDST_EXACT;
-        }
         if (op->opc == INDEX_op_flags_use) {
+            need |= op->args[0] & all;
             reads = true;
             continue;
         }
+        if (op_is_guest_access(op->opc)) {
+            if (need) {
+                TCGOP_FLAGS(op) |= TCGOP_LDST_EXACT;
+            } else {
+                TCGOP_FLAGS(op) &= ~TCGOP_LDST_EXACT;
+            }
+            if (nb_acc < ARRAY_SIZE(acc)) {
+                acc[nb_acc++] = op;
+            } else {
+                overflow = true;
+            }
+        }
+
+        /* The insn's own reads: inputs before outputs, as executed. */
         if (op->opc == INDEX_op_call) {
             nb_o = TCGOP_CALLO(op);
             nb_i = TCGOP_CALLI(op);
@@ -6049,41 +6094,17 @@ static void la_fault_readers(TCGContext *s)
             nb_o = def->nb_oargs;
             nb_i = def->nb_iargs;
         }
+        for (int i = 0; i < nb_o; i++) {
+            live &= ~arg_temp(op->args[i])->fault_bit;
+        }
         for (int i = nb_o; i < nb_o + nb_i; i++) {
             TCGTemp *ts = arg_temp(op->args[i]);
 
-            if (ts && ts->fault_optional && !written[temp_idx(ts)]) {
-                reads = true;
+            if (ts) {
+                live |= ts->fault_bit;
             }
         }
-        for (int i = 0; i < nb_o; i++) {
-            TCGTemp *ts = arg_temp(op->args[i]);
 
-            if (ts->fault_optional) {
-                written[temp_idx(ts)] = 1;
-            }
-        }
-    }
-    for (TCGOp *a = start; reads && a; a = QTAILQ_NEXT(a, link)) {
-        if (op_is_guest_access(a->opc)) {
-            TCGOP_FLAGS(a) |= TCGOP_LDST_EXACT;
-        }
-    }
-
-    /* Each access before a later reader, backwards. */
-    QTAILQ_FOREACH_REVERSE(op, &s->ops, link) {
-        const TCGOpDef *def = &tcg_op_defs[op->opc];
-        int nb_o;
-
-        if (op->opc == INDEX_op_flags_use) {
-            need |= op->args[0] & all;
-            continue;
-        }
-        if (op_is_guest_access(op->opc)) {
-            if (need) {
-                TCGOP_FLAGS(op) |= TCGOP_LDST_EXACT;
-            }
-        }
         switch (op->opc) {
         case INDEX_op_set_label:
             at_label[arg_label(op->args[0])->id] = need;
@@ -6114,19 +6135,11 @@ static void la_fault_readers(TCGContext *s)
             need = all;
             continue;
         }
-        if (op->opc == INDEX_op_discard) {
-            need &= ~bit[temp_idx(arg_temp(op->args[0]))];
-            continue;
-        }
-        nb_o = op->opc == INDEX_op_call ? TCGOP_CALLO(op) : def->nb_oargs;
         for (int i = 0; i < nb_o; i++) {
-            TCGTemp *ts = arg_temp(op->args[i]);
-
-            if (temp_idx(ts) < s->nb_globals) {
-                need &= ~bit[temp_idx(ts)];
-            }
+            need &= ~arg_temp(op->args[i])->fault_bit;
         }
     }
+    la_fault_insn(s, acc, nb_acc, overflow, reads || live, NULL, grp_end);
 }
 
 /*

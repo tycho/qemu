@@ -364,6 +364,8 @@ typedef struct TCGTemp {
      * exact (TCGOP_LDST_EXACT).  tcg_global_fault_optional sets it.
      */
     unsigned int fault_optional:1;
+    /* If fault_optional, its bit in flags_use's mask. */
+    unsigned int fault_bit:8;
 
     int64_t val;
     struct TCGTemp *desc_src;
@@ -514,6 +516,8 @@ struct TCGContext {
      * ops.  A bit may be set without such an op, never the reverse.
      */
     uint8_t op_facts;
+    /* The fault_bit of every fault-optional global. */
+    uint8_t fault_all;
     TCGTemp *pinned[64];
     /*
      * Boundary globals (tcg_boundary_global_add): in their host registers
