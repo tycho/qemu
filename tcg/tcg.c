@@ -12920,8 +12920,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     if (tcg_alignfold) {
         align_fold_pass(s);
     }
+    /* It only removes stores. */
     if (tcg_dse) {
-        dead_env_store_pass(s);
+        if (s->op_facts & TCG_FACT_STORE) {
+            dead_env_store_pass(s);
+        } else {
+            tcg_check_op_facts(s, TCG_FACT_STORE);
+        }
     }
 
     s->goto_tb_cold = tcg_goto_tb_cold;
