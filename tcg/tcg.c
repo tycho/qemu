@@ -13008,8 +13008,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     }
 #endif
 #ifdef TCG_TARGET_I32_OPS_ZEXT
+    /* It narrows I64 brconds and extracts, and changes nothing else. */
     if (tcg_lean) {
-        narrow32_pass(s);
+        if (s->op_facts & TCG_FACT_NARROW32) {
+            narrow32_pass(s);
+        } else {
+            tcg_check_op_facts(s, TCG_FACT_NARROW32);
+        }
     }
 #endif
 #ifdef TCG_TARGET_SHL_ADD_LEA
