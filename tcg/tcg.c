@@ -1569,6 +1569,7 @@ bool tcg_temp_pin(TCGTemp *ts)
     int nb_int = s->nb_pinned - s->nb_pinned_vec;
     TCGReg reg;
 
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(s->pinned) > 64);
     if (!tcg_pin_user || s->nb_pinned >= ARRAY_SIZE(s->pinned)) {
         return false;
     }
@@ -1594,6 +1595,7 @@ bool tcg_temp_pin(TCGTemp *ts)
     }
     ts->kind = TEMP_FIXED;
     ts->pinned = 1;
+    ts->pinned_idx = s->nb_pinned;
     ts->reg = reg;
     ts->val_type = TEMP_VAL_REG;
     tcg_regset_set_reg(s->reserved_regs, ts->reg);
@@ -6089,10 +6091,10 @@ static uint64_t la_pinned_outputs(TCGContext *s, TCGOp *op, int nb_oargs)
     for (int o = 0; o < nb_oargs; o++) {
         TCGTemp *ts = arg_temp(op->args[o]);
 
-        for (int k = 0; ts->pinned && k < s->nb_pinned; k++) {
-            if (s->pinned[k] == ts) {
-                mask |= 1ull << k;
-            }
+        if (ts->pinned) {
+            tcg_debug_assert(ts->pinned_idx < s->nb_pinned &&
+                             s->pinned[ts->pinned_idx] == ts);
+            mask |= 1ull << ts->pinned_idx;
         }
     }
     return mask;
@@ -6218,12 +6220,8 @@ static bool la_mov_describable(TCGContext *s, TCGOp *op)
     if (src->kind != TEMP_FIXED || !src->pinned) {
         return false;
     }
-    for (int k = 0; k < s->nb_pinned; k++) {
-        if (s->pinned[k] == src) {
-            return !(s->la_rec_clobbers[gi] & (1ull << k));
-        }
-    }
-    return false;
+    tcg_debug_assert(s->pinned[src->pinned_idx] == src);
+    return !(s->la_rec_clobbers[gi] & (1ull << src->pinned_idx));
 }
 
 /*

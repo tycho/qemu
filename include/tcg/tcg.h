@@ -340,6 +340,8 @@ typedef struct TCGTemp {
     unsigned int env_alias:1;
     /* A global held in a fixed host register across TBs (tcg_temp_pin). */
     unsigned int pinned:1;
+    /* If pinned, its index in TCGContext.pinned. */
+    unsigned int pinned_idx:6;
     /*
      * 1 + its index in TCGContext.boundary (tcg_boundary_global_add), or
      * 0: a global in a host register at every TB boundary.
