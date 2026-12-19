@@ -1293,6 +1293,22 @@ void tb_reset_jump(TranslationBlock *tb, int n)
     }
 }
 
+/*
+ * As tb_reset_jump, for a TB not yet published: tb_gen_code, after
+ * tcg_gen_code has synchronized its code with the icache.
+ */
+void tb_reset_new_jump(TranslationBlock *tb, int n)
+{
+    uintptr_t jmp_rx = (uintptr_t)tb->tc.ptr + tb->jmp[n].insn_offset;
+
+    tb->jmp[n].target_addr = (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset;
+    tb_target_reset_new_jmp(tcg_splitwx_to_rx(tb), n, jmp_rx,
+                            jmp_rx - tcg_splitwx_diff);
+    if (unlikely(tcg_cache_trace)) {
+        tcg_cache_trace_event("unlink", tb, n, NULL);
+    }
+}
+
 /* remove any jumps to the TB */
 static inline void tb_jmp_unlink(TranslationBlock *dest)
 {

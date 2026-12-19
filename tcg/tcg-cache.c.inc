@@ -1414,7 +1414,7 @@ TranslationBlock *tcg_cache_place(TCGContext *s, const TCGCacheArtView *v,
         }
         tb->jmp[n].target_addr = hot_rx + tb->jmp[n].reset_offset;
         tb_jmp_write((const TranslationBlock *)tb_rx, n, jmp_rx,
-                     jmp_rx - tcg_splitwx_diff, false);
+                     jmp_rx - tcg_splitwx_diff, TB_JMP_INSTALL);
     }
     return tb;
 #else
