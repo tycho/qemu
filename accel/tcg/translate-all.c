@@ -1575,7 +1575,7 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
         tb->jmp[n].dest = (uintptr_t)NULL;
         /* original jump addresses, set during tcg_gen_code() */
         if (tb->jmp[n].reset_offset != TB_JMP_OFFSET_INVALID) {
-            tb_reset_jump(tb, n);
+            tb_reset_new_jump(tb, n);
         }
     }
 

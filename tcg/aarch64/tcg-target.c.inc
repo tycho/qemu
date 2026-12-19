@@ -4112,17 +4112,34 @@ static bool tcg_cond_link_reloc(int type)
     return type == R_AARCH64_CONDBR19;
 }
 
+/* How a slot's insns are written: what the TB's state requires. */
+typedef enum {
+    /* A cache install: no synchronization; the install's comes after. */
+    TB_JMP_INSTALL,
+    /* A published TB: write and synchronize each insn. */
+    TB_JMP_PUBLISHED,
+    /*
+     * A new TB, not yet published, its code synchronized since it was
+     * emitted: write and synchronize only an insn that differs.
+     */
+    TB_JMP_NEW,
+} TBJmpMode;
+
 /*
- * Point slot @n's conditional branch at the TB the slot is now linked to
- * (@d_addr), when in range; else, and when unlinked, at the slot.
+ * Write @insn at a slot's patch site; synchronize the icache with it as
+ * @mode requires.  A link (@linked) may wait for its synchronization,
+ * its unlinked form still leading to the slot's exit; an unlink may not.
  */
-/*
- * Synchronize the icache with a slot's patched insn: a link (@linked)
- * may wait, its unlinked form still leading to the slot's exit; an
- * unlink may not.
- */
-static void tb_jmp_sync(uintptr_t rx, uintptr_t rw, bool linked)
+static void tb_jmp_put(uintptr_t rx, uintptr_t rw, uint32_t insn,
+                       bool linked, TBJmpMode mode)
 {
+    if (mode == TB_JMP_NEW && qatomic_read((uint32_t *)rw) == insn) {
+        return;
+    }
+    qatomic_set((uint32_t *)rw, insn);
+    if (mode == TB_JMP_INSTALL) {
+        return;
+    }
     if (linked) {
         flush_idcache_range_lazy(rx, rw, 4);
     } else {
@@ -4130,9 +4147,13 @@ static void tb_jmp_sync(uintptr_t rx, uintptr_t rw, bool linked)
     }
 }
 
+/*
+ * Point slot @n's conditional branch at the TB the slot is now linked to
+ * (@d_addr), when in range; else, and when unlinked, at the slot.
+ */
 static void tb_set_cond_link(const TranslationBlock *tb, int n, bool linked,
                              uintptr_t d_addr, uintptr_t jmp_rx,
-                             uintptr_t jmp_rw, bool flush)
+                             uintptr_t jmp_rw, TBJmpMode mode)
 {
     uintptr_t c_rx = (uintptr_t)tb->tc.ptr + tb->jmp[n].cond - 1;
     uintptr_t c_rw = c_rx + (jmp_rw - jmp_rx);
@@ -4142,26 +4163,19 @@ static void tb_set_cond_link(const TranslationBlock *tb, int n, bool linked,
     if (!linked || off != sextract64(off, 0, 21)) {
         off = jmp_rx - c_rx;
     }
-    qatomic_set((uint32_t *)c_rw, deposit32(insn, 5, 19, off >> 2));
-    if (flush) {
-        tb_jmp_sync(c_rx, c_rw, linked);
-    }
+    tb_jmp_put(c_rx, c_rw, deposit32(insn, 5, 19, off >> 2), linked, mode);
 }
 
-/*
- * Write slot @n's insns for its target_addr; with @flush, synchronize the
- * icache with each, as a published TB needs.
- */
+/* Write slot @n's insns for its target_addr, as @mode requires. */
 static void tb_jmp_write(const TranslationBlock *tb, int n,
-                         uintptr_t jmp_rx, uintptr_t jmp_rw, bool flush)
+                         uintptr_t jmp_rx, uintptr_t jmp_rw, TBJmpMode mode)
 {
     uintptr_t d_addr = tb->jmp[n].target_addr;
+    uintptr_t reset = (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset;
     ptrdiff_t d_offset = d_addr - jmp_rx;
     tcg_insn_unit insn;
 
     if (tb->jmp_call & (1u << n)) {
-        uintptr_t reset = (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset;
-
         /*
          * A call slot: BL to a TB in range, else BL to the trampoline
          * before the reset label, which branches to it (the return
@@ -4175,16 +4189,11 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
             }
             insn = deposit32(Ibranch_BL, 0, 26, d_offset >> 2);
         }
-        qatomic_set((uint32_t *)jmp_rw, insn);
-        if (flush) {
-            tb_jmp_sync(jmp_rx, jmp_rw, d_addr != reset);
-        }
+        tb_jmp_put(jmp_rx, jmp_rw, insn, d_addr != reset, mode);
         return;
     }
 
     if (tb->jmp_cold & (1u << n)) {
-        uintptr_t reset = (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset;
-
         /*
          * To the TB, or by way of the trampoline before the reset label,
          * or for a slot without one (its reset is the next insn) a NOP.
@@ -4197,13 +4206,10 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
         if (reset == jmp_rx + 4 && d_offset == 4) {
             insn = NOP;
         }
-        qatomic_set((uint32_t *)jmp_rw, insn);
-        if (flush) {
-            tb_jmp_sync(jmp_rx, jmp_rw, d_addr != reset);
-        }
+        tb_jmp_put(jmp_rx, jmp_rw, insn, d_addr != reset, mode);
         if (tb->jmp[n].cond) {
             tb_set_cond_link(tb, n, d_addr != reset, d_addr, jmp_rx, jmp_rw,
-                             flush);
+                             mode);
         }
         return;
     }
@@ -4218,23 +4224,24 @@ static void tb_jmp_write(const TranslationBlock *tb, int n,
         /* Note that we asserted this in range in tcg_out_goto_tb. */
         insn = deposit32(Ildlit_LDR | TCG_REG_TMP0, 5, 19, i_offset >> 2);
     }
-    qatomic_set((uint32_t *)jmp_rw, insn);
-    if (flush) {
-        tb_jmp_sync(jmp_rx, jmp_rw,
-                    d_addr != (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset);
-    }
+    tb_jmp_put(jmp_rx, jmp_rw, insn, d_addr != reset, mode);
     if (tb->jmp[n].cond) {
-        uintptr_t reset = (uintptr_t)tb->tc.ptr + tb->jmp[n].reset_offset;
-
-        tb_set_cond_link(tb, n, d_addr != reset, d_addr, jmp_rx, jmp_rw,
-                         flush);
+        tb_set_cond_link(tb, n, d_addr != reset, d_addr, jmp_rx, jmp_rw, mode);
     }
 }
 
 void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
                               uintptr_t jmp_rx, uintptr_t jmp_rw)
 {
-    tb_jmp_write(tb, n, jmp_rx, jmp_rw, true);
+    tb_jmp_write(tb, n, jmp_rx, jmp_rw, TB_JMP_PUBLISHED);
+}
+
+#define TCG_TARGET_HAS_NEW_JMP_RESET
+
+void tb_target_reset_new_jmp(const TranslationBlock *tb, int n,
+                             uintptr_t jmp_rx, uintptr_t jmp_rw)
+{
+    tb_jmp_write(tb, n, jmp_rx, jmp_rw, TB_JMP_NEW);
 }
 
 static void tgen_add(TCGContext *s, TCGType type,

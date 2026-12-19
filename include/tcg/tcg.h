@@ -1116,6 +1116,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start);
 
 void tb_target_set_jmp_target(const TranslationBlock *, int,
                               uintptr_t, uintptr_t);
+/*
+ * As tb_target_set_jmp_target, for a TB not yet published whose code has
+ * been synchronized with the icache since it was emitted: a backend may
+ * leave out the writes, and their synchronization, that change nothing.
+ */
+void tb_target_reset_new_jmp(const TranslationBlock *, int,
+                             uintptr_t, uintptr_t);
 
 void tcg_set_frame(TCGContext *s, TCGReg reg, intptr_t start, intptr_t size);
 

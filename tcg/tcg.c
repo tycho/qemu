@@ -1721,6 +1721,14 @@ static void tcg_out_spin_hint(TCGContext *s)
 }
 #endif
 
+#ifndef TCG_TARGET_HAS_NEW_JMP_RESET
+void tb_target_reset_new_jmp(const TranslationBlock *tb, int n,
+                             uintptr_t jmp_rx, uintptr_t jmp_rw)
+{
+    tb_target_set_jmp_target(tb, n, jmp_rx, jmp_rw);
+}
+#endif
+
 #ifndef TCG_TARGET_HAS_RETSTACK
 static void tcg_out_ret_cancel(TCGContext *s)
 {
