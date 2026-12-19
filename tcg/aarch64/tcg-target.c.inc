@@ -4130,9 +4130,28 @@ typedef enum {
  * @mode requires.  A link (@linked) may wait for its synchronization,
  * its unlinked form still leading to the slot's exit; an unlink may not.
  */
+/* [EXP] New-TB writes left out and made, printed every 4096. */
+static uint64_t newjmp_n[2];
+
+static void newjmp_count(bool written)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = getenv("XTCG_NEWJMPCOUNT") != NULL;
+    }
+    if (on && ++newjmp_n[written] && (newjmp_n[0] + newjmp_n[1]) % 4096 == 0) {
+        fprintf(stderr, "NEWJMP left-out %" PRIu64 " written %" PRIu64 "\n",
+                newjmp_n[0], newjmp_n[1]);
+    }
+}
+
 static void tb_jmp_put(uintptr_t rx, uintptr_t rw, uint32_t insn,
                        bool linked, TBJmpMode mode)
 {
+    if (mode == TB_JMP_NEW) {
+        newjmp_count(qatomic_read((uint32_t *)rw) != insn);
+    }
     if (mode == TB_JMP_NEW && qatomic_read((uint32_t *)rw) == insn) {
         return;
     }
