@@ -1130,6 +1130,40 @@ int64_t tcg_cache_gcopy(void *dst, const void *src, size_t len)
 }
 #endif
 
+/* [EXP] Slots at generation: whether the reset changed their words. */
+static uint64_t slot_n[5][2], slot_cond[2];
+
+static void slot_report(void)
+{
+    static const char *const names[5] = {
+        "call", "cold", "next-nop", "near", "far",
+    };
+
+    for (int f = 0; f < 5; f++) {
+        fprintf(stderr, "SLOTS %-8s matched %" PRIu64 " written %" PRIu64 "\n",
+                names[f], slot_n[f][1], slot_n[f][0]);
+    }
+    fprintf(stderr, "SLOTS cond     matched %" PRIu64 " written %" PRIu64 "\n",
+            slot_cond[1], slot_cond[0]);
+}
+
+static void slot_count(int form, bool same, bool has_cond, bool cond_same)
+{
+    static int on = -1;
+    static uint64_t total;
+
+    if (on < 0) {
+        on = getenv("XTCG_SLOTCOUNT") != NULL;
+    }
+    slot_n[form][same]++;
+    if (has_cond) {
+        slot_cond[cond_same]++;
+    }
+    if (on && ++total % 1024 == 0) {
+        slot_report();
+    }
+}
+
 /*
  * In user mode, called with the translation lock held
  * (mmap_lock_translation): what it changes that the mmap lock protects,
@@ -1575,7 +1609,17 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
         tb->jmp[n].dest = (uintptr_t)NULL;
         /* original jump addresses, set during tcg_gen_code() */
         if (tb->jmp[n].reset_offset != TB_JMP_OFFSET_INVALID) {
+            uint32_t *w = (uint32_t *)(tb->tc.ptr + tb->jmp[n].insn_offset);
+            uint32_t *c = tb->jmp[n].cond
+                          ? (uint32_t *)(tb->tc.ptr + tb->jmp[n].cond - 1)
+                          : NULL;
+            uint32_t w0 = *w, c0 = c ? *c : 0;
+            int form = tb->jmp_call & (1u << n) ? 0
+                       : tb->jmp_cold & (1u << n) ? (w0 == 0xd503201f ? 2 : 1)
+                       : tb->jmp_far & (1u << n) ? 4 : 3;
+
             tb_reset_jump(tb, n);
+            slot_count(form, *w == w0, c != NULL, c && *c == c0);
         }
     }
 
