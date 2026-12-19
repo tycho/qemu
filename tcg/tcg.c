@@ -4041,6 +4041,7 @@ static void tcg_reg_alloc_start(TCGContext *s)
     }
 
     memset(s->reg_to_temp, 0, sizeof(s->reg_to_temp));
+    s->mapped_regs = 0;
 }
 
 static char *tcg_get_arg_str_ptr(TCGContext *s, char *buf, int buf_size,
@@ -8342,9 +8343,11 @@ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
             return;
         }
         s->reg_to_temp[old] = NULL;
+        tcg_regset_reset_reg(s->mapped_regs, old);
     }
     tcg_debug_assert(s->reg_to_temp[reg] == NULL);
     s->reg_to_temp[reg] = ts;
+    tcg_regset_set_reg(s->mapped_regs, reg);
     ts->val_type = TEMP_VAL_REG;
     ts->reg = reg;
 }
@@ -8358,6 +8361,7 @@ static void set_temp_val_nonreg(TCGContext *s, TCGTemp *ts, TCGTempVal type)
         TCGReg reg = ts->reg;
         tcg_debug_assert(s->reg_to_temp[reg] == ts);
         s->reg_to_temp[reg] = NULL;
+        tcg_regset_reset_reg(s->mapped_regs, reg);
     }
     ts->val_type = type;
 }
@@ -8818,16 +8822,14 @@ static void ldst_record_writeback(TCGContext *s, TCGRegSet allocated_regs)
  */
 static void ldst_note_save_regs(TCGContext *s, TCGRegSet clobber)
 {
-    TCGRegSet regs = tcg_target_call_clobber_regs & ~clobber;
-
-    s->ldst_save_regs = 0;
-    for (; regs; regs &= regs - 1) {
-        int i = ctz64(regs);
-
-        if (s->reg_to_temp[i]) {
-            tcg_regset_set_reg(s->ldst_save_regs, i);
-        }
+#ifdef CONFIG_DEBUG_TCG
+    for (int i = 0; i < TCG_TARGET_NB_REGS; i++) {
+        tcg_debug_assert(!s->reg_to_temp[i] ==
+                         !tcg_regset_test_reg(s->mapped_regs, i));
     }
+#endif
+    s->ldst_save_regs = tcg_target_call_clobber_regs & ~clobber &
+                        s->mapped_regs;
 }
 
 /*
@@ -8851,6 +8853,7 @@ static void tcg_reg_alloc_boundary_in(TCGContext *s, const TCGOp *op)
         ts = s->boundary[i];
         if (ts->val_type == TEMP_VAL_REG) {
             s->reg_to_temp[ts->reg] = NULL;
+            tcg_regset_reset_reg(s->mapped_regs, ts->reg);
         }
         ts->val_type = TEMP_VAL_MEM;
     }
@@ -9016,6 +9019,7 @@ static void tcg_reg_alloc_boundary_home(TCGContext *s)
 
         if (ts->val_type == TEMP_VAL_REG) {
             s->reg_to_temp[ts->reg] = NULL;
+            tcg_regset_reset_reg(s->mapped_regs, ts->reg);
         }
         ts->val_type = TEMP_VAL_MEM;
     }
@@ -9100,6 +9104,7 @@ static void tcg_reg_alloc_bb_end(TCGContext *s, TCGRegSet allocated_regs)
 /* The allocator's state, kept at a branch for its label. */
 typedef struct XblkSnap {
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
+    TCGRegSet mapped_regs;
     unsigned boundary_undef;
     struct {
         int64_t val;
@@ -9114,6 +9119,7 @@ static XblkSnap *xblk_snap(TCGContext *s)
     XblkSnap *sn = tcg_malloc(sizeof(*sn) + s->nb_temps * sizeof(sn->t[0]));
 
     memcpy(sn->reg_to_temp, s->reg_to_temp, sizeof(sn->reg_to_temp));
+    sn->mapped_regs = s->mapped_regs;
     sn->boundary_undef = s->boundary_undef;
     for (int k = 0; k < named_temps(s); k++) {
         int i = named_temp(s, k);
@@ -9130,6 +9136,7 @@ static XblkSnap *xblk_snap(TCGContext *s)
 static void xblk_restore(TCGContext *s, const XblkSnap *sn)
 {
     memcpy(s->reg_to_temp, sn->reg_to_temp, sizeof(sn->reg_to_temp));
+    s->mapped_regs = sn->mapped_regs;
     s->boundary_undef = sn->boundary_undef;
     for (int k = 0; k < named_temps(s); k++) {
         int i = named_temp(s, k);
@@ -12974,13 +12981,6 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
                 cold_first = op;
             }
         }
-    }
-
-    tcg_reg_alloc_start(s);
-
-    /*
-     * Reset the buffer pointers when restarting after overflow.
-     * TODO: Move this into translate-all.c with the rest of the
 #ifdef CONFIG_DEBUG_TCG
         {
             TCGOp *fwd = NULL;
@@ -12996,6 +12996,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             tcg_debug_assert(fwd == cold_first);
         }
 #endif
+    }
+
+    tcg_reg_alloc_start(s);
+
+    /*
+     * Reset the buffer pointers when restarting after overflow.
+     * TODO: Move this into translate-all.c with the rest of the
      * buffer management.  Having only this done here is confusing.
      */
     s->code_buf = tcg_splitwx_to_rw(tb->tc.ptr);

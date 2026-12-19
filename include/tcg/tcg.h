@@ -732,6 +732,8 @@ struct TCGContext {
     /* Tells which temporary holds a given register.
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
+    /* The registers whose reg_to_temp[] entry is non-null. */
+    TCGRegSet mapped_regs;
 
     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
     uint64_t *gen_insn_data;
