@@ -66,6 +66,10 @@ typedef struct OptContext {
     /* In flight values from optimization. */
     TCGType type;
     int carry_state;  /* -1 = non-constant, {0,1} = constant carry-in */
+
+    /* The ops inserted while folding the current op, for their facts. */
+    TCGOp *inserted[4];
+    int nb_inserted;
 } OptContext;
 
 static inline TempOptInfo *ts_info(TCGTemp *ts)
@@ -356,16 +360,28 @@ static TCGArg arg_new_temp(OptContext *ctx)
     return temp_arg(ts);
 }
 
+static TCGOp *opt_note_inserted(OptContext *ctx, TCGOp *op)
+{
+    if (ctx->nb_inserted < ARRAY_SIZE(ctx->inserted)) {
+        ctx->inserted[ctx->nb_inserted++] = op;
+    } else {
+        ctx->tcg->op_facts = TCG_FACT_ALL;
+    }
+    return op;
+}
+
 static TCGOp *opt_insert_after(OptContext *ctx, TCGOp *op,
                                TCGOpcode opc, unsigned narg)
 {
-    return tcg_op_insert_after(ctx->tcg, op, opc, ctx->type, narg);
+    return opt_note_inserted(ctx, tcg_op_insert_after(ctx->tcg, op, opc,
+                                                      ctx->type, narg));
 }
 
 static TCGOp *opt_insert_before(OptContext *ctx, TCGOp *op,
                                 TCGOpcode opc, unsigned narg)
 {
-    return tcg_op_insert_before(ctx->tcg, op, opc, ctx->type, narg);
+    return opt_note_inserted(ctx, tcg_op_insert_before(ctx->tcg, op, opc,
+                                                       ctx->type, narg));
 }
 
 static bool tcg_opt_gen_mov(OptContext *ctx, TCGOp *op, TCGArg dst, TCGArg src)
@@ -3319,6 +3335,7 @@ void tcg_optimize(TCGContext *s)
     int nb_temps, i;
     TCGOp *op, *op_next;
     OptContext ctx = { .tcg = s };
+    TCGTemp *env = tcgv_ptr_temp(tcg_env);
 
     QSIMPLEQ_INIT(&ctx.mem_free);
 
@@ -3331,6 +3348,7 @@ void tcg_optimize(TCGContext *s)
     for (i = 0; i < nb_temps; ++i) {
         s->temps[i].state_ptr = NULL;
     }
+    s->op_facts = 0;
 
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, op_next) {
         TCGOpcode opc = op->opc;
@@ -3620,5 +3638,14 @@ void tcg_optimize(TCGContext *s)
             break;
         }
         tcg_debug_assert(done);
+
+        /*
+         * The op as folded (a removed op's facts are merely kept), and
+         * the ops folding it inserted, which the walk doesn't visit.
+         */
+        tcg_note_op_facts(s, op, env);
+        while (ctx.nb_inserted) {
+            tcg_note_op_facts(s, ctx.inserted[--ctx.nb_inserted], env);
+        }
     }
 }

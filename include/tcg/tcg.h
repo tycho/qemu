@@ -506,6 +506,14 @@ struct TCGContext {
      */
     int nb_pinned;
     int nb_pinned_vec;          /* of them, vector globals */
+    /* The env bytes the pinned vector globals span, if nb_pinned_vec. */
+    intptr_t pinned_vec_lo, pinned_vec_hi;
+    /*
+     * TCG_FACT_*: what the TB's ops hold, recorded by tcg_optimize
+     * (tcg_note_op_facts) for the passes after it that act only on some
+     * ops.  A bit may be set without such an op, never the reverse.
+     */
+    uint8_t op_facts;
     TCGTemp *pinned[64];
     /*
      * Boundary globals (tcg_boundary_global_add): in their host registers

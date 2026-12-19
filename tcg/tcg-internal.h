@@ -29,6 +29,62 @@
 
 #define TCG_HIGHWATER 1024
 
+/* TCGContext.op_facts */
+#define TCG_FACT_STORE      1   /* a store (dead_env_store_pass) */
+#define TCG_FACT_NARROW32   2   /* an I64 extract, sextract or brcond */
+#define TCG_FACT_PINNED     4   /* what seeds pinned_alias_pass */
+#define TCG_FACT_SHL        8   /* a shl by a constant */
+#define TCG_FACT_ALL        15
+
+/* tcg_op_class[]: each opcode's classes, for tcg_note_op_facts. */
+#define TCG_OPC_STORE       TCG_FACT_STORE  /* stores to memory */
+#define TCG_OPC_N32         2   /* extract, sextract, brcond */
+#define TCG_OPC_SHL         4
+#define TCG_OPC_ACCESS      8   /* loads and stores (dse_access_size) */
+#define TCG_OPC_PURE        16  /* no call, access or side effects */
+extern uint8_t tcg_op_class[];
+
+bool tcg_op_pinned_access(TCGContext *s, const TCGOp *op, const TCGTemp *env);
+
+/*
+ * Record in s->op_facts what @op, an op as tcg_optimize leaves it, holds:
+ * TCG_FACT_PINNED for an op without side effects that computes from
+ * @env (env's temp) or an access through env that may touch a pinned
+ * vector global's bytes, or store env itself.
+ */
+static inline void tcg_note_op_facts(TCGContext *s, const TCGOp *op,
+                                     const TCGTemp *env)
+{
+    unsigned c = tcg_op_class[op->opc];
+
+    if (!c) {
+        return;
+    }
+    s->op_facts |= c & TCG_OPC_STORE;
+    if ((c & TCG_OPC_N32) && TCGOP_TYPE(op) == TCG_TYPE_I64) {
+        s->op_facts |= TCG_FACT_NARROW32;
+    }
+    if ((c & TCG_OPC_SHL) && arg_temp(op->args[2])->kind == TEMP_CONST) {
+        s->op_facts |= TCG_FACT_SHL;
+    }
+    if (!s->nb_pinned_vec || (s->op_facts & TCG_FACT_PINNED)) {
+        return;
+    }
+    if (c & TCG_OPC_PURE) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+
+        for (int i = def->nb_oargs; i < def->nb_oargs + def->nb_iargs; i++) {
+            if (op->args[i] == temp_arg((TCGTemp *)env)) {
+                s->op_facts |= TCG_FACT_PINNED;
+                return;
+            }
+        }
+    } else if ((c & TCG_OPC_ACCESS) && op->args[1] == temp_arg((TCGTemp *)env)
+               && tcg_op_pinned_access(s, op, env)) {
+        s->op_facts |= TCG_FACT_PINNED;
+    }
+}
+
 extern TCGContext tcg_init_ctx;
 extern TCGContext **tcg_ctxs;
 extern unsigned int tcg_cur_ctxs;

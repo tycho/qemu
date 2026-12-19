@@ -1586,6 +1586,12 @@ bool tcg_temp_pin(TCGTemp *ts)
             return false;
         }
         tcg_debug_assert(ts->env_alias);
+        if (!s->nb_pinned_vec) {
+            s->pinned_vec_lo = ts->mem_offset;
+            s->pinned_vec_hi = ts->mem_offset + 16;
+        }
+        s->pinned_vec_lo = MIN(s->pinned_vec_lo, ts->mem_offset);
+        s->pinned_vec_hi = MAX(s->pinned_vec_hi, ts->mem_offset + 16);
         reg = tcg_target_pin_vregs[s->nb_pinned_vec++];
     } else {
         if (nb_int >= TCG_TARGET_NB_PIN_REGS) {
@@ -2665,6 +2671,8 @@ static void process_constraint_sets(void);
 static TCGTemp *tcg_global_reg_new_internal(TCGContext *s, TCGType type,
                                             TCGReg reg, const char *name);
 
+static void tcg_op_class_init(void);
+
 static void tcg_context_init(unsigned max_threads)
 {
     TCGContext *s = &tcg_init_ctx;
@@ -2673,6 +2681,7 @@ static void tcg_context_init(unsigned max_threads)
 
     memset(s, 0, sizeof(*s));
     s->nb_globals = 0;
+    tcg_op_class_init();
 
     qemu_mutex_init(&tso_cross_lock);
     tso_cross_counts = g_hash_table_new_full(g_int64_hash, g_int64_equal,
@@ -5095,7 +5104,7 @@ static const uint8_t dse_sizes[NB_OPS] = {
     [INDEX_op_dupm_vec] = DSE_BY_VECE,
 };
 
-static inline int dse_access_size(TCGOp *op)
+static inline int dse_access_size(const TCGOp *op)
 {
     unsigned k = dse_sizes[op->opc];
 
@@ -5105,6 +5114,75 @@ static inline int dse_access_size(TCGOp *op)
     return k == DSE_BY_TYPE ? tcg_type_size(TCGOP_TYPE(op))
                             : 1 << TCGOP_VECE(op);
 }
+
+uint8_t tcg_op_class[NB_OPS];
+
+static void tcg_op_class_init(void)
+{
+    for (int i = 0; i < NB_OPS; i++) {
+        const TCGOpDef *def = &tcg_op_defs[i];
+
+        if (dse_sizes[i]) {
+            tcg_op_class[i] = TCG_OPC_ACCESS |
+                              (def->nb_oargs ? 0 : TCG_OPC_STORE);
+        } else if (i != INDEX_op_call &&
+                   !(def->flags & TCG_OPF_SIDE_EFFECTS)) {
+            tcg_op_class[i] = TCG_OPC_PURE;
+        }
+    }
+    tcg_op_class[INDEX_op_extract] |= TCG_OPC_N32;
+    tcg_op_class[INDEX_op_sextract] |= TCG_OPC_N32;
+    tcg_op_class[INDEX_op_brcond] |= TCG_OPC_N32;
+    tcg_op_class[INDEX_op_shl] |= TCG_OPC_SHL;
+}
+
+/*
+ * tcg_note_op_facts: whether @op, an access through @env, stores env
+ * itself (a later load of that slot may become a copy of env) or may
+ * touch a pinned vector global's bytes.
+ */
+bool tcg_op_pinned_access(TCGContext *s, const TCGOp *op, const TCGTemp *env)
+{
+    intptr_t lo = op->args[2], hi = lo + dse_access_size(op);
+
+    if (!tcg_op_defs[op->opc].nb_oargs &&
+        op->args[0] == temp_arg((TCGTemp *)env)) {
+        return true;
+    }
+    if (lo >= s->pinned_vec_hi || hi <= s->pinned_vec_lo) {
+        return false;
+    }
+    for (int i = 0; i < s->nb_pinned; i++) {
+        const TCGTemp *p = s->pinned[i];
+
+        if (p->type == TCG_TYPE_V128 &&
+            lo < p->mem_offset + 16 && hi > p->mem_offset) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef CONFIG_DEBUG_TCG
+/* The facts in @which that the ops hold are recorded. */
+static void tcg_check_op_facts(TCGContext *s, unsigned which)
+{
+    TCGTemp *env = tcgv_ptr_temp(tcg_env);
+    uint8_t recorded = s->op_facts;
+    TCGOp *op;
+
+    s->op_facts = 0;
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        tcg_note_op_facts(s, op, env);
+    }
+    tcg_debug_assert(!(s->op_facts & which & ~recorded));
+    s->op_facts = recorded;
+}
+#else
+static inline void tcg_check_op_facts(TCGContext *s, unsigned which)
+{
+}
+#endif
 
 static void __attribute__((noinline))
 dead_env_store_pass(TCGContext *s)
@@ -12873,8 +12951,16 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     if (s->xblk_region) {
         xblk_region_homes(s);
     }
+    /*
+     * Without an op computing from env or an env access over a pinned
+     * vector global's bytes, pinned_alias_pass finds nothing to sync.
+     */
     if (s->nb_pinned_vec) {
-        pinned_alias_pass(s);
+        if (s->op_facts & TCG_FACT_PINNED) {
+            pinned_alias_pass(s);
+        } else {
+            tcg_check_op_facts(s, TCG_FACT_PINNED);
+        }
     }
     liveness_pass_1(s);
     if (s->xblk_region) {
