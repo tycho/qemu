@@ -26,6 +26,7 @@
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
 #include "host/counter.h"
+#include "qemu/cutils.h"
 #include "system/tcg.h"
 #include "exec/replay-core.h"
 #include "exec/icount.h"
@@ -125,6 +126,9 @@ static void tcg_follow_settings(void)
 
     /* x-tso=acqrel: 16-byte crossings found by the host's fault */
     tcg_tso_fault = acqrel && tcg_tso_fault_supported();
+
+    /* x-superblock: region blocks translated for their entry state */
+    tcg_region_entry = tcg_superblock || tcg_units;
 
     /* x-simd: VEX.128 upper halves zeroed once a block */
     tcg_vexzero = tcg_vecld;
@@ -752,6 +756,36 @@ static void tcg_set_flags(Object *obj, const char *value, Error **errp)
     }
 }
 
+/* Units of up to this many blocks with x-superblock=units. */
+#define TCG_UNIT_BLOCKS 3
+
+/* Profile samples a loop needs with x-superblock=units. */
+#define TCG_UNIT_SAMPLES 4
+
+static char *tcg_get_superblock(Object *obj, Error **errp)
+{
+    if (tcg_units) {
+        return g_strdup(tcg_superblock ? "units" : "units-only");
+    }
+    return g_strdup("0");
+}
+
+static void tcg_set_superblock(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "units")) {
+        tcg_superblock = TCG_UNIT_SAMPLES;
+        tcg_units = TCG_UNIT_BLOCKS;
+    } else if (!strcmp(value, "units-only")) {
+        tcg_superblock = 0;
+        tcg_units = TCG_UNIT_BLOCKS;
+    } else if (!strcmp(value, "0")) {
+        tcg_superblock = 0;
+        tcg_units = 0;
+    } else {
+        error_setg(errp, "x-superblock: 0, 'units' or 'units-only'");
+    }
+}
+
 static void tcg_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -928,6 +962,15 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "condition flags a Jcc, SETcc or CMOVcc reads them from the host's "
         "after the insn that set them) or dead (lazy, and in user mode "
         "they are not stored on jumps to blocks that write them first)");
+
+    object_class_property_add_str(oc, "x-superblock",
+                                  tcg_get_superblock, tcg_set_superblock);
+    object_class_property_set_description(oc, "x-superblock",
+        "With x-region: 0 (never, the default); 'units': after 4 profile "
+        "samples (one per ms) in a loop, translate the loop's blocks that "
+        "have run as one translation block, and in user mode every other "
+        "translation block holds the blocks it reaches by direct jumps, up "
+        "to 3; 'units-only': those units, and no sampled loops");
 }
 
 static const TypeInfo tcg_accel_type = {
