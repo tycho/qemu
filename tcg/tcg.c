@@ -367,6 +367,10 @@ bool tcg_pause_hint;
 unsigned tcg_superblock;
 unsigned tcg_units;
 bool tcg_region_entry;
+TCGCR3Flush tcg_cr3_flush;
+bool tcg_tlb_nglist;
+bool tcg_tlb_dirtyfilter;
+bool tcg_pcid;
 __thread TCGContext *tcg_ctx;
 
 TCGContext **tcg_ctxs;
