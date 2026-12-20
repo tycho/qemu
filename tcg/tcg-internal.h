@@ -73,6 +73,19 @@ QEMU_RET_ARG_NONNULL static inline TCGv_i64 TCGV128_HIGH(TCGv_i128 t)
 bool tcg_target_has_memory_bswap(MemOp memop);
 
 QEMU_RET_NONNULL TCGTemp *tcg_temp_new_internal(TCGType type, TCGTempKind kind);
+TCGTemp *tcg_alias_global(TCGContext *s, TCGTemp *base, intptr_t off,
+                          TCGType type);
+/*
+ * As tcg_gen_ld_vec, tcg_gen_st_vec and tcg_gen_stl_vec, which always
+ * emit the access; return true if it was emitted as a move from or to an
+ * alias global (tcg_alias_global) rather than as a memory access.
+ */
+bool tcg_gen_ld_vec_alias(TCGv_vec r, TCGv_ptr b, TCGArg o);
+bool tcg_gen_st_vec_alias(TCGv_vec r, TCGv_ptr b, TCGArg o);
+bool tcg_gen_stl_vec_alias(TCGv_vec r, TCGv_ptr b, TCGArg o,
+                           TCGType low_type);
+TCGTemp *tcg_alias_element(TCGContext *s, TCGTemp *base, intptr_t off,
+                           MemOp size, unsigned *idx);
 
 static inline TCGTemp *tcg_temp_new_ebb(TCGType type)
 {

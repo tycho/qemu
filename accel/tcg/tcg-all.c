@@ -117,6 +117,21 @@ static void tcg_follow_settings(void)
 
     /* x-simd: VEX.128 upper halves zeroed once a block */
     tcg_vexzero = tcg_vecld;
+
+    /* x-regcache: guest registers pinned across TBs */
+    tcg_pin = tcg_dse;
+
+    /* x-regcache: guest vector registers pinned across TBs */
+    tcg_pin_vec = tcg_dse;
+
+    /* x-regcache: the condition codes' operation pinned */
+    tcg_pin_cc = tcg_dse;
+
+    /* x-regcache: EIP pinned (system mode) */
+    tcg_pin_pc = tcg_dse;
+
+    /* x-regcache: the condition codes' operands in host registers */
+    tcg_cc_regs = tcg_dse;
 }
 
 static int tcg_init_machine(AccelState *as, MachineState *ms)
@@ -193,9 +208,14 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 #if defined(CONFIG_SOFTMMU)
     /*
      * There's no guest base to take into account, so go ahead and
-     * initialize the prologue now.
+     * initialize the prologue now; or, where guest registers may be
+     * pinned, once the front end has pinned them (tcg_exec_realizefn).
      */
-    tcg_prologue_init();
+    if (tcg_pin && tcg_pin_system_ok()) {
+        tcg_prologue_deferred = true;
+    } else {
+        tcg_prologue_init();
+    }
 #endif
 
 #ifdef CONFIG_USER_ONLY
@@ -204,6 +224,8 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     return 0;
 }
+
+bool tcg_prologue_deferred;
 
 static char *tcg_get_thread(Object *obj, Error **errp)
 {
@@ -444,6 +466,22 @@ static void tcg_set_ssefp(Object *obj, const char *value, Error **errp)
     tcg_ssefp_vec = vec;
 }
 
+static bool tcg_get_regcache(Object *obj, Error **errp)
+{
+    return tcg_dse && tcg_ldstkeep && tcg_lazysync
+           && tcg_vecglobal && tcg_ymmglobal && tcg_vregs_all;
+}
+
+static void tcg_set_regcache(Object *obj, bool value, Error **errp)
+{
+    tcg_dse = value;
+    tcg_ldstkeep = value;
+    tcg_lazysync = value;
+    tcg_vecglobal = value;
+    tcg_ymmglobal = value;
+    tcg_vregs_all = value;
+}
+
 static void tcg_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -535,6 +573,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "and flags), native (run with the guest's FP mode in the host "
         "FPU; needs a host that can express it) or auto (native where "
         "possible, else vec on AArch64 hosts and soft elsewhere)");
+
+    object_class_property_add_bool(oc, "x-regcache",
+                                   tcg_get_regcache, tcg_set_regcache);
+    object_class_property_set_description(oc, "x-regcache",
+        "Keep guest registers in host registers: remove dead stores to CPU "
+        "state, keep dirty and vector values in registers across guest "
+        "memory accesses, and the x86 vector registers as TCG globals");
 }
 
 static const TypeInfo tcg_accel_type = {
