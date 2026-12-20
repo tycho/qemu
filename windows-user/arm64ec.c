@@ -709,6 +709,8 @@ static int process_init(void)
     }
     tcg_foreign_pc = ec_foreign_pc;
     tcg_foreign_goto = ec_foreign_goto;
+    /* x-direct-exec=stay: the units run from cpu_exec's main loop. */
+    tcg_foreign_run = tcg_direct && tcg_direct_stay ? xt_direct_in_exec : NULL;
     tcg_foreign_code = ec_foreign_code;
     /* A thread's reader is registered at its first need (xt_rcu_ensure). */
     rcu_unregister_thread();
@@ -722,6 +724,7 @@ static int process_init(void)
           !_beginthreadex(NULL, 0, rcu_stress_watchdog, NULL, 0, NULL)))) {
         return -1;
     }
+    xt_direct_prefault_start();
     return 0;
 }
 
