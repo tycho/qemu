@@ -62,6 +62,8 @@ extern "C" {
  * mingw used to provide __mingw_setjmp, but it was removed in favor of
  * _setjmpex(env, NULL):
  * https://github.com/mingw-w64/mingw-w64/commit/326b51ef75c4dde099edb063a573b7d114a93af1
+ * Releases from before that change, which may lack _setjmpex, still use
+ * __mingw_setjmp (CONFIG_MINGW_SETJMP).
  * ARM64EC code is AArch64 code too, but mingw builds neither of its
  * functions for it: there the program provides __mingw_setjmp and
  * __mingw_longjmp.
@@ -73,7 +75,7 @@ extern "C" {
  * libmingwex.a, which gets linked automatically.
  */
 void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
-#ifdef __arm64ec__
+#if defined(__arm64ec__) || defined(CONFIG_MINGW_SETJMP)
 int __mingw_setjmp(jmp_buf);
 #define setjmp(env) __mingw_setjmp(env)
 #else

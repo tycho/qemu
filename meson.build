@@ -3246,8 +3246,22 @@ if host_os == 'windows'
     }
   ''', name: 'mingw setjmp and longjmp')
 
+  # mingw-w64 releases before _setjmpex replaced it have __mingw_setjmp.
+  mingw_has_mingw_setjmp = not mingw_has_setjmp_longjmp and cc.links('''
+    #include <setjmp.h>
+    int main(void) {
+      extern int __mingw_setjmp(jmp_buf);
+      extern void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
+      jmp_buf env;
+      __mingw_setjmp(env);
+      __mingw_longjmp(env, 0);
+    }
+  ''', name: 'mingw __mingw_setjmp and longjmp')
+  config_host_data.set('CONFIG_MINGW_SETJMP', mingw_has_mingw_setjmp)
+
   # For ARM64EC, mingw doesn't build them: windows-user provides its own.
-  if cpu == 'aarch64' and not host_arm64ec and not mingw_has_setjmp_longjmp
+  if (cpu == 'aarch64' and not host_arm64ec and
+      not (mingw_has_setjmp_longjmp or mingw_has_mingw_setjmp))
     error('mingw must provide setjmp/longjmp for windows-arm64')
   endif
 endif
