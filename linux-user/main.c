@@ -606,14 +606,14 @@ static void cache_file_switches(void)
  * "k=on"), so the same binary can run with and without an experimental
  * TCG change; "show" prints them all as resolved.
  */
-static bool xtcg_set_accel_props(Object *accel)
+static void xtcg_set_accel_props(Object *accel)
 {
     const char *opts = getenv("QEMU_XTCG");
     g_auto(GStrv) kvs = NULL;
     bool show = false;
 
     if (!opts) {
-        return false;
+        return;
     }
     kvs = g_strsplit(opts, ",", -1);
     for (char **kv = kvs; *kv; kv++) {
@@ -630,22 +630,19 @@ static bool xtcg_set_accel_props(Object *accel)
         name = g_strconcat("x-", p[0], NULL);
         object_property_parse(accel, name, p[1] ? p[1] : "on", &error_fatal);
     }
-    return show;
-}
+    if (show) {
+        /* "show": every x- setting as resolved, one per line on stderr. */
+        ObjectPropertyIterator iter;
+        ObjectProperty *prop;
 
-/* "show": every x- setting as resolved, one per line on stderr. */
-static void xtcg_show_accel_props(Object *accel)
-{
-    ObjectPropertyIterator iter;
-    ObjectProperty *prop;
+        object_property_iter_init(&iter, accel);
+        while ((prop = object_property_iter_next(&iter))) {
+            if (g_str_has_prefix(prop->name, "x-") && prop->get) {
+                g_autofree char *v = object_property_print(accel, prop->name,
+                                                           true, NULL);
 
-    object_property_iter_init(&iter, accel);
-    while ((prop = object_property_iter_next(&iter))) {
-        if (g_str_has_prefix(prop->name, "x-") && prop->get) {
-            g_autofree char *v = object_property_print(accel, prop->name,
-                                                       true, NULL);
-
-            fprintf(stderr, "xtcg: %s=%s\n", prop->name, v ? v : "?");
+                fprintf(stderr, "xtcg: %s=%s\n", prop->name, v ? v : "?");
+            }
         }
     }
 }
@@ -1042,16 +1039,12 @@ int main(int argc, char **argv, char **envp)
                                  opt_one_insn_per_tb, &error_abort);
         object_property_set_int(OBJECT(accel), "tb-size",
                                 opt_tb_size, &error_abort);
-        bool xtcg_show = xtcg_set_accel_props(OBJECT(accel));
-
+        xtcg_set_accel_props(OBJECT(accel));
         tcg_lazysync_user = tcg_lazysync && host_signal_lazysync_ok();
         if (ac->init_machine(accel, NULL) < 0) {
             exit(EXIT_FAILURE);
         }
         tcg_pin_user = tcg_pin && host_signal_lazysync_ok() && !have_plugins;
-        if (xtcg_show) {
-            xtcg_show_accel_props(OBJECT(accel));
-        }
     }
 
     /*

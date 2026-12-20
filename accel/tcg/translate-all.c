@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/xtcg-stats.h"
 #include "tcg/tcg-cache.h"
 #include "qemu/timer.h"
 #include "qemu/cacheflush.h"
@@ -1158,6 +1159,7 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
 #endif
 
     assert_translation_lock();
+    xtcg_stat_inc(XS_TB_GEN);
     qemu_thread_jit_write();
     TCG_HOST_FP_SUSPEND_GUARD(cpu);
     translator_region_start();
