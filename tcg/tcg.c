@@ -380,6 +380,8 @@ bool tcg_zext32_report;
 bool tcg_guest_addr32;
 bool tcg_zext32_active;
 bool tcg_repstr;
+bool tcg_hyperv;
+bool tcg_hvtimers;
 __thread TCGContext *tcg_ctx;
 
 TCGContext **tcg_ctxs;

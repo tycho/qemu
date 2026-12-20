@@ -70,6 +70,8 @@ struct TCGState {
     int hostpoll;
     uint32_t haltpoll_us;
     OnOffAuto apic;
+    bool hyperv;
+    bool hvtimers;
 };
 typedef struct TCGState TCGState;
 
@@ -330,6 +332,22 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     /* x-hostpoll: how the main loop waits for a timeout (no ppoll) */
     qemu_host_poll = s->hostpoll;
+#endif
+
+#ifndef CONFIG_USER_ONLY
+    /*
+     * x-hyperv: the reference TSC page and reference time are the TSC
+     * scaled to 100 ns, which needs the TSC at a fixed 1 GHz.
+     */
+    if (s->hyperv) {
+        if (!tcg_tsc_counter) {
+            error_report("x-hyperv needs x-hosttime (and no icount)");
+            return -EINVAL;
+        }
+        tcg_hyperv = true;
+    }
+    /* x-hyperv=timers: the SynIC and synthetic timers too */
+    tcg_hvtimers = s->hyperv && s->hvtimers;
 #endif
 
     tcg_allowed = true;
@@ -1020,6 +1038,30 @@ static void tcg_set_repstr(Object *obj, bool value, Error **errp)
     tcg_repstr = value;
 }
 
+static char *tcg_get_hyperv(Object *obj, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+
+    return g_strdup(!s->hyperv ? "off" : s->hvtimers ? "timers" : "on");
+}
+
+static void tcg_set_hyperv(Object *obj, const char *value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+
+    if (!strcmp(value, "off")) {
+        s->hyperv = s->hvtimers = false;
+    } else if (!strcmp(value, "on")) {
+        s->hyperv = true;
+        s->hvtimers = false;
+    } else if (!strcmp(value, "timers")) {
+        s->hyperv = s->hvtimers = true;
+    } else {
+        error_setg(errp, "Invalid 'x-hyperv' value: %s (off, on, timers)",
+                   value);
+    }
+}
+
 static void tcg_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -1262,6 +1304,15 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "to the ICR are posted to their targets without the BQL (off, on, "
         "auto: on with multi-threaded TCG, without icount or "
         "record/replay)");
+
+    object_class_property_add_str(oc, "x-hyperv",
+                                  tcg_get_hyperv, tcg_set_hyperv);
+    object_class_property_set_description(oc, "x-hyperv",
+        "x86 system mode: implement the Hyper-V interface for hv-relaxed, "
+        "hv-vpindex, hv-time and hv-frequencies (otherwise ignored under "
+        "TCG), and turn them on by default; timers: also hv-synic, "
+        "hv-stimer and hv-stimer-direct (the SynIC's message page and "
+        "Hyper-V's synthetic timers); needs x-hosttime");
 }
 
 static const TypeInfo tcg_accel_type = {
