@@ -631,4 +631,11 @@ bool tcg_can_zext32(void);
  */
 int tcg_zext32_trap(uintptr_t pc);
 
+/*
+ * x86 guests (accel property x-repstr): REP STOS and REP MOVS a page at
+ * a time with the host's widest stores where they can, as CPUs with fast
+ * string operations do.
+ */
+extern bool tcg_repstr;
+
 #endif
