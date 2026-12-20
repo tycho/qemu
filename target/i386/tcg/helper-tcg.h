@@ -160,4 +160,11 @@ static inline target_ulong vsib_addr(target_ulong base, target_ulong index,
     }
     return addr;
 }
+/*
+ * Bits 16-31 of the third insn_start word: the ymm registers whose upper
+ * half earlier VEX.128 insns of the block left pending zero (tcg_vexzero);
+ * restoring the state at the insn zeroes them.
+ */
+#define X86_INSN_YMMH_SHIFT 16
+
 #endif /* I386_HELPER_TCG_H */
