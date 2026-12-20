@@ -88,6 +88,7 @@
 #define TCG_TARGET_HAS_abd_vec          1
 #define TCG_TARGET_HAS_addlp_vec        1
 #define TCG_TARGET_HAS_avgr_vec         1
+#define TCG_TARGET_HAS_fp_vec           1
 
 #define TCG_TARGET_extract_valid(type, ofs, len)   1
 #define TCG_TARGET_sextract_valid(type, ofs, len)  1
