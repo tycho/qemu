@@ -1080,7 +1080,7 @@ static void decode_0F10(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
         X86_OP_ENTRY3(MOVDQ,   V,x,  None,None, W,x, vex4_unal), /* MOVUPS */
         X86_OP_ENTRY3(MOVDQ,   V,x,  None,None, W,x, vex4_unal), /* MOVUPD */
         X86_OP_ENTRY3(VMOVSS,  V,x,  H,x,       W,x, vex5 vex_lig),
-        X86_OP_ENTRY3(VMOVLPx, V,x,  H,x,       W,x, vex5), /* MOVSD */
+        X86_OP_ENTRY3(VMOVLPx, V,x,  H,x,       W,x, vex5 vex_lig), /* MOVSD */
     };
 
     static const X86OpEntry opcodes_0F10_mem[4] = {
@@ -1103,7 +1103,7 @@ static void decode_0F11(DisasContext *s, CPUX86State *env, X86OpEntry *entry, ui
         X86_OP_ENTRY3(MOVDQ,   W,x,  None,None, V,x, vex4_unal), /* MOVUPS */
         X86_OP_ENTRY3(MOVDQ,   W,x,  None,None, V,x, vex4_unal), /* MOVUPD */
         X86_OP_ENTRY3(VMOVSS,  W,x,  H,x,       V,x, vex5 vex_lig),
-        X86_OP_ENTRY3(VMOVLPx, W,x,  H,x,       V,q, vex5), /* MOVSD */
+        X86_OP_ENTRY3(VMOVLPx, W,x,  H,x,       V,q, vex5 vex_lig), /* MOVSD */
     };
 
     static const X86OpEntry opcodes_0F11_mem[4] = {
