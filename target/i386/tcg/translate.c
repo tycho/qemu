@@ -78,7 +78,7 @@
 //#define MACRO_TEST   1
 
 /* global register indexes */
-static TCGv cpu_cc_dst, cpu_cc_src, cpu_cc_src2;
+static TCGv cpu_cc_dst, cpu_cc_src, cpu_cc_src2, cpu_cc_dst2;
 static TCGv cpu_eip;
 static TCGv_i32 cpu_cc_op;
 static TCGv cpu_regs[CPU_NB_EREGS];
@@ -140,6 +140,14 @@ typedef struct DisasContext {
     bool rs_land_unlinked;
     target_ulong rs_next;
     TCGv_i64 rs_key;    /* tcg_retstack_env: the CALL's key, at run time */
+    /*
+     * tcg_flags_dead: the last op before the first insn; whether CC_OP
+     * has left the TB's entry state, and whether nothing read that state
+     * before (the TB is chain_dead_in).
+     */
+    TCGOp *cc_entry_op;
+    bool cc_entry_done;
+    bool cc_entry_dead;
     bool cc_op_dirty;
     /*
      * The insn stores to memory after its flags consumers run (its
@@ -335,6 +343,7 @@ enum {
     USES_CC_SRC  = 2,
     USES_CC_SRC2 = 4,
     USES_CC_SRCT = 8,
+    USES_CC_DST2 = 16,
 };
 
 /* Bit set if the global variable is live after setting CC_OP to X.  */
@@ -359,7 +368,15 @@ static const uint8_t cc_op_live_[] = {
     [CC_OP_ADCOX] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2,
     [CC_OP_POPCNT] = USES_CC_DST,
     [CC_OP_SBB_SELF] = USES_CC_DST,
+    [CC_OP_INCLB ... CC_OP_DECLQ] =
+        USES_CC_DST | USES_CC_SRC | USES_CC_SRC2 | USES_CC_DST2,
 };
+
+/* A lazy INC/DEC: CC_OP holds the earlier operation too (cpu.h). */
+static bool cc_op_lazy(CCOp op)
+{
+    return op >= CC_OP_INCLB && op <= CC_OP_DECLQ;
+}
 
 static uint8_t cc_op_live(CCOp op)
 {
@@ -373,12 +390,32 @@ static uint8_t cc_op_live(CCOp op)
      */
     result = cc_op_live_[op];
     assert(result);
+    if (op == CC_OP_DYNAMIC && tcg_lazy_incdec) {
+        result |= USES_CC_DST2;
+    }
     return result;
+}
+
+/* x-flags=dead: in user mode, and not with RF or single-stepping. */
+static bool use_flags_dead(DisasContext *s)
+{
+#ifdef CONFIG_USER_ONLY
+    return tcg_flags_dead && s->jmp_opt;
+#else
+    return false;
+#endif
 }
 
 static void set_cc_op_1(DisasContext *s, CCOp op, bool dirty)
 {
     int dead;
+
+    if (!s->cc_entry_done && s->cc_op == CC_OP_DYNAMIC &&
+        op != CC_OP_DYNAMIC) {
+        s->cc_entry_done = true;
+        s->cc_entry_dead = use_flags_dead(s) && !cc_op_lazy(op) &&
+                           !tcg_chain_dead_read_since(s->cc_entry_op);
+    }
 
     if (s->cc_op == op) {
         return;
@@ -398,7 +435,12 @@ static void set_cc_op_1(DisasContext *s, CCOp op, bool dirty)
     if (dead & USES_CC_SRCT) {
         s->cc_srcT = NULL;
     }
+    if (dead & USES_CC_DST2) {
+        tcg_gen_discard_tl(cpu_cc_dst2);
+    }
 
+    /* A lazy INC/DEC's CC_OP is only ever set at run time. */
+    assert(!dirty || !cc_op_lazy(op));
     if (dirty && s->cc_op == CC_OP_DYNAMIC) {
         tcg_gen_discard_i32(cpu_cc_op);
     }
@@ -933,7 +975,7 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
     src2 = cpu_cc_src2;
 
     /* Take care to not read values that are not live.  */
-    live = cc_op_live(s->cc_op) & ~USES_CC_SRCT;
+    live = cc_op_live(s->cc_op) & ~(USES_CC_SRCT | USES_CC_DST2);
     dead = live ^ (USES_CC_DST | USES_CC_SRC | USES_CC_SRC2);
     if (dead) {
         TCGv zero = tcg_constant_tl(0);
@@ -948,6 +990,12 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
         }
     }
 
+    if (cc_op_lazy(s->cc_op) ||
+        (s->cc_op == CC_OP_DYNAMIC && tcg_lazy_incdec)) {
+        gen_helper_cc_compute_all2(reg, dst, src1, src2, cpu_cc_dst2,
+                                   cpu_cc_op);
+        return;
+    }
     if (s->cc_op != CC_OP_DYNAMIC) {
         cc_op = tcg_constant_i32(s->cc_op);
     } else {
@@ -1020,6 +1068,18 @@ static CCPrepare gen_prepare_val_nz(TCGv src, MemOp size, bool eqz)
 }
 
 /* compute eflags.C, trying to store it in reg if not NULL */
+/* CF from the CC_OP in env, through the helper. */
+static void gen_compute_c_helper(TCGv reg)
+{
+    if (tcg_lazy_incdec) {
+        gen_helper_cc_compute_c2(reg, cpu_cc_dst, cpu_cc_src, cpu_cc_src2,
+                                 cpu_cc_dst2, cpu_cc_op);
+    } else {
+        gen_helper_cc_compute_c(reg, cpu_cc_dst, cpu_cc_src, cpu_cc_src2,
+                                cpu_cc_op);
+    }
+}
+
 static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
 {
     MemOp size;
@@ -1084,16 +1144,17 @@ static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
                              .reg = cpu_cc_src, .imm = CC_C };
 
     default:
-       /* The need to compute only C from CC_OP_DYNAMIC is important
-          in efficiently implementing e.g. INC at the start of a TB.  */
-       gen_update_cc_op(s);
-       if (!reg) {
-           reg = tcg_temp_new();
-       }
-       gen_helper_cc_compute_c(reg, cpu_cc_dst, cpu_cc_src,
-                               cpu_cc_src2, cpu_cc_op);
-       return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
-                            .rhs_type = CC_PREPARE_DIRECT };
+        /*
+         * The need to compute only C from CC_OP_DYNAMIC is important
+         * in efficiently implementing e.g. INC at the start of a TB.
+         */
+        gen_update_cc_op(s);
+        if (!reg) {
+            reg = tcg_temp_new();
+        }
+        gen_compute_c_helper(reg);
+        return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
+                             .rhs_type = CC_PREPARE_DIRECT };
     }
 }
 
@@ -2640,6 +2701,16 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, target_long diff,
         /* jump to same page: we can use a direct jump */
         TCGLabel *req = translator_edge_check(&s->base, new_pc);
 
+        int dslot = tb_num + 4;
+
+        /*
+         * x-flags=dead: first a jump that the main loop links only to a
+         * TB that overwrites the condition codes, before they are stored;
+         * in TBs with slots to spare.
+         */
+        if (use_flags_dead(s) && dslot <= TB_EXIT_IDXMAX) {
+            tcg_gen_goto_tb_dead(dslot, tb_num);
+        }
         tcg_gen_goto_tb(tb_num);
         if (req) {
             gen_set_label(req);
@@ -4225,12 +4296,19 @@ void tcg_x86_init(void)
                                     "cc_src");
     cpu_cc_src2 = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, cc_src2),
                                      "cc_src2");
+    cpu_cc_dst2 = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, cc_dst2),
+                                     "cc_dst2");
     cpu_eip = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, eip), eip_name);
     tcg_retsp_off = offsetof(CPUX86State, retsp);
     tcg_retep_off = offsetof(CPUX86State, retep);
 #ifdef TARGET_X86_64
     tcg_retstack_addr64 = true;
 #endif
+    tcg_chain_dead_add(tcgv_i32_temp(cpu_cc_op));
+    tcg_chain_dead_add(tcgv_tl_temp(cpu_cc_dst));
+    tcg_chain_dead_add(tcgv_tl_temp(cpu_cc_src));
+    tcg_chain_dead_add(tcgv_tl_temp(cpu_cc_src2));
+    tcg_chain_dead_add(tcgv_tl_temp(cpu_cc_dst2));
 
     for (i = 0; i < CPU_NB_EREGS; ++i) {
         cpu_regs[i] = tcg_global_mem_new(tcg_env,
@@ -4443,6 +4521,8 @@ static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
         dc->fp_entry_and = tcg_last_op();
         tcg_gen_brcondi_i32(TCG_COND_NE, t, 0, dc->fp_entry_label);
     }
+    dc->cc_entry_op = tcg_last_op();
+    dc->cc_entry_done = dc->cc_entry_dead = false;
 }
 
 static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
@@ -4458,7 +4538,9 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     if (tb_cflags(dcbase->tb) & CF_PCREL) {
         pc_arg &= ~TARGET_PAGE_MASK;
     }
-    tcg_gen_insn_start(pc_arg, dc->cc_op,
+    /* A lazy INC/DEC's CC_OP is already in env, set at run time. */
+    tcg_gen_insn_start(pc_arg,
+                       cc_op_lazy(dc->cc_op) ? CC_OP_DYNAMIC : dc->cc_op,
                        (uint64_t)dc->ymmh_pending << X86_INSN_YMMH_SHIFT);
 }
 
@@ -4536,6 +4618,8 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
         gen_vexzero_flush(dc);
     }
     assert(!dc->ymmh_pending);
+
+    dc->base.tb->chain_dead_in = dc->cc_entry_done && dc->cc_entry_dead;
 
     switch (dc->base.is_jmp) {
     case DISAS_NORETURN:
