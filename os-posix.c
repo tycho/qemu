@@ -215,7 +215,7 @@ void os_daemonize(void)
         pid_t pid;
         int fds[2];
 
-        if (!g_unix_open_pipe(fds, FD_CLOEXEC, NULL)) {
+        if (!g_unix_open_pipe(fds, QEMU_G_UNIX_PIPE_CLOEXEC, NULL)) {
             exit(1);
         }
 
@@ -329,7 +329,7 @@ void os_set_line_buffering(void)
 
 int os_mlock(bool on_fault)
 {
-#ifdef HAVE_MLOCKALL
+#if defined(HAVE_MLOCKALL) && !defined(CONFIG_DARWIN)
     int ret = 0;
     int flags = MCL_CURRENT | MCL_FUTURE;
 
@@ -350,6 +350,11 @@ int os_mlock(bool on_fault)
     return ret;
 #else
     (void)on_fault;
+#ifdef CONFIG_DARWIN
+    /* mlockall() fails with ENOSYS on macOS; HVF locks each RAM mapping. */
+    return 0;
+#else
     return -ENOSYS;
+#endif
 #endif
 }

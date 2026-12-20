@@ -1269,8 +1269,23 @@ void virtio_gpu_process_cmdq(VirtIOGPU *g)
         /* process command */
         vgc->process_cmd(g, cmd);
 
-        /* command suspended */
-        if (!cmd->finished && !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
+        /*
+         * A deferred command is owned by whoever deferred it, which responds
+         * and frees it once its host-side work lands.  Unlike a suspended
+         * command it must not hold up the queue behind it.
+         */
+        if (cmd->deferred) {
+            QTAILQ_REMOVE(&g->cmdq, cmd, next);
+            continue;
+        }
+
+        /*
+         * A suspended command has not registered its fence (if any) yet
+         * and must be re-processed at the cmdq head after resume, so it
+         * must not be moved to fenceq like a normal in-flight fence.
+         */
+        if (cmd->suspended ||
+            (!cmd->finished && !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE))) {
             trace_virtio_gpu_cmd_suspended(cmd->cmd_hdr.type);
             break;
         }
@@ -1331,9 +1346,7 @@ static void virtio_gpu_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
 
     cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
     while (cmd) {
-        cmd->vq = vq;
-        cmd->error = 0;
-        cmd->finished = false;
+        virtio_gpu_ctrl_cmd_init(cmd, vq);
         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
     }
@@ -1785,6 +1798,19 @@ void virtio_gpu_device_realize(DeviceState *qdev, Error **errp)
 #endif
     }
 
+    if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
+#ifdef HAVE_VIRGL_RENDERER_NEPTUNE
+        if (!virtio_gpu_blob_enabled(g->parent_obj.conf) ||
+            !virtio_gpu_hostmem_enabled(g->parent_obj.conf)) {
+            error_setg(errp, "neptune requires enabled blob and hostmem options");
+            return;
+        }
+#else
+        error_setg(errp, "virglrenderer does not support neptune");
+        return;
+#endif
+    }
+
     if (!virtio_gpu_base_device_realize(qdev,
                                         virtio_gpu_handle_ctrl_cb,
                                         virtio_gpu_handle_cursor_cb,
@@ -1845,10 +1871,69 @@ static void virtio_gpu_reset_bh(void *opaque)
     qemu_cond_signal(&g->reset_cond);
 }
 
+/*
+ * A reset destroys every resource, so every blob mapped into the hostmem
+ * BAR goes away with it.  The guest driver cannot always revoke the CPU
+ * mappings it handed out first: a Windows display driver resets the device
+ * on its way to D3 while user-mode processes (DWM drawing the "Restarting"
+ * screen, or an application that is still exiting) keep writing through
+ * their mappings.  Those accesses then land in holes of the BAR.  A real
+ * GPU's BAR keeps decoding, but here a hole is unassigned memory: with hvf
+ * a store pair or SIMD store there exits without a valid ISS and QEMU
+ * aborts (assert(isv)), and under TCG the guest takes an external abort.
+ *
+ * So a guest-initiated reset that finds blobs mapped puts RAM behind the
+ * blob subregions (priority -1, shadowed by every blob mapped later) and
+ * keeps it there until the next machine reset, when no guest code can be
+ * holding a stale mapping.  Resets with nothing mapped (firmware, driver
+ * start) leave the BAR as it is.  The RAM is only reserved: host pages are
+ * committed only for what stale mappings actually touch.
+ */
+static void virtio_gpu_hostmem_scratch_update(VirtIOGPU *g, bool guest_reset)
+{
+    VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
+    Error *local_err = NULL;
+
+    if (!virtio_gpu_hostmem_enabled(b->conf) ||
+        guest_reset == b->hostmem_scratch_mapped) {
+        return;
+    }
+
+    if (guest_reset && QTAILQ_EMPTY(&b->hostmem.subregions)) {
+        return;
+    }
+
+    if (!guest_reset) {
+        memory_region_del_subregion(&b->hostmem, &b->hostmem_scratch);
+        b->hostmem_scratch_mapped = false;
+        trace_virtio_gpu_hostmem_scratch(false);
+        return;
+    }
+
+    if (!b->hostmem_scratch_init) {
+        if (!memory_region_init_ram_flags_nomigrate(&b->hostmem_scratch,
+                                                    OBJECT(g),
+                                                    "virtio-gpu-hostmem-scratch",
+                                                    b->conf.hostmem, 0,
+                                                    &local_err)) {
+            warn_reportf_err(local_err, "virtio-gpu: hostmem scratch: ");
+            return;
+        }
+        b->hostmem_scratch_init = true;
+    }
+    memory_region_add_subregion_overlap(&b->hostmem, 0, &b->hostmem_scratch,
+                                        -1);
+    b->hostmem_scratch_mapped = true;
+    trace_virtio_gpu_hostmem_scratch(true);
+}
+
 void virtio_gpu_reset(VirtIODevice *vdev)
 {
     VirtIOGPU *g = VIRTIO_GPU(vdev);
     struct virtio_gpu_ctrl_command *cmd;
+
+    /* Before the resources (and their blob mappings) are destroyed. */
+    virtio_gpu_hostmem_scratch_update(g, qemu_in_vcpu_thread());
 
     if (qemu_in_vcpu_thread()) {
         g->reset_finished = false;
