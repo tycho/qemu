@@ -28,11 +28,18 @@
 #include "exec/plugin-gen.h"
 #include "tcg/tcg-op-common.h"
 #include "tcg/startup.h"
+#include "exec/helper-gen-common.h"
 #include "internal-common.h"
+#include "qemu/crc32c.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
 #include "tb-hash.h"
 #include "tcg/tcg-temp-internal.h"
+#include "tcg/tcg-internal.h"
+#ifdef CONFIG_USER_ONLY
+#include "exec/page-protection.h"
+#include "user/page-protection.h"
+#endif
 
 #ifndef CONFIG_USER_ONLY
 static void set_can_do_io(DisasContextBase *db, bool val)
@@ -989,6 +996,272 @@ void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc,
     }
 }
 
+#ifdef CONFIG_USER_ONLY
+/*
+ * x-smc=check: whether TB's code may change without QEMU hearing of it:
+ * unless every page it reads is fixed (PAGE_FIXED_CODE: the OS layer
+ * vouches that only mapping and protection changes, which reach the page
+ * flags and drop the TBs, change it) and not writable.  The pages are
+ * those of the TB's extent: tb_page_addr1() isn't valid until tb_record.
+ */
+static bool smc_page_needs_check(vaddr page)
+{
+    return (page_get_flags(page) & (PAGE_FIXED_CODE | PAGE_WRITE)) !=
+           PAGE_FIXED_CODE;
+}
+
+static bool smc_needs_check(const DisasContextBase *db,
+                            const TranslationBlock *tb)
+{
+    return smc_page_needs_check(db->pc_first & TARGET_PAGE_MASK) ||
+           smc_page_needs_check((db->pc_first + tb->size - 1) &
+                                TARGET_PAGE_MASK);
+}
+
+/*
+ * x-smc=check: a TB whose code may be checked ends after each insn that
+ * may store to guest memory, so that a store into the TB's own later code
+ * is seen by the entry check of the TB that starts after the store, as an
+ * x86 CPU sees it at the next fetch.  Decided at the TB's start: its code
+ * lies on its first page and at most the one after.
+ */
+static bool smc_may_split(const DisasContextBase *db)
+{
+    vaddr page = db->pc_first & TARGET_PAGE_MASK;
+
+    return smc_page_needs_check(page) ||
+           smc_page_needs_check(page + TARGET_PAGE_SIZE);
+}
+
+/*
+ * Whether the ops from OP on may store to guest memory: a store, or a
+ * helper call that may have side effects.
+ */
+static bool smc_ops_may_store(TCGOp *op)
+{
+    for (; op; op = QTAILQ_NEXT(op, link)) {
+        switch (op->opc) {
+        case INDEX_op_qemu_st:
+        case INDEX_op_qemu_st2:
+            return true;
+        case INDEX_op_call:
+            if (!(tcg_call_flags(op) & TCG_CALL_NO_SIDE_EFFECTS)) {
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+/*
+ * x-smc=check, a TB whose code may change: the CRC32C of the guest bytes
+ * its translation read, and a check of it at the TB's start, after
+ * gen_tb_start's ops (MARK, the last of them, or none) and before
+ * everything else.  Emitted last, so that the TB's pages are known.  The
+ * bytes checked run from the TB's start to its end, or to the last byte
+ * read if that is before it (an overlength instruction's): no others went
+ * into it.  Bytes in between that weren't read (between the blocks of a
+ * TB made of several) are taken from memory now; a change there only
+ * costs a translation.  If a byte read changed during translation, the TB
+ * is rejected at its first entry and translated again.  A TB that read no
+ * guest bytes (a target's synthetic code) has nothing to check.
+ */
+/*
+ * The check emitted in the TB, where the backend has crc32c, for code of
+ * up to SMC_INLINE_MAX bytes: the bytes themselves up to SMC_EXACT_MAX
+ * bytes, else tb_code_sum of them, read by host loads at their host
+ * address (a constant in user mode), not as guest accesses.  A mismatch
+ * branches to the TB's stale path, at its end, which discards the TB with
+ * every global stored, as the helper does.  So does a fault of these
+ * reads, before any guest insn (tb_smc_inline_fault).  Comparing short
+ * code exactly misses no change, and takes fewer and cheaper host insns
+ * than the CRC steps it replaces; longer, the compare's constants cost
+ * more than the steps.
+ */
+#define SMC_INLINE_MAX 256
+#define SMC_EXACT_MAX 16
+
+/* A CRC32C step of the word at OFF, shifted right by SHIFT bits. */
+static void smc_gen_crc(TCGv_i64 sum, TCGv_ptr base, uint32_t off,
+                        MemOp size, unsigned shift)
+{
+    TCGv_i64 w = tcg_temp_ebb_new_i64();
+
+    switch (size) {
+    case MO_8:
+        tcg_gen_ld8u_i64(w, base, off);
+        break;
+    case MO_16:
+        tcg_gen_ld16u_i64(w, base, off);
+        break;
+    case MO_32:
+        tcg_gen_ld32u_i64(w, base, off);
+        break;
+    default:
+        tcg_gen_ld_i64(w, base, off);
+        break;
+    }
+    if (shift) {
+        tcg_gen_shri_i64(w, w, shift);
+    }
+    tcg_gen_crc32c_i64(sum, sum, w, size);
+    tcg_temp_free_i64(w);
+}
+
+/* As tb_code_sum. */
+static void smc_gen_sum(TCGv_i64 sum, TCGv_ptr base, uint32_t len)
+{
+    uint32_t off;
+
+    tcg_gen_movi_i64(sum, 0xffffffff);
+    if (len < 4) {
+        if (len & 2) {
+            smc_gen_crc(sum, base, 0, MO_16, 0);
+        }
+        if (len & 1) {
+            smc_gen_crc(sum, base, len & 2, MO_8, 0);
+        }
+        return;
+    }
+    if (len < 8) {
+        smc_gen_crc(sum, base, 0, MO_32, 0);
+        if (len > 4) {
+            smc_gen_crc(sum, base, len - 4, MO_32, 8 * (8 - len));
+        }
+        return;
+    }
+    for (off = 0; off + 8 <= len; off += 8) {
+        smc_gen_crc(sum, base, off, MO_64, 0);
+    }
+    if (off < len) {
+        smc_gen_crc(sum, base, len - 8, MO_64, 8 * (8 - (len - off)));
+    }
+}
+
+/*
+ * Branch to STALE unless the LEN bytes at BASE, at most SMC_EXACT_MAX,
+ * are those of BUF: one or two loads compared with a constant.
+ */
+static void smc_gen_exact(TCGv_ptr base, const uint8_t *buf, uint32_t len,
+                          TCGLabel *stale)
+{
+    TCGv_i64 v = tcg_temp_ebb_new_i64();
+    TCGv_i64 w = tcg_temp_ebb_new_i64();
+    uint64_t want;
+
+    /*
+     * Where two loads are joined, the second is loaded first: the base
+     * is then free for the first's result, which the deposit writes.
+     */
+    switch (len) {
+    case 1:
+        tcg_gen_ld8u_i64(v, base, 0);
+        want = buf[0];
+        break;
+    case 2:
+        tcg_gen_ld16u_i64(v, base, 0);
+        want = lduw_le_p(buf);
+        break;
+    case 3:
+        tcg_gen_ld16u_i64(w, base, 1);
+        tcg_gen_ld16u_i64(v, base, 0);
+        tcg_gen_deposit_i64(v, v, w, 16, 16);
+        want = lduw_le_p(buf) | (uint64_t)lduw_le_p(buf + 1) << 16;
+        break;
+    case 4:
+        tcg_gen_ld32u_i64(v, base, 0);
+        want = (uint32_t)ldl_le_p(buf);
+        break;
+    case 5 ... 7:
+        /* Two words, the second ending at the code's end. */
+        tcg_gen_ld32u_i64(w, base, len - 4);
+        tcg_gen_ld32u_i64(v, base, 0);
+        tcg_gen_deposit_i64(v, v, w, 32, 32);
+        want = (uint32_t)ldl_le_p(buf) |
+               (uint64_t)(uint32_t)ldl_le_p(buf + len - 4) << 32;
+        break;
+    case 8:
+        tcg_gen_ld_i64(v, base, 0);
+        want = ldq_le_p(buf);
+        break;
+    default:
+        /* As 5 to 7 with 8-byte words, each XORed with its value. */
+        tcg_debug_assert(len <= SMC_EXACT_MAX);
+        tcg_gen_ld_i64(v, base, 0);
+        tcg_gen_ld_i64(w, base, len - 8);
+        tcg_gen_xori_i64(v, v, ldq_le_p(buf));
+        tcg_gen_xori_i64(w, w, ldq_le_p(buf + len - 8));
+        tcg_gen_or_i64(v, v, w);
+        want = 0;
+        break;
+    }
+    tcg_gen_brcondi_i64(TCG_COND_NE, v, want, stale);
+    tcg_temp_free_i64(v);
+    tcg_temp_free_i64(w);
+}
+
+static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
+                          TCGOp *mark)
+{
+    TCGContext *s = tcg_ctx;
+    uint32_t len = MIN(s->smc_len, tb->size);
+    bool reject = s->smc_torn_at < len;
+
+    if (len == 0) {
+        return;
+    }
+    for (uint32_t off = 0, end; off < len; off = end) {
+        if (s->smc_have[off]) {
+            end = off + 1;
+            continue;
+        }
+        for (end = off; end < len && !s->smc_have[end]; end++) {
+            continue;
+        }
+        if (!translator_st(db, s->smc_buf + off, db->pc_first + off,
+                           end - off)) {
+            reject = true;
+        }
+    }
+    tb->smc_len = len;
+    tb->smc_crc = tb_code_sum(s->smc_buf, len);
+    tb->smc_reject = reject;
+    tb->smc_check = true;
+
+    s->emit_before_op = mark ? QTAILQ_NEXT(mark, link)
+                             : QTAILQ_FIRST(&s->ops);
+    if (reject || tcg_smc_call || len > SMC_INLINE_MAX ||
+        !tcg_op_supported(INDEX_op_crc32c, TCG_TYPE_I64, 0)) {
+        gen_helper_tb_smc_check(tcg_env, tcg_constant_ptr(tb));
+        s->emit_before_op = NULL;
+        return;
+    }
+
+    TCGLabel *stale = gen_new_label();
+    TCGv_ptr base = tcg_constant_ptr(g2h_untagged_vaddr(db->pc_first));
+
+    if (len <= SMC_EXACT_MAX) {
+        smc_gen_exact(base, s->smc_buf, len, stale);
+    } else {
+        TCGv_i64 sum = tcg_temp_ebb_new_i64();
+
+        smc_gen_sum(sum, base, len);
+        tcg_gen_brcondi_i64(TCG_COND_NE, sum, tb->smc_crc, stale);
+        tcg_temp_free_i64(sum);
+    }
+    s->emit_before_op = NULL;
+
+    /* At the TB's end: a mismatch, or a fault of the reads above. */
+    gen_set_label(stale);
+    gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
+    s->smc_stale = stale;
+    tb->smc_inline = true;
+}
+#endif
+
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
                      vaddr pc, void *host_pc, const TranslatorOps *ops,
                      DisasContextBase *db, TCGType addr_type)
@@ -998,7 +1271,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     TCGOp *loop_op = NULL;
     bool plugin_enabled;
     bool is_head, unit = false;
-#ifndef CONFIG_USER_ONLY
+#ifdef CONFIG_USER_ONLY
+    TCGOp *smc_mark;
+    bool smc_split;
+#else
     TCGOp *first_insn_start = NULL;
 #endif
 
@@ -1038,8 +1314,23 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
         tcg_gen_boundary_in();
     }
 
+#ifdef CONFIG_USER_ONLY
+    tb->smc_check = false;
+    tb->smc_inline = false;
+    tcg_ctx->smc_stale = NULL;
+    if (tcg_ctx->smc_have) {
+        memset(tcg_ctx->smc_have, 0, tcg_ctx->smc_len);
+    }
+    tcg_ctx->smc_len = 0;
+    tcg_ctx->smc_torn_at = UINT32_MAX;
+    smc_split = tcg_smc_check && smc_may_split(db);
+#endif
+
     /* Start translating.  */
     icount_start_insn = gen_tb_start(db, cflags);
+#ifdef CONFIG_USER_ONLY
+    smc_mark = tcg_last_op();
+#endif
     ops->tb_start(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
 
@@ -1176,6 +1467,14 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
             break;
         }
 
+#ifdef CONFIG_USER_ONLY
+        /* Stop after an insn that may store into the TB's own code.  */
+        if (smc_split && smc_ops_may_store(db->insn_start)) {
+            db->is_jmp = DISAS_TOO_MANY;
+            break;
+        }
+#endif
+
         /* Stop translation if the output buffer is full,
            or we have executed all of the allowed instructions.  */
         if (tcg_op_buf_full() || db->num_insns >= db->max_insns) {
@@ -1275,6 +1574,12 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     tb->size = db->pc_next - db->pc_first;
     tb->icount = db->num_insns;
 
+#ifdef CONFIG_USER_ONLY
+    if (tcg_smc_check && smc_needs_check(db, tb)) {
+        smc_gen_check(db, tb, smc_mark);
+    }
+#endif
+
     if (plugin_enabled) {
         plugin_gen_tb_end(cpu, db->num_insns);
     }
@@ -1296,8 +1601,8 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     }
 }
 
-static bool translator_ld(CPUArchState *env, DisasContextBase *db,
-                          void *dest, vaddr pc, size_t len)
+static bool translator_ld_1(CPUArchState *env, DisasContextBase *db,
+                            void *dest, vaddr pc, size_t len)
 {
     TranslationBlock *tb = db->tb;
     vaddr last = pc + len - 1;
@@ -1418,6 +1723,75 @@ static bool translator_ld(CPUArchState *env, DisasContextBase *db,
     return true;
 }
 
+#ifdef CONFIG_USER_ONLY
+static void smc_grow(TCGContext *s, size_t size)
+{
+    if (size > s->smc_buf_size) {
+        size_t old = s->smc_buf_size;
+
+        s->smc_buf_size = MAX(old * 2, size + 256);
+        s->smc_buf = g_realloc(s->smc_buf, s->smc_buf_size);
+        s->smc_have = g_realloc(s->smc_have, s->smc_buf_size);
+        memset(s->smc_have + old, 0, s->smc_buf_size - old);
+    }
+}
+
+/*
+ * x-smc=check: keep the guest bytes the translator reads, at their
+ * offsets from the TB's start, for the CRC its entry check compares with.
+ * The first read of a byte wins; the first offset where a later read
+ * differs is kept (a byte changed during translation).
+ */
+static void smc_capture(DisasContextBase *db, vaddr pc, const void *src,
+                        size_t len)
+{
+    TCGContext *s = tcg_ctx;
+    const uint8_t *b = src;
+    size_t off;
+
+    if (pc < db->pc_first) {
+        return;
+    }
+    off = pc - db->pc_first;
+    smc_grow(s, off + len);
+    for (size_t i = 0; i < len; i++) {
+        if (!s->smc_have[off + i]) {
+            s->smc_buf[off + i] = b[i];
+            s->smc_have[off + i] = 1;
+        } else if (s->smc_buf[off + i] != b[i]) {
+            s->smc_torn_at = MIN(s->smc_torn_at, off + i);
+        }
+    }
+    s->smc_len = MAX(s->smc_len, off + len);
+}
+
+bool translator_smc_check(void)
+{
+    return tcg_smc_check;
+}
+#else
+static void smc_capture(DisasContextBase *db, vaddr pc, const void *src,
+                        size_t len)
+{
+}
+
+bool translator_smc_check(void)
+{
+    return false;
+}
+#endif
+
+static bool translator_ld(CPUArchState *env, DisasContextBase *db,
+                          void *dest, vaddr pc, size_t len)
+{
+    bool ok = translator_ld_1(env, db, dest, pc, len);
+
+    if (ok && translator_smc_check()) {
+        smc_capture(db, pc, dest, len);
+    }
+    return ok;
+}
+
 static void record_save(DisasContextBase *db, vaddr pc,
                         const void *from, int size)
 {
@@ -1530,6 +1904,9 @@ uint8_t translator_ldub(CPUArchState *env, DisasContextBase *db, vaddr pc)
         MemOpIdx oi = make_memop_idx(MO_UB, db->code_mmuidx);
         val = cpu_ldb_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
+        if (translator_smc_check()) {
+            smc_capture(db, pc, &val, sizeof(val));
+        }
     }
     return val;
 }
@@ -1543,6 +1920,9 @@ uint16_t translator_lduw_end(CPUArchState *env, DisasContextBase *db,
         MemOpIdx oi = make_memop_idx(MO_UW, db->code_mmuidx);
         val = cpu_ldw_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
+        if (translator_smc_check()) {
+            smc_capture(db, pc, &val, sizeof(val));
+        }
     }
     if (endian & MO_BSWAP) {
         val = bswap16(val);
@@ -1559,6 +1939,9 @@ uint32_t translator_ldl_end(CPUArchState *env, DisasContextBase *db,
         MemOpIdx oi = make_memop_idx(MO_UL, db->code_mmuidx);
         val = cpu_ldl_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
+        if (translator_smc_check()) {
+            smc_capture(db, pc, &val, sizeof(val));
+        }
     }
     if (endian & MO_BSWAP) {
         val = bswap32(val);
@@ -1575,6 +1958,9 @@ uint64_t translator_ldq_end(CPUArchState *env, DisasContextBase *db,
         MemOpIdx oi = make_memop_idx(MO_UQ, db->code_mmuidx);
         val = cpu_ldq_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
+        if (translator_smc_check()) {
+            smc_capture(db, pc, &val, sizeof(val));
+        }
     }
     if (endian & MO_BSWAP) {
         val = bswap64(val);
