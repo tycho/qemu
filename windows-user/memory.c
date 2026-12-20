@@ -368,8 +368,8 @@ static uint64_t cpuid_features(CPUX86State *env)
 
 #ifdef TARGET_X86_64
 /*
- * XTAJIT_CPU selects the x64 module's model (a development switch): sse
- * or unset, the SSE model; avx2, the AVX2 model; max, the max model.
+ * XTAJIT_CPU selects the x64 module's model (a development switch): max
+ * or unset, the max model; avx2, the AVX2 model; sse, the SSE model.
  * Decided at the first question, which may come before the engine exists.
  */
 XtCpuModel xt_cpu_x64_model(void)
@@ -387,9 +387,10 @@ XtCpuModel xt_cpu_x64_model(void)
     if (model < 0) {
         WCHAR w[8];
         size_t n = 0;
-        int m = XT_CPU_SSE;
+        int m = XT_CPU_MAX;
 
         if (xt_env(L"XTAJIT_CPU", w, ARRAY_SIZE(w), &n)) {
+            m = XT_CPU_SSE;
             for (int i = 0; i < ARRAY_SIZE(names); i++) {
                 if (n == names[i].len &&
                     !memcmp(w, names[i].name, n * sizeof(WCHAR))) {

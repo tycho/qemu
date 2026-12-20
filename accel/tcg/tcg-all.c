@@ -93,6 +93,85 @@ bool qemu_tcg_mttcg_enabled(void)
 }
 #endif /* !CONFIG_USER_ONLY */
 
+/*
+ * [DEV] The fork's defaults: on aarch64 hosts, every adopted setting is
+ * on, host-aware ("auto" where a setting has it).  Applied through the
+ * properties, so a default behaves exactly as the same setting given on
+ * the command line or in QEMU_XTCG, which can still override it.
+ * An ARM64EC build runs on an aarch64 host too, but its compiler defines
+ * __arm64ec__ and __x86_64__, not __aarch64__.
+ */
+static void xtcg_fork_defaults(Object *obj)
+{
+#if defined(__aarch64__) || defined(__arm64ec__)
+    static const char *const defaults[][2] = {
+        { "x-tso", "auto" },
+        { "x-tso-vec", "none" },
+        { "x-tso-stack", "on" },
+        { "x-lean", "on" },
+        { "x-ssefp", "auto" },
+        { "x-simd", "on" },
+        { "x-regcache", "on" },
+        { "x-flags", "dead" },
+        { "x-repstr", "on" },
+        { "x-crypto", "on" },
+        { "x-region", "on" },
+#ifdef CONFIG_USER_ONLY
+        /* Sampled loops cost more than they give next to units (user only). */
+        { "x-superblock", "units-only" },
+#else
+        { "x-superblock", "units" },
+#endif
+        { "x-tblookup", "on" },
+#ifdef CONFIG_USER_ONLY
+        /* Inactive but for i386 guests with no guest base. */
+        { "x-zext32", "on" },
+        /* A store-free loop checks its code every 64th iteration. */
+        { "x-smc-loop", "64" },
+#ifndef _WIN32
+        /*
+         * Self-modifying code found by checksums, and EFLAGS at a guest
+         * fault left stale where no later insn reads them.
+         */
+        { "x-smc", "check" },
+        { "x-faultflags", "auto" },
+#endif
+#ifndef _WIN32
+        /*
+         * Keyed TBs hold one block each: more installs for the Windows
+         * modules' cache than the keys save there.
+         */
+        { "x-ccentry", "on" },
+#endif
+#endif
+        { "x-tblayout", "split" },
+        { "x-i386-runtime", "on" },
+        { "x-addr32", "on" },
+        { "x-iofast", "on" },
+        { "x-hosttime", "on" },
+        { "x-tlb-grow", "1" },
+        { "x-pause", "hint" },
+        { "x-cr3-flush", "nonglobal" },
+        { "x-haltpoll", "50" },
+        { "x-apic", "auto" },
+        { "x-tlbpin", "on" },
+#ifdef CONFIG_DARWIN
+        { "x-jitwx", "lazy" },
+        { "x-hostpoll", "kqueue" },
+#endif
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(defaults); i++) {
+        object_property_parse(obj, defaults[i][0], defaults[i][1],
+                              &error_abort);
+    }
+    /* Inline atomics need FEAT_LSE: on where the backend has them. */
+    if (tcg_atomic_supported()) {
+        object_property_parse(obj, "x-atomic", "on", &error_abort);
+    }
+#endif
+}
+
 static void tcg_accel_instance_init(Object *obj)
 {
     TCGState *s = TCG_STATE(obj);
@@ -104,6 +183,7 @@ static void tcg_accel_instance_init(Object *obj)
     s->splitwx_enabled = 0;
 #endif
     s->apic = ON_OFF_AUTO_OFF;
+    xtcg_fork_defaults(obj);
 }
 
 bool one_insn_per_tb;
@@ -133,6 +213,226 @@ static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 
 /* Settings that translated code depends on are fixed from here on. */
 static bool tcg_machine_inited;
+
+/*
+ * [DEV] Overrides of the parts that follow their settings
+ * (tcg_follow_settings), under the names they had as settings of their
+ * own, for A/B runs: 'auto' (the default) leaves a part to follow its
+ * setting, the part's own values replace that.  Not upstream.
+ */
+typedef struct XtcgOverride {
+    const char *name;
+    const char *off, *on;       /* the values' names */
+    bool *var;                  /* NULL: applied where it is used */
+    bool (*can)(void);          /* NULL: wherever the build has it */
+    const char *desc;           /* what the part does */
+    int8_t req;                 /* -1 (auto), 0 or 1 */
+} XtcgOverride;
+
+static bool xtcg_ovr_user(void)
+{
+#ifdef CONFIG_USER_ONLY
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool xtcg_ovr_x64(void)
+{
+    return tcg_ec_callout_fn != NULL;
+}
+
+static bool xtcg_xpage_stub;
+
+static XtcgOverride xtcg_overrides[] = {
+    { "x-tso-chain", "off", "on", &tcg_tso_chain, tcg_can_tso_chain,
+      "x-tso=acqrel: promoted crossing loads ordered by an address "
+      "dependency" },
+    { "x-tso-fault", "off", "on", &tcg_tso_fault, tcg_tso_fault_supported,
+      "x-tso=acqrel: 16-byte crossings found by the host's fault" },
+    { "x-slowthunk", "off", "on", &tcg_slowthunk, NULL,
+      "x-tso=acqrel: ordered accesses' slow paths through a thunk" },
+    { "x-edgesys", "off", "on", &tcg_edge_sys, NULL,
+      "x-region: exit-request checks on cycle edges (system mode)" },
+    { "x-backedge", "off", "on", &tcg_backedge, NULL,
+      "x-region: a jump back checks before it takes its condition" },
+    { "x-regionflags", "off", "on", &tcg_region_entry, NULL,
+      "x-superblock: region blocks translated for their entry state" },
+    { "x-alignfold", "off", "on", &tcg_alignfold, NULL,
+      "x-lean: alignment checks implied by earlier ones dropped" },
+    { "x-vexzero", "off", "on", &tcg_vexzero, NULL,
+      "x-simd: VEX.128 upper halves zeroed once a block" },
+    { "x-gather", "off", "on", &tcg_gather, NULL,
+      "x-simd: AVX2 gathers with an all-ones mask inline" },
+    { "x-sha-chain", "off", "on", &tcg_sha_chain, NULL,
+      "x-crypto: SHA insns chained in the host's element order" },
+    { "x-xpage", "call", "stub", &xtcg_xpage_stub, NULL,
+      "x-tblookup: cross-page jumps through a shared generated probe" },
+    { "x-sysret", "off", "on", &tcg_sysret, tcg_sysret_supported,
+      "x-tblookup: the return stack in system mode" },
+    { "x-ijguard", "off", "on", &tcg_ijguard, xtcg_ovr_user,
+      "x-tblookup: guarded exits through constant pointers" },
+    { "x-ijlean", "off", "on", &tcg_ijlean, NULL,
+      "x-tblookup: jump-cache entries that hold their TB's host code" },
+    { "x-retalign", "off", "on", &tcg_retalign, xtcg_ovr_user,
+      "x-tblookup: return stack entries kept in step with native calls" },
+    { "x-smc-entry", "call", "lean", &tcg_smc_lean, xtcg_ovr_user,
+      "x-smc=check: a failing check leaves through the TB-start exit" },
+    { "x-icache", "each", "batch", NULL, NULL,
+      "Windows: code patches synchronized in batches" },
+    { "x-pin", "off", "on", &tcg_pin, NULL,
+      "x-regcache: guest registers pinned across TBs" },
+    { "x-pinvec", "off", "on", &tcg_pin_vec, NULL,
+      "x-regcache: guest vector registers pinned across TBs" },
+    { "x-pincc", "off", "on", &tcg_pin_cc, NULL,
+      "x-regcache: the condition codes' operation pinned" },
+    { "x-pinpc", "off", "on", &tcg_pin_pc, NULL,
+      "x-regcache: EIP pinned (system mode)" },
+    { "x-ccregs", "off", "on", &tcg_cc_regs, NULL,
+      "x-regcache: the condition codes' operands in host registers" },
+    { "x-ccopreg", "off", "on", &tcg_cc_op_reg, NULL,
+      "x-regcache: the condition codes' operation in a host register" },
+    { "x-flagdesc", "off", "on", &tcg_flagdesc, NULL,
+      "x-regcache: recovery-only copies described in writeback lists" },
+    { "x-slotplace", "off", "on", &tcg_slotplace, NULL,
+      "x-regcache: boundary globals placed before a goto_tb slot" },
+    { "x-lazyinc", "off", "on", &tcg_lazy_incdec, NULL,
+      "x-flags: INC and DEC keep a lazy carry" },
+    { "x-lazyrot", "off", "on", &tcg_lazy_rot, NULL,
+      "x-flags: rotates keep a known flags state" },
+    { "x-nzcv", "off", "on", &tcg_nzcv, tcg_nzcv_host,
+      "x-flags: flag readers take the host's flags" },
+    { "x-apictimer", "off", "on", NULL, NULL,
+      "x-apic: the local APIC timer on its vCPU" },
+    { "x-apicpost", "off", "on", NULL, NULL,
+      "x-apic: fixed edge IPIs posted without the BQL" },
+    { "x-hvtimers", "off", "on", NULL, NULL,
+      "x-hyperv=timers: the SynIC and synthetic timers" },
+    { "x-ecfast", "off", "on", &tcg_ecfast, xtcg_ovr_x64,
+      "x-ecinline: native calls without the flags or the FP switch" },
+};
+
+static XtcgOverride *xtcg_override(const char *name)
+{
+    for (int i = 0; i < ARRAY_SIZE(xtcg_overrides); i++) {
+        if (!strcmp(xtcg_overrides[i].name, name)) {
+            return &xtcg_overrides[i];
+        }
+    }
+    g_assert_not_reached();
+}
+
+/* The part's value: its override where one is given, else @dflt. */
+static bool xtcg_override_or(const char *name, bool dflt)
+{
+    int8_t req = xtcg_override(name)->req;
+
+    return req < 0 ? dflt : req;
+}
+
+static void xtcg_get_override(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    XtcgOverride *o = opaque;
+    bool on;
+    char *value;
+
+    if (!tcg_machine_inited) {
+        on = o->req > 0;
+        value = (char *)(o->req < 0 ? "auto" : on ? o->on : o->off);
+        visit_type_str(v, name, &value, errp);
+        return;
+    }
+    if (o->var) {
+        on = *o->var;
+    } else if (!strcmp(o->name, "x-icache")) {
+#if defined(HOST_AARCH64) && defined(CONFIG_WIN32)
+        on = qemu_icache_batch;
+#else
+        on = false;
+#endif
+    } else if (!strcmp(o->name, "x-hvtimers")) {
+#ifndef CONFIG_USER_ONLY
+        on = tcg_hvtimers;
+#else
+        on = false;
+#endif
+    } else {
+        on = xtcg_override_or(o->name,
+                              TCG_STATE(obj)->apic != ON_OFF_AUTO_OFF);
+    }
+    value = (char *)(on ? o->on : o->off);
+    visit_type_str(v, name, &value, errp);
+}
+
+static void xtcg_set_override(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    XtcgOverride *o = opaque;
+    g_autofree char *value = NULL;
+    bool on;
+
+    if (!visit_type_str(v, name, &value, errp)) {
+        return;
+    }
+    if (tcg_machine_inited) {
+        error_setg(errp, "%s: cannot be changed at run time", name);
+        return;
+    }
+    if (!strcmp(value, "auto")) {
+        o->req = -1;
+        return;
+    }
+    if (!strcmp(value, o->on)) {
+        on = true;
+    } else if (!strcmp(value, o->off)) {
+        on = false;
+    } else if (strcmp(o->on, "on") ||
+               !qapi_bool_parse(name, value, &on, NULL)) {
+        error_setg(errp, "Invalid '%s' value: %s (auto, %s, %s)", name, value,
+                   o->off, o->on);
+        return;
+    }
+    if (on && o->can && !o->can()) {
+        error_setg(errp, "%s=%s is not supported here", name, o->on);
+        return;
+    }
+    o->req = on;
+}
+
+static void xtcg_add_overrides(ObjectClass *oc)
+{
+    for (int i = 0; i < ARRAY_SIZE(xtcg_overrides); i++) {
+        XtcgOverride *o = &xtcg_overrides[i];
+        g_autofree char *desc = NULL;
+
+        o->req = -1;
+        object_class_property_add(oc, o->name, "str", &str_type_info,
+                                  xtcg_get_override, xtcg_set_override, NULL,
+                                  o);
+        desc = g_strdup_printf("[DEV] %s (auto, the default: as its "
+                               "setting; %s, %s)", o->desc, o->off, o->on);
+        object_class_property_set_description(oc, o->name, desc);
+    }
+}
+
+/* Overrides given replace what tcg_follow_settings derived. */
+static void xtcg_apply_overrides(void)
+{
+    xtcg_xpage_stub = tcg_xpage == TCG_XPAGE_STUB;
+    for (int i = 0; i < ARRAY_SIZE(xtcg_overrides); i++) {
+        XtcgOverride *o = &xtcg_overrides[i];
+
+        if (o->var && o->req >= 0) {
+            *o->var = o->req;
+        }
+    }
+    tcg_xpage = xtcg_xpage_stub ? TCG_XPAGE_STUB : TCG_XPAGE_CALL;
+#if defined(HOST_AARCH64) && defined(CONFIG_WIN32)
+    qemu_icache_batch = xtcg_override_or("x-icache", qemu_icache_batch);
+#endif
+}
 
 /* x-flags=lazy or dead: the lazy flags work (tcg_follow_settings) */
 static bool tcg_flags_lazy;
@@ -256,6 +556,8 @@ static void tcg_follow_settings(void)
 
     /* x-ecinline: native calls without the flags or the FP switch */
     tcg_ecfast = tcg_ecinline;
+
+    xtcg_apply_overrides();
 }
 
 static int tcg_init_machine(AccelState *as, MachineState *ms)
@@ -366,7 +668,11 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
         tcg_hyperv = true;
     }
     /* x-hyperv=timers: the SynIC and synthetic timers too */
-    tcg_hvtimers = s->hyperv && s->hvtimers;
+    tcg_hvtimers = s->hyperv && xtcg_override_or("x-hvtimers", s->hvtimers);
+    if (xtcg_override("x-hvtimers")->req > 0 && !s->hyperv) {
+        error_report("x-hvtimers needs x-hyperv");
+        return -EINVAL;
+    }
 #endif
 
 #ifdef CONFIG_USER_ONLY
@@ -413,7 +719,14 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
         bool can = s->mttcg_enabled == ON_OFF_AUTO_ON && !icount_enabled() &&
                    replay_mode == REPLAY_MODE_NONE;
 
-        if (!can && s->apic == ON_OFF_AUTO_ON) {
+        bool timer = xtcg_override_or("x-apictimer",
+                                      s->apic != ON_OFF_AUTO_OFF);
+        bool post = xtcg_override_or("x-apicpost",
+                                     s->apic != ON_OFF_AUTO_OFF);
+
+        if (!can && (s->apic == ON_OFF_AUTO_ON ||
+                     xtcg_override("x-apictimer")->req > 0 ||
+                     xtcg_override("x-apicpost")->req > 0)) {
             error_report("x-apic needs multi-threaded TCG without icount or "
                          "record/replay");
             return -EINVAL;
@@ -421,11 +734,11 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
         if (can && !ac->compat_props) {
             ac->compat_props = g_ptr_array_new();
         }
-        if (can && s->apic != ON_OFF_AUTO_OFF) {
+        if (can && timer) {
             compat_props_add(ac->compat_props, apictimer_props,
                              G_N_ELEMENTS(apictimer_props));
         }
-        if (can && s->apic != ON_OFF_AUTO_OFF) {
+        if (can && post) {
             compat_props_add(ac->compat_props, apicpost_props,
                              G_N_ELEMENTS(apicpost_props));
         }
@@ -1746,6 +2059,8 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "storing checks its code at entry and on every Nth back edge "
         "(N a power of two up to 65536; user mode only); 0, on every "
         "iteration");
+
+    xtcg_add_overrides(oc);
 
     object_class_property_add_str(oc, "x-cache", tcg_get_cache,
                                   tcg_set_cache);
