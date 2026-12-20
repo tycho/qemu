@@ -52,7 +52,7 @@ typedef struct sockaddr_un {
 extern "C" {
 #endif
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm64ec__)
 /*
  * On windows-arm64, setjmp is available in only one variant, and longjmp always
  * does stack unwinding. This crash with generated code.
@@ -62,6 +62,11 @@ extern "C" {
  * mingw used to provide __mingw_setjmp, but it was removed in favor of
  * _setjmpex(env, NULL):
  * https://github.com/mingw-w64/mingw-w64/commit/326b51ef75c4dde099edb063a573b7d114a93af1
+ * Releases from before that change, which may lack _setjmpex, still use
+ * __mingw_setjmp (CONFIG_MINGW_SETJMP).
+ * ARM64EC code is AArch64 code too, but mingw builds neither of its
+ * functions for it: there the program provides __mingw_setjmp and
+ * __mingw_longjmp.
  */
 #undef setjmp
 #undef longjmp
@@ -70,7 +75,12 @@ extern "C" {
  * libmingwex.a, which gets linked automatically.
  */
 void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
+#if defined(__arm64ec__) || defined(CONFIG_MINGW_SETJMP)
+int __mingw_setjmp(jmp_buf);
+#define setjmp(env) __mingw_setjmp(env)
+#else
 #define setjmp(env) _setjmpex(env, NULL)
+#endif
 #define longjmp(env, val) __mingw_longjmp(env, val)
 #elif defined(_WIN64)
 /*
@@ -81,7 +91,19 @@ void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
  */
 # undef setjmp
 # define setjmp(env) _setjmp(env, NULL)
-#endif /* __aarch64__ */
+#endif /* __aarch64__ || __arm64ec__ */
+
+#ifdef __arm64ec__
+/*
+ * mingw-w64's __try1 and __except1 emit x64 SEH directives whenever
+ * __x86_64 is defined, which ARM64EC code can't hold; as on ARM64, they
+ * install nothing.
+ */
+#undef __try1
+#undef __except1
+#define __try1(handler)
+#define __except1
+#endif
 /* QEMU uses sigsetjmp()/siglongjmp() as the portable way to specify
  * "longjmp and don't touch the signal masks". Since we know that the
  * savemask parameter will always be zero we can safely define these
