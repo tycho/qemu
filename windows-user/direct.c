@@ -3444,7 +3444,10 @@ static void state_in(CPUX86State *env, XtDirectThread *d,
 /*
  * The flags a unit left back into env (its registers are there already);
  * LIVE: the flags it defines (as the unit compiler's F_* bits), the rest
- * staying env's.
+ * staying env's.  EFLAGS is left whole in env->eflags with CC_SRC and
+ * CC_OP agreeing with it, since cpu_compute_eflags ORs the lazy flags
+ * into env->eflags: a flag a unit cleared would otherwise come back set
+ * from a stale CC_SRC wherever EFLAGS is read outside cpu_exec.
  */
 static void state_out(const XtDirectState *st, XtDirectThread *d,
                       CPUX86State *env, uint8_t live)
@@ -3460,6 +3463,8 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
                     (live & 16 ? CC_S : 0) | (live & 32 ? CC_O : 0);
 
     env->eflags = (env->eflags & ~keep) | (ef & keep);
+    CC_SRC = env->eflags & (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    CC_OP = CC_OP_EFLAGS;
     d->top = st->ring;
 }
 
