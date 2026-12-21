@@ -899,6 +899,18 @@ void cpu_list_add(CPUState *cpu);
 void cpu_list_remove(CPUState *cpu);
 
 /**
+ * cpu_unref_rcu:
+ * @cpu: A CPU that has left the list of CPUs.
+ *
+ * Drops the caller's reference to @cpu once every RCU read-side critical
+ * section that may have found it in the list has ended.  CPU_FOREACH
+ * outside qemu_cpu_list_lock walks the list under RCU, and such a walk
+ * may still be on @cpu when it is removed; freeing @cpu at once would
+ * leave the walk reading and writing freed memory.
+ */
+void cpu_unref_rcu(CPUState *cpu);
+
+/**
  * cpu_reset:
  * @cpu: The CPU whose state is to be reset.
  *

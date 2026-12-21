@@ -750,11 +750,22 @@ CPUState *xt_cpu_new(void)
  * A CPU leaves the CPU list and is freed.  QOM isn't thread-safe: this and
  * creation both change the CPUs' container, so they're serialized, as
  * linux-user's clone_lock does.  The caller has an RCU reader.
+ *
+ * The CPU is freed at once, by the thread freeing it, into the heap it
+ * came from, rather than after an RCU grace period as linux-user's exit
+ * does: freed later from another thread, its memory would wait in a heap
+ * that thread no longer owns.  So no walk of the list may hold only the
+ * RCU read lock.  Those that can run here hold qemu_cpu_list_lock (the
+ * removal's own lock) or the mmap lock: the kicks of an invalidated
+ * looping TB and of retired units, and the jump-cache walk, all made
+ * under the mmap lock, which the removal takes as well.
  */
 void xt_cpu_free(CPUState *cs)
 {
     qemu_mutex_lock(&cpu_create_mutex);
+    mmap_lock();
     object_unparent(OBJECT(cs));
+    mmap_unlock();
     object_unref(OBJECT(cs));
     qemu_mutex_unlock(&cpu_create_mutex);
 }
