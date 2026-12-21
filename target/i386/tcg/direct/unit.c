@@ -2311,6 +2311,23 @@ static bool address(XtdUnit *u, const XtdInsn *in, int *base_out,
 }
 
 /*
+ * Whether IN reads and writes its memory operand, by the decoder's rule
+ * for TCG's code (X86_INSN_RMW): a memory destination that is also a
+ * source, or an instruction that accepts LOCK.
+ */
+static bool insn_rmw(const XtdInsn *in)
+{
+    const X86DecodedInsn *d = &in->d;
+
+    if (!d->op[0].has_ea || d->e.op0 == X86_TYPE_nop) {
+        return false;
+    }
+    return d->op[1].has_ea || d->e.special == X86_SPECIAL_Locked ||
+           d->e.special == X86_SPECIAL_HasLock ||
+           d->e.special == X86_SPECIAL_BitTest;
+}
+
+/*
  * A guest access about to be emitted: its record, whose recovery stub
  * leaves with the state at the start of the instruction being lowered
  * (the access hasn't happened; an elided MOV before it has).
@@ -2333,7 +2350,8 @@ static void record(XtdUnit *u)
     }
     u->rec_at[u->records] = u->nc;
     u->rec_stub[u->records] = s;
-    u->rec_live[u->records] = u->cur->lin;
+    u->rec_live[u->records] = u->cur->lin |
+                              (insn_rmw(u->cur) ? XTD_REC_RMW : 0);
     u->rec_elem[u->records] = -1;
     u->records++;
 }
@@ -3457,11 +3475,17 @@ static bool lower_xadd(XtdUnit *u, XtdInsn *in)
  * LOCK CMPXCHG [m], r: CASAL of rAX's low OT bits with r, the old value in
  * T1, under a record as LOCK ADD's atomic; then the flags as CMP rAX, old,
  * and rAX the old value where they differ.  CASAL's acquire and release
- * order it as LOCK ADD's (a failed compare is an acquire load, after
- * earlier store-releases).  A failed compare writes nothing where x86
- * writes the old value back; the Apple and Qualcomm cores this runs on
- * still check it for a write, so a page that isn't writable faults, and
- * TCG raises the guest's fault.  A high-byte register is TCG's.
+ * order it as LOCK ADD's when the compare succeeds.  A failed compare
+ * writes nothing where x86 writes the old value back, and is then only an
+ * acquire load, which an earlier plain store (an RSP-relative one, REP
+ * STOS's) may pass.  So after a failed compare, a full barrier and a
+ * second attempt, as TCG's: the first wrote nothing and its result is
+ * dropped; the second, ordered after every earlier access, is the one that
+ * counts.  The test for a failed compare leaves NZCV alone, which the
+ * second attempt's record may still need.  A failed compare's write check
+ * still happens on the Apple and Qualcomm cores this runs on, so a page
+ * that isn't writable faults, and TCG raises the guest's fault.  A
+ * high-byte register is TCG's.
  */
 static bool lower_cmpxchg(XtdUnit *u, XtdInsn *in)
 {
@@ -3470,7 +3494,7 @@ static bool lower_cmpxchg(XtdUnit *u, XtdInsn *in)
     bool sf = ot == MO_64;
     int nsh = ot == MO_8 ? 24 : ot == MO_16 ? 16 : 0;
     uint8_t want = in->flive & in->fdef;
-    int ax = xtd_gpr[R_EAX], src, base;
+    int ax = xtd_gpr[R_EAX], src, base, done;
 
     if (!(in->ds.prefix & PREFIX_LOCK) || !in->d.op[0].has_ea ||
         r->unit != X86_OP_INT || r->has_ea || dt_off("cmpxchg")) {
@@ -3483,6 +3507,19 @@ static bool lower_cmpxchg(XtdUnit *u, XtdInsn *in)
     emit(u, a64_mov_r(true, XTD_T1, ax));
     record(u);
     emit(u, a64_casal(ot, XTD_T1, src, base));
+
+    /* A failed compare: DMB ISH, then the second attempt. */
+    emit(u, a64_logic_r(2, sf, XTD_T2, ax, XTD_T1));
+    if (nsh) {
+        emit(u, a64_lsl_i(false, XTD_T2, XTD_T2, nsh));
+    }
+    done = u->nc;
+    emit(u, a64_cb(false, sf, XTD_T2, 0));
+    emit(u, 0xd5033bbf);                        /* DMB ISH */
+    emit(u, a64_mov_r(true, XTD_T1, ax));
+    record(u);
+    emit(u, a64_casal(ot, XTD_T1, src, base));
+    u->code[done] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - done));
 
     /* The compare: Z also selects rAX's 32-bit write below. */
     if ((want & F_NZCV) || ot == MO_32) {

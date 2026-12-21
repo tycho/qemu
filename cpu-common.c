@@ -23,6 +23,7 @@
 #include "exec/cpu-common.h"
 #include "hw/core/cpu.h"
 #include "qemu/lockable.h"
+#include "qemu/rcu.h"
 #include "trace/trace-root.h"
 
 QemuMutex qemu_cpu_list_lock;
@@ -106,6 +107,25 @@ void cpu_list_remove(CPUState *cpu)
     QTAILQ_REMOVE_RCU(&cpus_queue, cpu, node);
     cpu->cpu_index = UNASSIGNED_CPU_INDEX;
     cpu_list_generation_id++;
+}
+
+typedef struct CPUUnrefRCU {
+    struct rcu_head rcu;
+    CPUState *cpu;
+} CPUUnrefRCU;
+
+static void cpu_unref_rcu_cb(CPUUnrefRCU *u)
+{
+    object_unref(OBJECT(u->cpu));
+    g_free(u);
+}
+
+void cpu_unref_rcu(CPUState *cpu)
+{
+    CPUUnrefRCU *u = g_new(CPUUnrefRCU, 1);
+
+    u->cpu = cpu;
+    call_rcu(u, cpu_unref_rcu_cb, rcu);
 }
 
 CPUState *qemu_get_cpu(int index)
