@@ -426,6 +426,11 @@ const uint32_t *xtd_build_code(const int **disp, int *ndisp,
  * faulting one loaded).
  */
 #define XTD_REC_REPLAY 0x80
+/*
+ * In a record's flags, where its instruction reads and writes its memory
+ * operand: x86 raises a fault there as a write's, its read's included.
+ */
+#define XTD_REC_RMW 0x40
 void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live);
 void xtd_build_landing(int k, vaddr *rip, int *word);
 /*
