@@ -1101,6 +1101,9 @@ static void flag_effects(XtdInsn *in)
     case XTD_SAHF:
         in->fdef = F_ALL & ~F_O;
         break;
+    case XTD_CMPXCHG8B:
+        in->fdef = F_Z;
+        break;
     case XTD_X87:
         /* FCOMI, FCOMIP, FUCOMI, FUCOMIP: ZF, PF, CF; OF, SF, AF cleared. */
         if ((in->ds.modrm >> 6) == 3 && (in->d.b == 0xdb || in->d.b == 0xdf) &&
@@ -1335,7 +1338,7 @@ static bool c32_ok(const XtdInsn *in)
 static bool c32_only(XtdOp op)
 {
     return op == XTD_X87 || op == XTD_WAIT || op == XTD_LAHF ||
-           op == XTD_SAHF || op == XTD_MOVS;
+           op == XTD_SAHF || op == XTD_MOVS || op == XTD_CMPXCHG8B;
 }
 
 /* A PC as U's code size wraps it. */
@@ -1704,6 +1707,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return 1u << R_EAX;
     case XTD_MOVS:
         return 1u << R_ESI | 1u << R_EDI | (is_rep(in) ? 1u << R_ECX : 0);
+    case XTD_CMPXCHG8B:
+        return 1u << R_EAX | 1u << R_EDX;
     default:
         return 0;
     }
@@ -3741,6 +3746,45 @@ static bool lower_xadd(XtdUnit *u, XtdInsn *in)
         return false;
     }
     return write_reg(u, in, r->n, ot, XTD_T1);
+}
+
+/*
+ * LOCK CMPXCHG8B m64 in 32-bit code: CASAL of EDX:EAX (both zero-extended)
+ * with ECX:EBX, under a record as a read-modify-write's; then ZF alone,
+ * set where the old value equals EDX:EAX, and EDX:EAX the old value (the
+ * same where the exchange happened, as TCG's).  A failed compare writes
+ * nothing and is then only an acquire load, which an earlier plain store
+ * may pass: a full barrier first orders every earlier access before it.
+ */
+static bool lower_cmpxchg8b(XtdUnit *u, XtdInsn *in)
+{
+    int base;
+
+    if (!u->c32 || !(in->ds.prefix & PREFIX_LOCK) || !in->d.op[0].has_ea ||
+        dt_off("cx8")) {
+        return NO(u);
+    }
+    if (!atomic_address(u, in, &base)) {
+        return false;
+    }
+    emit(u, a64_logic_rs(1, true, XTD_T2, xtd_gpr[R_EAX], xtd_gpr[R_EDX],
+                         A64_LSL, 32));
+    emit(u, a64_logic_rs(1, true, XTD_T3, xtd_gpr[R_EBX], xtd_gpr[R_ECX],
+                         A64_LSL, 32));
+    emit(u, 0xd5033bbf);                        /* DMB ISH */
+    emit(u, a64_mov_r(true, XTD_T1, XTD_T2));
+    record(u);
+    emit(u, a64_casal(3, XTD_T1, XTD_T3, base));
+    if (in->flive & F_Z) {
+        /* ZF: CLZ (old ^ EDX:EAX) is 64 where they are equal. */
+        emit(u, a64_logic_r(2, true, XTD_T0, XTD_T1, XTD_T2));
+        emit(u, a64_dp1(4, true, XTD_T0, XTD_T0));
+        emit(u, a64_lsr_i(true, XTD_T0, XTD_T0, 6));
+        emit(u, a64_rmif(XTD_T0, 62, 4));
+    }
+    emit(u, a64_mov_r(false, xtd_gpr[R_EAX], XTD_T1));
+    emit(u, a64_lsr_i(true, xtd_gpr[R_EDX], XTD_T1, 32));
+    return true;
 }
 
 /*
@@ -10990,7 +11034,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
               in->op == XTD_XOR || in->op == XTD_XADD ||
               in->op == XTD_CMPXCHG || in->op == XTD_XCHG ||
               (u->c32 && (in->op == XTD_BTC || in->op == XTD_BTS ||
-                          in->op == XTD_BTR)))) {
+                          in->op == XTD_BTR || in->op == XTD_CMPXCHG8B)))) {
             return NO(u);
         }
     }
@@ -11018,6 +11062,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_xadd(u, in);
     case XTD_CMPXCHG:
         return lower_cmpxchg(u, in);
+    case XTD_CMPXCHG8B:
+        return lower_cmpxchg8b(u, in);
     case XTD_XCHG:
         return lower_xchg(u, in);
     case XTD_INT:
@@ -12830,7 +12876,14 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
     }
 }
 
-enum { RUN_OK, RUN_OOB, RUN_FAULT, RUN_LONG, RUN_CROSS };
+enum { RUN_OK, RUN_OOB, RUN_FAULT, RUN_LONG, RUN_CROSS, RUN_EQUAL };
+
+/*
+ * A CMPXCHG8B's compare made to succeed: this state's coin, and the m64
+ * and the EDX:EAX it is set to before the run is repeated (RUN_EQUAL).
+ */
+static bool xtd_cx_eq;
+static uint64_t xtd_cx_addr, xtd_cx_val;
 
 /*
  * Pages the unit reads at constant addresses (RIP-relative accesses, a
@@ -13503,6 +13556,16 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
             *fail = idx;
             return r;
         }
+        if (xtd_cx_eq && u->insn[idx].op == XTD_CMPXCHG8B &&
+            ea_of(env, &u->insn[idx], &xtd_cx_addr) >= 0) {
+            xtd_cx_val = (uint32_t)env->regs[R_EAX] |
+                         (uint64_t)env->regs[R_EDX] << 32;
+            if (xtd_cx_addr - XTD_SCR <= XTD_SCR_SIZE - 8 &&
+                ldq_le_p(g2h_untagged(xtd_cx_addr)) != xtd_cx_val) {
+                *fail = idx;
+                return RUN_EQUAL;
+            }
+        }
         if (leaves_slow(env, &u->insn[idx])) {
             /* The unit leaves to it, with the state before it. */
             break;
@@ -14106,6 +14169,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
         unsigned ptr = 20 + rnd() % 41;
 
         rs.states++;
+        xtd_cx_eq = rnd() % 2;
         for (int i = 0; i < 16; i++) {
             in.r[i] = rnd_val(ptr, false);
             if (xtd_rt32) {
@@ -14226,6 +14290,10 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                             &t, &ef_t, &undef, rs.hits, &fail, &last,
                             stop_pc, rk >= 0 ? u->rec_elem[rk] : -1,
                             &stopped);
+                if (r == RUN_EQUAL && tries < 32) {
+                    stq_le_p(pre + (xtd_cx_addr - XTD_SCR), xtd_cx_val);
+                    continue;
+                }
                 if ((r != RUN_OOB && r != RUN_CROSS) || tries == 32 ||
                     !src_repair(cpu_env(cs), &u->insn[fail], &in, pre,
                                 r == RUN_CROSS)) {
