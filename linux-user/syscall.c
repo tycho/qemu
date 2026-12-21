@@ -9834,7 +9834,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
 
             object_unparent(OBJECT(cpu));
-            object_unref(OBJECT(cpu));
+            /* Another thread's walk of the CPU list may still be on it. */
+            cpu_unref_rcu(cpu);
             /*
              * At this point the CPU should be unrealized and removed
              * from cpu lists. We can clean-up the rest of the thread
