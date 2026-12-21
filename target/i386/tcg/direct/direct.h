@@ -80,6 +80,7 @@ typedef enum XtdOp {
     XTD_WAIT,       /* WAIT/FWAIT, in 32-bit code */
     XTD_LAHF,       /* LAHF, in 32-bit code */
     XTD_SAHF,       /* SAHF, in 32-bit code */
+    XTD_MOVS,       /* MOVS and REP MOVS, in 32-bit code */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
      * some, 128 or 256 bits (the YMM upper halves in env).

@@ -1335,7 +1335,7 @@ static bool c32_ok(const XtdInsn *in)
 static bool c32_only(XtdOp op)
 {
     return op == XTD_X87 || op == XTD_WAIT || op == XTD_LAHF ||
-           op == XTD_SAHF;
+           op == XTD_SAHF || op == XTD_MOVS;
 }
 
 /* A PC as U's code size wraps it. */
@@ -1667,13 +1667,17 @@ static bool may_leave(const XtdInsn *in)
 {
     return in->op == XTD_DIV || in->op == XTD_IDIV ||
            in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ ||
-           in->op == XTD_LDMXCSR || in->op == XTD_STOS || in->op == XTD_WAIT;
+           in->op == XTD_LDMXCSR || in->op == XTD_STOS || in->op == XTD_WAIT ||
+           in->op == XTD_MOVS;
 }
 
-/* Whether IN is a REP string instruction (REP and REPNZ alike for STOS). */
+/*
+ * Whether IN is a REP string instruction (REP and REPNZ alike for STOS and
+ * MOVS).
+ */
 static bool is_rep(const XtdInsn *in)
 {
-    return in->op == XTD_STOS &&
+    return (in->op == XTD_STOS || in->op == XTD_MOVS) &&
            (in->ds.prefix & (PREFIX_REPZ | PREFIX_REPNZ));
 }
 
@@ -1698,6 +1702,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return in->d.b == 0xdf && in->ds.modrm == 0xe0 ? 1u << R_EAX : 0;
     case XTD_LAHF:
         return 1u << R_EAX;
+    case XTD_MOVS:
+        return 1u << R_ESI | 1u << R_EDI | (is_rep(in) ? 1u << R_ECX : 0);
     default:
         return 0;
     }
@@ -1773,7 +1779,7 @@ static bool may_fault(const XtdInsn *in)
     case XTD_LEA:
         return false;
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
-    case XTD_RET: case XTD_STOS: case XTD_LEAVE:
+    case XTD_RET: case XTD_STOS: case XTD_LEAVE: case XTD_MOVS:
         return true;
     default:
         for (int k = 0; k < 3; k++) {
@@ -1904,7 +1910,7 @@ static bool vroot(const XtdInsn *in)
     switch (in->op) {
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_JMPM: case XTD_DIV: case XTD_IDIV:
-    case XTD_STOS: case XTD_LEAVE: case XTD_WAIT:
+    case XTD_STOS: case XTD_LEAVE: case XTD_WAIT: case XTD_MOVS:
         return true;
     default:
         return false;
@@ -5952,6 +5958,67 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
     emit(u, a64_cb(true, sf, cx, 4 * (top - u->nc)));
     u->code[done] = a64_cb(false, true, cx, 4 * (u->nc - done));
+    return true;
+}
+
+/*
+ * MOVS and REP MOVS (REP and REPNZ alike) in 32-bit code, of bytes, words
+ * or dwords: an element from [ESI] (its segment flat: FS and GS decline)
+ * to [EDI] (ES), both advanced in W form; under REP, ECX times, ECX
+ * counted down.  DF set leaves for TCG to run the instruction
+ * (XTD_RIP_TCG).  Each element's load and store are ordered (LDAPR,
+ * STLR), as a MOV's, and both come before any register changes:
+ *   ldr w11, [x28, #df]; tbnz w11, #31, <TCG>
+ *   cbz w0, done
+ *   loop: <poll: EIP the instruction>
+ *         <record> ldapr wT, [x25]; <record> stlr wT, [x26]
+ *         add w25, w25, #n; add w26, w26, #n; sub w0, w0, #1; cbnz w0, loop
+ *   done:
+ * A fault at either access, or the poll, leaves ESI, EDI and ECX past the
+ * elements done and EIP the instruction, which continues the rest; the
+ * elements in order give an overlapping copy x86's result.  A lone MOVS
+ * leaves ECX alone.
+ */
+static bool lower_movs(XtdUnit *u, XtdInsn *in)
+{
+    int size = in->d.b & 1 ? in->ds.dflag : MO_8;
+    int cx = xtd_gpr[R_ECX], si = xtd_gpr[R_ESI], di = xtd_gpr[R_EDI];
+    int top, done, s;
+
+    if (!u->c32 || in->ds.aflag != MO_32 || in->ds.override == R_FS ||
+        in->ds.override == R_GS || dt_off("movs")) {
+        return NO(u);
+    }
+    emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, df)));
+    self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
+    if (!is_rep(in)) {
+        record(u);
+        emit(u, a64_ldapr(size, XTD_T2, si));
+        record(u);
+        emit(u, a64_stlr(size, XTD_T2, di));
+        emit(u, a64_addsub_i(0, false, si, si, 1 << size, false));
+        emit(u, a64_addsub_i(0, false, di, di, 1 << size, false));
+        return true;
+    }
+    done = u->nc;
+    emit(u, a64_cb(false, false, cx, 0));
+    top = u->nc;
+    s = add_stub(in->pc, u->c_normal, true);
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                     (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                           sizeof(CPUState))));
+    add_fix(u, 2, -1, s, -1);
+    emit(u, a64_tbnz(XTD_T1, 31, 0));
+    record(u);
+    emit(u, a64_ldapr(size, XTD_T2, si));
+    record(u);
+    emit(u, a64_stlr(size, XTD_T2, di));
+    emit(u, a64_addsub_i(0, false, si, si, 1 << size, false));
+    emit(u, a64_addsub_i(0, false, di, di, 1 << size, false));
+    emit(u, a64_addsub_i(2, false, cx, cx, 1, false));
+    emit(u, a64_cb(true, false, cx, 4 * (top - u->nc)));
+    u->code[done] = a64_cb(false, false, cx, 4 * (u->nc - done));
     return true;
 }
 
@@ -11028,6 +11095,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_x87(u, in);
     case XTD_LAHF:
         return lower_lahf(u, in);
+    case XTD_MOVS:
+        return lower_movs(u, in);
     case XTD_SAHF:
         return lower_sahf(u, in);
     case XTD_WAIT:
@@ -12956,6 +13025,31 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
     uint64_t a;
     int i;
 
+    if (in->op == XTD_MOVS) {
+        /*
+         * Every element left, from ESI and EDI (as STOS's); an element
+         * across 16 bytes is a crossing (ordered accesses).
+         */
+        uint64_t n = is_rep(in) ? env->regs[R_ECX] : 1;
+        int sz = in->d.b & 1 ? in->ds.dflag : MO_8;
+
+        if (!n) {
+            return RUN_OK;
+        }
+        for (int k = 0; k < 2; k++) {
+            a = env->regs[k ? R_EDI : R_ESI];
+            if (n > XTD_SCR_SIZE || a < XTD_SCR ||
+                a + (n << sz) > XTD_SCR + XTD_SCR_SIZE - 16) {
+                return RUN_OOB;
+            }
+            for (uint64_t e = 0; e < MIN(n, 16); e++) {
+                if (((a + (e << sz)) & 15) + (1u << sz) > 16) {
+                    return RUN_CROSS;
+                }
+            }
+        }
+        return RUN_OK;
+    }
     if (in->op == XTD_STOS) {
         /*
          * Every store left, from RDI: TCG may run a REP's iterations in
@@ -13032,8 +13126,8 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
         }
         return false;
     }
-    if (in->op == XTD_STOS) {
-        return env->df < 0;     /* DF set (lower_stos) */
+    if (in->op == XTD_STOS || in->op == XTD_MOVS) {
+        return env->df < 0;     /* DF set (lower_stos, lower_movs) */
     }
     if (in->op == XTD_LDMXCSR) {
         /* A change of the control bits (lower_mxcsr). */
@@ -13147,8 +13241,8 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
     XtdSrc acc = { 0 };
     uint64_t a;
 
-    if (in->op == XTD_STOS) {
-        return;         /* RDI still the pointer it was; nothing loaded */
+    if (in->op == XTD_STOS || in->op == XTD_MOVS) {
+        return;     /* the pointers still what they were; nothing loaded */
     }
     if (in->op == XTD_X87 || in->op == XTD_WAIT || in->op == XTD_LAHF ||
         in->op == XTD_SAHF) {
@@ -13262,6 +13356,15 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
 
     if (in->op == XTD_STOS) {
         base = R_EDI;       /* its implicit pointer */
+        index = -1;
+    }
+    if (in->op == XTD_MOVS) {
+        /* The pointer out of the scratch or misaligned: ESI first. */
+        uint64_t esi = env->regs[R_ESI];
+        int sz = in->d.b & 1 ? in->ds.dflag : MO_8;
+
+        base = esi - XTD_SCR >= XTD_SCR_SIZE - 4096 ||
+               (esi & ((1u << sz) - 1)) ? R_ESI : R_EDI;
         index = -1;
     }
     if (bt_reg(in) && (bt_ofs(env, in) < -0x100 || bt_ofs(env, in) > 0x100)) {
@@ -13950,7 +14053,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
     memset(&rs, 0, sizeof(rs));
     for (int i = 0; i < u->n; i++) {
         fp |= u->insn[i].op >= XTD_FPMOV_FIRST;
-        stos |= u->insn[i].op == XTD_STOS;
+        stos |= u->insn[i].op == XTD_STOS || u->insn[i].op == XTD_MOVS;
         x87 |= u->insn[i].op == XTD_X87 || u->insn[i].op == XTD_WAIT;
     }
     if (target_mmap(pg, span, PROT_READ | PROT_WRITE | PROT_EXEC,
