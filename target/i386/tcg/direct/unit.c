@@ -11668,7 +11668,7 @@ void xtd_corpus_tool(CPUX86State *env, const char *file)
 }
 #endif
 
-#if defined(CONFIG_LINUX) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+#if defined(CONFIG_LINUX) && defined(CONFIG_USER_ONLY)
 #include <sys/mman.h>
 #include "user/guest-host.h"
 #include "user/mmap.h"
@@ -11679,7 +11679,8 @@ void xtd_corpus_tool(CPUX86State *env, const char *file)
 #include "../host-fpenv.h"
 
 /*
- * The run tool (XTCG_DT_RUN=FILE, a development aid, qemu-x86_64 only):
+ * The run tool (XTCG_DT_RUN=FILE, a development aid; qemu-x86_64 for
+ * 64-bit code, qemu-i386 for 32-bit):
  * each region's unit run from random states and compared with TCG, which
  * single-steps the same instructions from the same state.  Three runs per
  * state: the entry poll firing (nothing executes); the first back edge's
@@ -11839,7 +11840,17 @@ asm(
     "   .size xtd_exit_hit_asm, . - xtd_exit_hit_asm\n"
 );
 
-#define XTD_SCR         0x200000000ull      /* the scratch memory, guest */
+/*
+ * The scratch memory, guest: at 8 GiB, or at 1 GiB for 32-bit code.
+ * Under qemu-i386 the regions are 32-bit code, built under the address
+ * policy XTCG_DT_CODE32=w|esp|guard (guard by default): EAX-EDI and
+ * pointers 32 bits wide, the stack's slots 4 bytes, XMM0-7.  The state's
+ * other registers are loaded as zero and not compared: in 32-bit units
+ * their host registers hold no guest state.
+ */
+static uint64_t xtd_scr = 0x200000000ull;
+static bool xtd_rt32;
+#define XTD_SCR         xtd_scr
 #define XTD_SCR_SIZE    (1u << 20)
 #define XTD_ARITH       (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C)
 #define XTD_FENV_AT     1024                /* x28 within the fake env */
@@ -12048,10 +12059,14 @@ static bool stack_ea(CPUX86State *env, const XtdInsn *in, uint64_t *a)
 {
     switch (in->op) {
     case XTD_PUSH: case XTD_CALL: case XTD_CALLM:
-        *a = env->regs[R_ESP] - 8;
+        *a = xtd_rt32 ? (uint32_t)(env->regs[R_ESP] - 4)
+                      : env->regs[R_ESP] - 8;
         return true;
     case XTD_POP: case XTD_RET:
         *a = env->regs[R_ESP];
+        return true;
+    case XTD_LEAVE:
+        *a = env->regs[R_EBP];
         return true;
     default:
         return false;
@@ -12381,7 +12396,7 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         int k = xtd_nstored < ARRAY_SIZE(xtd_stored) ? xtd_nstored++
                 : ARRAY_SIZE(xtd_stored) - 1;
 
-        xtd_stored[k].addr = env->regs[R_ESP] - 8;
+        xtd_stored[k].addr = env->regs[R_ESP] - (xtd_rt32 ? 4 : 8);
         xtd_stored[k].src.n = 0;
         if (in->op == XTD_PUSH && in->d.op[1].unit == X86_OP_INT &&
             !in->d.op[1].has_ea) {
@@ -12393,7 +12408,7 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         if (o0->unit == X86_OP_INT && !o0->has_ea && o0->n != R_ESP) {
             XtdSrc pacc = { 0 };
 
-            src_mem(&pacc, env->regs[R_ESP], 8);
+            src_mem(&pacc, env->regs[R_ESP], xtd_rt32 ? 4 : 8);
             xtd_src[o0->n] = pacc;
         }
         return;
@@ -12488,7 +12503,7 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
 
     if (stack_ea(env, in, &sa) &&
         (sa < XTD_SCR || sa > XTD_SCR + XTD_SCR_SIZE - 16)) {
-        base = R_ESP;       /* the stack itself */
+        base = in->op == XTD_LEAVE ? R_EBP : R_ESP;     /* the stack */
         index = -1;
     }
 
@@ -12529,8 +12544,8 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
 
         for (int i = 0; i < sr->n; i++) {
             src_set(sr, i, i == 0 && (sr->e[i].reg >= 0 ||
-                                      sr->e[i].size == 8) ? p : rnd() % 8,
-                    st, pre);
+                                      sr->e[i].size == (xtd_rt32 ? 4 : 8))
+                           ? p : rnd() % 8, st, pre);
         }
         done |= sr->n > 0;
     }
@@ -12570,8 +12585,10 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
         xtd_src[i].e[0].addr = 0;
     }
 
-    memcpy(env->regs, in->r, sizeof(in->r));
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < CPU_NB_REGS; i++) {
+        env->regs[i] = in->r[i];
+    }
+    for (int i = 0; i < CPU_NB_REGS; i++) {
         env->xmm_regs[i].ZMM_Q(0) = in->x[2 * i];
         env->xmm_regs[i].ZMM_Q(1) = in->x[2 * i + 1];
         env->xmm_regs[i].ZMM_Q(2) = in->y[2 * i];
@@ -12662,8 +12679,11 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
     if (steps == 100000) {
         return RUN_LONG;
     }
-    memcpy(out->r, env->regs, sizeof(out->r));
-    for (int i = 0; i < 16; i++) {
+    *out = *in;
+    for (int i = 0; i < CPU_NB_REGS; i++) {
+        out->r[i] = env->regs[i];
+    }
+    for (int i = 0; i < CPU_NB_REGS; i++) {
         out->x[2 * i] = env->xmm_regs[i].ZMM_Q(0);
         out->x[2 * i + 1] = env->xmm_regs[i].ZMM_Q(1);
         out->y[2 * i] = env->xmm_regs[i].ZMM_Q(2);
@@ -12695,9 +12715,9 @@ static bool compare(const char *name, const char *mode, uint64_t state,
     uint64_t mask = XTD_ARITH & ~f2ef(undef);
     uint64_t ef_d = ef_from_direct(d);
     bool ok = t->rip == d->rip && (ef_t & mask) == (ef_d & mask) &&
-              !memcmp(t->r, d->r, sizeof(t->r)) &&
-              !memcmp(t->x, d->x, sizeof(t->x)) &&
-              !memcmp(t->y, d->y, sizeof(t->y)) &&
+              !memcmp(t->r, d->r, CPU_NB_REGS * sizeof(t->r[0])) &&
+              !memcmp(t->x, d->x, 2 * CPU_NB_REGS * sizeof(t->x[0])) &&
+              !memcmp(t->y, d->y, 2 * CPU_NB_REGS * sizeof(t->y[0])) &&
               !memcmp(tmem, dmem, XTD_SCR_SIZE) && xok;
 
     rs->compared++;
@@ -12824,7 +12844,10 @@ static void xpages_map(XtdUnit *u, vaddr code_lo, vaddr code_hi)
         for (int k = 0; k < 3; k++) {
             has |= in->d.op[k].has_ea;
         }
-        if (!has || in->d.mem.base != -2) {
+        /* RIP-relative, or in 32-bit code absolute (no base or index). */
+        if (!has || !(in->d.mem.base == -2 ||
+                      (xtd_rt32 && in->d.mem.base == -1 &&
+                       in->d.mem.index == -1))) {
             continue;
         }
         for (int k = 0; k < (in->op == XTD_LEA ? 2 : 1); k++) {
@@ -12938,7 +12961,7 @@ static void ymm_to_env(void *env, const XtdState *st)
 {
     CPUX86State *e = env;
 
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < CPU_NB_REGS; i++) {
         e->xmm_regs[i].ZMM_Q(2) = st->y[2 * i];
         e->xmm_regs[i].ZMM_Q(3) = st->y[2 * i + 1];
     }
@@ -12948,7 +12971,7 @@ static void ymm_from_env(const void *env, XtdState *st)
 {
     const CPUX86State *e = env;
 
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < CPU_NB_REGS; i++) {
         st->y[2 * i] = e->xmm_regs[i].ZMM_Q(2);
         st->y[2 * i + 1] = e->xmm_regs[i].ZMM_Q(3);
     }
@@ -13046,6 +13069,9 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
         rs.states++;
         for (int i = 0; i < 16; i++) {
             in.r[i] = rnd_val(ptr, false);
+            if (xtd_rt32) {
+                in.r[i] = i < CPU_NB_REGS ? (uint32_t)in.r[i] : 0;
+            }
         }
         for (int i = 0; i < 32; i++) {
             unsigned k = rnd() % 8;
@@ -13430,12 +13456,42 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     const char *ns = getenv("XTCG_DT_STATES");
     const char *seed = getenv("XTCG_DT_SEED");
     uint64_t nstates = 2000;
-    uint32_t hflags = env->hflags |
-        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
+    const char *c32 = getenv("XTCG_DT_CODE32");
+    uint32_t hflags;
     static char line[40000];
     static XtdUnit u;
     static uint8_t bytes[16384];
     uint8_t *tscr, *dscr;
+
+#ifdef TARGET_X86_64
+    if (c32) {
+        fprintf(stderr, "xtd: 32-bit code runs under qemu-i386\n");
+        exit(1);
+    }
+#else
+    {
+        /*
+         * The builder builds the regions as the WOW64 module's 32-bit
+         * code.  The guard policy's band at 4 GiB is reserved as the
+         * module reserves it, so that a wrapped sum faults.
+         */
+        xtd_rt32 = true;
+        xtd_scr = 0x40000000ull;
+        c32 = c32 ? c32 : "guard";
+        xtd_build_policy = !strcmp(c32, "guard") ? XTD_POL_GUARD
+                           : !strcmp(c32, "esp") ? XTD_POL_ESP : XTD_POL_W;
+        if (xtd_build_policy == XTD_POL_GUARD &&
+            mmap((void *)0x100000000ull, 0x10000, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) !=
+            (void *)0x100000000ull) {
+            fprintf(stderr, "xtd: can't reserve the band at 4 GiB\n");
+            exit(1);
+        }
+    }
+#endif
+    xtd_build_fault_flags = getenv("XTCG_DT_FAULTFLAGS") != NULL;
+    hflags = env->hflags |
+        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
 
     xtd_rng = 0x9e3779b97f4a7c15ull;
     if ((ns && qemu_strtou64(ns, NULL, 0, &nstates)) ||
@@ -13467,8 +13523,8 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     /* Static exits as the module builds them, left unlinked. */
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     fprintf(stderr, "xtd run: seed %" PRIx64 ", %" PRIu64 " states per"
-            " region, guest_base %" PRIxPTR "\n", xtd_rng, nstates,
-            guest_base);
+            " region, guest_base %" PRIxPTR "%s%s\n", xtd_rng, nstates,
+            guest_base, c32 ? ", 32-bit code, policy " : "", c32 ? c32 : "");
     cpu_single_step(cs, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
     while (fgets(line, sizeof(line), f)) {
         static char name[64], hex[36000];
@@ -13492,6 +13548,7 @@ void xtd_run_tool(CPUX86State *env, const char *file)
         u.bytes = bytes;
         u.base = base;
         u.size = n;
+        u.c32 = xtd_rt32;
         compile_unit(&u, entry);
         if (getenv("XTCG_DT_JOINS") && u.entry_idx >= 0) {
             uint64_t js = 0;

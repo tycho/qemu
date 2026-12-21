@@ -334,8 +334,9 @@ G_NORETURN void xtd_compile_tool(CPUX86State *env, uint32_t hflags,
                                  const char *file);
 
 /*
- * The run tool (XTCG_DT_RUN=FILE, qemu-x86_64 on aarch64 hosts): run each
- * region's unit from random states against TCG, report, and exit.
+ * The run tool (XTCG_DT_RUN=FILE, qemu-x86_64 or qemu-i386 on aarch64
+ * hosts): run each region's unit from random states against TCG, report,
+ * and exit.
  */
 G_NORETURN void xtd_run_tool(CPUX86State *env, const char *file);
 
