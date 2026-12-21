@@ -491,6 +491,11 @@ static inline uint32_t a64_br(int rn)
     return 0xd61f0000 | (rn << 5);
 }
 
+static inline uint32_t a64_blr(int rn)
+{
+    return 0xd63f0000 | (rn << 5);
+}
+
 /*
  * AdvSIMD and FP.  Vector registers are 0-31; .16b and .4s forms, 128 bits.
  */

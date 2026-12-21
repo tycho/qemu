@@ -76,6 +76,8 @@ typedef enum XtdOp {
     XTD_LDMXCSR,    /* LDMXCSR, VLDMXCSR m32 */
     XTD_STOS,       /* STOS and REP STOS */
     XTD_LEAVE,      /* LEAVE */
+    XTD_X87,        /* x87 (D8-DF), in 32-bit code */
+    XTD_WAIT,       /* WAIT/FWAIT, in 32-bit code */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
      * some, 128 or 256 bits (the YMM upper halves in env).
@@ -343,12 +345,13 @@ G_NORETURN void xtd_run_tool(CPUX86State *env, const char *file);
 /*
  * The run tool's trampolines, in unit.c's top-level assembly: enter a
  * unit's code from a saved state, and its exits back (a landing's hit
- * through xtd_exit_hit_asm).
+ * through xtd_exit_hit_asm); its call stub (xtd_call_stub's).
  */
 struct XtdState;
 void xtd_enter_asm(struct XtdState *s, const void *code, void *env);
 void xtd_exit_asm(void);
 void xtd_exit_hit_asm(void);
+void xtd_call_asm(void);
 
 /*
  * The corpus (development): a stream of these, each 'P' followed by the
@@ -477,6 +480,11 @@ extern int xtd_build_policy;
  * moving literals).
  */
 extern bool xtd_build_reloc;
+/*
+ * The stub 32-bit units call TCG's x87 helpers through (unit.c), set by
+ * the platform; NULL: they call none, and decline x87.
+ */
+extern void *xtd_call_stub;
 const int *xtd_build_moving(int *n, int *pool);
 void xtd_build_link(int k, int *word, vaddr *rip);
 void xtd_build_join(int k, vaddr *rip, int *word);
