@@ -1240,14 +1240,70 @@ static void tcg_set_direct(Object *obj, bool value, Error **errp)
     tcg_direct = value;
 }
 
-static bool tcg_get_direct_cache(Object *obj, Error **errp)
+static char *tcg_get_direct_exec(Object *obj, Error **errp)
 {
-    return tcg_direct_cache;
+    return g_strdup(tcg_direct_stay ? "stay" : "leave");
 }
 
-static void tcg_set_direct_cache(Object *obj, bool value, Error **errp)
+static void tcg_set_direct_exec(Object *obj, const char *value, Error **errp)
 {
-    tcg_direct_cache = value;
+    if (!strcmp(value, "leave")) {
+        tcg_direct_stay = false;
+    } else if (!strcmp(value, "stay")) {
+        tcg_direct_stay = true;
+    } else {
+        error_setg(errp, "x-direct-exec must be leave or stay");
+    }
+}
+
+static bool tcg_get_direct_prefault(Object *obj, Error **errp)
+{
+    return tcg_direct_prefault;
+}
+
+static void tcg_set_direct_prefault(Object *obj, bool value, Error **errp)
+{
+    tcg_direct_prefault = value;
+}
+
+static char *tcg_get_direct_resident(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_direct_resident_entry ? "entry" : "all");
+}
+
+static void tcg_set_direct_resident(Object *obj, const char *value,
+                                    Error **errp)
+{
+    if (!strcmp(value, "all")) {
+        tcg_direct_resident_entry = false;
+    } else if (!strcmp(value, "entry")) {
+        tcg_direct_resident_entry = true;
+    } else {
+        error_setg(errp, "x-direct-resident must be all or entry");
+    }
+}
+
+static const char *const tcg_direct_cache_names[] = {
+    [TCG_DIRECT_CACHE_OFF] = "off",
+    [TCG_DIRECT_CACHE_ON] = "on",
+    [TCG_DIRECT_CACHE_COPIES] = "copies",
+};
+
+static char *tcg_get_direct_cache(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_direct_cache_names[tcg_direct_cache]);
+}
+
+static void tcg_set_direct_cache(Object *obj, const char *value,
+                                 Error **errp)
+{
+    for (int i = 0; i < ARRAY_SIZE(tcg_direct_cache_names); i++) {
+        if (!strcmp(value, tcg_direct_cache_names[i])) {
+            tcg_direct_cache = i;
+            return;
+        }
+    }
+    error_setg(errp, "x-direct-cache must be off, on or copies");
 }
 
 static bool tcg_get_ecinline(Object *obj, Error **errp)
@@ -1870,13 +1926,38 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "In the x64 Windows module: run guest code with the direct "
         "translator where it can, TCG the rest");
 
-    object_class_property_add_bool(oc, "x-direct-cache",
-                                   tcg_get_direct_cache,
-                                   tcg_set_direct_cache);
+    object_class_property_add_str(oc, "x-direct-exec", tcg_get_direct_exec,
+                                  tcg_set_direct_exec);
+    object_class_property_set_description(oc, "x-direct-exec",
+        "With x-direct: where TCG's code reaches code the direct translator "
+        "runs, run it from TCG's main loop (stay) or leave the loop for it "
+        "(leave)");
+
+    object_class_property_add_str(oc, "x-direct-cache",
+                                  tcg_get_direct_cache,
+                                  tcg_set_direct_cache);
     object_class_property_set_description(oc, "x-direct-cache",
         "With x-direct and x-cache=files: keep the direct translator's "
         "units in the translation cache's files, and install them from "
-        "there");
+        "there: units of image code (on), or also of code outside any "
+        "image, at the same address (copies)");
+
+    object_class_property_add_bool(oc, "x-direct-prefault",
+                                   tcg_get_direct_prefault,
+                                   tcg_set_direct_prefault);
+    object_class_property_set_description(oc, "x-direct-prefault",
+        "With x-direct: a helper thread touches, ahead of use, the cached "
+        "records of the images units are looked up in, the code buffer "
+        "past what is used, and the hash tables of programs with many "
+        "cached units");
+
+    object_class_property_add_str(oc, "x-direct-resident",
+                                  tcg_get_direct_resident,
+                                  tcg_set_direct_resident);
+    object_class_property_set_description(oc, "x-direct-resident",
+        "With x-direct: a unit made TCG-resident is retired, every entry "
+        "into it going to TCG (all), or keeps running for the units that "
+        "call it, only TCG's entries going to TCG (entry)");
 
     object_class_property_add_str(oc, "x-ncfpcr", tcg_get_ncfpcr,
                                   tcg_set_ncfpcr);

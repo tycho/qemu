@@ -307,6 +307,16 @@ void xt_gate_end_internal(void)
 }
 
 /*
+ * An internal thread done with the registry, parked or out of it: from
+ * here its start no longer exempts it from the freeze (ec_is_internal);
+ * parked, its id in the registry still does.
+ */
+void xt_gate_internal_done(void)
+{
+    qatomic_store_release(&xt_gate_self()->internal_done, 1);
+}
+
+/*
  * The gate of the thread behind H (which another thread holds), from the
  * registry; with CREATE_CLOSED, one is made and registered closed if it
  * has none yet, which the thread adopts at its first call (or the one it

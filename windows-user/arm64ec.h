@@ -426,8 +426,10 @@ XTEXPORT uint64_t xt_tp_leak(uint64_t flags);
  * ROOTS are the operations a notification's first half left for its
  * second.  CLOSED is the thread's own closure, set by a thread ending it;
  * INTERNAL marks one of the engine's internal threads until it parks or
- * ends.  RET is the retirement's state (XT_RET_*), the reaper's once the
- * thread has ended (THREAD, a handle that can be waited on).
+ * ends, and INTERNAL_DONE, for good, that it has parked or left the
+ * registry (xt_gate_internal_done).  RET is the retirement's
+ * state (XT_RET_*), the reaper's once the thread has ended (THREAD, a
+ * handle that can be waited on).
  */
 #define XT_EC_GATE 3
 #define XT_GATE_ROOTS 8
@@ -449,6 +451,7 @@ typedef struct XtGate {
     uint64_t root_gen;
     XtGateRoot roots[XT_GATE_ROOTS];
     uint32_t tid;
+    uint32_t internal_done;
     uint64_t create_time;
     HANDLE thread;
     void *rec, *frame;

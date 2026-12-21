@@ -340,9 +340,12 @@ void xt_invalidate(vaddr start, vaddr len);
 
 /*
  * The engine's internal threads (runtime.c), registered: their slots, in
- * XT_INTERNAL_* states; a stop request for all of them, which each meets
- * by parking for good where it holds nothing (xt_internal_park); and the
- * calling thread's mark.
+ * XT_INTERNAL_* states; the admission of their creations, which the
+ * end's freeze holds while it walks the process's threads; a stop
+ * request for all of them, which each meets
+ * by parking for good where it holds nothing (xt_internal_park); whether
+ * the calling one can be woken from an alertable sleep for it (its slot
+ * holds its handle: xt_internal_alertable); and the calling thread's mark.
  */
 typedef struct XtInternal {
     uint32_t state;
@@ -359,9 +362,14 @@ enum {
 };
 
 const XtInternal *xt_internal_threads(int *n);
+bool xt_internal_admit(int ms);
+void xt_internal_admit_end(void);
+uint32_t xt_internal_admit_lapses(void);
 void xt_internal_stop(void);
 void xt_internal_alert(void);
 bool xt_internal_stopping(void);
+bool xt_internal_alertable(void);
+bool xt_internal_thread(HANDLE h);
 G_NORETURN void xt_internal_park(void);
 extern __thread bool xt_internal_self;
 
@@ -406,12 +414,17 @@ typedef enum XtTpId {
     XT_TP_EXIT_ELECTED = 32,
     XT_TP_FREEZE_CERT,              /* ec_certify, between the words: its try */
     XT_TP_EXIT_SELF,                /* the owner's, before its check */
+    XT_TP_FREEZE_PASS,              /* a pass, admission held: its number */
     XT_TP_REAP_PASS = 40,           /* a gate taken for retirement */
     XT_TP_RETIRE_CLAIMED,           /* RETIRING won */
     XT_TP_RETIRE_INVALIDATED,       /* a root's range invalidated */
     XT_TP_INTERNAL_START = 48,      /* before its gate */
     XT_TP_INTERNAL_BODY,
     XT_TP_INTERNAL_END,
+    XT_TP_INTERNAL_ADMIT,           /* _beginthreadex's, before it: routine */
+    XT_TP_INTERNAL_CREATED,         /* the thread made, its id unpublished */
+    XT_TP_INTERNAL_BY_START,        /* the freeze's judgement by start: tid */
+    XT_TP_INTERNAL_PARKING,         /* out of its exemption, not parked: slot */
     XT_TP_ENGINE_STARTING = 56,     /* the engine's bring-up, state 1 */
     XT_TP_ENGINE_ELECTED,           /* its starter's handle out, state 0 */
     XT_TP_ENGINE_WAIT,              /* a waiter, the state it read */
@@ -434,6 +447,7 @@ typedef enum XtTpFail {
     XT_TPF_CONTINUE,                /* ec_continue_level's continuation */
     XT_TPF_TERMACCESS,              /* ThreadTerm's access check passes */
     XT_TPF_DUP_STARTER,             /* the bring-up's handle (ec_engine_up) */
+    XT_TPF_INTERNAL_TID,            /* an internal thread's id, its creator's */
 } XtTpFail;
 
 /* The notes: KIND, the thread, and A, B, C. */
@@ -466,6 +480,7 @@ typedef enum XtTpAddr {
     XT_TPA_ENGINE_STATE,            /* int */
     XT_TPA_RECORD_USERS,            /* int */
     XT_TPA_APC_END,                 /* a native APC routine ending its thread */
+    XT_TPA_EXIT_THREAD,             /* a native thread's: the process's end */
 } XtTpAddr;
 
 extern struct XtTpBlock *xt_tp_block;
@@ -504,6 +519,7 @@ void *xt_alloc_direct(size_t len);
 /* An internal thread's gate (arm64ec-gate.c), first thing in its start. */
 void xt_gate_install_internal(void);
 void xt_gate_end_internal(void);
+void xt_gate_internal_done(void);
 #endif
 size_t xt_emutls_roots(void);
 
@@ -821,6 +837,8 @@ void xt_cache_files_init(CPUState *first);
  * activation); a ring push or pop into the ring's guard, recentred.
  */
 void xt_direct_init(void);
+/* x-direct-prefault's helper, started once the settings are applied. */
+void xt_direct_prefault_start(void);
 /*
  * direct-asm.S: enter a unit, STATE's guest state (XtDirectState) in the
  * direct ABI's registers and env in x28, at CODE.  Units leave through
@@ -859,6 +877,7 @@ extern uint8_t xtd_out_fast;
 void xt_direct_exit_lean(void);
 bool xt_direct_routes(XtThread *t, vaddr pc);
 int xt_direct_run(XtThread *t, bool entry);
+bool xt_direct_in_exec(CPUState *cs);
 /*
  * A direct activation kept across a call to native code (xt_direct_run's
  * call-out): whether T's is still resumable (the engine's generation as at

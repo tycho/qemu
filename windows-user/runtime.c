@@ -29,20 +29,39 @@ NTSTATUS NTAPI NtAlertThread(HANDLE);
  * The engine's internal threads, registered: each slot is claimed before
  * the thread is created, created suspended, given its id, then let run, so
  * that a look at the registry (xt_internal_threads) never misses a running
- * internal thread nor mistakes one for another of the process's.  A slot
- * still being created (XT_INTERNAL_CREATING) is to be waited for.  The
+ * internal thread nor mistakes one for another of the process's.  The
  * thread marks itself (xt_internal_self) before anything of its own runs,
  * and is running from just before its routine.  At the process's end a
  * thread asked to stop (xt_internal_stop) parks for good where it holds
  * nothing (xt_internal_park), and one returning from its routine then
  * parks instead of ending, since a thread's end runs the CRT's and
  * Windows' teardown.
+ *
+ * Admission (xt_internal_admit): a creation holds it from before its
+ * slot's claim until its thread is registered (STARTING, with its id and
+ * handle) and resumed, and the end's freeze holds it while it walks the
+ * process's threads and suspends them.  So the freeze never meets a
+ * thread made but not yet registered (XT_INTERNAL_CREATING), and never
+ * stops a creator partway, which would leave a slot claimed or a thread
+ * never resumed: a creator it suspends is waiting for admission, before
+ * its claim (holding nothing the walk needs), and creates once let go.
+ * The lock spins, yielding (a creation makes no call that waits), and its
+ * holder may take it again, from an interruption too.  A wait for it is
+ * bounded: past the bound the caller goes on unadmitted, without those
+ * guarantees (the holder was stopped by someone else, say), and a
+ * creation that did is counted for the end (xt_internal_admit_lapses).
  */
 #define XT_INTERNAL_MAX 64
+#define THREAD_QUERY_SET_WIN32_START_ADDRESS 9
+#define XT_ADMIT_MS 5000            /* a creation's wait for admission */
 
 static XtInternal internals[XT_INTERNAL_MAX];
 static bool internal_stop;
+/* The holder's id (high half) and its depth (low), or 0. */
+static uint64_t internal_admit;
+static uint32_t admit_lapses;
 __thread bool xt_internal_self;
+static __thread XtInternal *internal_slot;      /* the thread's own */
 
 typedef struct ThreadStart {
     unsigned (__stdcall *fn)(void *);
@@ -74,6 +93,51 @@ void xt_internal_alert(void)
     }
 }
 
+/*
+ * Admission, within MS (timed by the performance counter: get_clock may
+ * not be set up yet, during the engine's bring-up): whether it was had,
+ * to be given back (xt_internal_admit_end).
+ */
+bool xt_internal_admit(int ms)
+{
+    uint64_t me = (uint64_t)GetCurrentThreadId() << 32;
+    int64_t end = 0;
+
+    for (;;) {
+        uint64_t old = qatomic_read(&internal_admit);
+        LARGE_INTEGER now, freq;
+
+        if ((!old || (old & ~0xffffffffull) == me) &&
+            qatomic_cmpxchg(&internal_admit, old,
+                            (old ? old : me) + 1) == old) {
+            return true;
+        }
+        if (NtQueryPerformanceCounter(&now, &freq) < 0) {
+            return false;
+        }
+        if (!end) {
+            end = now.QuadPart + ms * freq.QuadPart / 1000;
+        } else if (now.QuadPart > end) {
+            return false;
+        }
+        NtYieldExecution();
+    }
+}
+
+void xt_internal_admit_end(void)
+{
+    uint64_t old = qatomic_read(&internal_admit);
+
+    qatomic_store_release(&internal_admit,
+                          (old & 0xffffffffull) == 1 ? 0 : old - 1);
+}
+
+/* Creations that went on unadmitted (xt_internal_admit timed out). */
+uint32_t xt_internal_admit_lapses(void)
+{
+    return qatomic_read(&admit_lapses);
+}
+
 void xt_internal_stop(void)
 {
     qatomic_set(&internal_stop, true);
@@ -85,17 +149,47 @@ bool xt_internal_stopping(void)
     return qatomic_read(&internal_stop);
 }
 
-/* The calling internal thread's slot: found by id (a thread knows its own). */
+static NTSTATUS NTAPI thread_start(void *p);
+
+/*
+ * Whether the thread behind H (open to query its information) started as
+ * one of the engine's internal threads: at thread_start, where only they
+ * start.  Known so from its creation, its id published or not; but it
+ * stays so after the thread has left the registry.
+ */
+bool xt_internal_thread(HANDLE h)
+{
+    void *start;
+
+    return NtQueryInformationThread(h, THREAD_QUERY_SET_WIN32_START_ADDRESS,
+                                    &start, sizeof(start), NULL) >= 0 &&
+           start == (void *)thread_start;
+}
+
+/*
+ * The calling internal thread's slot: its own, which its start recorded,
+ * or else found by id.
+ */
 static XtInternal *internal_mine(void)
 {
     DWORD me = GetCurrentThreadId();
 
+    if (internal_slot) {
+        return internal_slot;
+    }
     for (int i = 0; i < XT_INTERNAL_MAX; i++) {
         if (qatomic_read(&internals[i].tid) == me) {
             return &internals[i];
         }
     }
     return NULL;
+}
+
+bool xt_internal_alertable(void)
+{
+    XtInternal *slot = internal_mine();
+
+    return slot && qatomic_read(&slot->h);
 }
 
 void xt_internal_park(void)
@@ -106,10 +200,14 @@ void xt_internal_park(void)
 #ifdef TARGET_X86_64
     /* No longer exempt from a closed gate: parked, it enters nothing. */
     xt_gate_end_internal();
+    XT_TP(XT_TP_INTERNAL_PARKING, NULL, slot ? slot - internals : -1);
 #endif
     if (slot) {
         qatomic_store_release(&slot->state, XT_INTERNAL_PARKED);
     }
+#ifdef TARGET_X86_64
+    xt_gate_internal_done();
+#endif
     for (;;) {
         NtDelayExecution(FALSE, &forever);
     }
@@ -121,12 +219,17 @@ static NTSTATUS NTAPI thread_start(void *p)
     unsigned code;
 
 #ifdef TARGET_X86_64
-    XT_TP(XT_TP_INTERNAL_START, NULL, 0);
+    XT_TP(XT_TP_INTERNAL_START, NULL, s.slot - internals);
+    /* Its id, if its creator couldn't read it, before its gate is made. */
+    if (!qatomic_read(&s.slot->tid)) {
+        qatomic_set(&s.slot->tid, GetCurrentThreadId());
+    }
     /* Its gate before anything that could call back into the module. */
     xt_gate_install_internal();
 #endif
     xt_tls_attach();
     xt_internal_self = true;
+    internal_slot = s.slot;
     xt_crt_thread_init();
     g_free(p);
     xt_placement("internal thread stack", &s);
@@ -147,6 +250,9 @@ static NTSTATUS NTAPI thread_start(void *p)
         s.slot->h = NULL;
     }
     qatomic_store_release(&s.slot->state, XT_INTERNAL_FREE);
+#ifdef TARGET_X86_64
+    xt_gate_internal_done();
+#endif
     RtlExitUserThread(code);
     return 0;
 }
@@ -155,7 +261,9 @@ static NTSTATUS NTAPI thread_start(void *p)
  * The engine's internal threads (QEMU's RCU thread): native threads that
  * skip the loader's initialization.  In a WOW64 process a thread the
  * loader initializes becomes a WOW64 thread, with a CPU and guest state;
- * these get their TLS block from xt_tls_attach instead.
+ * these get their TLS block from xt_tls_attach instead.  The thread is
+ * registered and resumed within the admission (unless it is asked for
+ * suspended, which the end would wait for in vain).
  */
 uintptr_t __cdecl _beginthreadex(void *security, unsigned stack,
                                  unsigned (__stdcall *fn)(void *),
@@ -165,8 +273,14 @@ uintptr_t __cdecl _beginthreadex(void *security, unsigned stack,
     XtThreadBasicInfo tbi;
     XtInternal *slot = NULL;
     DWORD id = 0;
+    bool admitted;
     HANDLE h;
 
+    XT_TP(XT_TP_INTERNAL_ADMIT, NULL, (uintptr_t)fn);
+    admitted = xt_internal_admit(XT_ADMIT_MS);
+    if (!admitted) {
+        qatomic_inc(&admit_lapses);
+    }
     for (int i = 0; i < XT_INTERNAL_MAX && !slot; i++) {
         if (qatomic_cmpxchg(&internals[i].state, XT_INTERNAL_FREE,
                             XT_INTERNAL_CREATING) == XT_INTERNAL_FREE) {
@@ -174,6 +288,9 @@ uintptr_t __cdecl _beginthreadex(void *security, unsigned stack,
         }
     }
     if (!slot) {
+        if (admitted) {
+            xt_internal_admit_end();
+        }
         g_free(s);
         return 0;
     }
@@ -190,9 +307,14 @@ uintptr_t __cdecl _beginthreadex(void *security, unsigned stack,
                          0, stack, 0, NULL) < 0) {
         g_free(s);
         qatomic_store_release(&slot->state, XT_INTERNAL_FREE);
+        if (admitted) {
+            xt_internal_admit_end();
+        }
         return 0;
     }
-    if (NtQueryInformationThread(h, 0, &tbi, sizeof(tbi), NULL) >= 0) {
+    XT_TP(XT_TP_INTERNAL_CREATED, NULL, slot - internals);
+    if (!XT_TP_FAIL(XT_TPF_INTERNAL_TID) &&
+        NtQueryInformationThread(h, 0, &tbi, sizeof(tbi), NULL) >= 0) {
         id = (DWORD)(uintptr_t)tbi.ClientId.UniqueThread;
     }
     qatomic_set(&slot->tid, id);
@@ -203,6 +325,9 @@ uintptr_t __cdecl _beginthreadex(void *security, unsigned stack,
     qatomic_store_release(&slot->state, XT_INTERNAL_STARTING);
     if (!(flags & CREATE_SUSPENDED)) {
         NtResumeThread(h, NULL);
+    }
+    if (admitted) {
+        xt_internal_admit_end();
     }
     if (tid) {
         *tid = id;

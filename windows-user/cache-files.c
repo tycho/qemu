@@ -693,8 +693,13 @@ static bool fingerprint(CPUState *first, WCHAR *hex)
                            TB_JMP_SLOTS);
     object_property_iter_init(&iter, accel);
     while ((prop = object_property_iter_next(&iter))) {
-        /* What is kept, not what is emitted. */
-        if (prop->get && strcmp(prop->name, "x-direct-cache")) {
+        /*
+         * What is kept, when pages fault or which engine runs a RIP, not
+         * what is emitted.
+         */
+        if (prop->get && strcmp(prop->name, "x-direct-cache") &&
+            strcmp(prop->name, "x-direct-prefault") &&
+            strcmp(prop->name, "x-direct-resident")) {
             g_autofree char *v = object_property_print(accel, prop->name,
                                                        true, NULL);
 
