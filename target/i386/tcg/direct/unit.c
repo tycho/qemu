@@ -5223,8 +5223,10 @@ static bool xtd_sf_ok(void)
 }
 
 /*
- * STOS and REP STOS (REP and REPNZ alike), 64-bit addressing: rAX's low
- * bytes to [RDI], RDI advanced; under REP, RCX times, RCX counted down.
+ * STOS and REP STOS (REP and REPNZ alike), 64-bit addressing, or 32-bit
+ * in 32-bit code: rAX's low bytes to [RDI], RDI advanced; under REP, RCX
+ * times, RCX counted down.  In 32-bit code EDI and ECX change in W form
+ * (they wrap at 2^32), and the store takes no write-back.
  * DF set leaves for TCG to run the instruction (XTD_RIP_TCG).  A lone
  * STOS is an ordered store, as a MOV's.  REP:
  *   ldr w11, [x28, #df]; tbnz w11, #31, <TCG>
@@ -5244,10 +5246,12 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     int size = in->d.op[1].ot;          /* rAX, read: operand 1 */
     int ax = xtd_gpr[R_EAX], cx = xtd_gpr[R_ECX], di = xtd_gpr[R_EDI];
     int top, done, s;
+    bool sf = !u->c32;              /* EDI and ECX wrap at 2^32 */
 
     QEMU_BUILD_BUG_ON(offsetof(CPUX86State, df) % 4 ||
                       offsetof(CPUX86State, df) >= 4096 * 4);
-    if (in->ds.aflag != MO_64 || in->d.op[1].unit != X86_OP_INT) {
+    if (in->ds.aflag != (u->c32 ? MO_32 : MO_64) ||
+        in->d.op[1].unit != X86_OP_INT) {
         return NO(u);
     }
     emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV,
@@ -5256,7 +5260,7 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     if (!is_rep(in)) {
         record(u);
         emit(u, a64_stlr(size, ax, di));
-        emit(u, a64_addsub_i(0, true, di, di, 1 << size, false));
+        emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
         return true;
     }
     done = u->nc;
@@ -5270,9 +5274,14 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     add_fix(u, 2, -1, s, -1);
     emit(u, a64_tbnz(XTD_T1, 31, 0));
     record(u);
-    emit(u, a64_str_post_sz(size, ax, di, 1 << size));
-    emit(u, a64_addsub_i(2, true, cx, cx, 1, false));
-    emit(u, a64_cb(true, true, cx, 4 * (top - u->nc)));
+    if (u->c32) {
+        emit(u, a64_ldst_u(size, false, ax, di, 0));
+        emit(u, a64_addsub_i(0, false, di, di, 1 << size, false));
+    } else {
+        emit(u, a64_str_post_sz(size, ax, di, 1 << size));
+    }
+    emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
+    emit(u, a64_cb(true, sf, cx, 4 * (top - u->nc)));
     u->code[done] = a64_cb(false, true, cx, 4 * (u->nc - done));
     return true;
 }
