@@ -13148,18 +13148,21 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
         for (int mode = 0; mode < (u->records ? 4 : 3); mode++) {
             int start = u->entry_idx;
             int rk = -1;
-            uint32_t rec_was = 0;
+            static uint32_t rec_was[XTD_MAX_REC];
             vaddr stop_pc = 0;
             bool stopped = false;
 
             if (mode == 3) {
                 /*
                  * Mode 3: a fault at a record chosen at random.  Its access
-                 * branches to its recovery stub instead; TCG runs from the
-                 * entry, or half the time a join, to that instruction's
-                 * first execution.  The flags dead into the instruction
-                 * aren't compared: a handler sees env's last exported ones
-                 * there (CH-105-design §8).
+                 * branches to its recovery stub instead, and so do the
+                 * instruction's other accesses that aren't elements (a
+                 * failed LOCK CMPXCHG's second attempt): whichever is
+                 * reached first faults, as on a page that faults them all.
+                 * TCG runs from the entry, or half the time a join, to that
+                 * instruction's first execution.  The flags dead into the
+                 * instruction aren't compared: a handler sees env's last
+                 * exported ones there (CH-105-design §8).
                  */
                 rk = rnd() % u->records;
                 stop_pc = xtd_stub[u->rec_stub[rk]].rip;
@@ -13221,10 +13224,19 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                             ", stopped %d\n", s, rk, at, code[at],
                             u->rec_word[rk], stop_pc, stopped);
                 }
-                rec_was = code[at];
-                code[at] = a64_b((u->rec_word[rk] - at) * 4);
-                __builtin___clear_cache((char *)(code + at),
-                                        (char *)(code + at + 1));
+                for (int k = 0; k < u->records; k++) {
+                    int ak = u->rec_at[k];
+
+                    if (k != rk &&
+                        (u->rec_elem[k] >= 0 || u->rec_elem[rk] >= 0 ||
+                         xtd_stub[u->rec_stub[k]].rip != stop_pc)) {
+                        continue;
+                    }
+                    rec_was[k] = code[ak];
+                    code[ak] = a64_b((u->rec_word[k] - ak) * 4);
+                    __builtin___clear_cache((char *)(code + ak),
+                                            (char *)(code + ak + 1));
+                }
                 rs.rec_reached += stopped;
                 rs.rec_hit[rk] += stopped;
                 undef |= stopped ? F_ALL & ~u->rec_live[rk] : 0;
@@ -13281,9 +13293,18 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             }
             if (mode == 3) {
                 /* As linked: XTCG_DT_MUTATE's change kept. */
-                code[u->rec_at[rk]] = rec_was;
-                __builtin___clear_cache((char *)(code + u->rec_at[rk]),
-                                        (char *)(code + u->rec_at[rk] + 1));
+                for (int k = 0; k < u->records; k++) {
+                    int ak = u->rec_at[k];
+
+                    if (k != rk &&
+                        (u->rec_elem[k] >= 0 || u->rec_elem[rk] >= 0 ||
+                         xtd_stub[u->rec_stub[k]].rip != stop_pc)) {
+                        continue;
+                    }
+                    code[ak] = rec_was[k];
+                    __builtin___clear_cache((char *)(code + ak),
+                                            (char *)(code + ak + 1));
+                }
             }
             XtdOp lop = last >= 0 ? u->insn[last].op : XTD_NONE;
 
