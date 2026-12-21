@@ -80,3 +80,47 @@ xtd_mod_exit:
     ldp x27, x28, [sp, #80]
     ldp x29, x30, [sp], #176
     ret
+
+/*
+ * xtd_call32: 32-bit units' calls of TCG's x87 helpers (xtd_call_stub),
+ * the helper in x10 called with env (x28), x12 and x13, its result into
+ * x20.  It keeps what the AAPCS64 lets the helper change and units hold:
+ * ECX, EDX and EAX (x0, x1, x8), PF's source (x9), the ring's top (x17),
+ * NZCV and XMM0-7; x18, the TEB, is never touched.  SP stays 16-aligned,
+ * with unwind codes for the frame.
+ */
+    .p2align 4
+    .globl xtd_call32
+    .def xtd_call32; .scl 2; .type 32; .endef
+    .seh_proc xtd_call32
+xtd_call32:
+    stp x29, x30, [sp, #-192]!
+    .seh_save_fplr_x 192
+    .seh_endprologue
+    stp x0, x1, [sp, #16]
+    stp x8, x9, [sp, #32]
+    mrs x8, nzcv
+    stp x17, x8, [sp, #48]
+    stp q0, q1, [sp, #64]
+    stp q2, q3, [sp, #96]
+    stp q4, q5, [sp, #128]
+    stp q6, q7, [sp, #160]
+    mov x0, x28
+    mov x1, x12
+    mov x2, x13
+    blr x10
+    mov x20, x0
+    ldp q0, q1, [sp, #64]
+    ldp q2, q3, [sp, #96]
+    ldp q4, q5, [sp, #128]
+    ldp q6, q7, [sp, #160]
+    ldp x17, x8, [sp, #48]
+    msr nzcv, x8
+    ldp x8, x9, [sp, #32]
+    ldp x0, x1, [sp, #16]
+    .seh_startepilogue
+    ldp x29, x30, [sp], #192
+    .seh_save_fplr_x 192
+    .seh_endepilogue
+    ret
+    .seh_endproc

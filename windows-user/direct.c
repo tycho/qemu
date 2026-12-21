@@ -4458,6 +4458,7 @@ void xt_direct_wow64_init(void)
     } else if (p && !strcmp(p, "esp") && xtd_band >= 0) {
         xtd_build_policy = XTD_POL_ESP;
     }
+    xtd_call_stub = (void *)(uintptr_t)xtd_call32;
 }
 #endif
 

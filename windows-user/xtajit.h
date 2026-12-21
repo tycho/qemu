@@ -848,6 +848,8 @@ void xt_direct_prefault_start(void);
  */
 void xtd_mod_enter(void *state, uintptr_t code, CPUX86State *env);
 extern char xtd_mod_exit[];
+/* direct-asm32.S: 32-bit units' call stub (xtd_call_stub). */
+void xtd_call32(void);
 /*
  * arm64ec.S: the units' way out (the dispatcher's miss path): a call to
  * native code leaves from there when it can (xtd_fast), else
