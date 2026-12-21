@@ -1095,6 +1095,12 @@ static void flag_effects(XtdInsn *in)
     case XTD_SETCC:
         in->fuse = cc_use[(in->d.b & 0xf) >> 1];
         break;
+    case XTD_LAHF:
+        in->fuse = F_ALL & ~F_O;
+        break;
+    case XTD_SAHF:
+        in->fdef = F_ALL & ~F_O;
+        break;
     case XTD_X87:
         /* FCOMI, FCOMIP, FUCOMI, FUCOMIP: ZF, PF, CF; OF, SF, AF cleared. */
         if ((in->ds.modrm >> 6) == 3 && (in->d.b == 0xdb || in->d.b == 0xdf) &&
@@ -1325,6 +1331,13 @@ static bool c32_ok(const XtdInsn *in)
     }
 }
 
+/* The operations only 32-bit code's units take: 64-bit code stops there. */
+static bool c32_only(XtdOp op)
+{
+    return op == XTD_X87 || op == XTD_WAIT || op == XTD_LAHF ||
+           op == XTD_SAHF;
+}
+
 /* A PC as U's code size wraps it. */
 static vaddr xtd_pc(const XtdUnit *u, vaddr pc)
 {
@@ -1398,9 +1411,8 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
             }
             in->op = self_test(in, fp_op(in, x86_direct_op(&in->d,
                                                            &in->ext)));
-            if (in->op == XTD_NONE || (u->c32 ? !c32_ok(in)
-                                       : in->op == XTD_X87 ||
-                                         in->op == XTD_WAIT)) {
+            if (in->op == XTD_NONE ||
+                (u->c32 ? !c32_ok(in) : c32_only(in->op))) {
                 stop(u, pc, XTD_STOP_OP);
                 break;
             }
@@ -1684,6 +1696,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return 1u << R_EBP | 1u << R_ESP;
     case XTD_X87:
         return in->d.b == 0xdf && in->ds.modrm == 0xe0 ? 1u << R_EAX : 0;
+    case XTD_LAHF:
+        return 1u << R_EAX;
     default:
         return 0;
     }
@@ -5654,6 +5668,76 @@ static bool lower_wait(XtdUnit *u, XtdInsn *in)
     }
     emit(u, a64_ldst_u(1, true, XTD_T3, XTD_ENV, ENV_OFF(fpus)));
     self_exit(u, in, 2, a64_tb(true, XTD_T3, 7, 0));
+    return true;
+}
+
+/*
+ * LAHF in 32-bit code: AH = SF:ZF:0:AF:0:PF:1:CF, from NZCV (the carry in
+ * its current polarity), PF's source and AF's (PF the even parity of x9's
+ * low byte, AF bit 4 of x24 ^ x9), any recipe materialized first;
+ * the flags unchanged, EAX's other bits kept.
+ */
+static bool lower_lahf(XtdUnit *u, XtdInsn *in)
+{
+    uint32_t c0, c6, c10;
+    int odd;
+
+    if (!u->c32 || dt_off("lahf")) {
+        return NO(u);
+    }
+    a64_limm(0xc0, false, &c0);
+    a64_limm(6, false, &c6);
+    a64_limm(0x10, false, &c10);
+    materialize(u);
+    emit(u, a64_mrs_nzcv(XTD_T0));
+    emit(u, a64_lsr_i(false, XTD_T0, XTD_T0, 24));
+    emit(u, a64_logic_i(0, false, XTD_T0, XTD_T0, c0));        /* SF, ZF */
+    emit(u, a64_csinc(false, XTD_T1, A64_ZR, A64_ZR,
+                      u->c_normal ? A64_LO : A64_HS));          /* CF */
+    emit(u, a64_logic_r(1, false, XTD_T0, XTD_T0, XTD_T1));
+    odd = pf_odd(u, XTD_T2);
+    emit(u, a64_bitfield(1, false, XTD_T0, odd, 30, 0));       /* !PF */
+    emit(u, a64_logic_i(2, false, XTD_T0, XTD_T0, c6));        /* PF, 1 */
+    emit(u, a64_logic_r(2, false, XTD_T3, XTD_AF, XTD_PF));
+    emit(u, a64_logic_i(0, false, XTD_T3, XTD_T3, c10));       /* AF */
+    emit(u, a64_logic_r(1, false, XTD_T0, XTD_T0, XTD_T3));
+    emit(u, a64_bitfield(1, false, xtd_gpr[R_EAX], XTD_T0, 24, 7));
+    return true;
+}
+
+/*
+ * SAHF in 32-bit code: SF, ZF and CF from AH into NZCV (the carry
+ * normal), OF kept; PF's and AF's sources as an import makes them (x9 =
+ * PF ? 0 : 1, x24 = (AF << 4) ^ x9).  The flags dead after it aren't
+ * written.
+ */
+static bool lower_sahf(XtdUnit *u, XtdInsn *in)
+{
+    uint8_t l = in->flive;
+    uint32_t one, c10;
+
+    if (!u->c32 || dt_off("lahf")) {
+        return NO(u);
+    }
+    a64_limm(1, false, &one);
+    a64_limm(0x10, false, &c10);
+    materialize(u);
+    emit(u, a64_bitfield(2, false, XTD_T0, xtd_gpr[R_EAX], 8, 15));
+    if (l & (F_S | F_Z)) {
+        emit(u, a64_rmif(XTD_T0, 4, (l & F_S ? 8 : 0) | (l & F_Z ? 4 : 0)));
+    }
+    if (l & F_C) {
+        emit(u, a64_rmif(XTD_T0, 63, 2));
+        u->c_normal = true;
+    }
+    if (l & F_PA) {
+        emit(u, a64_bitfield(2, false, XTD_PF, XTD_T0, 2, 2));
+        emit(u, a64_logic_i(2, false, XTD_PF, XTD_PF, one));
+    }
+    if (l & F_A) {
+        emit(u, a64_logic_i(0, false, XTD_AF, XTD_T0, c10));
+        emit(u, a64_logic_r(2, false, XTD_AF, XTD_AF, XTD_PF));
+    }
     return true;
 }
 
@@ -10942,6 +11026,10 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_leave(u, in);
     case XTD_X87:
         return lower_x87(u, in);
+    case XTD_LAHF:
+        return lower_lahf(u, in);
+    case XTD_SAHF:
+        return lower_sahf(u, in);
     case XTD_WAIT:
         return lower_wait(u, in);
     default:
@@ -11153,6 +11241,7 @@ static void compile(XtdUnit *u, vaddr entry)
         u->vres = 0;
         if (in->fdef & F_P) {
             u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
+                         in->op == XTD_SAHF || in->op == XTD_X87 ||
                          in->op == XTD_PTEST || in->op == XTD_VTESTP;
         }
         address_after(u, in, mark);
@@ -13061,10 +13150,9 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
     if (in->op == XTD_STOS) {
         return;         /* RDI still the pointer it was; nothing loaded */
     }
-    if (in->op == XTD_X87 || in->op == XTD_WAIT) {
-        if (implicit_writes(in)) {
-            xtd_src[R_EAX].n = 0;       /* FNSTSW AX */
-        }
+    if (in->op == XTD_X87 || in->op == XTD_WAIT || in->op == XTD_LAHF ||
+        in->op == XTD_SAHF) {
+        /* AH or AX written from the flags or the x87 state alone. */
         return;
     }
 

@@ -5538,6 +5538,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_PUSH, XTD_PUSH }, { gen_POP, XTD_POP },
         { gen_LEAVE, XTD_LEAVE },
         { gen_x87, XTD_X87 }, { gen_WAIT, XTD_WAIT },
+        { gen_LAHF, XTD_LAHF }, { gen_SAHF, XTD_SAHF },
         { gen_CALL, XTD_CALL }, { gen_CALL_m, XTD_CALLM },
         { gen_RET, XTD_RET }, { gen_JMP_m, XTD_JMPM },
         { gen_CMOVcc, XTD_CMOV },
