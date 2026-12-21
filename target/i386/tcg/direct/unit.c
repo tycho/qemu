@@ -163,6 +163,7 @@ typedef struct XtdFix {
 typedef struct XtdUnit {
     CPUX86State *env;
     uint32_t hflags;
+    bool c32;               /* 32-bit code: CS32, SS32, flat segments */
     const uint8_t *bytes;
     vaddr base;
     size_t size;
@@ -234,6 +235,13 @@ typedef struct XtdUnit {
     bool a_valid;
     int a_base, a_index, a_scale;
     int a_reg, a_dst;
+    /*
+     * 32-bit code: T0 also holds the cached address's displacement and FS
+     * base; the words of this instruction that wrote it as an address.
+     */
+    int64_t a_disp;
+    bool a_fs;
+    int a_own[8], a_nown;
     bool l_valid;
     int l_base, l_index, l_scale, l_reg, l_dst;
     bool a_new;             /* the LEA just lowered set the second */
@@ -385,6 +393,14 @@ static void add_fix(XtdUnit *u, int kind, int to_insn, int to_stub,
 static XtdUnit *xtd_cur;
 bool xtd_build_linkable;
 bool xtd_build_counter;
+
+int xtd_build_policy;
+
+/*
+ * Exact flags at a fault: every flag live before every instruction that
+ * may fault, so its record recovers the guest's flags exactly.
+ */
+bool xtd_build_fault_flags;
 bool xtd_build_reloc;
 
 /*
@@ -1282,6 +1298,32 @@ static void stop(XtdUnit *u, vaddr pc, int kind)
 #define XTD_WORK        (XTD_MAX_INSNS * 2 + 1)
 
 /*
+ * Whether 32-bit code's IN is one its units take: 32-bit addressing (a
+ * 67 prefix's 16-bit forms are declined, memory operand or not), and no
+ * operand-size prefix on a control transfer, whose target it would
+ * truncate to 16 bits.
+ */
+static bool c32_ok(const XtdInsn *in)
+{
+    if (in->ds.aflag != MO_32) {
+        return false;
+    }
+    switch (in->op) {
+    case XTD_JCC: case XTD_JMP: case XTD_CALL: case XTD_CALLM:
+    case XTD_JMPM: case XTD_RET:
+        return !(in->ds.prefix & PREFIX_DATA);
+    default:
+        return true;
+    }
+}
+
+/* A PC as U's code size wraps it. */
+static vaddr xtd_pc(const XtdUnit *u, vaddr pc)
+{
+    return u->c32 ? (uint32_t)pc : pc;
+}
+
+/*
  * Follow the paths from WORK[0 .. NW), WORK holding XTD_WORK, decoding
  * into U; each ends at a branch out, an instruction already decoded or a
  * stop, and if JOINS, at another unit's join, with at most MAX
@@ -1348,16 +1390,16 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
             }
             in->op = self_test(in, fp_op(in, x86_direct_op(&in->d,
                                                            &in->ext)));
-            if (in->op == XTD_NONE) {
+            if (in->op == XTD_NONE || (u->c32 && !c32_ok(in))) {
                 stop(u, pc, XTD_STOP_OP);
                 break;
             }
             in->target = -1;
             flag_effects(in);
             map_insn(u, u->n++);
-            pc += in->len;
+            pc = xtd_pc(u, pc + in->len);
             if (in->op == XTD_JCC || in->op == XTD_JMP) {
-                in->target_pc = pc + (target_long)in->d.immediate;
+                in->target_pc = xtd_pc(u, pc + (target_long)in->d.immediate);
                 if (nw < XTD_WORK) {
                     work[nw++] = in->target_pc;
                 }
@@ -1367,7 +1409,7 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
             }
             if (in->op == XTD_CALL) {
                 /* The callee is an exit; the fall-through, its landing. */
-                in->target_pc = pc + (target_long)in->d.immediate;
+                in->target_pc = xtd_pc(u, pc + (target_long)in->d.immediate);
             }
             if (in->op == XTD_RET || in->op == XTD_JMPM) {
                 break;
@@ -1425,7 +1467,7 @@ static void link_insns(XtdUnit *u)
         XtdInsn *in = &u->insn[i];
 
         in->ft = in->op == XTD_JMP || in->op == XTD_RET || in->op == XTD_JMPM
-                 ? -2 : find_insn(u, in->pc + in->len);
+                 ? -2 : find_insn(u, xtd_pc(u, in->pc + in->len));
         if (in->op == XTD_JCC || in->op == XTD_JMP) {
             in->target = find_insn(u, in->target_pc);
         }
@@ -1438,7 +1480,7 @@ static bool leaves_for(XtdUnit *u, vaddr pc)
     for (int i = 0; i < u->n; i++) {
         XtdInsn *in = &u->insn[i];
 
-        if ((in->ft == -1 && in->pc + in->len == pc) ||
+        if ((in->ft == -1 && xtd_pc(u, in->pc + in->len) == pc) ||
             ((in->op == XTD_JCC || in->op == XTD_JMP) && in->target == -1 &&
              in->target_pc == pc)) {
             return true;
@@ -1692,6 +1734,25 @@ static uint8_t flags_read(const XtdInsn *in, uint8_t out)
     return in->fpass && !dt_off("clkeep") ? in->fuse & out : in->fuse;
 }
 
+/* Whether IN accesses guest memory, so may fault. */
+static bool may_fault(const XtdInsn *in)
+{
+    switch (in->op) {
+    case XTD_LEA:
+        return false;
+    case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
+    case XTD_RET: case XTD_STOS:
+        return true;
+    default:
+        for (int k = 0; k < 3; k++) {
+            if (in->d.op[k].has_ea) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
 static void liveness_pass(XtdUnit *u, bool exports)
 {
     uint8_t live_in[XTD_MAX_INSNS];
@@ -1740,6 +1801,9 @@ static void liveness_pass(XtdUnit *u, bool exports)
             }
             if (may_leave(in)) {
                 li |= root;     /* its exit may leave before it */
+            }
+            if (xtd_build_fault_flags && may_fault(in)) {
+                li |= root;     /* its record recovers every flag */
             }
             if (li != live_in[i]) {
                 live_in[i] = li;
@@ -2183,12 +2247,181 @@ static uint32_t vldst(int size, bool load, int vt, int rn, int off)
  * 1 << SCALE bytes, when it is plain (PLAIN, or not *ORDERED); then the
  * offset is anything plain_off() takes.
  */
+/* The FS base in 32-bit code, loaded at every activation. */
+#define XTD_FS 19
+
+/*
+ * T0, just written by address32 from M (and the FS base if FS) plus DISP,
+ * as the address cache's; the word is the instruction's own (address_after's
+ * scan skips it).
+ */
+static void a_own(XtdUnit *u, const AddressParts *m, int64_t disp, bool fs)
+{
+    u->a_valid = true;
+    u->a_base = m->base;
+    u->a_index = m->index;
+    u->a_scale = m->scale;
+    u->a_reg = XTD_T0;
+    u->a_dst = -1;
+    u->a_disp = disp;
+    u->a_fs = fs;
+    if (u->a_nown < ARRAY_SIZE(u->a_own)) {
+        u->a_own[u->a_nown++] = u->nc - 1;
+    } else {
+        u->a_valid = false;
+    }
+}
+
+/*
+ * V, a zero-extended 32-bit value (M's base, scaled index and FS base),
+ * plus DISP: folded into the access if FOLD and the access takes it as
+ * an offset, an X-form ADD if FOLD (exact as the fold is), else W form.
+ */
+static bool address32_disp(XtdUnit *u, int v, int64_t disp, bool fold,
+                           int *base_out, int *off_out, bool *ordered,
+                           int scale, bool plain, const AddressParts *m,
+                           bool fs)
+{
+    *base_out = v;
+    *off_out = 0;
+    if (disp == 0) {
+        return true;
+    }
+    if (fold && plain_off((plain || !*ordered) ? scale : -1, disp)) {
+        *off_out = disp;
+        return true;
+    }
+    *base_out = XTD_T0;
+    if (disp > -4096 && disp < 4096) {
+        emit(u, a64_addsub_i(disp < 0 ? 2 : 0, fold, XTD_T0, v,
+                             disp < 0 ? -disp : disp, false));
+    } else {
+        if (!u->k_valid || u->k_val != (uint32_t)disp ||
+            (u->k_mv && xtd_build_reloc)) {
+            movi(u, XTD_K, (uint32_t)disp);
+            u->k_valid = true;
+            u->k_mv = false;
+            u->k_val = (uint32_t)disp;
+        }
+        emit(u, a64_addsub_r(0, fold, XTD_T0, v, XTD_K, A64_LSL, 0));
+    }
+    a_own(u, m, disp, fs);
+    return true;
+}
+
+/*
+ * address_s in 32-bit code: the sum of the base, the scaled index and the
+ * FS base in W form, so that it wraps as x86's does; the displacement
+ * folded into the access where xtd_build_policy allows, else added in W
+ * form too.  An absolute address is its zero-extended constant, which
+ * the constant register's offsets reach exactly.  Segments other than FS
+ * are flat; GS declines.
+ */
+static bool address32(XtdUnit *u, const XtdInsn *in, int *base_out,
+                      int *off_out, bool *ordered, int scale, bool plain)
+{
+    const AddressParts *m = &in->d.mem;
+    int64_t disp = (int32_t)m->disp;    /* widened: no overflow below */
+    bool fs = in->ds.override == R_FS && in->op != XTD_LEA, fold;
+    int v = -1;
+
+    if (in->ds.aflag != MO_32 ||
+        (in->ds.override == R_GS && in->op != XTD_LEA)) {
+        return NO(u);
+    }
+    *ordered = !(m->base == R_ESP && m->index < 0);
+    if (dt_off("scaled")) {
+        scale = -1;
+    }
+    switch (xtd_build_policy) {
+    case XTD_POL_ESP:
+        fold = m->base == R_ESP && m->index < 0 && !fs;
+        break;
+    case XTD_POL_GUARD:
+        fold = true;
+        break;
+    default:
+        fold = false;
+        break;
+    }
+    fold = fold && disp >= 0 && disp < 65536 - 64;
+    if (u->a_valid && u->a_base == m->base && u->a_index == m->index &&
+        u->a_scale == m->scale && u->a_fs == fs &&
+        (m->base >= 0 || m->index >= 0)) {
+        /* Computed by an earlier access: all of it, or all but DISP. */
+        if (u->a_disp == disp) {
+            *base_out = XTD_T0;
+            *off_out = 0;
+            return true;
+        }
+        if (u->a_disp == 0) {
+            return address32_disp(u, XTD_T0, disp, fold, base_out, off_out,
+                                  ordered, scale, plain, m, fs);
+        }
+    }
+    if (m->index >= 0 && !fs && u->l_valid &&
+               u->l_base == m->base && u->l_index == m->index &&
+               u->l_scale == m->scale) {
+        v = u->l_reg;       /* a LEA's result */
+    } else if (m->index >= 0) {
+        int idx = xtd_gpr[m->index];
+
+        u->a_valid = false;
+        if (m->base < 0) {
+            emit(u, a64_lsl_i(false, XTD_T0, idx, m->scale));
+        } else {
+            emit(u, a64_addsub_r(0, false, XTD_T0, xtd_gpr[m->base], idx,
+                                 A64_LSL, m->scale));
+        }
+        v = XTD_T0;
+        a_own(u, m, 0, false);
+    } else if (m->base >= 0) {
+        v = xtd_gpr[m->base];
+    }
+    if (fs) {
+        if (v < 0) {
+            v = XTD_FS;
+        } else {
+            emit(u, a64_addsub_r(0, false, XTD_T0, v, XTD_FS, A64_LSL, 0));
+            v = XTD_T0;
+            a_own(u, m, 0, true);
+        }
+    }
+    if (v < 0) {
+        uint64_t a = (uint32_t)disp;
+        int k;
+
+        *ordered = true;
+        if (u->k_valid && !(u->k_mv && xtd_build_reloc) &&
+            plain_off(plain ? scale : -1, a - u->k_val)) {
+            *base_out = XTD_K;
+            *off_out = a - u->k_val;
+            return true;
+        }
+        k = add_lit(u, a);
+        add_fix(u, 3, -1, -1, k);
+        emit(u, a64_ldr_lit(XTD_K, 0));
+        u->k_valid = true;
+        u->k_mv = false;
+        u->k_val = a;
+        *base_out = XTD_K;
+        *off_out = 0;
+        return true;
+    }
+    return address32_disp(u, v, disp, fold, base_out, off_out, ordered,
+                          scale, plain, m, fs);
+}
+
 static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
                       int *off_out, bool *ordered, int scale, bool plain)
 {
     const AddressParts *m = &in->d.mem;
     target_long disp = m->disp;
     int base;
+
+    if (u->c32) {
+        return address32(u, in, base_out, off_out, ordered, scale, plain);
+    }
 
     /* 32-bit addressing: a LEA's alone, which truncates the address. */
     if ((in->ds.aflag != MO_64 && in->op != XTD_LEA) ||
@@ -3920,17 +4153,18 @@ static bool lower_lea(XtdUnit *u, XtdInsn *in)
     bool ordered;
 
     /*
-     * Declined: 16-bit addressing; a segment override, whose base address()
-     * would add, which LEA doesn't.
+     * Declined: 16-bit addressing; in 64-bit code a segment override,
+     * whose base address() would add, which LEA doesn't (32-bit code's
+     * address32 leaves a LEA's segment out).
      */
     if (r < 0 || in->d.op[0].ot < MO_32 || in->ds.aflag == MO_16 ||
-        in->ds.override >= 0) {
+        (in->ds.override >= 0 && !u->c32)) {
         return NO(u);
     }
     if (m->base >= 0 && m->index >= 0 && m->disp == 0) {
         emit(u, a64_addsub_r(0, ot == MO_64, r, xtd_gpr[m->base],
                              xtd_gpr[m->index], A64_LSL, m->scale));
-        if (ot == MO_64 && in->d.op[0].n != m->base &&
+        if ((ot == MO_64 || u->c32) && in->d.op[0].n != m->base &&
             in->d.op[0].n != m->index && m->base != m->index) {
             /*
              * Later accesses at [base + index] use the result (not x + x:
@@ -5747,7 +5981,8 @@ static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
         int fix;
 
         if (in->ft == -1) {
-            int st = add_stub(in->pc + in->len, u->c_normal, false);
+            int st = add_stub(xtd_pc(u, in->pc + in->len), u->c_normal,
+                              false);
 
             add_fix(u, fk, -1, st, -1);
             emit(u, w_inv);
@@ -5836,8 +6071,14 @@ static void address_after(XtdUnit *u, const XtdInsn *in, int words_before)
     /* T0 written as data by this instruction's code (not as the address). */
     for (int w = words_before; w < u->nc; w++) {
         uint32_t x = u->code[w];
-        bool is_ldst = (x & 0x0a000000) == 0x08000000;
+        bool is_ldst = (x & 0x0a000000) == 0x08000000, own = false;
 
+        for (int k = 0; k < u->a_nown; k++) {
+            own |= u->a_own[k] == w;
+        }
+        if (own) {
+            continue;
+        }
         if (!is_ldst && (x & 31) == XTD_T0 &&
             !((x & 0xff200000) == 0x8b000000 && w == words_before)) {
             u->a_valid = false;
@@ -5913,16 +6154,17 @@ static void lookup(XtdUnit *u)
 static bool target_x10(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = &in->d.op[1];
+    MemOp ot = u->c32 ? MO_32 : MO_64;
 
-    if (o->unit != X86_OP_INT || o->ot != MO_64) {
+    if (o->unit != X86_OP_INT || o->ot != ot) {
         return NO(u);
     }
     if (o->has_ea) {
-        if (!load(u, in, MO_64, XTD_T0)) {
+        if (!load(u, in, ot, XTD_T0)) {
             return NO(u);
         }
     } else {
-        emit(u, a64_mov_r(true, XTD_T0, xtd_gpr[o->n]));
+        emit(u, a64_mov_r(ot == MO_64, XTD_T0, xtd_gpr[o->n]));
     }
     u->a_valid = false;
     return true;
@@ -5934,13 +6176,14 @@ static bool target_x10(XtdUnit *u, XtdInsn *in)
  */
 static void call_push(XtdUnit *u, XtdInsn *in, int i)
 {
-    vaddr ret = in->pc + in->len;
+    vaddr ret = xtd_pc(u, in->pc + in->len);
     int k = add_rip_lit(u, ret);
 
     add_fix(u, 3, -1, -1, k);
     emit(u, a64_ldr_lit(XTD_T1, 0));
     record(u);
-    emit(u, a64_str_pre(XTD_T1, XTD_RSP, -8));
+    emit(u, u->c32 ? a64_str_pre_w(XTD_T1, XTD_RSP, -4)
+                   : a64_str_pre(XTD_T1, XTD_RSP, -8));
     if (in->ft >= 0) {
         add_fix(u, 4, in->ft, -1, -1);
     } else {
@@ -6009,7 +6252,7 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PUSH:
         o = &in->d.op[1];
         if (o->unit == X86_OP_IMM) {
-            imm = (int64_t)(int32_t)o->imm;
+            imm = u->c32 ? (uint32_t)o->imm : (int64_t)(int32_t)o->imm;
             r = A64_ZR;
             if (imm) {
                 movi(u, XTD_T1, imm);
@@ -6026,6 +6269,9 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
 
             r = xtd_gpr[o->n];
             r2 = r == XTD_RSP || o->ot != MO_64 ? -1 : stack_pair(u, in, i, r);
+            if (u->c32 && o->ot != MO_32) {
+                return NO(u);
+            }
             if (r2 >= 0) {
                 /* PUSH r; PUSH r2: r2 at the lower address. */
                 record_replay(u);
@@ -6035,6 +6281,20 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
             }
         }
         record(u);
+        if (u->c32) {
+            /*
+             * 4 bytes.  A W-sized write-back still writes the whole base:
+             * a push from ESP below 4 faults in the kernel half, which
+             * writes no base.
+             */
+            if (r == XTD_RSP) {
+                emit(u, a64_ldur(2, false, XTD_RSP, XTD_RSP, -4));
+                emit(u, a64_addsub_i(2, true, XTD_RSP, XTD_RSP, 4, false));
+            } else {
+                emit(u, a64_str_pre_w(r, XTD_RSP, -4));
+            }
+            return true;
+        }
         if (r == XTD_RSP) {
             /* STR with writeback to its own base is unpredictable. */
             emit(u, a64_ldur(3, false, XTD_RSP, XTD_RSP, -8));
@@ -6061,6 +6321,14 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
             }
         }
         record(u);
+        if (u->c32) {
+            if (o->ot != MO_32) {
+                return NO(u);
+            }
+            emit(u, r == XTD_RSP ? a64_ldur(2, true, XTD_RSP, XTD_RSP, 0)
+                                 : a64_ldr_post_w(r, XTD_RSP, 4));
+            return true;
+        }
         emit(u, r == XTD_RSP ? a64_ldur(3, true, XTD_RSP, XTD_RSP, 0)
                              : a64_ldr_post(r, XTD_RSP, 8));
         return true;
@@ -6101,7 +6369,8 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
         }
         flags_out(u);
         record(u);
-        emit(u, a64_ldr_post(XTD_T0, XTD_RSP, 8));
+        emit(u, u->c32 ? a64_ldr_post_w(XTD_T0, XTD_RSP, 4)
+                       : a64_ldr_post(XTD_T0, XTD_RSP, 8));
         if (adjust) {
             emit(u, a64_addsub_i(0, true, XTD_RSP, XTD_RSP, adjust, false));
         }
@@ -10259,6 +10528,7 @@ static void compile(XtdUnit *u, vaddr entry)
                          in->op == XTD_PTEST || in->op == XTD_VTESTP;
         }
         address_after(u, in, mark);
+        u->a_nown = 0;
         if (!u->zx_set) {
             u->zx_reg = -1;
         }
@@ -10275,7 +10545,7 @@ static void compile(XtdUnit *u, vaddr entry)
                 emit(u, a64_b(0));
             }
         } else if (in->ft == -1) {
-            branch_exit(u, 0, 0, in->pc + in->len);
+            branch_exit(u, 0, 0, xtd_pc(u, in->pc + in->len));
         }
         in->code_end = u->nc;
     }
@@ -10493,6 +10763,7 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
     unit_reset(u);
     u->env = env;
     u->hflags = hflags;
+    u->c32 = (hflags & HF_CS32_MASK) && !(hflags & HF_CS64_MASK);
     u->bytes = bytes;
     u->base = base;
     u->size = size;
@@ -10767,6 +11038,20 @@ void xtd_compile_tool(CPUX86State *env, uint32_t hflags, const char *file)
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     /* XTCG_DT_COUNTER: INT 0x81 as the Windows module builds it. */
     xtd_build_counter = getenv("XTCG_DT_COUNTER") != NULL;
+    /*
+     * XTCG_DT_CODE32=w|esp|guard: the regions are 32-bit code (CS32, SS32,
+     * flat), built under that address policy; XTCG_DT_FAULTFLAGS: with
+     * exact flags at a fault.
+     */
+    if (getenv("XTCG_DT_CODE32")) {
+        const char *p = getenv("XTCG_DT_CODE32");
+
+        hflags &= ~(HF_CS64_MASK | HF_LMA_MASK | HF_ADDSEG_MASK);
+        hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_PE_MASK;
+        xtd_build_policy = !strcmp(p, "guard") ? XTD_POL_GUARD
+                           : !strcmp(p, "esp") ? XTD_POL_ESP : XTD_POL_W;
+    }
+    xtd_build_fault_flags = getenv("XTCG_DT_FAULTFLAGS") != NULL;
     while (fgets(line, sizeof(line), f)) {
         static char name[64], hex[36000];
         uint64_t base, entry;
@@ -10790,6 +11075,7 @@ void xtd_compile_tool(CPUX86State *env, uint32_t hflags, const char *file)
         u.bytes = bytes;
         u.base = base;
         u.size = n;
+        u.c32 = (hflags & HF_CS32_MASK) && !(hflags & HF_CS64_MASK);
         compile_unit(&u, entry);
         report(&u, name, entry);
     }
@@ -10881,7 +11167,7 @@ static void insn_key(const uint8_t *p, size_t avail, GString *k)
         if (b == 0x66 || b == 0xf2 || b == 0xf3 || b == 0xf0 || b == 0x64 ||
             b == 0x65) {
             g_string_append_printf(k, "%02x ", b);
-        } else if ((b & 0xf0) == 0x40) {
+        } else if (TARGET_LONG_BITS == 64 && (b & 0xf0) == 0x40) {
             w = b & 8;
         } else if (b != 0x2e && b != 0x3e && b != 0x26 && b != 0x36) {
             break;

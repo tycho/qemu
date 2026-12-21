@@ -447,6 +447,21 @@ extern bool xtd_build_linkable;
  */
 extern bool xtd_build_counter;
 /*
+ * 32-bit code's address policy (xtd_build_policy): how a displacement
+ * joins an address, whose x86 sum wraps at 2^32.
+ *   XTD_POL_W: every sum a W-form ADD into a temporary;
+ *   XTD_POL_ESP: ESP's displacements in [0, 64 KiB - 64), with no index
+ *     or segment, folded into the access;
+ *   XTD_POL_GUARD: every such displacement folded, after a W-form sum of
+ *     the base, the scaled index and the FS base.
+ * Folding rests on [4 GiB, 4 GiB + 64 KiB) never being accessible (the
+ * module reserves it): a zero-extended 32-bit value plus such a
+ * displacement either is x86's address or lands there, as x86's wrapped
+ * address lands in its first 64 KiB, which is never mapped either.
+ */
+enum { XTD_POL_W, XTD_POL_ESP, XTD_POL_GUARD };
+extern int xtd_build_policy;
+/*
  * With xtd_build_reloc, the unit's code depends on where it is only
  * through its moving literals, each a 64-bit word pair at a word of
  * xtd_build_moving's, in the literal pool that ends the code: a build of
