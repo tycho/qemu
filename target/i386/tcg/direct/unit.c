@@ -12639,8 +12639,8 @@ asm(
     "   .size xtd_exit_hit_asm, . - xtd_exit_hit_asm\n"
     /*
      * The call stub (xtd_call_stub): direct-asm32.S's, then every other
-     * register the AAPCS64 lets a callee change poisoned, so that a unit
-     * relying on one fails.
+     * register the AAPCS64 lets a callee change poisoned (v8-v15's upper
+     * halves too), so that a unit relying on one fails.
      */
     "   .p2align 4\n"
     "   .globl xtd_call_asm\n"
@@ -12672,6 +12672,9 @@ asm(
     "   .endr\n"
     "   .irp r, 24, 25, 26, 27, 28, 29, 30, 31\n"
     "   movi v\\r\\().16b, #0xa5\n"
+    "   .endr\n"
+    "   .irp r, 8, 9, 10, 11, 12, 13, 14, 15\n"
+    "   mov v\\r\\().d[1], x2\n"
     "   .endr\n"
     "   ldp q0, q1, [sp, #64]\n"
     "   ldp q2, q3, [sp, #96]\n"
