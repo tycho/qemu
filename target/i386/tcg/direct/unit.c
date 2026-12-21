@@ -2311,6 +2311,23 @@ static bool address(XtdUnit *u, const XtdInsn *in, int *base_out,
 }
 
 /*
+ * Whether IN reads and writes its memory operand, by the decoder's rule
+ * for TCG's code (X86_INSN_RMW): a memory destination that is also a
+ * source, or an instruction that accepts LOCK.
+ */
+static bool insn_rmw(const XtdInsn *in)
+{
+    const X86DecodedInsn *d = &in->d;
+
+    if (!d->op[0].has_ea || d->e.op0 == X86_TYPE_nop) {
+        return false;
+    }
+    return d->op[1].has_ea || d->e.special == X86_SPECIAL_Locked ||
+           d->e.special == X86_SPECIAL_HasLock ||
+           d->e.special == X86_SPECIAL_BitTest;
+}
+
+/*
  * A guest access about to be emitted: its record, whose recovery stub
  * leaves with the state at the start of the instruction being lowered
  * (the access hasn't happened; an elided MOV before it has).
@@ -2333,7 +2350,8 @@ static void record(XtdUnit *u)
     }
     u->rec_at[u->records] = u->nc;
     u->rec_stub[u->records] = s;
-    u->rec_live[u->records] = u->cur->lin;
+    u->rec_live[u->records] = u->cur->lin |
+                              (insn_rmw(u->cur) ? XTD_REC_RMW : 0);
     u->rec_elem[u->records] = -1;
     u->records++;
 }
