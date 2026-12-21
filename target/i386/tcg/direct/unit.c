@@ -1666,6 +1666,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return 1u << R_EAX;
     case XTD_STOS:
         return 1u << R_EDI | (is_rep(in) ? 1u << R_ECX : 0);
+    case XTD_LEAVE:
+        return 1u << R_EBP | 1u << R_ESP;
     default:
         return 0;
     }
@@ -1741,7 +1743,7 @@ static bool may_fault(const XtdInsn *in)
     case XTD_LEA:
         return false;
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
-    case XTD_RET: case XTD_STOS:
+    case XTD_RET: case XTD_STOS: case XTD_LEAVE:
         return true;
     default:
         for (int k = 0; k < 3; k++) {
@@ -1872,7 +1874,7 @@ static bool vroot(const XtdInsn *in)
     switch (in->op) {
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_JMPM: case XTD_DIV: case XTD_IDIV:
-    case XTD_STOS:
+    case XTD_STOS: case XTD_LEAVE:
         return true;
     default:
         return false;
@@ -3137,6 +3139,7 @@ static bool writes_rsp(const XtdInsn *in)
 {
     switch (in->op) {
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM: case XTD_RET:
+    case XTD_LEAVE:
         return true;
     default:
         return false;
@@ -5035,6 +5038,25 @@ static bool lower_mul(XtdUnit *u, XtdInsn *in)
         emit(u, a64_ccmp_i(true, A64_ZR, 1, 3, A64_EQ));
         u->c_normal = true;
     }
+    return true;
+}
+
+/*
+ * LEAVE in 32-bit code: the word at EBP loaded first, as POP's stack
+ * access (unordered), then ESP = EBP + 4 (W form, as x86's wraps) and EBP
+ * the word; a fault leaves both as they were.  64-bit code's is TCG's.
+ */
+static bool lower_leave(XtdUnit *u, XtdInsn *in)
+{
+    int bp = xtd_gpr[R_EBP];
+
+    if (!u->c32 || (in->ds.prefix & PREFIX_DATA)) {
+        return NO(u);
+    }
+    record(u);
+    emit(u, a64_ldst_u(2, true, XTD_T1, bp, 0));
+    emit(u, a64_addsub_i(0, false, XTD_RSP, bp, 4, false));
+    emit(u, a64_mov_r(false, bp, XTD_T1));
     return true;
 }
 
@@ -10316,6 +10338,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_mxcsr(u, in);
     case XTD_STOS:
         return lower_stos(u, in);
+    case XTD_LEAVE:
+        return lower_leave(u, in);
     default:
         return is_vec(in) ? lower_vec(u, in, i) : NO(u);
     }
