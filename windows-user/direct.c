@@ -3253,9 +3253,11 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
                          f->code == STATUS_ILLEGAL_INSTRUCTION;
             d->f.code = f->code;
             d->f.addr = f->addr;
-            d->f.access = f->access;
+            d->f.access = (rc->live & XTD_REC_RMW) &&
+                          f->access == MMU_DATA_LOAD ? MMU_DATA_STORE
+                                                     : f->access;
             d->f.maperr = !(page_get_flags(f->addr) & PAGE_VALID);
-            d->f.live = rc->live & ~XTD_REC_REPLAY;
+            d->f.live = rc->live & ~(XTD_REC_REPLAY | XTD_REC_RMW);
             d->f.replay = rc->live & XTD_REC_REPLAY;
             qatomic_inc(&xtd_stats.faults);
             return rc->stub;
