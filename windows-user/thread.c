@@ -318,8 +318,8 @@ static void free_record(XtThread *t)
     void *heap = t->heap;
 
     xt_log_flush(t);
-#ifdef TARGET_X86_64
     xt_direct_thread_end(t);
+#ifdef TARGET_X86_64
     xt_rcu_ensure();
     xt_cpu_free(cs);
 #else

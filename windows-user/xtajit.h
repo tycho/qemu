@@ -837,6 +837,8 @@ void xt_cache_files_init(CPUState *first);
  * activation); a ring push or pop into the ring's guard, recentred.
  */
 void xt_direct_init(void);
+/* The WOW64 module's, after the settings: the band at 4 GiB reserved. */
+void xt_direct_wow64_init(void);
 /* x-direct-prefault's helper, started once the settings are applied. */
 void xt_direct_prefault_start(void);
 /*

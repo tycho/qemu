@@ -16,6 +16,7 @@
 #include "exec/page-protection.h"
 #include "user/page-protection.h"
 #include "tcg/tcg.h"
+#include "tcg/startup.h"
 #include "xtajit.h"
 
 #define WOW64_TLS_WOW64INFO 10
@@ -172,6 +173,32 @@ NTSTATUS xt_continue_native(XtNativeContext *ctx)
 
 extern IMAGE_DOS_HEADER __ImageBase;
 
+/*
+ * tcg_foreign_pc with x-direct: a lookup that finds no TB for a RIP the
+ * direct engine runs leaves cpu_exec for it (XT_EXCP_DIRECT), as the x64
+ * module's does.  The exit's call follows the lookup of the same PC,
+ * whose answer it acts on.
+ */
+static bool w64_foreign_pc(CPUState *cs, vaddr pc, bool exit)
+{
+    XtThread *t = cs->opaque;
+
+    if (!exit) {
+        t->direct_seen = 0;
+        if (xt_direct_routes(t, pc)) {
+            t->direct_seen = pc;
+            return true;
+        }
+        return false;
+    }
+    if (t->direct_seen == pc) {
+        t->direct_seen = 0;
+        cs->exception_index = XT_EXCP_DIRECT;
+        return true;
+    }
+    return false;
+}
+
 /* Process-wide bring-up shared by WOW64 and the native harness. */
 int xt_process_init(bool wow64)
 {
@@ -186,7 +213,14 @@ int xt_process_init(bool wow64)
     xt_crt_process_init();
     settings = settings_string();
     xt_log_open();
+    xt_direct_init();
     xt_engine_init(settings, &init_applied, &init_rejected);
+    if (tcg_direct) {
+        xt_direct_wow64_init();
+        tcg_foreign_pc = w64_foreign_pc;
+        /* x-direct-exec=stay: the units run from cpu_exec's main loop. */
+        tcg_foreign_run = tcg_direct_stay ? xt_direct_in_exec : NULL;
+    }
     /*
      * QEMU's RCU constructor registered this thread as a reader; readers
      * exist only while the engine owns a thread (xt_acquire).
@@ -298,7 +332,7 @@ static bool is_self(HANDLE h)
 
 XTEXPORT void WINAPI BTCpuProcessTerm(HANDLE h, BOOL after, ULONG status)
 {
-    static bool cache_stats_done;
+    static bool cache_stats_done, direct_stats_done;
     bool began;
 
     if (tcg_cache_debug) {
@@ -333,6 +367,11 @@ XTEXPORT void WINAPI BTCpuProcessTerm(HANDLE h, BOOL after, ULONG status)
     if (!h && tcg_cache_mode == TCG_CACHE_ON && cache_dump && xt_tls_ready()) {
         cache_dump = false;
         xt_cache_dump();
+    }
+    if (!h && !direct_stats_done &&
+        (xt_exit_report || getenv("XTCG_DIRECT_STATS"))) {
+        direct_stats_done = true;
+        xt_direct_print_stats();
     }
     /* A process ending itself never returns from the "before" call. */
     if (xt_log_handle() && xt_tls_ready()) {

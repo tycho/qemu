@@ -102,7 +102,6 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
         f->busy = 0;
         siglongjmp(t->adapter_jmp, 1);
     }
-#ifdef TARGET_X86_64
     /*
      * A direct unit's access: a write to a page QEMU protected for its
      * translations is unprotected and retried; anything else resumes the
@@ -142,7 +141,6 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
         f->ctx.Pc = stub;
         xt_continue_native(&f->ctx);
     }
-#endif
     /*
      * The check a TB emits of its own code, at its entry, read a page gone
      * since: resume at the TB's path that discards it, with the registers
@@ -362,9 +360,12 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
     /*
      * A 32-bit guest's accesses are below 4 GiB.  x64 code reaches the
      * whole 64-bit space, the kernel's half and non-canonical addresses
-     * included, and its faults there are its own.
+     * included, and its faults there are its own.  A direct unit's are
+     * classified first (XT_ACT_DIRECT): its return ring lies above 4 GiB,
+     * and its accesses' host addresses may (CH-123's folding).
      */
-    if (TARGET_LONG_BITS == 32 && addr > guest_addr_max) {
+    if (TARGET_LONG_BITS == 32 && addr > guest_addr_max &&
+        t->active != XT_ACT_DIRECT) {
         return false;
     }
     pc = ctx->Pc;
@@ -424,11 +425,14 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
         hpc = pc;
         access = adjust_signal_pc(&hpc, is_write);
         break;
-#ifdef TARGET_X86_64
     case XT_ACT_DIRECT:
         /*
          * A direct unit's guest access; a ring push or pop into the ring's
-         * guard is recentred and retried here.
+         * guard is recentred and retried here.  The rest are guest
+         * accesses: in the WOW64 module the guest address is the host
+         * address's low 32 bits, wherever x86's 32-bit sum would have
+         * wrapped (the kernel's half below 0, the reserved band above
+         * 4 GiB).
          */
         if (!xt_direct_pc(pc)) {
             return false;
@@ -436,11 +440,13 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
         if (!cross && xt_direct_ring_fault(t, addr, ctx)) {
             return true;
         }
+        if (TARGET_LONG_BITS == 32) {
+            addr = (uint32_t)addr;
+        }
         kind = XT_FK_DIRECT;
         hpc = pc;
         access = is_write ? MMU_DATA_STORE : MMU_DATA_LOAD;
         break;
-#endif
     default:
         return false;
     }
