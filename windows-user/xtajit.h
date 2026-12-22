@@ -512,6 +512,7 @@ void xt_record_tp_publish(void);
 /* thread.c */
 void *xt_alloc_high(size_t len);
 bool xt_tls_ready(void);
+void NTAPI RtlGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER);
 void xt_tls_attach(void);
 void xt_emutls_init(void);
 bool xt_syscalls_ready(void);

@@ -19,6 +19,7 @@ windows_user_ss.add(files(
   'runtime/heap.c',
   'runtime/kernel32.c',
   'runtime/libc.c',
+  'runtime/random.c',
 ))
 # The WOW64 interface for i386; ntdll's ARM64EC interface for x86_64.
 windows_user_ss.add(when: 'TARGET_X86_64',

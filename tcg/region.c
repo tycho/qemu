@@ -81,6 +81,7 @@ struct tcg_region_state {
     /* fields protected by the lock */
     size_t current; /* current region index */
     size_t agg_size_full; /* aggregate size of full regions */
+    size_t committed; /* Windows: regions with memory committed */
 };
 
 static struct tcg_region_state region;
@@ -394,6 +395,29 @@ static void tcg_region_bounds(size_t curr_region, void **pstart, void **pend)
     *pend = end;
 }
 
+/*
+ * On Windows, committed memory counts against the system's limit whether
+ * it is touched or not, so a region is committed when it is first
+ * assigned.  The guard page after it stays reserved: any access faults.
+ */
+static bool tcg_region_commit(size_t curr_region)
+{
+#if defined(_WIN32) && !defined(USE_STATIC_CODE_GEN_BUFFER)
+    void *start, *end;
+
+    if (curr_region < region.committed) {
+        return true;
+    }
+    tcg_region_bounds(curr_region, &start, &end);
+    if (!VirtualAlloc(start, end - start, MEM_COMMIT,
+                      PAGE_EXECUTE_READWRITE)) {
+        return false;
+    }
+    region.committed = curr_region + 1;
+#endif
+    return true;
+}
+
 static void tcg_region_assign(TCGContext *s, size_t curr_region)
 {
     void *start, *end;
@@ -411,7 +435,7 @@ static void tcg_region_assign(TCGContext *s, size_t curr_region)
 
 static bool tcg_region_alloc__locked(TCGContext *s)
 {
-    if (region.current == region.n) {
+    if (region.current == region.n || !tcg_region_commit(region.current)) {
         return false;
     }
     tcg_region_assign(s, region.current);
@@ -609,12 +633,12 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
         return -1;
     }
 
-    buf = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT,
-                             PAGE_EXECUTE_READWRITE);
+    /* Reserved only: tcg_region_commit commits the regions put to use. */
+    buf = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (buf == NULL) {
         error_setg_win32(errp, GetLastError(),
                          "allocate %zu bytes for jit buffer", size);
-        return false;
+        return -1;
     }
 
     region.start_aligned = buf;
@@ -910,10 +934,13 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
                 exit(1);
             }
         }
+#ifndef _WIN32
+        /* On Windows the guard pages are never committed. */
         if (have_prot != 0) {
             /* Guard pages are nice for bug detection but are not essential. */
             (void)qemu_mprotect_none(end, page_size);
         }
+#endif
     }
 
     tcg_region_trees_init();

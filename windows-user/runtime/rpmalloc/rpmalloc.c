@@ -192,6 +192,8 @@ madvise(caddr_t, size_t, int);
 #define MEDIUM_PAGE_SIZE_SHIFT 22
 #define MEDIUM_PAGE_SIZE (1 << MEDIUM_PAGE_SIZE_SHIFT)
 #define MEDIUM_PAGE_MASK (~((uintptr_t)MEDIUM_PAGE_SIZE - 1))
+//! A medium page's memory is committed in steps of this size, as its blocks are first used
+#define MEDIUM_COMMIT_STEP (64 * 1024)
 #define LARGE_PAGE_SIZE_SHIFT 26
 #define LARGE_PAGE_SIZE (1 << LARGE_PAGE_SIZE_SHIFT)
 #define LARGE_PAGE_MASK (~((uintptr_t)LARGE_PAGE_SIZE - 1))
@@ -415,6 +417,8 @@ struct page_t {
 	uint32_t has_aligned_block : 1;
 	//! Fast combination flag for either huge, fully allocated or has aligned blocks
 	uint32_t generic_free : 1;
+	//! Medium pages: number of steps committed, from the page's start
+	uint32_t commit_steps : 8;
 	//! Local free list count
 	uint32_t local_free_count;
 	//! Local free list
@@ -1098,6 +1102,10 @@ page_commit_memory_pages(page_t* page) {
 		return;
 	void* extra_page = pointer_offset(page, global_config.page_size);
 	size_t extra_page_size = page_get_size(page) - global_config.page_size;
+	if (page->page_type == PAGE_MEDIUM) {
+		extra_page_size = MEDIUM_COMMIT_STEP - global_config.page_size;
+		page->commit_steps = 1;
+	}
 	global_memory_interface->memory_commit(extra_page, extra_page_size);
 	page->is_decommitted = 0;
 #if ENABLE_DECOMMIT
@@ -1242,10 +1250,27 @@ page_push_local_free_to_heap(page_t* page) {
 	page->local_free_count = 0;
 }
 
+//! Commit a medium page's memory up to the end of the given block
+static inline void
+page_commit_block(page_t* page, block_t* block) {
+	size_t end = (size_t)pointer_diff(block, page) + page->block_size;
+	size_t committed = (size_t)page->commit_steps * MEDIUM_COMMIT_STEP;
+	if (end <= committed)
+		return;
+	uint32_t steps = (uint32_t)((end + MEDIUM_COMMIT_STEP - 1) / MEDIUM_COMMIT_STEP);
+	global_memory_interface->memory_commit(pointer_offset(page, committed),
+	                                       (size_t)steps * MEDIUM_COMMIT_STEP - committed);
+	page->commit_steps = steps;
+}
+
 static NOINLINE void*
 page_initialize_blocks(page_t* page) {
 	rpmalloc_assert(page->block_initialized < page->block_count, "Block initialization internal failure");
 	block_t* block = page_block(page, page->block_initialized);
+#if ENABLE_DECOMMIT
+	if (page->page_type == PAGE_MEDIUM)
+		page_commit_block(page, block);
+#endif
 	++page->block_initialized;
 	++page->block_used;
 
@@ -1346,7 +1371,9 @@ span_allocate_page(span_t* span) {
 #if ENABLE_DECOMMIT
 	// The first page is always committed on initial span map of memory
 	if (span->page_initialized)
-		global_memory_interface->memory_commit(page, span->page_size);
+		global_memory_interface->memory_commit(
+		    page, span->page_type == PAGE_MEDIUM ? MEDIUM_COMMIT_STEP : span->page_size);
+	page->commit_steps = 1;
 #endif
 	++span->page_initialized;
 
@@ -1598,7 +1625,7 @@ heap_get_span(heap_t* heap, page_type_t page_type) {
 			page_address_mask = LARGE_PAGE_MASK;
 		}
 #if ENABLE_DECOMMIT
-		global_memory_interface->memory_commit(span, page_size);
+		global_memory_interface->memory_commit(span, page_type == PAGE_MEDIUM ? MEDIUM_COMMIT_STEP : page_size);
 #endif
 		span->heap = heap;
 		span->page_type = page_type;
