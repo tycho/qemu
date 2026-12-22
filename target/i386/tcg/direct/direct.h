@@ -48,6 +48,8 @@ typedef enum XtdOp {
     XTD_SBB,
     XTD_ROL,
     XTD_ROR,
+    XTD_RCL,
+    XTD_RCR,
     XTD_BSF,
     XTD_BSR,
     XTD_TZCNT,
