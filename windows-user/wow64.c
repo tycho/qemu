@@ -46,7 +46,8 @@ NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
  * The fork's defaults for the module, where the host can do them;
  * XTAJIT_SETTINGS overrides them.
  */
-#define XT_SCAFFOLD "smc=check,cache=files,partrans=on,direct=on"
+#define XT_SCAFFOLD                                                       \
+    "smc=check,cache=files,partrans=on,direct=on,direct-resident=entry"
 #endif
 
 /*
