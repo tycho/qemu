@@ -172,7 +172,10 @@ NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
 extern IMAGE_DOS_HEADER __ImageBase;
 
 #ifndef XT_SCAFFOLD
-/* The fork's defaults for the module; XTAJIT_SETTINGS overrides them. */
+/*
+ * The fork's defaults for the module, where the host can do them;
+ * XTAJIT_SETTINGS overrides them.
+ */
 #define XT_SCAFFOLD                                                       \
     "smc=check,cache=files,ecinline=on,partrans=on,ncfpcr=guest,direct=on," \
     "direct-exec=stay,direct-cache=copies,direct-prefault=on,"            \
@@ -398,15 +401,14 @@ static bool init_syscalls(void)
     return true;
 }
 
-/* Settings: the scaffold, then XTAJIT_SETTINGS, which may override it. */
+/* The settings asked for, XTAJIT_SETTINGS. */
 static char *settings_string(void)
 {
     WCHAR w[1024];
     size_t n = 0;
-    GString *s = g_string_new(XT_SCAFFOLD);
+    GString *s = g_string_new(NULL);
 
     if (xt_env(L"XTAJIT_SETTINGS", w, ARRAY_SIZE(w), &n) && n) {
-        g_string_append_c(s, ',');
         for (size_t i = 0; i < n; i++) {
             g_string_append_c(s, (char)w[i]);
         }
@@ -703,7 +705,7 @@ static int process_init(void)
                       (const void *)xt_ec_exit_native_env_inj :
                       (const void *)xt_ec_exit_native_env;
     xt_direct_init();
-    xt_engine_init(settings, &init_applied, &init_rejected);
+    xt_engine_init(XT_SCAFFOLD, settings, &init_applied, &init_rejected);
     xt_ec_fast_asm = ec_fast_asm_ok();
     if (xtd_fast && xt_ec_fast_asm && !xt_inject_point) {
         xtd_out_fast = XTD_OUT_FAST | (xtd_lean ? XTD_OUT_LEAN : 0);
