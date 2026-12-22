@@ -4,7 +4,8 @@
  *
  * In a WOW64 process everything below 4 GiB is the guest's address
  * space, so the allocator maps its spans above it, as xt_alloc_high
- * does.  rpmalloc reserves a span and commits its pages as it uses them;
+ * does.  rpmalloc reserves a span and commits its pages as it uses them,
+ * a page of blocks above 4 KiB (4 MiB) in steps of 64 KiB;
  * a block above 256 KiB is a mapping of its own (ENABLE_LARGE_PAGES), as
  * a page for such blocks is 64 MiB, committed whole by every thread that
  * asks for one.
@@ -49,6 +50,19 @@ static __thread bool own_op;
 bool xt_heap_own_op(void)
 {
     return own_op;
+}
+
+/*
+ * The same for the module's other reserved memory, which it commits as it
+ * grows (VirtualAlloc, runtime/kernel32.c): TCG's code buffer, under its
+ * region lock, and x-direct's code and arrays.
+ */
+bool xt_heap_own_op_set(bool on)
+{
+    bool was = own_op;
+
+    own_op = on;
+    return was;
 }
 
 static void *high_map(size_t size, size_t align, size_t *offset,
