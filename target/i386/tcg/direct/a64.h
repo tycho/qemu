@@ -415,6 +415,18 @@ static inline uint32_t a64_ldr_post(int rt, int rn, int imm9)
     return 0xf8400400 | ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
 }
 
+/* STR Wt, [Xn, #imm9]! (pre-index) */
+static inline uint32_t a64_str_pre_w(int rt, int rn, int imm9)
+{
+    return 0xb8000c00 | ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
+}
+
+/* LDR Wt, [Xn], #imm9 (post-index) */
+static inline uint32_t a64_ldr_post_w(int rt, int rn, int imm9)
+{
+    return 0xb8400400 | ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
+}
+
 /* STRB/STRH/STR Wt/STR Xt (SIZE 0-3), [Xn], #imm9 (post-index) */
 static inline uint32_t a64_str_post_sz(int size, int rt, int rn, int imm9)
 {
@@ -477,6 +489,17 @@ static inline uint32_t a64_cb(bool nz, bool sf, int rt, int offset)
 static inline uint32_t a64_br(int rn)
 {
     return 0xd61f0000 | (rn << 5);
+}
+
+static inline uint32_t a64_blr(int rn)
+{
+    return 0xd63f0000 | (rn << 5);
+}
+
+/* MRS Xt, NZCV */
+static inline uint32_t a64_mrs_nzcv(int rt)
+{
+    return 0xd53b4200 | rt;
 }
 
 /*

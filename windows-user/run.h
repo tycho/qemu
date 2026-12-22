@@ -67,14 +67,12 @@ static inline QEMU_ALWAYS_INLINE int xt_run_tcg(XtThread *t, CPUState *cs)
 static inline QEMU_ALWAYS_INLINE int xt_run_direct(XtThread *t, CPUState *cs,
                                                    int trapnr)
 {
-#ifdef TARGET_X86_64
     while (unlikely(trapnr == XT_EXCP_DIRECT)) {
         trapnr = xt_direct_run(t, false);
         if (trapnr < 0) {
             trapnr = xt_run_tcg(t, cs);
         }
     }
-#endif
     return trapnr;
 }
 
@@ -87,11 +85,9 @@ static inline QEMU_ALWAYS_INLINE int xt_run_exec(XtThread *t, CPUState *cs)
 {
     int trapnr = -1;
 
-#ifdef TARGET_X86_64
     if (tcg_direct) {
         trapnr = xt_direct_run(t, true);
     }
-#endif
     if (trapnr < 0) {
         trapnr = xt_run_tcg(t, cs);
     }

@@ -837,6 +837,8 @@ void xt_cache_files_init(CPUState *first);
  * activation); a ring push or pop into the ring's guard, recentred.
  */
 void xt_direct_init(void);
+/* The WOW64 module's, after the settings: the band at 4 GiB reserved. */
+void xt_direct_wow64_init(void);
 /* x-direct-prefault's helper, started once the settings are applied. */
 void xt_direct_prefault_start(void);
 /*
@@ -846,6 +848,8 @@ void xt_direct_prefault_start(void);
  */
 void xtd_mod_enter(void *state, uintptr_t code, CPUX86State *env);
 extern char xtd_mod_exit[];
+/* direct-asm32.S: 32-bit units' call stub (xtd_call_stub). */
+void xtd_call32(void);
 /*
  * arm64ec.S: the units' way out (the dispatcher's miss path): a call to
  * native code leaves from there when it can (xtd_fast), else
