@@ -320,6 +320,16 @@ void xt_cache_fault(int64_t code)
     }
 }
 
+bool xt_code_read(void *dst, vaddr src, size_t len)
+{
+    int64_t r = tcg_cache_gcopy(dst, (const void *)(uintptr_t)src, len);
+
+    if (r) {
+        xt_cache_fault(r);
+    }
+    return !r;
+}
+
 /*
  * Testing (cacheinj=): every eighth comparison of a candidate's bytes, a
  * native change to the page Windows doesn't notify, undone afterwards:
