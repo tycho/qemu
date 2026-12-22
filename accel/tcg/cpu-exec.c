@@ -686,11 +686,15 @@ static void *region_sampler(void *opaque)
             quiet = 0;
         }
         qatomic_inc(&region_sample_gen);
-        WITH_RCU_READ_LOCK_GUARD() {
-            CPU_FOREACH(cpu) {
-                qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
-            }
+        /*
+         * Under the list lock, not RCU alone: this stores to each CPU,
+         * and a user may free a CPU as soon as it leaves the list.
+         */
+        cpu_list_lock();
+        CPU_FOREACH(cpu) {
+            qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
         }
+        cpu_list_unlock();
     }
     return NULL;
 }

@@ -1344,6 +1344,8 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
     }
 
     h = tb_jmp_cache_hash_func(tb->pc);
+    /* A thread's CPU and its jump cache may be leaving meanwhile. */
+    RCU_READ_LOCK_GUARD();
     CPU_FOREACH(cpu) {
         CPUJumpCache *jc = cpu->tb_jmp_cache;
 
