@@ -697,7 +697,8 @@ static QemuMutex cpu_create_mutex;
  * Arm's own x86 emulator offers, all of which TCG implements.  WOW64's
  * has no XSAVE or AVX: its context has no place for the YMM state.  The
  * x64 module's AVX2 model adds what Windows' emulator offers x64 code,
- * but RDRAND and FSGSBASE (which would move GS off the TEB).
+ * but FSGSBASE (which would move GS off the TEB).  RDRAND and RDSEED are in
+ * every model, in software (runtime/random.c).
  *
  * Its max model is QEMU's, without what Windows' x64 contexts can't
  * carry or the module can't give:
@@ -706,8 +707,6 @@ static QemuMutex cpu_create_mutex;
  *     picks MPX);
  *   - FSGSBASE: a GS base the guest set wouldn't survive a context, which
  *     takes GS from the TEB;
- *   - RDRAND and RDSEED: QEMU takes their numbers from the host's
- *     generator through a call the module's runtime doesn't provide;
  *   - MONITOR and MWAIT: kernel instructions in practice;
  *   - ERMS and the fast short string features (FSRM, FZRM, FSRS, FSRC):
  *     REP MOVS and STOS take a helper call and more per instruction, so
@@ -717,20 +716,47 @@ static QemuMutex cpu_create_mutex;
 #ifdef TARGET_X86_64
 #define XT_CPU_X64                                                      \
     "qemu64,ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on," \
-    "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on"
+    "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on,rdrand=on," \
+    "rdseed=on"
 const char *xt_cpu_model = XT_CPU_X64;
 static const char xt_cpu_model_avx2[] =
     XT_CPU_X64 ",xsave=on,avx=on,avx2=on,fma=on,f16c=on,bmi1=on,bmi2=on,"
     "movbe=on,abm=on";
 static const char xt_cpu_model_max[] =
-    "max,apxf=off,mpx=off,pku=off,fsgsbase=off,rdrand=off,rdseed=off,"
+    "max,apxf=off,mpx=off,pku=off,fsgsbase=off,"
     "monitor=off,erms=off,fsrm=off,fzrm=off,fsrs=off,fsrc=off";
 #else
 const char *xt_cpu_model =
     "qemu32,ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on,"
-    "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on";
+    "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on,rdrand=on,"
+    "rdseed=on";
 #endif
 static const char *cpu_type;
+
+/*
+ * One package of as many single-threaded cores as Windows has CPUs, which
+ * CPUID.1:EDX.HTT and the topology leaves then tell of.
+ */
+static unsigned host_cpus(void)
+{
+    static unsigned n;
+    XtBasicInfo sbi;
+
+    if (!n) {
+        n = NtQuerySystemInformation(SystemBasicInformation, &sbi,
+                                     sizeof(sbi), NULL) < 0 ||
+            sbi.NumberOfProcessors < 1 ? 1 : sbi.NumberOfProcessors;
+    }
+    return n;
+}
+
+uint32_t cpu_get_processor_number(void)
+{
+    PROCESSOR_NUMBER n;
+
+    RtlGetCurrentProcessorNumberEx(&n);
+    return n.Group * 64 + n.Number;
+}
 
 /* A CPU for the calling thread, in parallel mode from the start. */
 CPUState *xt_cpu_new(void)
@@ -738,7 +764,9 @@ CPUState *xt_cpu_new(void)
     CPUState *cs;
 
     qemu_mutex_lock(&cpu_create_mutex);
-    cs = cpu_create(cpu_type);
+    cs = CPU(object_new(cpu_type));
+    cpu_env(cs)->topo_info.cores_per_module = host_cpus();
+    qdev_realize(DEVICE(cs), NULL, &error_fatal);
     /* Resettable keeps the phase of a reset in progress in a global. */
     cpu_reset(cs);
     qemu_mutex_unlock(&cpu_create_mutex);
@@ -1213,6 +1241,9 @@ int xt_engine_init(const char *defaults, const char *settings,
         break;
     }
 #endif
+    if (!xt_random_init()) {
+        xt_log_text("random: no key from Windows, RDRAND will fail\n");
+    }
     cpu_type = parse_cpu_option(xt_cpu_model);
 
     set_preferred_target_page_bits(ctz32(qemu_real_host_page_size()));
