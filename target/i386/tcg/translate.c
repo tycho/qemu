@@ -3577,12 +3577,12 @@ static void gen_sty_env_A0(DisasContext *s, int offset, bool align)
 
 /*
  * tcg_tsc_counter: RDTSC (and RDTSCP's TSC) without a helper: the host
- * counter scaled to the guest's 1 GHz TSC (host/counter.h), in system
- * mode plus the vCPU's offset (and SVM's, as helper_rdtsc).  With @ordered
- * the counter isn't read before earlier instructions complete.  The
- * helper stays for the SVM intercept, icount, and, checked at run time
- * outside ring 0, CR4.TSD.  Returns false, emitting nothing, where the
- * helper is needed.
+ * counter scaled to the guest's TSC (host/counter.h: to 1 GHz, but in the
+ * Windows modules), in system mode plus the vCPU's offset (and SVM's, as
+ * helper_rdtsc).  With @ordered the counter isn't read before earlier
+ * instructions complete.  The helper stays for the SVM intercept, icount,
+ * and, checked at run time outside ring 0, CR4.TSD.  Returns false,
+ * emitting nothing, where the helper is needed.
  */
 static bool gen_tsc_counter(DisasContext *s, bool ordered)
 {

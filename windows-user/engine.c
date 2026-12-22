@@ -35,6 +35,7 @@
 #include "exec/gdbstub.h"
 #include "disas/disas.h"
 #include "host/cpuinfo.h"
+#include "host/counter.h"
 #include "xtajit.h"
 #ifdef TARGET_X86_64
 #include "arm64ec.h"
@@ -52,6 +53,13 @@ NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR, PSIZE_T,
 NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
                                     PSIZE_T);
 NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
+NTSTATUS NTAPI NtPowerInformation(int, PVOID, ULONG, PVOID, ULONG);
+
+/* PROCESSOR_POWER_INFORMATION, one for each CPU of the caller's group */
+#define XT_PROCESSOR_INFORMATION 11
+typedef struct {
+    ULONG number, max_mhz, current_mhz, mhz_limit, max_idle, current_idle;
+} XtProcessorPower;
 
 /*
  * The mmap lock: recursive per thread, as in linux-user/mmap.c.  It
@@ -579,6 +587,8 @@ const GDBFeature *gdb_find_static_feature(const char *xmlname)
  * stub) and 0x81 (the host counter).
  */
 #define GDT_ENTRIES 16
+/* x64 Windows' task register, which STR gives any program */
+#define KERNEL_TR 0x40
 static uint64_t *gdt;
 static uint32_t *idt;
 
@@ -646,6 +656,7 @@ static void setup_mode(CPUX86State *env)
     env->gdt.limit = GDT_ENTRIES * 8 - 1;
     env->idt.base = (uintptr_t)idt;
     env->idt.limit = 256 * 16 - 1;
+    env->tr.selector = KERNEL_TR;
 }
 #else
 static void setup_tables(void)
@@ -686,7 +697,9 @@ static void setup_mode(CPUX86State *env)
     env->gdt.base = (uintptr_t)gdt;
     env->gdt.limit = GDT_ENTRIES * 8 - 1;
     env->idt.base = (uintptr_t)idt;
-    env->idt.limit = 256 * 8 - 1;
+    /* SIDT gives the 64-bit kernel's; the entries past ours aren't read. */
+    env->idt.limit = 256 * 16 - 1;
+    env->tr.selector = KERNEL_TR;
 }
 #endif
 
@@ -696,17 +709,15 @@ static QemuMutex cpu_create_mutex;
  * The guest's CPU: QEMU's qemu32 or qemu64 with the features Windows on
  * Arm's own x86 emulator offers, all of which TCG implements.  WOW64's
  * has no XSAVE or AVX: its context has no place for the YMM state.  The
- * x64 module's AVX2 model adds what Windows' emulator offers x64 code,
- * but FSGSBASE (which would move GS off the TEB).  RDRAND and RDSEED are in
- * every model, in software (runtime/random.c).
+ * x64 module's AVX2 model adds what Windows' emulator offers x64 code.
+ * With FSGSBASE the FS base is the program's own and GS stays the TEB.
+ * RDRAND and RDSEED are in every model, in software (runtime/random.c).
  *
  * Its max model is QEMU's, without what Windows' x64 contexts can't
  * carry or the module can't give:
  *   - APX, MPX and PKU: their XSAVE state would be live and lost at every
  *     context Windows saves, edits or restores (without APX alone, max
  *     picks MPX);
- *   - FSGSBASE: a GS base the guest set wouldn't survive a context, which
- *     takes GS from the TEB;
  *   - MONITOR and MWAIT: kernel instructions in practice;
  *   - ERMS and the fast short string features (FSRM, FZRM, FSRS, FSRC):
  *     REP MOVS and STOS take a helper call and more per instruction, so
@@ -717,13 +728,13 @@ static QemuMutex cpu_create_mutex;
 #define XT_CPU_X64                                                      \
     "qemu64,ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on," \
     "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on,rdrand=on," \
-    "rdseed=on"
+    "rdseed=on,fsgsbase=on"
 const char *xt_cpu_model = XT_CPU_X64;
 static const char xt_cpu_model_avx2[] =
     XT_CPU_X64 ",xsave=on,avx=on,avx2=on,fma=on,f16c=on,bmi1=on,bmi2=on,"
     "movbe=on,abm=on";
 static const char xt_cpu_model_max[] =
-    "max,apxf=off,mpx=off,pku=off,fsgsbase=off,"
+    "max,apxf=off,mpx=off,pku=off,"
     "monitor=off,erms=off,fsrm=off,fzrm=off,fsrs=off,fsrc=off";
 #else
 const char *xt_cpu_model =
@@ -750,6 +761,52 @@ static unsigned host_cpus(void)
     return n;
 }
 
+static uint64_t counter_freq(void)
+{
+    uint64_t freq;
+
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+}
+
+/*
+ * The TSC at the speed Windows gives for the CPU, as on an x86 CPU and
+ * under Windows' own emulator: programs take one for the other when they
+ * turn ticks into time.  The host's counter times the largest whole number
+ * that stays within the fastest CPU's speed; at 1 GHz, as elsewhere in
+ * QEMU, where Windows doesn't say or the counter is as fast.  Before
+ * anything is translated.
+ */
+static void tsc_rate_init(void)
+{
+    unsigned n = host_cpus();
+    g_autofree XtProcessorPower *p = g_new0(XtProcessorPower, n);
+    uint64_t mhz = 0, mult;
+
+    if (NtPowerInformation(XT_PROCESSOR_INFORMATION, NULL, 0, p,
+                           n * sizeof(*p)) < 0) {
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        mhz = MAX(mhz, p[i].max_mhz);
+    }
+    mult = mhz * 1000000 / counter_freq();
+    if (mult > 1 && mult <= UINT32_MAX) {
+        host_counter_mult = mult;
+        host_counter_shift = 0;
+    }
+}
+
+uint32_t cpu_tsc_ratio(uint32_t *crystal)
+{
+    if (host_counter_shift) {
+        *crystal = NANOSECONDS_PER_SECOND;
+        return 1;
+    }
+    *crystal = counter_freq();
+    return host_counter_mult;
+}
+
 uint32_t cpu_get_processor_number(void)
 {
     PROCESSOR_NUMBER n;
@@ -771,6 +828,12 @@ CPUState *xt_cpu_new(void)
     cpu_reset(cs);
     qemu_mutex_unlock(&cpu_create_mutex);
     setup_mode(cpu_env(cs));
+    /*
+     * Windows starts threads with the x87 rounding to 53 bits, where reset
+     * and FNINIT leave 64.  An ARM64EC thread begins in native code, so no
+     * context brings the guest's control word.
+     */
+    cpu_set_fpuc(cpu_env(cs), 0x27f);
     cs->tcg_cflags |= CF_PARALLEL;
     return cs;
 }
@@ -1241,6 +1304,7 @@ int xt_engine_init(const char *defaults, const char *settings,
         break;
     }
 #endif
+    tsc_rate_init();
     if (!xt_random_init()) {
         xt_log_text("random: no key from Windows, RDRAND will fail\n");
     }

@@ -235,6 +235,10 @@ typedef struct XtThread {
     /* x-direct: the direct engine's per-thread state (direct.c) */
     struct XtDirectThread *direct;
     vaddr direct_seen;      /* ec_foreign_pc: a RIP the engine routes */
+#ifdef TARGET_X86_64
+    vaddr bp_raised;        /* the last breakpoint raised (xt_ec_begin) */
+    uint64_t dr[4], dr7;    /* DR0-DR3 and DR7 as last set */
+#endif
     XtEvent ring[XT_RING];
 } XtThread;
 
@@ -604,7 +608,7 @@ static inline bool xt_ec_seg_loaded(XtThread *t, X86Seg r, int sel)
     const SegmentCache *s = &t->env->segs[r];
 
     return s->selector == sel &&
-           s->base == (r == R_GS ? (uintptr_t)t->teb : 0);
+           (r == R_FS || s->base == (r == R_GS ? (uintptr_t)t->teb : 0));
 }
 
 /* The selectors an entry from native code loads (xt_ec_import_entry). */
@@ -819,6 +823,11 @@ void xt_cache_init(void);
 bool xt_is_own_image(const void *alloc_base);
 void xt_cache_forget(int kind, vaddr start, vaddr last);
 void xt_cache_fault(int64_t code);
+/*
+ * LEN bytes of guest memory at SRC to DST, false if they can't be read.  A
+ * guard page isn't read, and keeps its guard for the guest's own access.
+ */
+bool xt_code_read(void *dst, vaddr src, size_t len);
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);

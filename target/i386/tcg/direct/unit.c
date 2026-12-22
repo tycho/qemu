@@ -2499,10 +2499,13 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         return address32(u, in, base_out, off_out, ordered, scale, plain);
     }
 
-    /* 32-bit addressing: a LEA's alone, which truncates the address. */
+    /*
+     * 32-bit addressing: a LEA's alone, which truncates the address.  GS is
+     * the TEB, in x18; FS, whose base WRFSBASE sets and hardly any code
+     * uses, is TCG's.
+     */
     if ((in->ds.aflag != MO_64 && in->op != XTD_LEA) ||
-        (in->ds.override >= 0 && in->ds.override != R_FS &&
-         in->ds.override != R_GS)) {
+        (in->ds.override >= 0 && in->ds.override != R_GS)) {
         return NO(u);
     }
     *ordered = !(m->base == R_ESP && m->index < 0);
@@ -10971,8 +10974,7 @@ static bool lower_nop(XtdUnit *u, XtdInsn *in)
     bool ordered;
 
     if (!in->d.op[0].has_ea || dt_off("prfm") || in->ds.aflag != MO_64 ||
-        (in->ds.override >= 0 && in->ds.override != R_FS &&
-         in->ds.override != R_GS)) {
+        (in->ds.override >= 0 && in->ds.override != R_GS)) {
         return true;
     }
     if (in->d.b == 0x18 && reg < 4) {                 /* 0F 18 */
