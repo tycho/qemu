@@ -575,10 +575,10 @@ HLOCAL WINAPI LocalFree(HLOCAL p)
     return NULL;
 }
 
-/* crypto/random-platform.c: no provider, as on a host without one. */
+/* crypto/random-platform.c: no provider, but the module's own generator. */
 WINBOOL WINAPI CryptGenRandom(ULONG_PTR prov, DWORD len, uint8_t *buf)
 {
-    return FALSE;
+    return xt_random_bytes(buf, len);
 }
 
 XT_IMPORT_SLOT(InitializeSRWLock);

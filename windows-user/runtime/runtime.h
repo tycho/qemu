@@ -135,6 +135,10 @@ void xt_heap_thread_fini(void);
 void *xt_heap_aligned(size_t size, size_t align);
 bool xt_heap_own_op(void);
 
+/* Random numbers (random.c): false without a key from Windows. */
+bool xt_random_init(void);
+bool xt_random_bytes(void *buf, size_t len);
+
 /* stdio.c: the process's standard error, and a fatal error */
 void xt_stderr_write(const void *p, size_t n);
 G_NORETURN void xt_fatal(const char *what);

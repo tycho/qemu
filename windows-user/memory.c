@@ -354,6 +354,7 @@ static uint64_t cpuid_features(CPUX86State *env)
      1ull << PF_XMMI64_INSTRUCTIONS_AVAILABLE |                          \
      1ull << PF_NX_ENABLED |                                             \
      1ull << PF_SSE3_INSTRUCTIONS_AVAILABLE |                            \
+     1ull << PF_RDRAND_INSTRUCTION_AVAILABLE |                           \
      1ull << PF_COMPARE_EXCHANGE128 |                                    \
      1ull << PF_RDTSCP_INSTRUCTION_AVAILABLE |                           \
      1ull << PF_SSSE3_INSTRUCTIONS_AVAILABLE |                           \
