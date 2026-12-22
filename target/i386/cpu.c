@@ -9536,6 +9536,15 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *ecx = NANOSECONDS_PER_SECOND;
 #endif
             *edx = 0;
+#ifdef CONFIG_WINDOWS_USER
+        } else if (index == 0x16 && index <= env->cpuid_level) {
+            /* The base and highest speed, and the bus's, in MHz */
+            uint32_t crystal, ratio = cpu_tsc_ratio(&crystal);
+
+            *eax = *ebx = (uint64_t)crystal * ratio / 1000000;
+            *ecx = 100;
+            *edx = 0;
+#endif
         }
     }
 }
