@@ -587,6 +587,8 @@ const GDBFeature *gdb_find_static_feature(const char *xmlname)
  * stub) and 0x81 (the host counter).
  */
 #define GDT_ENTRIES 16
+/* x64 Windows' task register, which STR gives any program */
+#define KERNEL_TR 0x40
 static uint64_t *gdt;
 static uint32_t *idt;
 
@@ -654,6 +656,7 @@ static void setup_mode(CPUX86State *env)
     env->gdt.limit = GDT_ENTRIES * 8 - 1;
     env->idt.base = (uintptr_t)idt;
     env->idt.limit = 256 * 16 - 1;
+    env->tr.selector = KERNEL_TR;
 }
 #else
 static void setup_tables(void)
@@ -694,7 +697,9 @@ static void setup_mode(CPUX86State *env)
     env->gdt.base = (uintptr_t)gdt;
     env->gdt.limit = GDT_ENTRIES * 8 - 1;
     env->idt.base = (uintptr_t)idt;
-    env->idt.limit = 256 * 8 - 1;
+    /* SIDT gives the 64-bit kernel's; the entries past ours aren't read. */
+    env->idt.limit = 256 * 16 - 1;
+    env->tr.selector = KERNEL_TR;
 }
 #endif
 
