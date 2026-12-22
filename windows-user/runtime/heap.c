@@ -4,8 +4,8 @@
  *
  * In a WOW64 process everything below 4 GiB is the guest's address
  * space, so the allocator maps its spans above it, as xt_alloc_high
- * does.  rpmalloc reserves a span and commits its pages as it uses them,
- * a page of blocks above 4 KiB (4 MiB) in steps of 64 KiB;
+ * does.  rpmalloc reserves a span and commits its pages (64 KiB, or 4 MiB
+ * for blocks above 4 KiB) in steps of 16 KiB, as it uses them;
  * a block above 256 KiB is a mapping of its own (ENABLE_LARGE_PAGES), as
  * a page for such blocks is 64 MiB, committed whole by every thread that
  * asks for one.
