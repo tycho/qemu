@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "tcg/tcg-cache.h"
 #include "qemu/module.h"
 #include "qemu/error-report.h"
@@ -811,7 +812,12 @@ static void reject(const char *setting, Error *err)
     error_free(err);
 }
 
-static void set_settings(Object *accel, const char *settings)
+/*
+ * Apply SETTINGS (comma-separated).  With DEFAULTS they are the module's
+ * own: one the property refuses, such as a feature this CPU lacks, stays
+ * at QEMU's value, with a line in the log.  One asked for is refused.
+ */
+static void set_settings(Object *accel, const char *settings, bool defaults)
 {
     char **kv = g_strsplit(settings, ",", 0);
 
@@ -1001,6 +1007,13 @@ static void set_settings(Object *accel, const char *settings)
 
             if (object_property_parse(accel, name, eq + 1, &err)) {
                 applied++;
+            } else if (defaults) {
+                g_autofree char *line =
+                    g_strdup_printf("default left out: %s: %s\n", kv[i],
+                                    error_get_pretty(err));
+
+                xt_log_text(line);
+                error_free(err);
             } else {
                 reject(kv[i], err);
             }
@@ -1090,12 +1103,16 @@ static void G_NORETURN refuse_settings(const char *why)
 
 /*
  * The process-wide bring-up, as linux-user's main() without a loader:
- * QOM, the TCG accelerator with SETTINGS (comma-separated
- * accelerator properties, x- ones without the prefix), page size, the
- * descriptor tables, a first CPU and the prologue.
+ * QOM, the TCG accelerator with DEFAULTS, the module's own, and then
+ * SETTINGS, which override them (both comma-separated accelerator
+ * properties, x- ones without the prefix), page size, the descriptor
+ * tables, a first CPU and the prologue.
  */
-int xt_engine_init(const char *settings, int *n_applied, int *n_rejected)
+int xt_engine_init(const char *defaults, const char *settings,
+                   int *n_applied, int *n_rejected)
 {
+    const char *hide = getenv("XTAJIT_HIDE_CPUINFO");
+    unsigned hidden;
     AccelState *accel;
     AccelClass *ac;
     CPUState *first;
@@ -1113,6 +1130,10 @@ int xt_engine_init(const char *settings, int *n_applied, int *n_rejected)
     guest_addr_max = UINT32_MAX;
 #endif
 
+    /* Testing: host features (CPUINFO_*, a mask) taken for missing. */
+    if (hide && !qemu_strtoui(hide, NULL, 0, &hidden)) {
+        cpuinfo &= ~hidden;
+    }
     module_call_init(MODULE_INIT_TRACE);
     qemu_init_cpu_list();
     /* A thread's record binds current_cpu (xt_thread_new). */
@@ -1122,9 +1143,8 @@ int xt_engine_init(const char *settings, int *n_applied, int *n_rejected)
     accel = current_accel();
     ac = ACCEL_GET_CLASS(accel);
     accel_init_interfaces(ac);
-    if (settings) {
-        set_settings(OBJECT(accel), settings);
-    }
+    set_settings(OBJECT(accel), defaults, true);
+    set_settings(OBJECT(accel), settings, false);
     if (rejected) {
         refuse_settings(first_rejected);
     }

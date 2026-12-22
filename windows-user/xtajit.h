@@ -244,7 +244,8 @@ extern uint32_t xt_inject_point;    /* XTAJIT_INJECT: see xt_inject */
 
 /* engine.c */
 extern CPUState *xt_spare_cpu;      /* made at init, for the first thread */
-int xt_engine_init(const char *settings, int *applied, int *rejected);
+int xt_engine_init(const char *defaults, const char *settings, int *applied,
+                   int *rejected);
 
 /*
  * Set before xt_engine_init where the host's fault contexts may lack
