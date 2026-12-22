@@ -329,6 +329,12 @@ static inline uint32_t a64_ldur(int size, bool load, int rt, int rn, int imm9)
            ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
 }
 
+/* CRC32CX Wd, Wn, Xm */
+static inline uint32_t a64_crc32cx(int rd, int rn, int rm)
+{
+    return 0x9ac05c00 | (rm << 16) | (rn << 5) | rd;
+}
+
 /* PRFUM: prefetch operation PRFOP for [Rn, #imm9] (unscaled) */
 static inline uint32_t a64_prfum(int prfop, int rn, int imm9)
 {

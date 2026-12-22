@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/crc32c.h"
 #include "qemu/cutils.h"
 #include "qemu/units.h"
 #include "cpu.h"
@@ -434,6 +435,7 @@ int xtd_build_policy;
  */
 bool xtd_build_fault_flags;
 bool xtd_build_reloc;
+bool xtd_build_check;
 
 /*
  * Where units poll (CH-105-design §6).  By default as Prism does: back
@@ -1381,6 +1383,28 @@ static vaddr xtd_pc(const XtdUnit *u, vaddr pc)
 }
 
 /*
+ * Whether a checked unit (xtd_build_check) ends with IN: a branch or a
+ * call, so that every way on is an exit, into a unit that checks its own
+ * code; or an instruction that may store, and so may have changed the code
+ * after it.  A destination in memory counts as a store.
+ */
+static bool check_ends(const XtdInsn *in)
+{
+    switch (in->op) {
+    case XTD_JCC: case XTD_JMP: case XTD_CALL: case XTD_CALLM:
+    case XTD_PUSH: case XTD_INT: case XTD_XADD: case XTD_CMPXCHG:
+    case XTD_CMPXCHG8B: case XTD_XCHG: case XTD_STMXCSR: case XTD_STOS:
+    case XTD_MOVS: case XTD_MASKMOV_ST:
+        return true;
+    case XTD_X87:
+        return in->d.op[0].has_ea || in->d.op[1].has_ea ||
+               in->d.op[2].has_ea;
+    default:
+        return in->d.op[0].has_ea;
+    }
+}
+
+/*
  * Follow the paths from WORK[0 .. NW), WORK holding XTD_WORK, decoding
  * into U; each ends at a branch out, an instruction already decoded or a
  * stop, and if JOINS, at another unit's join, with at most MAX
@@ -1462,6 +1486,9 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
             pc = xtd_pc(u, pc + in->len);
             if (in->op == XTD_JCC || in->op == XTD_JMP) {
                 in->target_pc = xtd_pc(u, pc + (target_long)in->d.immediate);
+                if (xtd_build_check) {
+                    break;
+                }
                 if (nw < XTD_WORK) {
                     work[nw++] = in->target_pc;
                 }
@@ -1474,6 +1501,10 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
                 in->target_pc = xtd_pc(u, pc + (target_long)in->d.immediate);
             }
             if (in->op == XTD_RET || in->op == XTD_JMPM) {
+                break;
+            }
+            if (xtd_build_check &&
+                (check_ends(in) || pc - entry >= XTD_CHECK_MAX)) {
                 break;
             }
         }
@@ -1530,7 +1561,8 @@ static void link_insns(XtdUnit *u)
 
         in->ft = in->op == XTD_JMP || in->op == XTD_RET || in->op == XTD_JMPM
                  ? -2 : find_insn(u, xtd_pc(u, in->pc + in->len));
-        if (in->op == XTD_JCC || in->op == XTD_JMP) {
+        /* A checked unit's branches all leave, one to itself too. */
+        if ((in->op == XTD_JCC || in->op == XTD_JMP) && !xtd_build_check) {
             in->target = find_insn(u, in->target_pc);
         }
     }
@@ -11283,6 +11315,68 @@ static bool fusable(XtdUnit *u, int i)
 
 static int stub_word[XTD_MAX_STUBS];
 
+/*
+ * A checked unit's check (xtd_build_check), at its entry: the guest bytes
+ * of its instructions against those it was built from, up to 8 as they
+ * are, more by their CRC32C.  The flags stay as they arrive.  A change
+ * leaves for TCG to run the first instruction, as does a fault of the
+ * reads (records that replay it): TCG raises the guest's own.
+ */
+static void check_code(XtdUnit *u)
+{
+    const XtdInsn *last = &u->insn[u->n - 1];
+    vaddr lo = u->insn[0].pc;
+    unsigned len = last->pc + last->len - lo;
+    const uint8_t *b = u->bytes + (lo - u->base);
+    uint8_t sum[XTD_CHECK_MAX + 32];
+    unsigned n = 0;
+    int k = add_rip_lit(u, lo);
+
+    u->cur = &u->insn[0];
+    add_fix(u, 3, -1, -1, k);
+    emit(u, a64_ldr_lit(XTD_T0, 0));
+    record_replay(u);
+    if (len < 8) {
+        unsigned sh = 64 - 8 * len;
+        uint64_t want = 0;
+
+        for (unsigned i = 0; i < len; i++) {
+            want |= (uint64_t)b[i] << (8 * i);
+        }
+        if ((lo & 0xfff) <= 0x1000 - 8) {
+            emit(u, a64_ldur(3, true, XTD_T1, XTD_T0, 0));
+            emit(u, a64_lsl_i(true, XTD_T1, XTD_T1, sh));
+            want <<= sh;
+        } else {
+            emit(u, a64_ldur(3, true, XTD_T1, XTD_T0, (int)len - 8));
+            emit(u, a64_lsr_i(true, XTD_T1, XTD_T1, sh));
+        }
+        movi(u, XTD_T2, want);
+    } else if (len == 8) {
+        emit(u, a64_ldur(3, true, XTD_T1, XTD_T0, 0));
+        movi(u, XTD_T2, ldq_le_p(b));
+    } else {
+        movi(u, XTD_T1, UINT32_MAX);
+        for (unsigned off = 0; off < len; off += 8) {
+            unsigned at = MIN(off, len - 8);
+
+            if (off) {
+                record_replay(u);
+            }
+            emit(u, a64_ldur(3, true, XTD_T2, XTD_T0, at));
+            emit(u, a64_crc32cx(XTD_T1, XTD_T1, XTD_T2));
+            memcpy(sum + n, b + at, 8);
+            n += 8;
+        }
+        /* crc32c()'s final inversion undone. */
+        movi(u, XTD_T2, crc32c(UINT32_MAX, sum, n) ^ UINT32_MAX);
+    }
+    emit(u, a64_logic_r(2, true, XTD_T1, XTD_T1, XTD_T2));
+    add_fix(u, 1, -1, add_stub(lo | XTD_RIP_TCG, false, false), -1);
+    emit(u, a64_cb(true, true, XTD_T1, 0));
+    u->cur = NULL;
+}
+
 static void compile(XtdUnit *u, vaddr entry)
 {
     int lit_word;
@@ -11336,6 +11430,9 @@ static void compile(XtdUnit *u, vaddr entry)
     u->c_normal = false;
     if (poll_all()) {
         poll(u, entry);
+    }
+    if (xtd_build_check && u->entry_idx >= 0) {
+        check_code(u);
     }
     if (u->entry_idx >= 0) {
         vnorm(u, &u->jv[u->entry_idx]);
@@ -14714,6 +14811,8 @@ void xtd_run_tool(CPUX86State *env, const char *file)
                                             16u << XTD_LUT_BITS);
     /* Static exits as the module builds them, left unlinked. */
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
+    /* Every unit a checked one: its code is where its RIPs say. */
+    xtd_build_check = getenv("XTCG_DT_CHECK") != NULL;
     fprintf(stderr, "xtd run: seed %" PRIx64 ", %" PRIu64 " states per"
             " region, guest_base %" PRIxPTR "%s%s\n", xtd_rng, nstates,
             guest_base, c32 ? ", 32-bit code, policy " : "", c32 ? c32 : "");

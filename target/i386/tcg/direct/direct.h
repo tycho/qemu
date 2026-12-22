@@ -404,6 +404,17 @@ typedef struct XtdBuild {
 } XtdBuild;
 
 /*
+ * Set for units of code that may change unseen (a writable page): the
+ * unit is one straight run of instructions, at most XTD_CHECK_MAX bytes
+ * but for the last's end, which ends with the first branch, call or
+ * instruction that may store, and compares its guest bytes at its entry,
+ * its only one.  If they changed, or can't be read, it leaves for TCG to
+ * run the instruction there (XTD_RIP_TCG).
+ */
+#define XTD_CHECK_MAX   64
+extern bool xtd_build_check;
+
+/*
  * Build the unit at ENTRY from BYTES (guest BASE .. BASE + SIZE) under
  * HFLAGS, the NEXCL instructions at EXCL left out (exits), each path
  * ending (an exit) at a RIP other than ENTRY for which IS_JOIN, if
