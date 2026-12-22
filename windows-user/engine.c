@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "qemu/cutils.h"
 #include "tcg/tcg-cache.h"
 #include "qemu/module.h"
@@ -722,8 +723,18 @@ static QemuMutex cpu_create_mutex;
  *   - ERMS and the fast short string features (FSRM, FZRM, FSRS, FSRC):
  *     REP MOVS and STOS take a helper call and more per instruction, so
  *     code these lead to string instructions is slower than the vector
- *     loops it would otherwise use.
+ *     loops it would otherwise use;
+ *   - LA57 and what only AMD's CPUs have, 3DNow! and SSE4a among it.
+ *
+ * What programs are told of the CPU beside its features is one Intel CPU's,
+ * with the max model and in WOW64: Alder Lake's P-cores.  Programs choose
+ * code by the vendor, family and model as well as by the features, and take
+ * a vendor's CPU without what its family has for a broken or a virtual one.
+ * The speed is ours, and so is the name.
  */
+#define XT_CPU_IDENTITY                                                 \
+    "vendor=GenuineIntel,family=6,model=151,stepping=2,"                \
+    "level=0x20,xlevel=0x80000008,x-force-cpuid-0x1f=on"
 #ifdef TARGET_X86_64
 #define XT_CPU_X64                                                      \
     "qemu64,ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on," \
@@ -734,11 +745,16 @@ static const char xt_cpu_model_avx2[] =
     XT_CPU_X64 ",xsave=on,avx=on,avx2=on,fma=on,f16c=on,bmi1=on,bmi2=on,"
     "movbe=on,abm=on";
 static const char xt_cpu_model_max[] =
-    "max,apxf=off,mpx=off,pku=off,"
-    "monitor=off,erms=off,fsrm=off,fzrm=off,fsrs=off,fsrc=off";
+    "max," XT_CPU_IDENTITY ",apxf=off,mpx=off,pku=off,"
+    "monitor=off,erms=off,fsrm=off,fzrm=off,fsrs=off,fsrc=off,la57=off,"
+    "mmxext=off,3dnow=off,3dnowext=off,fxsr-opt=off,svm=off,cr8legacy=off,"
+    "sse4a=off,osvw=off,cmp-legacy=off,xsaveerptr=off,wbnoinvd=off,"
+    "ibpb=off,ibrs=off,amd-stibp=off,stibp-always-on=off,amd-ssbd=off,"
+    "amd-psfd=off";
 #else
 const char *xt_cpu_model =
-    "qemu32,ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on,"
+    "qemu32," XT_CPU_IDENTITY ",clflush=on,mtrr=on,mca=on,pse36=on,"
+    "ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on,"
     "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on,rdrand=on,"
     "rdseed=on";
 #endif
@@ -815,6 +831,71 @@ uint32_t cpu_get_processor_number(void)
     return n.Group * 64 + n.Number;
 }
 
+/* The caches of XT_CPU_IDENTITY's CPU. */
+static const CPUCaches identity_caches = {
+    .l1d_cache = &(CPUCacheInfo) {
+        .type = DATA_CACHE,
+        .level = 1,
+        .size = 48 * KiB,
+        .line_size = 64,
+        .associativity = 12,
+        .partitions = 1,
+        .sets = 64,
+        .self_init = true,
+        .share_level = CPU_TOPOLOGY_LEVEL_CORE,
+    },
+    .l1i_cache = &(CPUCacheInfo) {
+        .type = INSTRUCTION_CACHE,
+        .level = 1,
+        .size = 32 * KiB,
+        .line_size = 64,
+        .associativity = 8,
+        .partitions = 1,
+        .sets = 64,
+        .self_init = true,
+        .share_level = CPU_TOPOLOGY_LEVEL_CORE,
+    },
+    .l2_cache = &(CPUCacheInfo) {
+        .type = UNIFIED_CACHE,
+        .level = 2,
+        .size = 1280 * KiB,
+        .line_size = 64,
+        .associativity = 10,
+        .partitions = 1,
+        .sets = 2048,
+        .self_init = true,
+        .share_level = CPU_TOPOLOGY_LEVEL_CORE,
+    },
+    .l3_cache = &(CPUCacheInfo) {
+        .type = UNIFIED_CACHE,
+        .level = 3,
+        .size = 18 * MiB,
+        .line_size = 64,
+        .associativity = 9,
+        .partitions = 1,
+        .sets = 32768,
+        .self_init = true,
+        .complex_indexing = true,
+        .share_level = CPU_TOPOLOGY_LEVEL_SOCKET,
+    },
+};
+
+/* XT_CPU_IDENTITY's caches, and a name with the speed, as Intel's have. */
+static void set_identity(CPUState *cs)
+{
+    CPUX86State *env = cpu_env(cs);
+    uint32_t crystal, ratio = cpu_tsc_ratio(&crystal);
+    unsigned ghz100 = ((uint64_t)crystal * ratio + 5000000) / 10000000;
+    char name[49];
+
+    env->cache_info = identity_caches;
+    env->enable_legacy_cpuid2_cache = false;
+    env->enable_legacy_vendor_cache = false;
+    snprintf(name, sizeof(name), "XTCG Virtual CPU @ %u.%02uGHz",
+             ghz100 / 100, ghz100 % 100);
+    object_property_set_str(OBJECT(cs), "model-id", name, &error_abort);
+}
+
 /* A CPU for the calling thread, in parallel mode from the start. */
 CPUState *xt_cpu_new(void)
 {
@@ -824,6 +905,9 @@ CPUState *xt_cpu_new(void)
     cs = CPU(object_new(cpu_type));
     cpu_env(cs)->topo_info.cores_per_module = host_cpus();
     qdev_realize(DEVICE(cs), NULL, &error_fatal);
+    if (IS_INTEL_CPU(cpu_env(cs))) {
+        set_identity(cs);
+    }
     /* Resettable keeps the phase of a reset in progress in a global. */
     cpu_reset(cs);
     qemu_mutex_unlock(&cpu_create_mutex);
