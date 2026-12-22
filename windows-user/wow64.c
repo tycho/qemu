@@ -668,7 +668,8 @@ XTEXPORT NTSTATUS WINAPI BTCpuSuspendLocalThread(HANDLE thread, void *info,
 /*
  * Every native exception in the process reaches this first, inside
  * Windows' dispatch.  The engine's own faults continue (NtContinue) into
- * QEMU's recovery; the rest return, and dispatch carries on.
+ * QEMU's recovery; one of its own that nothing recovers ends the process
+ * (xt_fault_fatal); the rest return, and dispatch carries on.
  */
 XTEXPORT NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS *p)
 {
@@ -678,6 +679,9 @@ XTEXPORT NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS *p)
         NtContinue(p->ContextRecord, FALSE);
     }
     xt_log_native(p->ExceptionRecord, p->ContextRecord);
+    if (xt_tls_ready()) {
+        xt_fault_fatal(p->ExceptionRecord, p->ContextRecord);
+    }
     return STATUS_SUCCESS;
 }
 
