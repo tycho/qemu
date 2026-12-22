@@ -41,7 +41,7 @@ typedef struct EmutlsObject {
     const void *templ;      /* the initial value; NULL: zeros */
 } EmutlsObject;
 
-#define ROOT_SIZE (64 * KiB)
+#define ROOT_SIZE (16 * KiB)
 #define ROOT_SLOTS 1024
 
 typedef struct TlsChunk {
