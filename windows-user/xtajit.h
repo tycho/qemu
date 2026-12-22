@@ -106,7 +106,9 @@ typedef struct XtEvent {
     uint64_t a, b;
 } XtEvent;
 
+/* The process ring's events; a thread's ring has them only with a log. */
 #define XT_RING 1024
+#define XT_RING_SHORT 64
 
 /* The fault being continued: filled by the handler, read by the continuation. */
 typedef enum XtFaultKind {
@@ -239,7 +241,8 @@ typedef struct XtThread {
     vaddr bp_raised;        /* the last breakpoint raised (xt_ec_begin) */
     uint64_t dr[4], dr7;    /* DR0-DR3 and DR7 as last set */
 #endif
-    XtEvent ring[XT_RING];
+    XtEvent *ring;          /* RING_SIZE of them, a power of two */
+    unsigned ring_size;
 } XtThread;
 
 extern __thread XtThread *xt_self;
