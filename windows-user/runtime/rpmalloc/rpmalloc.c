@@ -142,6 +142,11 @@ madvise(caddr_t, size_t, int);
 //! Enable decommitting memory pages
 #define ENABLE_DECOMMIT 1
 #endif
+#ifndef ENABLE_LARGE_PAGES
+//! Allocate blocks above the medium limit from large pages, each committed whole. If disabled, each
+//! such block is a mapping of its own, which commits only the size of the block
+#define ENABLE_LARGE_PAGES 1
+#endif
 #ifndef ENABLE_DYNAMIC_LINK
 //! Enable building as dynamic library
 #define ENABLE_DYNAMIC_LINK 0
@@ -169,6 +174,12 @@ madvise(caddr_t, size_t, int);
 #define SMALL_BLOCK_SIZE_LIMIT (4 * 1024)
 #define MEDIUM_BLOCK_SIZE_LIMIT (256 * 1024)
 #define LARGE_BLOCK_SIZE_LIMIT (8 * 1024 * 1024)
+
+#if ENABLE_LARGE_PAGES
+#define HUGE_BLOCK_SIZE_THRESHOLD LARGE_BLOCK_SIZE_LIMIT
+#else
+#define HUGE_BLOCK_SIZE_THRESHOLD MEDIUM_BLOCK_SIZE_LIMIT
+#endif
 
 #define SMALL_SIZE_CLASS_COUNT 73
 #define MEDIUM_SIZE_CLASS_COUNT 24
@@ -1723,10 +1734,9 @@ heap_allocate_block_huge(heap_t* heap, size_t size, unsigned int zero) {
 			span->next = heap->span_used[PAGE_HUGE];
 			heap->span_used[PAGE_HUGE] = span;
 		}
-		void* ptr = pointer_offset(block, SPAN_HEADER_SIZE);
-		if (zero)
-			memset(ptr, 0, size);
-		return ptr;
+		// Newly mapped memory is zero, as for the blocks of a new page
+		(void)zero;
+		return pointer_offset(block, SPAN_HEADER_SIZE);
 	}
 	return 0;
 }
@@ -1734,7 +1744,7 @@ heap_allocate_block_huge(heap_t* heap, size_t size, unsigned int zero) {
 static RPMALLOC_ALLOCATOR NOINLINE void*
 heap_allocate_block_generic(heap_t* heap, size_t size, unsigned int zero) {
 	uint32_t size_class = get_size_class(size);
-	if (EXPECTED(size_class < SIZE_CLASS_COUNT)) {
+	if (EXPECTED(size_class < SIZE_CLASS_COUNT) && EXPECTED(size <= HUGE_BLOCK_SIZE_THRESHOLD)) {
 		block_t* block = heap_pop_local_free(heap, size_class);
 		if (EXPECTED(block != 0)) {
 			// Fast track with small block available in heap level local free list
@@ -1823,7 +1833,7 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 			void* block_start = pointer_offset(span, SPAN_HEADER_SIZE);
 			if (!old_size)
 				old_size = ((size_t)span->page_size * (size_t)span->page_count) - SPAN_HEADER_SIZE;
-			if ((size < old_size) && (size > LARGE_BLOCK_SIZE_LIMIT)) {
+			if ((size < old_size) && (size > HUGE_BLOCK_SIZE_THRESHOLD)) {
 				// Still fits in block and still huge, never mind trying to save memory,
 				// but preserve data if alignment changed
 				if ((block_start != block) && !(flags & RPMALLOC_NO_PRESERVE))
