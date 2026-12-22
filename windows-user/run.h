@@ -50,6 +50,9 @@ static inline QEMU_ALWAYS_INLINE int xt_run_tcg(XtThread *t, CPUState *cs)
 {
     int trapnr;
 
+    if (unlikely(xt_module_trap == XT_TRAP_ENGINE)) {
+        xt_module_trap_now();
+    }
     t->active = XT_ACT_EXEC;
     cpu_exec_start(cs);
     trapnr = cpu_exec(cs);

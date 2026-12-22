@@ -574,6 +574,7 @@ void xt_reap_later(void *thread_handle, void *alloc);
 void xt_park(XtThread *t);
 int xt_reap(void);
 void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx);
+void xt_report_native(EXCEPTION_RECORD *er, XtNativeContext *ctx);
 extern NTSTATUS xt_log_status;      /* the event log's opening */
 
 /* context-wow64.c, context-amd64.c: the guest context and CPUX86State */
@@ -904,6 +905,14 @@ void xt_direct_print_stats(void);
 
 /* fault.c */
 bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx);
+/*
+ * Testing: where the module faults on purpose: traplocked, with the mmap
+ * lock held; trapengine, while the engine owns the thread.
+ */
+enum { XT_TRAP_LOCKED = 1, XT_TRAP_ENGINE };
+extern int xt_module_trap;
+void xt_module_trap_now(void);
+void xt_fault_fatal(EXCEPTION_RECORD *er, XtNativeContext *ctx);
 bool xt_cache_guard_fault(EXCEPTION_RECORD *er, XtNativeContext *ctx);
 uint32_t xt_fault_count(void);
 /* Resume at CTX, all of it (wow64.c, arm64ec.c); returns only on failure. */

@@ -780,6 +780,9 @@ void xt_invalidate(vaddr start, vaddr len)
     }
     last = MIN(start + len - 1, (vaddr)guest_addr_max);
     mmap_lock();
+    if (unlikely(xt_module_trap == XT_TRAP_LOCKED)) {
+        xt_module_trap_now();
+    }
     tb_invalidate_phys_range(NULL, start, last);
     mmap_unlock();
 }
@@ -826,6 +829,12 @@ static void set_settings(Object *accel, const char *settings)
                 applied++;
             } else if (!strcmp(kv[i], "crossprobefault")) {
                 cross_probe_fault = true;
+                applied++;
+            } else if (!strcmp(kv[i], "traplocked") ||
+                       !strcmp(kv[i], "trapengine")) {
+                /* Testing a fault of the module's own (xt_fault_fatal). */
+                xt_module_trap = kv[i][4] == 'l' ? XT_TRAP_LOCKED
+                                                 : XT_TRAP_ENGINE;
                 applied++;
             } else if (!strcmp(kv[i], "crossinject")) {
                 /* Testing the crossing fault's path (xt_cross_inject). */

@@ -2423,7 +2423,8 @@ static bool note_ready(void)
  * - otherwise, native code's store into a page QEMU write-protected for
  *   its translations, such as a runtime patching its own x64 code: the
  *   page gets its write permission back and the store is retried.
- * Anything else goes on to the dispatch.
+ * A fault of the engine's own that nothing recovers ends the process
+ * (xt_fault_fatal).  Anything else goes on to the dispatch.
  */
 /*
  * A continuation of this exception that leaves its level: popped first (an
@@ -2533,6 +2534,7 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
                xt_unprotect_for_native(er->ExceptionInformation[1])) {
         ec_continue_level(g, native);
     }
+    xt_fault_fatal(er, native);
     xt_adm_exit(g);
     return STATUS_SUCCESS;
 }

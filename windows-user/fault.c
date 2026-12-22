@@ -30,6 +30,7 @@ ULONG NTAPI RtlRemoveVectoredExceptionHandler(PVOID);
 NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR, PSIZE_T,
                                        ULONG, ULONG);
 NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG);
+NTSTATUS NTAPI NtYieldExecution(void);
 
 static uint32_t n_faults;
 
@@ -472,6 +473,63 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
     ctx->Pc = (uintptr_t)xt_fault_entry;
     t->active = XT_ACT_FAULT;
     return true;
+}
+
+int xt_module_trap;
+
+void xt_module_trap_now(void)
+{
+    /* volatile: a store the compiler must make, though it faults */
+    *(volatile uint32_t *)(uintptr_t)8 = 0;
+}
+
+/*
+ * A hardware exception that nothing recovered.  Taken while the engine
+ * owns the thread, on one of the engine's own threads, or with the mmap
+ * lock or a translation's hold, it is the emulator's bug: in dispatch the
+ * guest's handlers, or its unhandled-exception filter, would run with the
+ * engine's state half changed and wait for its locks for ever.  So report
+ * it and end the process with the exception's code; not through Windows
+ * Error Reporting, whose reporter for a 32-bit process is an x86 program
+ * that runs in this module too, with the crashed process waiting for it.
+ * Otherwise return, and dispatch carries on: where Windows owns the
+ * thread, the fault may be the guest's or native code's to handle.
+ */
+void xt_fault_fatal(EXCEPTION_RECORD *er, XtNativeContext *ctx)
+{
+    static uint32_t reporter;
+    uint32_t tid = GetCurrentThreadId(), first;
+    XtThread *t;
+
+    switch (er->ExceptionCode) {
+    case STATUS_ACCESS_VIOLATION:
+    case STATUS_GUARD_PAGE_VIOLATION:
+    case STATUS_IN_PAGE_ERROR:
+    case STATUS_DATATYPE_MISALIGNMENT:
+    case STATUS_ILLEGAL_INSTRUCTION:
+    case STATUS_STACK_OVERFLOW:
+        break;
+    default:
+        return;
+    }
+    t = xt_self;
+    if (!(t && t->state != XT_WINDOWS) && !xt_internal_self &&
+        !have_mmap_lock_translation()) {
+        return;
+    }
+    first = qatomic_cmpxchg(&reporter, 0, tid);
+    if (first == 0) {
+        xt_report_native(er, ctx);
+        if (t) {
+            xt_log_flush(t);
+        }
+    } else if (first != tid) {
+        /* Another thread is ending the process. */
+        for (;;) {
+            NtYieldExecution();
+        }
+    }
+    NtTerminateProcess(GetCurrentProcess(), er->ExceptionCode);
 }
 
 bool xt_cross_inject;
