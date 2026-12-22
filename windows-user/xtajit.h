@@ -819,6 +819,11 @@ void xt_cache_init(void);
 bool xt_is_own_image(const void *alloc_base);
 void xt_cache_forget(int kind, vaddr start, vaddr last);
 void xt_cache_fault(int64_t code);
+/*
+ * LEN bytes of guest memory at SRC to DST, false if they can't be read.  A
+ * guard page isn't read, and keeps its guard for the guest's own access.
+ */
+bool xt_code_read(void *dst, vaddr src, size_t len);
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);

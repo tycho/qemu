@@ -2448,6 +2448,7 @@ static uintptr_t urec_install(XtdRoute *r, const uint8_t *rec, size_t room,
 {
     const uint8_t *bytes;
     XtdUnitView v;
+    int64_t d;
 
     if (!urec_valid(rec, room, urec_fp(), true, &v, &bytes, why)) {
         return 0;
@@ -2458,7 +2459,11 @@ static uintptr_t urec_install(XtdRoute *r, const uint8_t *rec, size_t room,
             return 0;
         }
     }
-    if (tcg_cache_gcmp(bytes, (void *)(uintptr_t)v.lo, v.hi - v.lo)) {
+    d = tcg_cache_gcmp(bytes, (void *)(uintptr_t)v.lo, v.hi - v.lo);
+    if (d) {
+        if (d & TCG_CACHE_GFAULT) {
+            xt_cache_fault(d);
+        }
         return 0;
     }
     return publish(r, &v, NULL);
@@ -2770,8 +2775,7 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
             xtd_stats.uc_copy_far++;
             return 0;
         }
-        if (tcg_cache_gcopy(page, (void *)(uintptr_t)(pc & TARGET_PAGE_MASK),
-                            TARGET_PAGE_SIZE)) {
+        if (!xt_code_read(page, pc & TARGET_PAGE_MASK, TARGET_PAGE_SIZE)) {
             xtd_stats.uc_copy_unread++;
             return 0;
         }
@@ -3045,11 +3049,10 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
     if (page_eligible(base + TARGET_PAGE_SIZE)) {
         size *= 2;
     }
-    if (tcg_cache_gcopy(bytes, (void *)(uintptr_t)base, size)) {
+    if (!xt_code_read(bytes, base, size)) {
         /* Not readable after all: the entry's page alone, or not routed. */
         if (size == TARGET_PAGE_SIZE ||
-            tcg_cache_gcopy(bytes, (void *)(uintptr_t)base,
-                            TARGET_PAGE_SIZE)) {
+            !xt_code_read(bytes, base, TARGET_PAGE_SIZE)) {
             return XTD_TCG;
         }
         size = TARGET_PAGE_SIZE;
@@ -3669,9 +3672,8 @@ static bool once_exit(vaddr pc)
     int i = 0;
 
     /* The instruction's bytes, or those up to the page's end. */
-    if (tcg_cache_gcopy(b, (void *)(uintptr_t)pc, 15) &&
-        tcg_cache_gcopy(b, (void *)(uintptr_t)pc,
-                        MIN(15, 4096 - (pc & 4095)))) {
+    if (!xt_code_read(b, pc, 15) &&
+        !xt_code_read(b, pc, MIN(15, 4096 - (pc & 4095)))) {
         return false;
     }
     while (i < 14 && (b[i] == 0x26 || b[i] == 0x2e || b[i] == 0x36 ||
@@ -4272,7 +4274,7 @@ static void prof_where(vaddr pc, char *buf, size_t len)
         n = snprintf(buf, len, "?");
     }
     if (n > 0 && (size_t)n < len &&
-        !tcg_cache_gcopy(bytes, (void *)(uintptr_t)pc, sizeof(bytes))) {
+        xt_code_read(bytes, pc, sizeof(bytes))) {
         n += snprintf(buf + n, len - n, " ");
         for (unsigned i = 0; i < sizeof(bytes) && (size_t)n < len - 3; i++) {
             n += snprintf(buf + n, len - n, "%02x", bytes[i]);
