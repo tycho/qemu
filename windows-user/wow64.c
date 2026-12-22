@@ -42,7 +42,10 @@ NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
                                            SIZE_T, PSIZE_T);
 
 #ifndef XT_SCAFFOLD
-/* The fork's defaults for the module; XTAJIT_SETTINGS overrides them. */
+/*
+ * The fork's defaults for the module, where the host can do them;
+ * XTAJIT_SETTINGS overrides them.
+ */
 #define XT_SCAFFOLD "smc=check,cache=files,partrans=on,direct=on"
 #endif
 
@@ -126,16 +129,15 @@ void xt_adapter_end(bool began)
     }
 }
 
-/* Settings: the scaffold, then XTAJIT_SETTINGS, which may override it. */
+/* The settings asked for, XTAJIT_SETTINGS. */
 static char *settings_string(void)
 {
     WCHAR w[1024];
     size_t n = 0;
     SIZE_T k = 0;
-    GString *s = g_string_new(XT_SCAFFOLD);
+    GString *s = g_string_new(NULL);
 
     if (xt_env(L"XTAJIT_SETTINGS", w, ARRAY_SIZE(w), &n) && n) {
-        g_string_append_c(s, ',');
         for (size_t i = 0; i < n; i++) {
             g_string_append_c(s, (char)w[i]);
         }
@@ -214,7 +216,7 @@ int xt_process_init(bool wow64)
     settings = settings_string();
     xt_log_open();
     xt_direct_init();
-    xt_engine_init(settings, &init_applied, &init_rejected);
+    xt_engine_init(XT_SCAFFOLD, settings, &init_applied, &init_rejected);
     if (tcg_direct) {
         xt_direct_wow64_init();
         tcg_foreign_pc = w64_foreign_pc;
