@@ -549,7 +549,12 @@ static size_t tcg_n_regions(size_t tb_size, unsigned max_threads)
     if (n_regions <= max_threads) {
         return max_threads;
     }
+#ifdef _WIN32
+    /* A region is committed whole when it is assigned: small ones. */
+    return n_regions;
+#else
     return MIN(n_regions, max_threads * 8);
+#endif
 }
 
 /*
