@@ -35,6 +35,7 @@
 #include "exec/gdbstub.h"
 #include "disas/disas.h"
 #include "host/cpuinfo.h"
+#include "host/counter.h"
 #include "xtajit.h"
 #ifdef TARGET_X86_64
 #include "arm64ec.h"
@@ -52,6 +53,13 @@ NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR, PSIZE_T,
 NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
                                     PSIZE_T);
 NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
+NTSTATUS NTAPI NtPowerInformation(int, PVOID, ULONG, PVOID, ULONG);
+
+/* PROCESSOR_POWER_INFORMATION, one for each CPU of the caller's group */
+#define XT_PROCESSOR_INFORMATION 11
+typedef struct {
+    ULONG number, max_mhz, current_mhz, mhz_limit, max_idle, current_idle;
+} XtProcessorPower;
 
 /*
  * The mmap lock: recursive per thread, as in linux-user/mmap.c.  It
@@ -748,6 +756,52 @@ static unsigned host_cpus(void)
     return n;
 }
 
+static uint64_t counter_freq(void)
+{
+    uint64_t freq;
+
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+}
+
+/*
+ * The TSC at the speed Windows gives for the CPU, as on an x86 CPU and
+ * under Windows' own emulator: programs take one for the other when they
+ * turn ticks into time.  The host's counter times the largest whole number
+ * that stays within the fastest CPU's speed; at 1 GHz, as elsewhere in
+ * QEMU, where Windows doesn't say or the counter is as fast.  Before
+ * anything is translated.
+ */
+static void tsc_rate_init(void)
+{
+    unsigned n = host_cpus();
+    g_autofree XtProcessorPower *p = g_new0(XtProcessorPower, n);
+    uint64_t mhz = 0, mult;
+
+    if (NtPowerInformation(XT_PROCESSOR_INFORMATION, NULL, 0, p,
+                           n * sizeof(*p)) < 0) {
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        mhz = MAX(mhz, p[i].max_mhz);
+    }
+    mult = mhz * 1000000 / counter_freq();
+    if (mult > 1 && mult <= UINT32_MAX) {
+        host_counter_mult = mult;
+        host_counter_shift = 0;
+    }
+}
+
+uint32_t cpu_tsc_ratio(uint32_t *crystal)
+{
+    if (host_counter_shift) {
+        *crystal = NANOSECONDS_PER_SECOND;
+        return 1;
+    }
+    *crystal = counter_freq();
+    return host_counter_mult;
+}
+
 uint32_t cpu_get_processor_number(void)
 {
     PROCESSOR_NUMBER n;
@@ -1245,6 +1299,7 @@ int xt_engine_init(const char *defaults, const char *settings,
         break;
     }
 #endif
+    tsc_rate_init();
     if (!xt_random_init()) {
         xt_log_text("random: no key from Windows, RDRAND will fail\n");
     }

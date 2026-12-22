@@ -2908,6 +2908,8 @@ uint64_t cpu_get_tsc(CPUX86State *env);
 #ifdef CONFIG_WINDOWS_USER
 /* The number of the host CPU the thread runs on. */
 uint32_t cpu_get_processor_number(void);
+/* CPUID[0x15]'s TSC rate: the result times *CRYSTAL Hz. */
+uint32_t cpu_tsc_ratio(uint32_t *crystal);
 #endif
 void x86_tsc_counter_set(CPUX86State *env, uint64_t tsc);
 void x86_tsc_counter_reset(CPUX86State *env);
