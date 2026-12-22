@@ -490,6 +490,14 @@ extern bool xtd_build_reloc;
  */
 extern void *xtd_call_stub;
 const int *xtd_build_moving(int *n, int *pool);
+/*
+ * The unit's literals that are addresses of host code, xtd_call_stub's or
+ * a helper's (32-bit code's x87 alone), each a 64-bit word pair at a word
+ * of this, in order: *N of them.  All else in the code but the lookup
+ * table's literal is the same in every process running the same program
+ * image.
+ */
+const int *xtd_build_host(int *n);
 void xtd_build_link(int k, int *word, vaddr *rip);
 void xtd_build_join(int k, vaddr *rip, int *word);
 /* The RIP of the unit's instruction K, of B->insns, in address order. */

@@ -195,7 +195,13 @@ typedef struct XtdUnit {
      */
     bool lit_mv[XTD_MAX_LIT];
     int mov_at[XTD_MAX_LIT];    /* after emission: each moving one's word */
-    int nlit, nmov;
+    /*
+     * Whether literal K is an address of the host's (the call stub's, a
+     * helper's), which another process may have elsewhere.
+     */
+    bool lit_host[XTD_MAX_LIT];
+    int host_at[XTD_MAX_LIT];   /* after emission: each one's word */
+    int nlit, nmov, nhost;
     int pool_at;            /* after emission: the pool's first word */
     int records;
 
@@ -353,7 +359,8 @@ static int add_lit_mv(XtdUnit *u, uint64_t v, bool mv)
 {
     mv &= xtd_build_reloc;
     for (int i = 0; i < u->nlit; i++) {
-        if (u->lit[i] == v && i != u->lut_lit && u->lit_mv[i] == mv) {
+        if (u->lit[i] == v && i != u->lut_lit && u->lit_mv[i] == mv &&
+            !u->lit_host[i]) {
             return i;
         }
     }
@@ -363,6 +370,30 @@ static int add_lit_mv(XtdUnit *u, uint64_t v, bool mv)
     }
     u->lit[u->nlit] = v;
     u->lit_mv[u->nlit] = mv;
+    u->lit_host[u->nlit] = false;
+    return u->nlit++;
+}
+
+/*
+ * The address of P, host code: a slot no guest constant of the same value
+ * shares, so that it can be moved alone (xtd_build_host).
+ */
+static int add_host_lit(XtdUnit *u, const void *p)
+{
+    uint64_t v = (uintptr_t)p;
+
+    for (int i = 0; i < u->nlit; i++) {
+        if (u->lit[i] == v && u->lit_host[i]) {
+            return i;
+        }
+    }
+    if (u->nlit == XTD_MAX_LIT) {
+        u->overflow = true;
+        return 0;
+    }
+    u->lit[u->nlit] = v;
+    u->lit_mv[u->nlit] = false;
+    u->lit_host[u->nlit] = true;
     return u->nlit++;
 }
 
@@ -477,7 +508,8 @@ static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
 {
     for (int i = 0; i + 1 < u->nlit; i++) {
         if (u->lit[i] == lo && u->lit[i + 1] == hi && i != u->lut_lit &&
-            i + 1 != u->lut_lit && !u->lit_mv[i] && !u->lit_mv[i + 1]) {
+            i + 1 != u->lut_lit && !u->lit_mv[i] && !u->lit_mv[i + 1] &&
+            !u->lit_host[i] && !u->lit_host[i + 1]) {
             return i;
         }
     }
@@ -488,6 +520,7 @@ static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
     u->lit[u->nlit] = lo;
     u->lit[u->nlit + 1] = hi;
     u->lit_mv[u->nlit] = u->lit_mv[u->nlit + 1] = false;
+    u->lit_host[u->nlit] = u->lit_host[u->nlit + 1] = false;
     u->nlit += 2;
     return u->nlit - 2;
 }
@@ -5255,9 +5288,9 @@ static void call_prep(XtdUnit *u)
 
 static void emit_call(XtdUnit *u, const void *fn)
 {
-    add_fix(u, 3, -1, -1, add_lit(u, (uintptr_t)xtd_call_stub));
+    add_fix(u, 3, -1, -1, add_host_lit(u, xtd_call_stub));
     emit(u, a64_ldr_lit(XTD_T1, 0));
-    add_fix(u, 3, -1, -1, add_lit(u, (uintptr_t)fn));
+    add_fix(u, 3, -1, -1, add_host_lit(u, fn));
     emit(u, a64_ldr_lit(XTD_T0, 0));
     emit(u, a64_blr(XTD_T1));
     u->a_valid = u->k_valid = u->l_valid = false;
@@ -6945,6 +6978,7 @@ static void lookup(XtdUnit *u)
         } else {
             u->lut_lit = u->nlit;
             u->lit_mv[u->nlit] = false;
+            u->lit_host[u->nlit] = false;
             u->lit[u->nlit++] = xtd_lut_base;
         }
     }
@@ -11253,7 +11287,7 @@ static void compile(XtdUnit *u, vaddr entry)
     xtd_nstub = 0;
     xtd_cur = u;
     u->fuse_reg = u->fuse_src = -1;
-    u->nc = u->nfix = u->nlit = u->nmov = u->records = 0;
+    u->nc = u->nfix = u->nlit = u->nmov = u->nhost = u->records = 0;
     u->ndisp = u->nback = u->nflt = u->nlink = 0;
     u->lut_lit = u->lut_at = -1;
     u->cur = NULL;
@@ -11476,6 +11510,9 @@ static void compile(XtdUnit *u, vaddr entry)
         if (u->lit_mv[k]) {
             u->mov_at[u->nmov++] = u->nc;
         }
+        if (u->lit_host[k]) {
+            u->host_at[u->nhost++] = u->nc;
+        }
         emit(u, (uint32_t)u->lit[k]);
         emit(u, (uint32_t)(u->lit[k] >> 32));
     }
@@ -11674,6 +11711,13 @@ const int *xtd_build_moving(int *n, int *pool)
     *n = xtd_built.nmov;
     *pool = xtd_built.pool_at;
     return xtd_built.mov_at;
+}
+
+/* The words of its literals that are the host's addresses, *N of them. */
+const int *xtd_build_host(int *n)
+{
+    *n = xtd_built.nhost;
+    return xtd_built.host_at;
 }
 
 /* Record K of the unit just built. */
