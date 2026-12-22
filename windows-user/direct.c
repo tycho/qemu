@@ -146,7 +146,11 @@ typedef struct XtdUnitInfo {
     uint32_t ins, nins;     /* its instructions: offsets from lo, sorted */
     uint32_t hflags;        /* the build's */
     bool retired;
-    bool resident;          /* TCG-resident for TCG's entries alone */
+    /*
+     * TCG-resident: for TCG's entries alone, or (retired too) for every
+     * entry but the rings', until its guest code changes.
+     */
+    bool resident;
     uint32_t in;            /* 1 + the first link into it (xtd_links), or 0 */
     uint32_t acts;          /* activations it began (entered from TCG) */
     uint64_t ticks;         /* their time, in counter ticks */
@@ -3406,7 +3410,16 @@ static void direct_invalidate(vaddr start, vaddr last)
     for (unsigned i = 0; i < n; i++) {
         XtdUnitInfo *ui = &xtd_units[i];
 
-        if (ui->retired || ui->lo > last || ui->hi <= start) {
+        if (ui->lo > last || ui->hi <= start) {
+            continue;
+        }
+        if (ui->retired) {
+            /*
+             * make_resident retired it with its code still valid, so rings
+             * may lead into it: they start again now, once.
+             */
+            any |= ui->resident;
+            qatomic_set(&ui->resident, false);
             continue;
         }
         unlink_unit(ui, &y);
@@ -3444,9 +3457,9 @@ static void direct_invalidate(vaddr start, vaddr last)
  * UI made TCG-resident, by the bounce test if BOUNCE: under
  * x-direct-resident=all, unlinked, its routes to TCG and its table
  * entries emptied, so that TCG runs its code from now on; its code stays
- * valid (nothing changed), so the rings keep it.  Under entry, only
- * marked: TCG's entries are refused, units' are not.  Counted once, when
- * it happens.
+ * valid (nothing changed), so the rings keep it until its guest code
+ * changes (direct_invalidate).  Under entry, only marked: TCG's entries
+ * are refused, units' are not.  Counted once, when it happens.
  */
 static void make_resident(XtdUnitInfo *ui, bool bounce)
 {
@@ -3458,8 +3471,8 @@ static void make_resident(XtdUnitInfo *ui, bool bounce)
         }
         xtd_stats.resident++;
         xtd_stats.resident_bounce += bounce;
+        qatomic_set(&ui->resident, true);
         if (tcg_direct_resident_entry) {
-            qatomic_set(&ui->resident, true);
             break;
         }
         unlink_unit(ui, &y);
