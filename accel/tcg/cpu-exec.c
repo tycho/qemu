@@ -1889,6 +1889,30 @@ int cpu_exec(CPUState *cpu)
     return excp;
 }
 
+/*
+ * The return stack's ring and the guards around it.  Windows charges for
+ * committed memory that is never used, so there the guards stay reserved.
+ */
+static char *retring_reserve(size_t len)
+{
+#ifdef _WIN32
+    char *p = VirtualAlloc(NULL, len, MEM_RESERVE, PAGE_NOACCESS);
+
+    return p ? p : MAP_FAILED;
+#else
+    return mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+}
+
+static bool retring_commit(char *ring)
+{
+#ifdef _WIN32
+    return VirtualAlloc(ring, TCG_RETSTACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
+#else
+    return !mprotect(ring, TCG_RETSTACK_SIZE, PROT_READ | PROT_WRITE);
+#endif
+}
+
 bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
 {
     static bool tcg_target_initialized;
@@ -1960,13 +1984,11 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
          */
         size_t page = qemu_real_host_page_size();
         size_t len = TCG_RETSTACK_MAP_SIZE(page);
-        char *p = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
-                       -1, 0);
+        char *p = retring_reserve(len);
         char *ring = p == MAP_FAILED ? NULL :
             (char *)ROUND_UP((uintptr_t)p + page, 2 * TCG_RETSTACK_SIZE);
 
-        if (ring &&
-            !mprotect(ring, TCG_RETSTACK_SIZE, PROT_READ | PROT_WRITE)) {
+        if (ring && retring_commit(ring)) {
             cpu->tb_jmp_cache->retring = ring;
             cpu->tb_jmp_cache->retmap = p;
             tcg_retstack_reset(cpu);
