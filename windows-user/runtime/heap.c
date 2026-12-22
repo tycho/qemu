@@ -51,6 +51,19 @@ bool xt_heap_own_op(void)
     return own_op;
 }
 
+/*
+ * The same for the module's other reserved memory, which it commits as it
+ * grows (VirtualAlloc, runtime/kernel32.c): TCG's code buffer, under its
+ * region lock, and x-direct's code and arrays.
+ */
+bool xt_heap_own_op_set(bool on)
+{
+    bool was = own_op;
+
+    own_op = on;
+    return was;
+}
+
 static void *high_map(size_t size, size_t align, size_t *offset,
                       size_t *mapped_size)
 {

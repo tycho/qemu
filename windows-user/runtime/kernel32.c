@@ -336,7 +336,7 @@ static ULONG nt_alloc_type(DWORD type)
                    MEM_LARGE_PAGES);
 }
 
-LPVOID WINAPI VirtualAlloc(LPVOID addr, SIZE_T len, DWORD type, DWORD prot)
+static LPVOID virtual_alloc(LPVOID addr, SIZE_T len, DWORD type, DWORD prot)
 {
     PVOID base = addr;
     SIZE_T size = len;
@@ -393,6 +393,24 @@ LPVOID WINAPI VirtualAlloc(LPVOID addr, SIZE_T len, DWORD type, DWORD prot)
         return NULL;
     }
     return base;
+}
+
+/*
+ * Committing memory the module reserved is its own affair: the
+ * notification takes no lock (xt_heap_own_op_set).
+ */
+LPVOID WINAPI VirtualAlloc(LPVOID addr, SIZE_T len, DWORD type, DWORD prot)
+{
+    LPVOID p;
+    bool was;
+
+    if (!addr || type != MEM_COMMIT || !xt_tls_ready()) {
+        return virtual_alloc(addr, len, type, prot);
+    }
+    was = xt_heap_own_op_set(true);
+    p = virtual_alloc(addr, len, type, prot);
+    xt_heap_own_op_set(was);
+    return p;
 }
 
 /* qemu_mprotect_*(): TCG's guard pages and code buffer permissions. */
