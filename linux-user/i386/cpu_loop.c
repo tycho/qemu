@@ -215,7 +215,7 @@ static bool maybe_handle_vm86_trap(CPUX86State *env, int trapnr)
     return false;
 }
 
-#if defined(TARGET_X86_64) && defined(HOST_AARCH64)
+#ifdef HOST_AARCH64
 #include "tcg/direct/direct.h"
 #endif
 
@@ -225,10 +225,12 @@ void cpu_loop(CPUX86State *env)
     int trapnr;
     abi_ulong ret;
 
-#if defined(TARGET_X86_64) && defined(HOST_AARCH64)
+#ifdef HOST_AARCH64
     if (unlikely(getenv("XTCG_DT_RUN"))) {
         xtd_run_tool(env, getenv("XTCG_DT_RUN"));
     }
+#endif
+#if defined(TARGET_X86_64) && defined(HOST_AARCH64)
     if (unlikely(getenv("XTCG_DT_CORPUS"))) {
         xtd_corpus_tool(env, getenv("XTCG_DT_CORPUS"));
     }

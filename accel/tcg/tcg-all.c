@@ -1233,8 +1233,8 @@ static bool tcg_get_direct(Object *obj, Error **errp)
 static void tcg_set_direct(Object *obj, bool value, Error **errp)
 {
     if (value && !(tcg_direct_ok && tcg_direct_ok())) {
-        error_setg(errp, "x-direct: the x64 Windows module only, on a host "
-                   "with FlagM2, LRCPC2 and LSE2");
+        error_setg(errp, "x-direct: the Windows modules only, on a host "
+                   "with LSE2, LRCPC2 and SHA1");
         return;
     }
     tcg_direct = value;
@@ -1923,7 +1923,7 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "x-direct", tcg_get_direct,
                                    tcg_set_direct);
     object_class_property_set_description(oc, "x-direct",
-        "In the x64 Windows module: run guest code with the direct "
+        "In the Windows modules: run guest code with the direct "
         "translator where it can, TCG the rest");
 
     object_class_property_add_str(oc, "x-direct-exec", tcg_get_direct_exec,

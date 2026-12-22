@@ -56,7 +56,21 @@
 #include "target/i386/tcg/direct/a64.h"
 #include "tcg/host-fpenv.h"
 #include "xtajit.h"
+#ifdef TARGET_X86_64
 #include "arm64ec.h"
+#else
+/* A 32-bit process has no ARM64EC code. */
+static inline bool xt_is_ec_code(uint64_t addr)
+{
+    return false;
+}
+
+#ifndef STATUS_CONFLICTING_ADDRESSES
+#define STATUS_CONFLICTING_ADDRESSES ((NTSTATUS)0xc0000018)
+#endif
+/* The status of the band's reservation at 4 GiB (xt_direct_wow64_init) */
+static NTSTATUS xtd_band;
+#endif
 
 /*
  * What a unit is entered with and leaves with (xtd_mod_enter's) besides
@@ -66,11 +80,24 @@
 typedef struct XtDirectState {
     uint64_t nzcv, pf, af;
     uint64_t ring;                  /* x17, the direct ring's top */
+    /*
+     * The WOW64 module's exit: x10 whole, the next EIP with XTD_RIP_TCG,
+     * which i386's 32-bit eip can't hold (the x64 module's eip keeps it).
+     */
+    uint64_t rip;
 } XtDirectState;
 
 QEMU_BUILD_BUG_ON(offsetof(XtDirectState, nzcv) != 0);
 QEMU_BUILD_BUG_ON(offsetof(XtDirectState, ring) != 24);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs) != 0);
+#ifndef TARGET_X86_64
+/* direct-asm32.S's E_* and S_RIP */
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) != 0x20);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, segs[R_FS].base) != 0x88);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, xmm_regs) != 0x280);
+QEMU_BUILD_BUG_ON(sizeof(ZMMReg) != 64);
+QEMU_BUILD_BUG_ON(offsetof(XtDirectState, rip) != 32);
+#endif
 
 
 
@@ -286,7 +313,8 @@ QEMU_BUILD_BUG_ON(XTD_RING_SIZE != 0x10000);
 
 /*
  * Entries a build declined, by opcode (development: XTCG_DIRECT_STATS):
- * the entry's first opcode bytes past legacy and REX prefixes, as a key.
+ * the entry's first opcode bytes past legacy and REX prefixes, as a key
+ * (32-bit code's 40-4F are INC and DEC).
  */
 #define XTD_DECL_KEYS   64
 static struct {
@@ -301,7 +329,7 @@ static void decline_note(const uint8_t *p, size_t avail)
 
     while (i < avail && i < 4 &&
            (p[i] == 0x66 || p[i] == 0xf2 || p[i] == 0xf3 || p[i] == 0xf0 ||
-            (p[i] & 0xf0) == 0x40)) {
+            (TARGET_LONG_BITS == 64 && (p[i] & 0xf0) == 0x40))) {
         key = key << 8 | p[i];
         i++;
     }
@@ -760,7 +788,11 @@ static unsigned __stdcall prefault_main(void *arg)
     if (xt_internal_stopping()) {
         xt_internal_park();
     }
+#ifdef TARGET_X86_64
     xt_rcu_ensure();
+#else
+    rcu_register_thread();
+#endif
     for (;;) {
         uint32_t nimg = qatomic_load_acquire(&xtd_pf_nimg);
         size_t end = qatomic_load_acquire(&xtd_pf_code_end);
@@ -1033,7 +1065,15 @@ static bool xtd_ok(void)
     w[9] = a64_br(11);
     memcpy(w + 10, &xtd_lut_base, 8);
     {
+        /*
+         * The x64 module's units leave through the departure to native
+         * code (xtd_mod_out); the WOW64 module's straight to the exit.
+         */
+#ifdef TARGET_X86_64
         uint64_t exit_addr = (uintptr_t)xtd_mod_out;
+#else
+        uint64_t exit_addr = (uintptr_t)xtd_mod_exit;
+#endif
 
         memcpy(w + 12, &exit_addr, 8);
     }
@@ -1055,6 +1095,7 @@ static bool xtd_ok(void)
  * found the lean form can run): the dispatcher's exit address, before any
  * unit runs.
  */
+#ifdef TARGET_X86_64
 void xt_direct_exit_lean(void)
 {
     uint64_t exit_addr = (uintptr_t)xtd_mod_out_lean;
@@ -1064,6 +1105,7 @@ void xt_direct_exit_lean(void)
         FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     }
 }
+#endif
 
 static XtdRoute *route_find(vaddr pc, bool insert)
 {
@@ -1611,10 +1653,15 @@ typedef struct XtdUnitView {
     vaddr pc, lo, hi;
     uint32_t hflags;
     int words, insns, nrec, nland, njoin, nlink, ndisp, nflt, lut_at;
-    int nstop_unit, nkept, nmov, pool_at;
+    int nstop_unit, nkept, nmov, nhost, pool_at;
+    /*
+     * What the literals that are host code's addresses (at host_at) are
+     * less than: 0 in a unit just built, the module's base in a record.
+     */
+    uint64_t host_base;
     const uint32_t *code;
     const int32_t *disp_at, *flt_at, *link_word, *rec_at, *rec_stub;
-    const int32_t *land_word, *join_word, *mov_at;
+    const int32_t *land_word, *join_word, *mov_at, *host_at;
     const uint64_t *link_rip, *insn, *land_rip, *join_rip;
     const uint8_t *insn_len, *rec_live;
 } XtdUnitView;
@@ -1627,9 +1674,11 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     static uint64_t *u64;
     static uint8_t *u8;
     static size_t n32, n64, n8;
-    int nmov, pool;
+    int nmov, pool, nhost;
     const int *mov = xtd_build_moving(&nmov, &pool);
-    size_t need32 = b->nlink + 2 * b->nrec + b->nland + b->njoin + nmov;
+    const int *hosts = xtd_build_host(&nhost);
+    size_t need32 = b->nlink + 2 * b->nrec + b->nland + b->njoin + nmov +
+                    nhost;
     size_t need64 = b->nlink + b->insns + b->nland + b->njoin;
     size_t need8 = b->insns + b->nrec;
     int32_t *w32;
@@ -1717,6 +1766,20 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     v->pool_at = pool;
     v->mov_at = w32;
     memcpy(w32, mov, nmov * sizeof(*w32));
+    w32 += nmov;
+    v->nhost = nhost;
+    v->host_base = 0;
+    v->host_at = w32;
+    memcpy(w32, hosts, nhost * sizeof(*w32));
+}
+
+/* The literal pool's 64-bit word pair at W, D added to it. */
+static void lit_add(uint32_t *w, uint64_t d)
+{
+    uint64_t x = ((uint64_t)w[1] << 32 | w[0]) + d;
+
+    w[0] = x;
+    w[1] = x >> 32;
 }
 
 /* Copy V's code to DST, placed: false if a branch can't reach. */
@@ -1738,6 +1801,9 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
     if (v->lut_at >= 0) {
         dst[v->lut_at] = (uint32_t)xtd_lut_base;
         dst[v->lut_at + 1] = (uint32_t)(xtd_lut_base >> 32);
+    }
+    for (int k = 0; k < v->nhost; k++) {
+        lit_add(dst + v->host_at[k], v->host_base);
     }
     return true;
 }
@@ -1907,8 +1973,13 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
  * array, before the bytes, has nreloc words: the literal pool's first
  * word, then each moving literal's (none: an image's record, whose nreloc
  * is 0).  urec_move adds another page's address back.
+ *
+ * The literals that are host code's addresses (a 32-bit unit's calls of
+ * TCG's helpers: nhost of them, their words the array after that one) are
+ * all in this module, whose layout the fingerprint's build ID fixes: a
+ * record holds them less the module's base, which is the process's.
  */
-#define XTD_UREC_MAGIC 0x3143455255445458ull     /* "XTDUREC1" */
+#define XTD_UREC_MAGIC 0x3243455255445458ull     /* "XTDUREC2" */
 typedef struct XtdURecHdr {
     uint64_t magic;
     uint64_t check;         /* tcg_cache_hash64 of the bytes after it */
@@ -1918,7 +1989,24 @@ typedef struct XtdURecHdr {
     uint32_t words, insns, nrec, nland, njoin, nlink, ndisp, nflt;
     int32_t lut_at;
     uint32_t nstop_unit, nkept, nreloc;
+    uint32_t nhost, zero;
 } XtdURecHdr;
+
+QEMU_BUILD_BUG_ON(sizeof(XtdURecHdr) % 8);
+
+/* This module's base and its image's size. */
+static uint64_t own_base(void)
+{
+    return (uintptr_t)&__ImageBase;
+}
+
+static uint64_t own_size(void)
+{
+    const IMAGE_NT_HEADERS *nt =
+        (const void *)((const uint8_t *)&__ImageBase + __ImageBase.e_lfanew);
+
+    return nt->OptionalHeader.SizeOfImage;
+}
 
 enum { XTD_UREC_FORMAT, XTD_UREC_FP, XTD_UREC_CHECK, XTD_UREC_SHAPE,
        XTD_UREC_STALE };
@@ -1954,6 +2042,7 @@ static size_t urec_layout(const XtdURecHdr *h, const uint8_t *rec,
     UREC_TAKE(v->join_rip, h->njoin, 8);
     UREC_TAKE(v->join_word, h->njoin, 4);
     UREC_TAKE(mov, h->nreloc, 4);
+    UREC_TAKE(v->host_at, h->nhost, 4);
     UREC_TAKE(*bytes, h->hi - h->lo, 1);
 #undef UREC_TAKE
     if (rec) {
@@ -1975,6 +2064,8 @@ static size_t urec_layout(const XtdURecHdr *h, const uint8_t *rec,
         v->nmov = h->nreloc ? h->nreloc - 1 : 0;
         v->pool_at = h->nreloc ? mov[0] : -1;
         v->mov_at = h->nreloc ? mov + 1 : NULL;
+        v->nhost = h->nhost;
+        v->host_base = own_base();
     }
     return at;
 }
@@ -1995,6 +2086,10 @@ static uint64_t urec_fp(void)
                                       sizeof(tcg_cache_fingerprint));
 
         f ^= (uint64_t)XTD_LUT_BITS << 8 | 1 << 1 | 1;
+        if (TARGET_LONG_BITS == 32) {
+            /* The one policy units are kept under (ucache_on). */
+            f ^= (uint64_t)(XTD_POL_GUARD + 1) << 16;
+        }
         qatomic_set(&fp, f ? f : 1);
     }
     return qatomic_read(&fp);
@@ -2025,11 +2120,7 @@ static void urec_move(uint8_t *rec, uint64_t d)
     h->lo += d;
     h->hi += d;
     for (int k = 0; k < v.nmov; k++) {
-        uint32_t *w = code + v.mov_at[k];
-        uint64_t x = ((uint64_t)w[1] << 32 | w[0]) + d;
-
-        w[0] = x;
-        w[1] = x >> 32;
+        lit_add(code + v.mov_at[k], d);
     }
     for (a = (uint64_t *)v.link_rip; a < v.link_rip + v.nlink; a++) {
         *a += d;
@@ -2060,6 +2151,7 @@ static size_t urec_write(const XtdUnitView *v, const uint8_t *bytes,
         .njoin = v->njoin, .nlink = v->nlink, .ndisp = v->ndisp,
         .nflt = v->nflt, .lut_at = v->lut_at, .nstop_unit = v->nstop_unit,
         .nkept = v->nkept, .nreloc = rel || v->nmov ? v->nmov + 1 : 0,
+        .nhost = v->nhost,
     };
     XtdUnitView w;
     const uint8_t *wb;
@@ -2090,6 +2182,7 @@ static size_t urec_write(const XtdUnitView *v, const uint8_t *bytes,
     UREC_COPY(land_word, v->nland, 4);
     UREC_COPY(join_rip, v->njoin, 8);
     UREC_COPY(join_word, v->njoin, 4);
+    UREC_COPY(host_at, v->nhost, 4);
 #undef UREC_COPY
     if (h.nreloc) {
         int32_t *mov = (int32_t *)w.mov_at;
@@ -2101,6 +2194,9 @@ static size_t urec_write(const XtdUnitView *v, const uint8_t *bytes,
     code = (uint32_t *)w.code;
     if (v->lut_at >= 0) {
         code[v->lut_at] = code[v->lut_at + 1] = 0;
+    }
+    for (int k = 0; k < v->nhost; k++) {
+        lit_add(code + v->host_at[k], v->host_base - own_base());
     }
     if (rel) {
         urec_move(*buf, -(v->pc & TARGET_PAGE_MASK));
@@ -2182,7 +2278,7 @@ static bool urec_valid(const uint8_t *rec, size_t room, uint64_t fp,
     lim = h->words;
     if (h->nrec > lim || h->nland > lim || h->njoin > lim ||
         h->nlink > lim || h->ndisp > lim || h->nflt > lim ||
-        h->nreloc > lim ||
+        h->nreloc > lim || h->nhost > lim || h->zero ||
         h->size != urec_layout(h, NULL, v, bytes)) {
         return false;
     }
@@ -2274,6 +2370,20 @@ static bool urec_valid(const uint8_t *rec, size_t room, uint64_t fp,
                 at == v->lut_at) {
                 return false;
             }
+        }
+    }
+    /*
+     * The host's addresses: word pairs past every word the record points
+     * at, 8-byte aligned, in order, apart from the lookup table's, each an
+     * offset in this module.
+     */
+    for (int k = 0; k < v->nhost; k++) {
+        int64_t at = v->host_at[k];
+
+        if (at < urec_code_end(v) || at > (int64_t)v->words - 2 || at & 1 ||
+            (k && at < (int64_t)v->host_at[k - 1] + 2) || at == v->lut_at ||
+            v->code[at + 1] || !v->code[at] || v->code[at] >= own_size()) {
+            return false;
         }
     }
     return v->lut_at >= -1;
@@ -2425,11 +2535,16 @@ static bool ucache_env_ok(const char *name)
  * Whether units are kept and installed: x-direct-cache with the files,
  * and none of the builder's development variables set.  Decided at the
  * first build (under the mmap lock), once the settings and the files are.
+ * A 32-bit unit's code depends on the address policy too, which is the
+ * process's: only a process with the usual one (XTD_POL_GUARD, the band
+ * at 4 GiB reserved) keeps and installs units.
  */
 static bool ucache_on(void)
 {
     if (!xtd_uc_state) {
-        bool on = tcg_direct_cache && tcg_cache_files &&
+        bool on = (TARGET_LONG_BITS == 64 ||
+                   xtd_build_policy == XTD_POL_GUARD) &&
+                  tcg_direct_cache && tcg_cache_files &&
                   tcg_cache_mode == TCG_CACHE_ON;
         /*
          * The process's environment block, under the PEB's lock: Environment
@@ -2951,7 +3066,21 @@ static bool route_mode(XtThread *t)
     CPUState *cs = t->cpu;
     CPUX86State *env = t->env;
 
-    return tcg_direct && (env->hflags & HF_CS64_MASK) &&
+#ifdef TARGET_X86_64
+    bool mode = env->hflags & HF_CS64_MASK;
+#else
+    /*
+     * 32-bit flat code at CPL 3: CS32 and SS32, CS, DS, ES and SS based at
+     * 0 (HF_ADDSEG clear), and not in the shadow of MOV or POP SS.
+     */
+    uint32_t m = HF_PE_MASK | HF_CS32_MASK | HF_SS32_MASK | HF_CPL_MASK |
+                 HF_ADDSEG_MASK | HF_INHIBIT_IRQ_MASK | HF_VM_MASK;
+    bool mode = (env->hflags & m) ==
+                (HF_PE_MASK | HF_CS32_MASK | HF_SS32_MASK | 3) &&
+                env->segs[R_CS].base == 0;
+#endif
+
+    return tcg_direct && mode &&
            !(env->eflags & (TF_MASK | RF_MASK)) && !cpu_single_stepping(cs) &&
            QTAILQ_EMPTY(&cs->breakpoints);
 }
@@ -3444,7 +3573,10 @@ static void state_in(CPUX86State *env, XtDirectThread *d,
 /*
  * The flags a unit left back into env (its registers are there already);
  * LIVE: the flags it defines (as the unit compiler's F_* bits), the rest
- * staying env's.
+ * staying env's.  EFLAGS is left whole in env->eflags with CC_SRC and
+ * CC_OP agreeing with it, since cpu_compute_eflags ORs the lazy flags
+ * into env->eflags: a flag a unit cleared would otherwise come back set
+ * from a stale CC_SRC wherever EFLAGS is read outside cpu_exec.
  */
 static void state_out(const XtDirectState *st, XtDirectThread *d,
                       CPUX86State *env, uint8_t live)
@@ -3460,9 +3592,12 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
                     (live & 16 ? CC_S : 0) | (live & 32 ? CC_O : 0);
 
     env->eflags = (env->eflags & ~keep) | (ef & keep);
+    CC_SRC = env->eflags & (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    CC_OP = CC_OP_EFLAGS;
     d->top = st->ring;
 }
 
+#ifdef TARGET_X86_64
 /*
  * Whether the instruction at PC is one a unit leaves for TCG to run
  * (XTD_RIP_TCG): DIV or IDIV r/m (F6 or F7 /6, /7), LDMXCSR m32 (0F AE /2,
@@ -3510,6 +3645,22 @@ static bool once_exit(vaddr pc)
         return true;
     }
     return (b[i] == 0xf6 || b[i] == 0xf7) && ((b[i + 1] >> 3) & 7) >= 6;
+}
+#endif
+
+/*
+ * Whether the unit left for TCG to run the instruction at env->eip once
+ * (XTD_RIP_TCG).  The x64 module's tag is also a non-canonical RIP the
+ * guest can reach, so the instruction there must be one the units leave
+ * for; a 32-bit EIP has no such bit, so the tag is always the units'.
+ */
+static bool exit_tcg(const XtDirectState *st, CPUX86State *env)
+{
+#ifdef TARGET_X86_64
+    return (env->eip & XTD_RIP_TCG) && once_exit(env->eip & ~XTD_RIP_TCG);
+#else
+    return st->rip & XTD_RIP_TCG;
+#endif
 }
 
 /*
@@ -3601,6 +3752,7 @@ static void direct_exec_out(XtThread *t, CPUX86State *env)
     t->active = XT_ACT_EXEC;
 }
 
+#ifdef TARGET_X86_64
 static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
 {
     if (!xtd_calls || cs->cflags_next_tb != -1 || !xt_is_ec_code(pc)) {
@@ -3727,6 +3879,25 @@ void xt_direct_resume(XtThread *t)
     t->active = XT_ACT_DIRECT;
     siglongjmp(t->direct->keep, 1);
 }
+#else
+/* The WOW64 module's guest code calls no native code. */
+static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
+{
+    return false;
+}
+
+static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
+                           struct rcu_reader_data *rr)
+{
+    return 0;
+}
+
+static bool direct_callout(XtThread *t, CPUState *cs, XtDirectThread *d,
+                           struct rcu_reader_data *rr)
+{
+    return false;
+}
+#endif
 
 /*
  * An activation's units from env->eip (PRE: the first's host address, if
@@ -3830,8 +4001,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
         }
         if (!d->f.pending) {
             state_out(&st, d, env, 0x3f);
-            if ((env->eip & XTD_RIP_TCG) &&
-                once_exit(env->eip & ~XTD_RIP_TCG)) {
+            if (exit_tcg(&st, env)) {
                 /* TCG runs this instruction, then units go on. */
                 env->eip &= ~XTD_RIP_TCG;
                 d->tcg_once = env->eip;
@@ -3981,8 +4151,17 @@ bool xt_direct_in_exec(CPUState *cs)
     d->entry_sp = 0;
     act_inc(&xtd_stats.activations);
     act_inc(&xtd_stats.exec_activations);
+    /*
+     * The x64 module's readers stay registered for the thread's life
+     * (t->rcu_reader); the WOW64 module's are registered per acquire.
+     */
+#ifdef TARGET_X86_64
     direct_activation(t, cs, env, d, t->rcu_reader,
                       ring_pop_fresh(d, env->eip), true);
+#else
+    direct_activation(t, cs, env, d, get_ptr_rcu_reader(),
+                      ring_pop_fresh(d, env->eip), true);
+#endif
     direct_exec_out(t, env);
     return true;
 }
@@ -4155,6 +4334,13 @@ void xt_direct_print_stats(void)
     if (!tcg_direct) {
         return;
     }
+#ifndef TARGET_X86_64
+    fprintf(stderr, "direct: 32-bit address policy %s (the band at 4 GiB: "
+            "status %08lx); the module at 0x%" PRIx64 "\n",
+            xtd_build_policy == XTD_POL_GUARD ? "guard" :
+            xtd_build_policy == XTD_POL_ESP ? "esp" : "w", (long)xtd_band,
+            own_base());
+#endif
     if (xtd_corpus) {
         WITH_MMAP_LOCK_GUARD() {
             for (unsigned i = 0; i < xtd_nunits; i++) {
@@ -4315,6 +4501,38 @@ void xt_direct_print_stats(void)
         prof_print();
     }
 }
+
+#ifndef TARGET_X86_64
+/*
+ * The WOW64 module's units fold small displacements into their accesses
+ * (XTD_POL_GUARD), which rests on [4 GiB, 4 GiB + 64 KiB) never being
+ * accessible: it is reserved here, at the process's start, and held until
+ * the process is destroyed (guest DLL detach code runs after
+ * BTCpuProcessTerm's first call, and may still run units).  Where it
+ * can't be reserved, units take W forms.  Development:
+ * XTCG_DIRECT_POLICY=w|esp|guard, the policy (a folding one only with the
+ * band reserved).
+ */
+void xt_direct_wow64_init(void)
+{
+    void *base = (void *)(uintptr_t)(4ull << 30);
+    SIZE_T size = 64 * KiB;
+    const char *p = getenv("XTCG_DIRECT_POLICY");
+
+    xtd_band = NtAllocateVirtualMemory(GetCurrentProcess(), &base, 0, &size,
+                                       MEM_RESERVE, PAGE_NOACCESS);
+    if (xtd_band >= 0 && base != (void *)(uintptr_t)(4ull << 30)) {
+        xtd_band = STATUS_CONFLICTING_ADDRESSES;
+    }
+    xtd_build_policy = xtd_band < 0 ? XTD_POL_W : XTD_POL_GUARD;
+    if (p && !strcmp(p, "w")) {
+        xtd_build_policy = XTD_POL_W;
+    } else if (p && !strcmp(p, "esp") && xtd_band >= 0) {
+        xtd_build_policy = XTD_POL_ESP;
+    }
+    xtd_call_stub = (void *)(uintptr_t)xtd_call32;
+}
+#endif
 
 void xt_direct_init(void)
 {
