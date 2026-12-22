@@ -289,8 +289,8 @@ void xt_note_read_file(void *addr, SIZE_T len, BOOL after, NTSTATUS status)
 /*
  * What CPUID says, for IsProcessorFeaturePresent in the guest's code, as
  * a mask of PF_ numbers: the leaves the guest reads, since OSXSAVE follows
- * CR4 rather than a feature word.  As Windows' own x86 emulator: no PAE,
- * DAZ or fast-fail feature (int 0x29 still ends the process).
+ * CR4 rather than a feature word.  Windows on an x86 CPU also says that
+ * MXCSR.DAZ (every CPU here has it) and int 0x29 (__fastfail) work.
  */
 static uint64_t cpuid_features(CPUX86State *env)
 {
@@ -304,7 +304,9 @@ static uint64_t cpuid_features(CPUX86State *env)
         { PF_XMMI_INSTRUCTIONS_AVAILABLE, 0, CPUID_SSE },
         { PF_3DNOW_INSTRUCTIONS_AVAILABLE, 2, CPUID_EXT2_3DNOW },
         { PF_RDTSC_INSTRUCTION_AVAILABLE, 0, CPUID_TSC },
+        { PF_PAE_ENABLED, 0, CPUID_PAE },
         { PF_XMMI64_INSTRUCTIONS_AVAILABLE, 0, CPUID_SSE2 },
+        { PF_SSE_DAZ_MODE_AVAILABLE, 0, CPUID_SSE2 },
         { PF_NX_ENABLED, 2, CPUID_EXT2_NX },
         { PF_SSE3_INSTRUCTIONS_AVAILABLE, 1, CPUID_EXT_SSE3 },
         { PF_COMPARE_EXCHANGE128, 1, CPUID_EXT_CX16 },
@@ -317,17 +319,19 @@ static uint64_t cpuid_features(CPUX86State *env)
         { PF_XSAVE_ENABLED, 1, CPUID_EXT_OSXSAVE },
         { PF_AVX2_INSTRUCTIONS_AVAILABLE, 3, CPUID_7_0_EBX_AVX2 },
         { PF_ERMS_AVAILABLE, 3, CPUID_7_0_EBX_ERMS },
+        { PF_BMI2_INSTRUCTIONS_AVAILABLE, 3, CPUID_7_0_EBX_BMI2 },
+        { PF_RDPID_INSTRUCTION_AVAILABLE, 4, CPUID_7_0_ECX_RDPID },
     };
-    uint32_t words[4], max, unused;
-    uint64_t m = 0;
+    uint32_t words[5], max, unused;
+    uint64_t m = 1ull << PF_FASTFAIL_AVAILABLE;
 
     cpu_x86_cpuid(env, 0, 0, &max, &unused, &unused, &unused);
     cpu_x86_cpuid(env, 1, 0, &unused, &unused, &words[1], &words[0]);
     cpu_x86_cpuid(env, 0x80000001, 0, &unused, &unused, &unused, &words[2]);
     /* Past the maximum leaf, CPUID answers the maximum's (qemu32: 4). */
-    words[3] = 0;
+    words[3] = words[4] = 0;
     if (max >= 7) {
-        cpu_x86_cpuid(env, 7, 0, &unused, &words[3], &unused, &unused);
+        cpu_x86_cpuid(env, 7, 0, &unused, &words[3], &words[4], &unused);
     }
     for (int i = 0; i < ARRAY_SIZE(map); i++) {
         if (words[map[i].word] & map[i].bit) {
@@ -351,10 +355,13 @@ static uint64_t cpuid_features(CPUX86State *env)
      1ull << PF_MMX_INSTRUCTIONS_AVAILABLE |                             \
      1ull << PF_XMMI_INSTRUCTIONS_AVAILABLE |                            \
      1ull << PF_RDTSC_INSTRUCTION_AVAILABLE |                            \
+     1ull << PF_PAE_ENABLED |                                            \
      1ull << PF_XMMI64_INSTRUCTIONS_AVAILABLE |                          \
+     1ull << PF_SSE_DAZ_MODE_AVAILABLE |                                 \
+     1ull << PF_FASTFAIL_AVAILABLE |                                     \
+     1ull << PF_RDRAND_INSTRUCTION_AVAILABLE |                           \
      1ull << PF_NX_ENABLED |                                             \
      1ull << PF_SSE3_INSTRUCTIONS_AVAILABLE |                            \
-     1ull << PF_RDRAND_INSTRUCTION_AVAILABLE |                           \
      1ull << PF_COMPARE_EXCHANGE128 |                                    \
      1ull << PF_RDTSCP_INSTRUCTION_AVAILABLE |                           \
      1ull << PF_SSSE3_INSTRUCTIONS_AVAILABLE |                           \
@@ -363,9 +370,11 @@ static uint64_t cpuid_features(CPUX86State *env)
 #define MODEL_FEATURES_AVX2                                              \
     (MODEL_FEATURES | 1ull << PF_XSAVE_ENABLED |                         \
      1ull << PF_AVX_INSTRUCTIONS_AVAILABLE |                             \
-     1ull << PF_AVX2_INSTRUCTIONS_AVAILABLE)
+     1ull << PF_AVX2_INSTRUCTIONS_AVAILABLE |                            \
+     1ull << PF_BMI2_INSTRUCTIONS_AVAILABLE)
 #define MODEL_FEATURES_MAX                                               \
-    (MODEL_FEATURES_AVX2 | 1ull << PF_3DNOW_INSTRUCTIONS_AVAILABLE)
+    (MODEL_FEATURES_AVX2 | 1ull << PF_3DNOW_INSTRUCTIONS_AVAILABLE |     \
+     1ull << PF_RDPID_INSTRUCTION_AVAILABLE)
 
 #ifdef TARGET_X86_64
 /*
