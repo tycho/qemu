@@ -54,6 +54,10 @@ void HELPER(cpuid)(CPUX86State *env)
 
     cpu_svm_check_intercept_param(env, SVM_EXIT_CPUID, 0, GETPC());
 
+#ifdef CONFIG_WINDOWS_USER
+    /* The host CPU's number, as the guest's Windows gives it. */
+    env_archcpu(env)->apic_id = cpu_get_processor_number();
+#endif
     cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
                   &eax, &ebx, &ecx, &edx);
     env->regs[R_EAX] = eax;
@@ -144,6 +148,8 @@ target_ulong HELPER(rdpid)(CPUX86State *env)
     return (node << 12) | (cpu & 0xfff);
 #elif defined CONFIG_SCHED_GETCPU
     return sched_getcpu();
+#elif defined CONFIG_WINDOWS_USER
+    return cpu_get_processor_number();
 #else
     return 0;
 #endif
