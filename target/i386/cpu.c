@@ -9516,7 +9516,8 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     /*
      * tcg_tsc_counter: a constant-rate TSC shared by all vCPUs (invariant
      * TSC), in system mode with IA32_TSC_ADJUST, and its rate in leaf
-     * 0x15: 1 GHz, as the crystal, which is also the local APIC's bus clock.
+     * 0x15: 1 GHz, as the crystal, which is also the local APIC's bus clock
+     * (the Windows modules choose their own).
      */
     if (tcg_enabled() && tcg_tsc_counter) {
 #ifndef CONFIG_USER_ONLY
@@ -9528,8 +9529,12 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *edx |= CPUID_APM_INVTSC;
         } else if (index == 0x15) {
             *eax = 1;
+#ifdef CONFIG_WINDOWS_USER
+            *ebx = cpu_tsc_ratio(ecx);
+#else
             *ebx = 1;
             *ecx = NANOSECONDS_PER_SECOND;
+#endif
             *edx = 0;
         }
     }
