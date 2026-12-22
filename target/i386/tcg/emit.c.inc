@@ -8853,6 +8853,12 @@ static void gen_WRxxBASE(DisasContext *s, X86DecodedInsn *decode)
 
     /* Preserve hflags bits by testing CR4 at runtime.  */
     gen_helper_cr4_testbit(tcg_env, tcg_constant_i32(CR4_FSGSBASE_MASK));
+#ifdef CONFIG_WINDOWS_USER
+    /* GS stays the TEB, as under Windows' own emulator. */
+    if (s->modrm & 8) {
+        return;
+    }
+#endif
     tcg_gen_mov_tl(base, s->T0);
 }
 
