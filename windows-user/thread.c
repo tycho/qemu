@@ -864,20 +864,15 @@ void xt_log_flush(XtThread *t)
 }
 
 /*
- * With XTAJIT_LOG, a native exception that isn't the engine's, written at
- * once (dispatch may end the process): its code, address, and the pc and
- * lr as offsets into the allocations (modules) holding them.  Diagnostic
- * only: it formats in the exception path.
+ * A native exception as a line of text: its code, address, and the pc and
+ * lr as offsets into the allocations (modules) holding them.  It calls
+ * nothing that allocates or takes a lock: it runs in the exception path.
  */
-void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx)
+static int native_line(char *line, size_t len, EXCEPTION_RECORD *er,
+                       XtNativeContext *ctx)
 {
     MEMORY_BASIC_INFORMATION pm, lm;
-    char line[200];
-    int n;
 
-    if (!xt_log_file) {
-        return;
-    }
     if (NtQueryVirtualMemory(GetCurrentProcess(), (void *)ctx->Pc, 0, &pm,
                              sizeof(pm), NULL) < 0) {
         pm.AllocationBase = NULL;
@@ -886,18 +881,46 @@ void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx)
                              sizeof(lm), NULL) < 0) {
         lm.AllocationBase = NULL;
     }
-    n = snprintf(line, sizeof(line),
-                 "native t%lu code %08lx addr %llx info %llx %llx "
-                 "pc %llx (%p+%llx) lr %llx (%p+%llx) sp %llx\n",
-                 GetCurrentThreadId(), er->ExceptionCode,
-                 (unsigned long long)(uintptr_t)er->ExceptionAddress,
-                 (unsigned long long)er->ExceptionInformation[0],
-                 (unsigned long long)er->ExceptionInformation[1],
-                 ctx->Pc, pm.AllocationBase,
-                 ctx->Pc - (uintptr_t)pm.AllocationBase, ctx->Lr,
-                 lm.AllocationBase, ctx->Lr - (uintptr_t)lm.AllocationBase,
-                 ctx->Sp);
-    put(xt_log_file, line, n);
+    return snprintf(line, len,
+                    "native t%lu code %08lx addr %llx info %llx %llx "
+                    "pc %llx (%p+%llx) lr %llx (%p+%llx) sp %llx\n",
+                    GetCurrentThreadId(), er->ExceptionCode,
+                    (unsigned long long)(uintptr_t)er->ExceptionAddress,
+                    (unsigned long long)er->ExceptionInformation[0],
+                    (unsigned long long)er->ExceptionInformation[1],
+                    ctx->Pc, pm.AllocationBase,
+                    ctx->Pc - (uintptr_t)pm.AllocationBase, ctx->Lr,
+                    lm.AllocationBase, ctx->Lr - (uintptr_t)lm.AllocationBase,
+                    ctx->Sp);
+}
+
+/*
+ * With XTAJIT_LOG, a native exception that isn't the engine's, written at
+ * once (dispatch may end the process).
+ */
+void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx)
+{
+    char line[200];
+
+    if (xt_log_file) {
+        put(xt_log_file, line, native_line(line, sizeof(line), er, ctx));
+    }
+}
+
+/* The report of a fault that ends the process: stderr, and the log. */
+void xt_report_native(EXCEPTION_RECORD *er, XtNativeContext *ctx)
+{
+    static const char head[] =
+        "xtajit: a fault in the emulator itself; ending the process\n";
+    char line[200];
+    int n = native_line(line, sizeof(line), er, ctx);
+
+    put(NULL, head, sizeof(head) - 1);
+    put(NULL, line, n);
+    if (xt_log_file) {
+        put(xt_log_file, head, sizeof(head) - 1);
+        put(xt_log_file, line, n);
+    }
 }
 
 void xt_dump(XtThread *t, void *handle)
