@@ -350,8 +350,14 @@ static uint64_t cpuid_features(CPUX86State *env)
  * the first CPU exists: Windows asks x64 code's while the process starts,
  * and keeps the answers.  The first CPU's CPUID must say the same.
  */
+#ifdef TARGET_X86_64
+#define MODEL_FEATURES_64 (1ull << PF_RDWRFSGSBASE_AVAILABLE)
+#else
+#define MODEL_FEATURES_64 0
+#endif
 #define MODEL_FEATURES                                                   \
-    (1ull << PF_COMPARE_EXCHANGE_DOUBLE |                                \
+    (MODEL_FEATURES_64 |                                                 \
+     1ull << PF_COMPARE_EXCHANGE_DOUBLE |                                \
      1ull << PF_MMX_INSTRUCTIONS_AVAILABLE |                             \
      1ull << PF_XMMI_INSTRUCTIONS_AVAILABLE |                            \
      1ull << PF_RDTSC_INSTRUCTION_AVAILABLE |                            \

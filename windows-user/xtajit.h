@@ -604,7 +604,7 @@ static inline bool xt_ec_seg_loaded(XtThread *t, X86Seg r, int sel)
     const SegmentCache *s = &t->env->segs[r];
 
     return s->selector == sel &&
-           s->base == (r == R_GS ? (uintptr_t)t->teb : 0);
+           (r == R_FS || s->base == (r == R_GS ? (uintptr_t)t->teb : 0));
 }
 
 /* The selectors an entry from native code loads (xt_ec_import_entry). */

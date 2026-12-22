@@ -1310,10 +1310,8 @@ xt_ec_fast_depart:
     sub     w17, w17, #0x2b
     orr     x17, x17, x30
     orr     x16, x16, x17
-    ldr     w17, [x2, #(4 * E_SEG)]     /* FS */
-    ldr     x30, [x2, #(4 * E_SEG + 8)]
+    ldr     w17, [x2, #(4 * E_SEG)]     /* FS, of any base */
     sub     w17, w17, #0x53
-    orr     x17, x17, x30
     orr     x16, x16, x17
     ldr     w17, [x2, #(5 * E_SEG)]     /* GS, its base the TEB */
     ldr     x30, [x2, #(5 * E_SEG + 8)]
@@ -1575,10 +1573,8 @@ xt_ec_fast_depart:
     sub     w11, w11, #0x2b
     orr     x11, x11, x7
     orr     x16, x16, x11
-    ldr     w11, [x12, #(4 * E_SEG)]    /* FS */
-    ldr     x7, [x12, #(4 * E_SEG + 8)]
+    ldr     w11, [x12, #(4 * E_SEG)]    /* FS, of any base */
     sub     w11, w11, #0x53
-    orr     x11, x11, x7
     orr     x16, x16, x11
     ldr     w11, [x12, #(5 * E_SEG)]    /* GS, its base the TEB */
     ldr     x7, [x12, #(5 * E_SEG + 8)]

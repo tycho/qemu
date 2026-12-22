@@ -696,17 +696,15 @@ static QemuMutex cpu_create_mutex;
  * The guest's CPU: QEMU's qemu32 or qemu64 with the features Windows on
  * Arm's own x86 emulator offers, all of which TCG implements.  WOW64's
  * has no XSAVE or AVX: its context has no place for the YMM state.  The
- * x64 module's AVX2 model adds what Windows' emulator offers x64 code,
- * but FSGSBASE (which would move GS off the TEB).  RDRAND and RDSEED are in
- * every model, in software (runtime/random.c).
+ * x64 module's AVX2 model adds what Windows' emulator offers x64 code.
+ * With FSGSBASE the FS base is the program's own and GS stays the TEB.
+ * RDRAND and RDSEED are in every model, in software (runtime/random.c).
  *
  * Its max model is QEMU's, without what Windows' x64 contexts can't
  * carry or the module can't give:
  *   - APX, MPX and PKU: their XSAVE state would be live and lost at every
  *     context Windows saves, edits or restores (without APX alone, max
  *     picks MPX);
- *   - FSGSBASE: a GS base the guest set wouldn't survive a context, which
- *     takes GS from the TEB;
  *   - MONITOR and MWAIT: kernel instructions in practice;
  *   - ERMS and the fast short string features (FSRM, FZRM, FSRS, FSRC):
  *     REP MOVS and STOS take a helper call and more per instruction, so
@@ -717,13 +715,13 @@ static QemuMutex cpu_create_mutex;
 #define XT_CPU_X64                                                      \
     "qemu64,ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on," \
     "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on,rdrand=on," \
-    "rdseed=on"
+    "rdseed=on,fsgsbase=on"
 const char *xt_cpu_model = XT_CPU_X64;
 static const char xt_cpu_model_avx2[] =
     XT_CPU_X64 ",xsave=on,avx=on,avx2=on,fma=on,f16c=on,bmi1=on,bmi2=on,"
     "movbe=on,abm=on";
 static const char xt_cpu_model_max[] =
-    "max,apxf=off,mpx=off,pku=off,fsgsbase=off,"
+    "max,apxf=off,mpx=off,pku=off,"
     "monitor=off,erms=off,fsrm=off,fzrm=off,fsrs=off,fsrc=off";
 #else
 const char *xt_cpu_model =
