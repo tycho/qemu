@@ -771,6 +771,12 @@ CPUState *xt_cpu_new(void)
     cpu_reset(cs);
     qemu_mutex_unlock(&cpu_create_mutex);
     setup_mode(cpu_env(cs));
+    /*
+     * Windows starts threads with the x87 rounding to 53 bits, where reset
+     * and FNINIT leave 64.  An ARM64EC thread begins in native code, so no
+     * context brings the guest's control word.
+     */
+    cpu_set_fpuc(cpu_env(cs), 0x27f);
     cs->tcg_cflags |= CF_PARALLEL;
     return cs;
 }
