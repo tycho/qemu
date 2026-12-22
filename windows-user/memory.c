@@ -379,8 +379,7 @@ static uint64_t cpuid_features(CPUX86State *env)
      1ull << PF_AVX2_INSTRUCTIONS_AVAILABLE |                            \
      1ull << PF_BMI2_INSTRUCTIONS_AVAILABLE)
 #define MODEL_FEATURES_MAX                                               \
-    (MODEL_FEATURES_AVX2 | 1ull << PF_3DNOW_INSTRUCTIONS_AVAILABLE |     \
-     1ull << PF_RDPID_INSTRUCTION_AVAILABLE)
+    (MODEL_FEATURES_AVX2 | 1ull << PF_RDPID_INSTRUCTION_AVAILABLE)
 
 #ifdef TARGET_X86_64
 /*
