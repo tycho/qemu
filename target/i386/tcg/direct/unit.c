@@ -4227,9 +4227,9 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
             return NO(u);
         }
         if (in->ext == XTD_EXT_SIGN && s->ot < d->ot) {
-            emit(u, a64_bitfield(0, d->ot == MO_64, r, t, 0,
-                                 (8 << s->ot) - 1));
-            return true;
+            /* MOVSX r16, m8: the register's upper bits are kept. */
+            emit(u, a64_bitfield(0, false, t, t, 0, (8 << s->ot) - 1));
+            return write_reg(u, in, d->n, d->ot, t);
         }
         if (direct && s->ot < MO_32) {
             u->zx_reg = r;      /* MOVZX r32/r64, m8/m16 */
