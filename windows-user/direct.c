@@ -128,6 +128,8 @@ typedef struct XtdRoute {
 } XtdRoute;
 static XtdRoute *xtd_routes;
 static unsigned xtd_nroutes;
+/* The routes a checked unit was ever published at: a bit each, never clear. */
+static uint32_t xtd_route_checked[1 << (XTD_ROUTE_BITS - 5)];
 
 /*
  * Units, in the order (and so at the addresses) they were made, with
@@ -151,6 +153,8 @@ typedef struct XtdUnitInfo {
      * entry but the rings', until its guest code changes.
      */
     bool resident;
+    bool checked;           /* it checks its code (xtd_build_check) */
+    uint64_t sum;           /* checked: tcg_cache_hash64 of [lo, hi) */
     uint32_t in;            /* 1 + the first link into it (xtd_links), or 0 */
     uint32_t acts;          /* activations it began (entered from TCG) */
     uint64_t ticks;         /* their time, in counter ticks */
@@ -398,6 +402,7 @@ static struct {
     uint64_t ring_pops;
     uint64_t kept_departs, kept_resumes, native_returns;
     uint64_t admit_changed, admit_forced, bad_pages;
+    uint64_t checked, stale, stale_pages;
     uint64_t rt_installed, rt_noncanon, rt_rejected[5];
     /* The unit cache (x-direct-cache) */
     uint64_t uc_lookups, uc_hits, uc_noimage, uc_nosnap, uc_declined;
@@ -1405,6 +1410,60 @@ static bool page_eligible(vaddr page)
            !(f & (PAGE_WRITE | PAGE_WRITE_ORG));
 }
 
+NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
+                                     PSIZE_T);
+
+/*
+ * Checked units (x-direct-checked): code on a page the guest may write
+ * gets units that compare their own bytes at each entry (xtd_build_check).
+ * With image, only where the page is a loaded image's: .NET's runtime, say,
+ * patches a page of its helpers at its start and leaves it writable; code
+ * generated at run time stays TCG's.
+ *
+ * What is known of such pages, by hash, one page a slot, written under the
+ * mmap lock or on a miss, and read without it: a page wrongly taken or left
+ * is only slower.  A page whose units went stale XTD_STALE_MAX times is
+ * TCG's from then on, since retired units' code is never freed.
+ */
+#define XTD_CK_BITS     10
+#define XTD_STALE_MAX   16
+enum { XTD_CK_NONE, XTD_CK_NO, XTD_CK_YES };
+static uint64_t xtd_ck[1 << XTD_CK_BITS];   /* page | stale << 4 | state */
+static uint64_t xtd_build_sum;     /* the checked unit being built's sum */
+
+static uint64_t *ck_slot(vaddr page)
+{
+    return &xtd_ck[(uint32_t)((page >> TARGET_PAGE_BITS) * 0x9e3779b1u) >>
+                   (32 - XTD_CK_BITS)];
+}
+
+/* Whether code on PAGE, which isn't eligible, may have checked units. */
+static bool page_checkable(vaddr page)
+{
+    int f = page_get_flags(page);
+    uint64_t *s, v;
+
+    if (!tcg_direct_checked || page > guest_addr_max || xt_is_ec_code(page) ||
+        (f & (PAGE_VALID | PAGE_EXEC | PAGE_READ)) !=
+        (PAGE_VALID | PAGE_EXEC | PAGE_READ)) {
+        return false;
+    }
+    s = ck_slot(page);
+    v = qatomic_read(s);
+    if ((v & TARGET_PAGE_MASK) != page || !(v & 3)) {
+        MEMORY_BASIC_INFORMATION mbi;
+        bool yes = tcg_direct_checked == TCG_DIRECT_CHECKED_ALL ||
+                   (NtQueryVirtualMemory(GetCurrentProcess(),
+                                         (void *)(uintptr_t)page, 0, &mbi,
+                                         sizeof(mbi), NULL) >= 0 &&
+                    mbi.Type == MEM_IMAGE);
+
+        v = page | (yes ? XTD_CK_YES : XTD_CK_NO);
+        qatomic_set(s, v);
+    }
+    return (v & 3) == XTD_CK_YES;
+}
+
 /* Room for N more records, committing the array's next steps as needed. */
 static bool recs_room(unsigned n)
 {
@@ -1869,7 +1928,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
 
     /* Every page it covers eligible (counted: none should not be). */
     for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi; p += TARGET_PAGE_SIZE) {
-        xtd_stats.bad_pages += !page_eligible(p);
+        xtd_stats.bad_pages += !page_eligible(p) && !xtd_build_check;
     }
     if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits == XTD_UNITS ||
         !code_room(xtd_code_used + need) || !recs_room(v->nrec) ||
@@ -1940,6 +1999,9 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     ui->hflags = v->hflags;
     ui->retired = false;
     ui->resident = false;
+    ui->checked = xtd_build_check;
+    ui->sum = xtd_build_check ? xtd_build_sum : 0;
+    xtd_stats.checked += xtd_build_check;
     ui->in = 0;
     for (int k = 0; k < v->nrec; k++) {
         XtdRec *rc = &xtd_recs[xtd_nrecs + k];
@@ -1965,6 +2027,10 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     }
 
     host = (uintptr_t)dst;
+    if (ui->checked) {
+        qatomic_or(&xtd_route_checked[(r - xtd_routes) / 32],
+                   1u << ((r - xtd_routes) % 32));
+    }
     qatomic_store_release(&r->host, host);
     lut_set(pc, host);
     if (xtd_link) {
@@ -3001,7 +3067,8 @@ static void reloc_check(vaddr pc, const XtdUnitView *v, const uint8_t *bytes)
             (ssize_t)(at - sizeof(*h)) / 4 : (ssize_t)(at - code));
 }
 
-static uintptr_t build_unit(XtThread *t, vaddr pc)
+/* As build_unit; CHECK, a checked unit (page_checkable). */
+static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
 {
     static uint8_t bytes[2 * TARGET_PAGE_SIZE];
     static vaddr excl[64];
@@ -3040,13 +3107,14 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
         }
         return host;
     }
-    if (ucache_on()) {
+    xtd_build_check = check;
+    if (!check && ucache_on()) {
         host = ucache_get(r, pc, hflags);
         if (host) {
             return host;
         }
     }
-    if (page_eligible(base + TARGET_PAGE_SIZE)) {
+    if (!check && page_eligible(base + TARGET_PAGE_SIZE)) {
         size *= 2;
     }
     if (!xt_code_read(bytes, base, size)) {
@@ -3075,7 +3143,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
      * Units outside images that may be kept are built to move: their
      * records hold their addresses less their page's.
      */
-    xtd_build_reloc = tcg_direct_cache == TCG_DIRECT_CACHE_COPIES &&
+    xtd_build_reloc = !check && tcg_direct_cache == TCG_DIRECT_CACHE_COPIES &&
                       ucache_on() && !ucache_far(base) &&
                       !tcg_cache_host->page_image(base, &img);
     if (xtd_build_reloc && xtd_test_reloc) {
@@ -3104,8 +3172,12 @@ static uintptr_t build_unit(XtThread *t, vaddr pc)
             return host;
         }
     }
+    if (check) {
+        xtd_build_sum = tcg_cache_hash64(0, bytes + (b.lo - base),
+                                         b.hi - b.lo);
+    }
     host = publish(r, &v, &b);
-    if (host != XTD_TCG && !nexcl && ucache_on()) {
+    if (!check && host != XTD_TCG && !nexcl && ucache_on()) {
         ucache_put(&v, bytes + (b.lo - base), bytes);
     }
     return host;
@@ -3178,7 +3250,8 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
     if (!host) {
         bool ok;
 
-        if (!page_eligible(pc & TARGET_PAGE_MASK)) {
+        if (!page_eligible(pc & TARGET_PAGE_MASK) &&
+            !page_checkable(pc & TARGET_PAGE_MASK)) {
             xtd_stats.declined_page++;
             *why = XTD_END_PAGE;
             return 0;
@@ -3199,8 +3272,9 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
              * invalidation.
              */
             ok = page_eligible(pc & TARGET_PAGE_MASK);
-            if (ok) {
-                host = build_unit(t, pc);
+            if (ok || page_checkable(pc & TARGET_PAGE_MASK)) {
+                host = build_unit(t, pc, !ok);
+                ok = true;
             }
             xtd_stats.build_ticks += ticks_now() - t0;
         }
@@ -3707,16 +3781,81 @@ static bool once_exit(vaddr pc)
 }
 #endif
 
+/* The checked unit that begins at PC, or NULL. */
+static XtdUnitInfo *checked_at(vaddr pc)
+{
+    XtdRoute *r = route_find(pc, false);
+    uintptr_t host = r ? qatomic_load_acquire(&r->host) : 0;
+    XtdUnitInfo *u = host > XTD_TCG ? unit_at(host) : NULL;
+
+    return u && u->checked && u->start == host ? u : NULL;
+}
+
+/*
+ * TCG is to run the instruction at PC once: if a checked unit left there
+ * because its code changed, retire it, and so what else was built from
+ * these bytes, for new ones to be built; or leave the page to TCG, if it
+ * changes often.
+ */
+static void checked_stale(vaddr pc)
+{
+    if (!checked_at(pc)) {
+        return;
+    }
+    WITH_MMAP_LOCK_GUARD() {
+        XtdUnitInfo *u = checked_at(pc);
+        uint8_t now[XTD_CHECK_MAX + 16];
+        vaddr page = pc & TARGET_PAGE_MASK;
+        uint64_t *s = ck_slot(page), v = *s;
+
+        if (!u || u->retired ||
+            (xt_code_read(now, u->lo, u->hi - u->lo) &&
+             tcg_cache_hash64(0, now, u->hi - u->lo) == u->sum)) {
+            break;
+        }
+        xtd_stats.stale++;
+        if ((v & TARGET_PAGE_MASK) != page) {
+            v = page | XTD_CK_YES;
+        }
+        if (((v & ~TARGET_PAGE_MASK) >> 4) + 1 < XTD_STALE_MAX) {
+            v += 1 << 4;
+            direct_invalidate(u->lo, u->hi - 1);
+        } else {
+            v = page | XTD_CK_NO;
+            xtd_stats.stale_pages++;
+            direct_invalidate(page, page + TARGET_PAGE_SIZE - 1);
+        }
+        qatomic_set(s, v);
+    }
+}
+
+#ifdef TARGET_X86_64
+/*
+ * Whether a checked unit ever began at PC.  One may have left there and
+ * been retired since, by another thread.
+ */
+static bool checked_ever(vaddr pc)
+{
+    XtdRoute *r = route_find(pc, false);
+
+    return r && (qatomic_read(&xtd_route_checked[(r - xtd_routes) / 32]) &
+                 1u << ((r - xtd_routes) % 32));
+}
+#endif
+
 /*
  * Whether the unit left for TCG to run the instruction at env->eip once
  * (XTD_RIP_TCG).  The x64 module's tag is also a non-canonical RIP the
  * guest can reach, so the instruction there must be one the units leave
- * for; a 32-bit EIP has no such bit, so the tag is always the units'.
+ * for, or a checked unit's first; a 32-bit EIP has no such bit, so the tag
+ * is always the units'.
  */
 static bool exit_tcg(const XtDirectState *st, CPUX86State *env)
 {
 #ifdef TARGET_X86_64
-    return (env->eip & XTD_RIP_TCG) && once_exit(env->eip & ~XTD_RIP_TCG);
+    return (env->eip & XTD_RIP_TCG) &&
+           (once_exit(env->eip & ~XTD_RIP_TCG) ||
+            checked_ever(env->eip & ~XTD_RIP_TCG));
 #else
     return st->rip & XTD_RIP_TCG;
 #endif
@@ -4065,6 +4204,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
                 env->eip &= ~XTD_RIP_TCG;
                 d->tcg_once = env->eip;
                 qatomic_inc(&xtd_stats.tcg_once);
+                checked_stale(env->eip);
                 end = XTD_END_ONCE;
                 break;
             }
@@ -4236,9 +4376,6 @@ void xt_direct_thread_end(XtThread *t)
         qatomic_inc(&xtd_stats.threads_freed);
     }
 }
-
-NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
-                                     PSIZE_T);
 
 /*
  * PC as its image's file name and offset, and its first 32 bytes, into
@@ -4458,6 +4595,9 @@ void xt_direct_print_stats(void)
             PRIu64 " (forced %" PRIu64 "); units published on pages not "
             "eligible %" PRIu64 "\n", xtd_stats.admit_changed,
             xtd_stats.admit_forced, xtd_stats.bad_pages);
+    fprintf(stderr, "direct: checked units %" PRIu64 ", stale %" PRIu64
+            ", pages left to TCG for it %" PRIu64 "\n", xtd_stats.checked,
+            xtd_stats.stale, xtd_stats.stale_pages);
     if (xtd_test_reloc) {
         fprintf(stderr, "direct: relocation test: units %" PRIu64
                 ", different %" PRIu64 ", built at one address only %" PRIu64
