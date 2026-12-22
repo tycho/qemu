@@ -3418,13 +3418,14 @@ static bool lower_alu_narrow(XtdUnit *u, XtdInsn *in, bool cmp, MemOp ot,
     if (in->op == XTD_TEST && lower_test_self(u, in, ot, want, real)) {
         return true;
     }
-    if (may_defer && hbyte(in, &in->d.op[1]) && hbyte(in, &in->d.op[2]) &&
-        in->d.op[1].n != in->d.op[2].n) {
-        return NO(u);       /* two high bytes: one DOP */
-    }
+    /*
+     * A high byte or a memory operand takes a register, and both operands
+     * may be one: the second then takes T2, and isn't deferred over.
+     */
     if (!operand(u, in, 1, may_defer ? XTD_DOP : XTD_T1, &a, &aimm, &aval) ||
         aimm ||
-        !operand(u, in, 2, may_defer ? XTD_DOP : XTD_T2, &b, &bimm, &bval)) {
+        !operand(u, in, 2, may_defer && a != XTD_DOP ? XTD_DOP : XTD_T2, &b,
+                 &bimm, &bval)) {
         return NO(u);
     }
     bval &= mask;
@@ -4226,9 +4227,9 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
             return NO(u);
         }
         if (in->ext == XTD_EXT_SIGN && s->ot < d->ot) {
-            emit(u, a64_bitfield(0, d->ot == MO_64, r, t, 0,
-                                 (8 << s->ot) - 1));
-            return true;
+            /* MOVSX r16, m8: the register's upper bits are kept. */
+            emit(u, a64_bitfield(0, false, t, t, 0, (8 << s->ot) - 1));
+            return write_reg(u, in, d->n, d->ot, t);
         }
         if (direct && s->ot < MO_32) {
             u->zx_reg = r;      /* MOVZX r32/r64, m8/m16 */
