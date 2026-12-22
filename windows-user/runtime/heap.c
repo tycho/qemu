@@ -4,7 +4,11 @@
  *
  * In a WOW64 process everything below 4 GiB is the guest's address
  * space, so the allocator maps its spans above it, as xt_alloc_high
- * does.  rpmalloc reserves a span and commits its pages as it uses them.
+ * does.  rpmalloc reserves a span and commits its pages as it uses them;
+ * a block above 256 KiB is a mapping of its own (ENABLE_LARGE_PAGES), as
+ * a page for such blocks is 64 MiB, committed whole by every thread that
+ * asks for one.
+ *
  * Its per-thread heap pointer is a thread-local variable of the module.
  * A thread's heap is given back when its record goes (xt_heap_release,
  * which works from any thread: a thread's TLS may be gone by then), or

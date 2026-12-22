@@ -515,9 +515,9 @@ int mprotect(void *addr, size_t len, int prot)
 
 /*
  * Large aligned allocations (the per-CPU jump cache, 1 MiB at 16 KiB)
- * come from Windows directly: rpmalloc commits 64 MiB for each.  A block
- * starts one allocation granule (64 KiB, which every alignment up to it
- * needs no more than) after a header naming it; smaller ones, and
+ * come from Windows directly, without the allocator's 256 MiB alignment.
+ * A block starts one allocation granule (64 KiB, which every alignment up
+ * to it needs no more than) after a header naming it; smaller ones, and
  * alignments past the granule, stay the allocator's.  Above 4 GiB, as the
  * allocator's.
  */
