@@ -2908,6 +2908,22 @@ static G_NORETURN void leave_syscall(XtThread *t)
 }
 
 /*
+ * The debug registers in the packed context, where ntdll's conversions
+ * between the two contexts have them: DR0-DR3 in Bvr[0] to Bvr[3], DR6's
+ * bits in Bvr[4], and an execute breakpoint's enable bit in its Bcr.
+ */
+static void pack_debug(XtThread *t, ARM64_NT_CONTEXT *n, uint32_t dr6)
+{
+    n->ContextFlags |= CONTEXT_ARM64_DEBUG_REGISTERS;
+    for (int i = 0; i < 4; i++) {
+        n->Bvr[i] = t->dr[i];
+        n->Bcr[i] = extract64(t->dr7, 16 + 4 * i, 2) ? 0 :
+                    0x1e0 | extract64(t->dr7, 2 * i, 1);
+    }
+    n->Bvr[4] = dr6;
+}
+
+/*
  * A guest exception, raised with the packed context as x64 Windows
  * reports it: a fast fail second chance; a breakpoint at the int3.  The
  * int3 is raised with RIP past it, as x64 hardware leaves it: Windows
@@ -2918,6 +2934,7 @@ static G_NORETURN void leave_syscall(XtThread *t)
 static G_NORETURN void leave_exception(XtThread *t, XtExit *x)
 {
     EXCEPTION_RECORD *r = &x->rec;
+    uint32_t dr6 = t->env->dr[6] & (DR6_BS | 0xf);
     ARM64_NT_CONTEXT n;
     BOOLEAN first = TRUE;
 
@@ -2941,6 +2958,8 @@ static G_NORETURN void leave_exception(XtThread *t, XtExit *x)
         r->ExceptionCode = STATUS_ASSERTION_FAILURE;
         break;
     default:
+        /* INT n through a kernel gate: a #GP, at the instruction. */
+        t->env->eip -= 2;
         r->ExceptionCode = STATUS_ACCESS_VIOLATION;
         r->NumberParameters = 2;
         r->ExceptionInformation[1] = ~0ull;
@@ -2948,11 +2967,17 @@ static G_NORETURN void leave_exception(XtThread *t, XtExit *x)
     }
     if (r->ExceptionCode == STATUS_WX86_SINGLE_STEP) {
         r->ExceptionCode = STATUS_SINGLE_STEP;
+        if (dr6 & 0xf) {
+            t->bp_raised = t->env->eip;
+        }
     }
     r->ExceptionAddress = (void *)(uintptr_t)(t->env->eip -
                                               (x->vector == EXCP03_INT3));
     t->int3_rip = x->vector == EXCP03_INT3 ? t->env->eip : 0;
     leave(t, &n, true);
+    if (dr6) {
+        pack_debug(t, &n, dr6);
+    }
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
     xt_adm_exit(xt_gate_self());
     xt_syscall((uintptr_t)r, (uintptr_t)&n, first, 0, 0, 0, nr_raise);
@@ -4047,6 +4072,16 @@ void xt_ec_begin(void)
     area->InSimulation = 1;
     xt_acquire_begin(t);
     xt_import(t, &c);
+    /*
+     * A handler continues past an execute breakpoint with RF, which the
+     * packed context can't carry: going on at the last one raised steps
+     * past it.  Without RF x86 would raise it again for ever, so nothing
+     * continues there without meaning to go on.
+     */
+    if (t->bp_raised && c.Rip == t->bp_raised) {
+        t->bp_raised = 0;
+        t->bp_skip = true;
+    }
     if (xt_ec_ymm(t)) {
         xt_ec_import_ymm(t, w);
     }

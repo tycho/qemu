@@ -44,6 +44,8 @@ static void set_breakpoints(XtThread *t, const CONTEXT *c)
 {
     const DWORD64 dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
 
+    memcpy(t->dr, dr, sizeof(t->dr));
+    t->dr7 = c->Dr7;
     for (int i = 0; i < 4; i++) {
         bool on = ((c->Dr7 >> (2 * i)) & 3) &&
                   !((c->Dr7 >> (16 + 4 * i)) & 3);

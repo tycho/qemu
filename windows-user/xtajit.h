@@ -235,6 +235,10 @@ typedef struct XtThread {
     /* x-direct: the direct engine's per-thread state (direct.c) */
     struct XtDirectThread *direct;
     vaddr direct_seen;      /* ec_foreign_pc: a RIP the engine routes */
+#ifdef TARGET_X86_64
+    vaddr bp_raised;        /* the last breakpoint raised (xt_ec_begin) */
+    uint64_t dr[4], dr7;    /* DR0-DR3 and DR7 as last set */
+#endif
     XtEvent ring[XT_RING];
 } XtThread;
 
