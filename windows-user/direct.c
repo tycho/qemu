@@ -195,6 +195,39 @@ static unsigned xtd_nins;
 static unsigned xtd_npcs;
 
 /*
+ * The code buffer and the arrays whose size follows it are reserved whole
+ * and committed as they fill: SIZE bytes of BASE in steps of STEP.
+ */
+typedef struct XtdGrow {
+    size_t size, step, committed;
+} XtdGrow;
+static XtdGrow xtd_code_grow = { XTD_CODE_SIZE, 2 * MiB };
+static XtdGrow xtd_pcs_grow = { XTD_PCS * sizeof(vaddr), 512 * KiB };
+static XtdGrow xtd_ins_grow = { XTD_INS * sizeof(uint16_t), 512 * KiB };
+
+/* The first END bytes committed (under the lock): false if they can't be. */
+static bool grow_to(XtdGrow *g, void *base, size_t end, DWORD prot)
+{
+    size_t to = MIN(ROUND_UP(end, g->step), g->size);
+
+    if (end <= g->committed) {
+        return true;
+    }
+    if (end > g->size ||
+        !VirtualAlloc((char *)base + g->committed, to - g->committed,
+                      MEM_COMMIT, prot)) {
+        return false;
+    }
+    g->committed = to;
+    return true;
+}
+
+static bool code_room(size_t end)
+{
+    return grow_to(&xtd_code_grow, xtd_code, end, PAGE_EXECUTE_READWRITE);
+}
+
+/*
  * The join map (CH-105-design §3.1): each unit's joins, {RIP, unit, the
  * word an entry there starts at}.  A RIP with no route yet that is a
  * valid unit's join is entered there, not built again, and discovery
@@ -870,14 +903,18 @@ void xt_direct_prefault_start(void)
 /* The code buffer's window moved on past what is used: under the lock. */
 static void prefault_code(void)
 {
+    size_t end = MIN(ROUND_UP(xtd_code_used + XTD_PF_WINDOW, 4096),
+                     XTD_CODE_SIZE);
+
     if (!prefault_ready()) {
         return;
     }
+    if (!code_room(end)) {
+        end = xtd_code_grow.committed;
+    }
     /* At the step's boundaries, where the files' allowance grows too. */
     xtd_pf_code_next = ROUND_UP(xtd_code_used + 1, XTD_PF_STEP);
-    qatomic_store_release(&xtd_pf_code_end,
-                          MIN(ROUND_UP(xtd_code_used + XTD_PF_WINDOW, 4096),
-                              XTD_CODE_SIZE));
+    qatomic_store_release(&xtd_pf_code_end, end);
     NtAlertThread(xtd_pf_thread);
 }
 
@@ -927,7 +964,7 @@ static bool xtd_ok(void)
         !(cpuinfo & CPUINFO_SHA1)) {
         return false;
     }
-    xtd_code = VirtualAlloc(NULL, XTD_CODE_SIZE, MEM_RESERVE | MEM_COMMIT,
+    xtd_code = VirtualAlloc(NULL, XTD_CODE_SIZE, MEM_RESERVE,
                             PAGE_EXECUTE_READWRITE);
     lut = VirtualAlloc(NULL, 32u << XTD_LUT_BITS, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
@@ -937,11 +974,14 @@ static bool xtd_ok(void)
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
                             PAGE_READWRITE);
-    xtd_pcs = g_new0(vaddr, XTD_PCS);
-    xtd_ins = g_new0(uint16_t, XTD_INS);
+    xtd_pcs = VirtualAlloc(NULL, xtd_pcs_grow.size, MEM_RESERVE,
+                           PAGE_READWRITE);
+    xtd_ins = VirtualAlloc(NULL, xtd_ins_grow.size, MEM_RESERVE,
+                           PAGE_READWRITE);
     xtd_joins = VirtualAlloc(NULL, sizeof(XtdJoin) << XTD_JOIN_BITS,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!xtd_code || !lut || !xtd_recs || !xtd_joins || !xtd_grain) {
+    if (!xtd_code || !lut || !xtd_recs || !xtd_joins || !xtd_grain ||
+        !xtd_pcs || !xtd_ins || !code_room(1)) {
         return false;
     }
     if (getenv("XTCG_DIRECT_CALLS") && !atoi(getenv("XTCG_DIRECT_CALLS"))) {
@@ -1832,8 +1872,10 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         xtd_stats.bad_pages += !page_eligible(p);
     }
     if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits == XTD_UNITS ||
-        !recs_room(v->nrec) ||
-        xtd_npcs + 1 + v->nland + v->njoin > XTD_PCS) {
+        !code_room(xtd_code_used + need) || !recs_room(v->nrec) ||
+        !grow_to(&xtd_pcs_grow, xtd_pcs,
+                 (xtd_npcs + 1 + v->nland + v->njoin) * sizeof(*xtd_pcs),
+                 PAGE_READWRITE)) {
         xtd_stats.full++;
         route_tcg(r, XTD_END_FULL);
         return XTD_TCG;
@@ -1886,7 +1928,9 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     ui->npcs = 1;
     ui->ins = xtd_nins;
     ui->nins = 0;
-    if (xtd_nins + v->insns <= XTD_INS && v->hi - v->lo <= UINT16_MAX) {
+    if (v->hi - v->lo <= UINT16_MAX &&
+        grow_to(&xtd_ins_grow, xtd_ins,
+                (xtd_nins + v->insns) * sizeof(*xtd_ins), PAGE_READWRITE)) {
         for (int k = 0; k < v->insns; k++) {
             xtd_ins[xtd_nins + k] = v->insn[k] - v->lo;
         }
