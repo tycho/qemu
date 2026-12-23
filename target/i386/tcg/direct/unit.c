@@ -9901,6 +9901,26 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_uzp(false, 2, rd, rn, rn));
         emit(u, a64_mull(op == XTD_PMULUDQ, false, 2, rd, rd, t2));
         break;
+    case XTD_PCLMULQDQ: {
+        /* Bit 0 of the immediate chooses RN's quadword, bit 4 RM's. */
+        bool hn = n & 1, hm = n & 16;
+
+        if (hn != hm) {
+            int s = hn ? rn : rm;
+
+            emit(u, a64_ext(t2, s, s, 8));
+            rn = hn ? t2 : rn;
+            rm = hm ? t2 : rm;
+        }
+        emit(u, a64_pmull_q(hn && hm, rd, rn, rm));
+        break;
+    }
+    case XTD_PABSB ... XTD_PABSD:
+        emit(u, a64_vabs(op - XTD_PABSB, rd, rm));
+        break;
+    case XTD_AESIMC:
+        emit(u, a64_aes(3, rd, rm));
+        break;
     case XTD_AESENC ... XTD_AESDECLAST: {
         bool dec = op >= XTD_AESDEC;
 
@@ -10117,15 +10137,17 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     /* Both lanes by the count in b's low quadword, b 128 bits. */
     bool shiftr = in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R;
     bool shufps = in->op == XTD_SHUF && !(in->ds.prefix & PREFIX_DATA);
+    bool one = in->op >= XTD_PABSB && in->op <= XTD_AESIMC;
     unsigned i8 = in->d.immediate & 0xff;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
     int k = -1, k1 = -1, t2 = -1, m = -1, base, off, al, bl, r;
     static const int8_t bsz[] = { 2, 3, 0 };
     uint64_t lo, hi;
 
-    if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
+    if (d < 0 || (a < 0 && !one) || (b < 0 && !o[2].has_ea) ||
         o[2].ot != (y && !shiftr ? MO_256 : MO_128) ||
-        (aes && !(cpuinfo & CPUINFO_AES)) ||
+        ((aes || in->op == XTD_AESIMC) && !(cpuinfo & CPUINFO_AES)) ||
+        (in->op == XTD_PCLMULQDQ && !(cpuinfo & CPUINFO_PMULL)) ||
         (in->op == XTD_PSRLV && in->ds.vex_w)) {
         return NO(u);
     }
@@ -10164,7 +10186,9 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
         m = vex ? (in->d.immediate & 0xff) >> 4 : 0;
         vconv(u, m, VF_X);
     }
-    vconv(u, a, VF_X);
+    if (!one) {
+        vconv(u, a, VF_X);
+    }
     if (b >= 0) {
         vconv(u, b, VF_X);
         bl = u->vs.x[b].loc;
@@ -10183,7 +10207,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     if (u->vfail) {
         return NO(u);
     }
-    al = u->vs.x[a].loc;
+    al = one ? bl : u->vs.x[a].loc;
     r = vdest(u, d);
     if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || two || blend ||
         shiftr || in->op == XTD_PMULHRSW || shiftv || (shufps && k >= 0)) {
@@ -10212,7 +10236,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     lane_op(u, in, r, al, bl, XTD_VT0, k, t2, 0);
     vwrite(u, d, r, VF_X);
     if (y) {
-        int ah = yr(u, a, XTD_VT0), dh;
+        int ah = one ? -1 : yr(u, a, XTD_VT0), dh;
         int bh = shiftr ? -1 : b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
 
         if (blend) {

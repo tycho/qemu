@@ -182,6 +182,11 @@ typedef enum XtdOp {
     XTD_PMADDWD,
     XTD_PMULUDQ,
     XTD_PMULDQ,
+    XTD_PCLMULQDQ,
+    XTD_PABSB,          /* one source: PABSB, W, D; AESIMC */
+    XTD_PABSW,
+    XTD_PABSD,
+    XTD_AESIMC,
     XTD_AESENC,         /* AESENC, AESENCLAST, AESDEC, AESDECLAST */
     XTD_AESENCLAST,
     XTD_AESDEC,

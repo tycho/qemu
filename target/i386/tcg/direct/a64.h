@@ -999,6 +999,18 @@ static inline uint32_t a64_addp(int size, int rd, int rn, int rm)
     return 0x4e20bc00 | (size << 22) | (rm << 16) | (rn << 5) | rd;
 }
 
+/* PMULL(2) Vd.1Q, Vn.1D, Vm.1D: of the low doublewords, or (HI) the high */
+static inline uint32_t a64_pmull_q(bool hi, int rd, int rn, int rm)
+{
+    return 0x0ee0e000 | (hi << 30) | (rm << 16) | (rn << 5) | rd;
+}
+
+/* ABS Vd, Vn, elements of 8 << SIZE bits */
+static inline uint32_t a64_vabs(int size, int rd, int rn)
+{
+    return 0x4e20b800 | (size << 22) | (rn << 5) | rd;
+}
+
 /* AESE, AESD, AESMC, AESIMC Vd, Vn (OP 0-3) */
 static inline uint32_t a64_aes(int op, int rd, int rn)
 {
