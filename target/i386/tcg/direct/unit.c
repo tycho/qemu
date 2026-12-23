@@ -9855,18 +9855,21 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
          * more gives 0 (PSRA: the sign).  USHL/SSHL by the count saturated
          * to 32 bits and clamped to the width (negated for a right shift),
          * in every element of T2; VT1 (free in a 128-bit form) holds it.
-         * No NZCV: the guest's flags may be live across.
+         * No NZCV: the guest's flags may be live across.  The upper lane
+         * (RM < 0) is shifted by the same count, still in T2.
          */
         static const int8_t esz[] = { 1, 2, 3, 1, 2, 3, 1, 2 };
         int j = op - XTD_PSLLW_R, sz = esz[j];
 
-        emit(u, a64_uqxtn_2s(XTD_VT1, rm));
-        emit(u, a64_movi_4s(t2, 8 << sz));
-        emit(u, a64_minmax(true, true, 2, XTD_VT1, XTD_VT1, t2));
-        if (j >= 3) {
-            emit(u, a64_neg_4s(XTD_VT1, XTD_VT1));
+        if (rm >= 0) {
+            emit(u, a64_uqxtn_2s(XTD_VT1, rm));
+            emit(u, a64_movi_4s(t2, 8 << sz));
+            emit(u, a64_minmax(true, true, 2, XTD_VT1, XTD_VT1, t2));
+            if (j >= 3) {
+                emit(u, a64_neg_4s(XTD_VT1, XTD_VT1));
+            }
+            emit(u, a64_dup0(sz, t2, XTD_VT1));
         }
-        emit(u, a64_dup0(sz, t2, XTD_VT1));
         emit(u, a64_vshl(j < 6, sz, rd, rn, t2));
         break;
     }
@@ -10004,6 +10007,8 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     bool sign = in->op >= XTD_PSIGNB && in->op <= XTD_PSIGND;
     bool two = sign || in->op == XTD_PMADDUBSW;
     bool shiftv = in->op >= XTD_PSLLV && in->op <= XTD_PSRAV;
+    /* Both lanes by the count in b's low quadword, b 128 bits. */
+    bool shiftr = in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R;
     bool shufps = in->op == XTD_SHUF && !(in->ds.prefix & PREFIX_DATA);
     unsigned i8 = in->d.immediate & 0xff;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
@@ -10012,7 +10017,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     uint64_t lo, hi;
 
     if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
-        o[2].ot != (y ? MO_256 : MO_128) ||
+        o[2].ot != (y && !shiftr ? MO_256 : MO_128) ||
         (aes && !(cpuinfo & CPUINFO_AES)) ||
         (in->op == XTD_PSRLV && in->ds.vex_w)) {
         return NO(u);
@@ -10062,7 +10067,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
         }
         record(u);
         emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (y) {
+        if (y && !shiftr) {
             record(u);
             emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
         }
@@ -10074,8 +10079,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     al = u->vs.x[a].loc;
     r = vdest(u, d);
     if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || two || blend ||
-        (in->op >= XTD_PSLLW_R && in->op <= XTD_PSRAD_R) ||
-        in->op == XTD_PMULHRSW || shiftv || (shufps && k >= 0)) {
+        shiftr || in->op == XTD_PMULHRSW || shiftv || (shufps && k >= 0)) {
         t2 = vtemp(u, r);
         if (two) {
             k = vtemp(u, r);    /* PSIGN's, PMADDUBSW's second scratch */
@@ -10102,7 +10106,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     vwrite(u, d, r, VF_X);
     if (y) {
         int ah = yr(u, a, XTD_VT0), dh;
-        int bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
+        int bh = shiftr ? -1 : b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
 
         if (blend) {
             emit(u, a64_cmlt0(bsz[in->op - XTD_BLENDVPS], t2,
