@@ -7617,8 +7617,27 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
         return true;
     case XTD_POP:
         o = &in->d.op[0];
-        if (o->unit != X86_OP_INT || o->has_ea) {
+        if (o->unit != X86_OP_INT) {
             return NO(u);
+        }
+        if (o->has_ea) {
+            /*
+             * To memory: RSP is moved last, for a store that faults to find
+             * it as it was; an address based on it counts the pop already.
+             */
+            int size = u->c32 ? MO_32 : MO_64;
+
+            if (o->ot != size || dt_off("popm")) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, a64_ldst_u(size, true, XTD_T1, XTD_RSP, 0));
+            if (!store(u, in, size, XTD_T1)) {
+                return false;
+            }
+            emit(u, a64_addsub_i(0, !u->c32, XTD_RSP, XTD_RSP, 1 << size,
+                                 false));
+            return true;
         }
         r = xtd_gpr[o->n];
         if (r != XTD_RSP && o->ot == MO_64) {
