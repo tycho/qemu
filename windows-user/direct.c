@@ -119,17 +119,27 @@ static uint64_t *xtd_lut;
  * The routing map: a RIP's unit entry (a host address), XTD_TCG for a RIP
  * a build declined, 0 for none yet.  Open addressing; keys are written
  * once, under the mmap lock, and read without it.
+ *
+ * Two tables, one after the other in xtd_routes: most programs fit the
+ * first.  The second is committed when the first is full, and takes every
+ * new key from then on.
  */
 #define XTD_TCG         1
 #define XTD_ROUTE_BITS  19
+#define XTD_ROUTE2_BITS 21
+#define XTD_ROUTES      ((1u << XTD_ROUTE_BITS) + (1u << XTD_ROUTE2_BITS))
 typedef struct XtdRoute {
     vaddr pc;
     uintptr_t host;
 } XtdRoute;
 static XtdRoute *xtd_routes;
-static unsigned xtd_nroutes;
+static unsigned xtd_nroutes, xtd_nroutes2;
+static unsigned xtd_routes_max = (1u << XTD_ROUTE_BITS) / 4 * 3;
+static unsigned xtd_routes2_max = (1u << XTD_ROUTE2_BITS) / 2;
+static bool xtd_routes2;        /* the second table is in use */
+static bool xtd_routes_full;    /* neither takes another key */
 /* The routes a checked unit was ever published at: a bit each, never clear. */
-static uint32_t xtd_route_checked[1 << (XTD_ROUTE_BITS - 5)];
+static uint32_t xtd_route_checked[DIV_ROUND_UP(XTD_ROUTES, 32)];
 
 /*
  * Units, in the order (and so at the addresses) they were made, with
@@ -160,13 +170,13 @@ typedef struct XtdUnitInfo {
     uint64_t ticks;         /* their time, in counter ticks */
     uint32_t bounces;       /* of its last acts % 1024, those that bounced */
 } XtdUnitInfo;
-#define XTD_UNITS       (128 * 1024)
+#define XTD_UNITS       (512 * 1024)        /* reserved; committed as used */
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
 #define XTD_RECS_STEP   (64 * 1024)
-#define XTD_PCS         (2 * 1024 * 1024)
+#define XTD_PCS         (4 * 1024 * 1024)
 #define XTD_INS         (8 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
-static unsigned xtd_nunits;
+static unsigned xtd_nunits, xtd_units_max = XTD_UNITS;
 /*
  * For each 256-byte granule of the code buffer, 1 + the first unit that
  * ends above its start, or 0: unit_at's index (units are in address
@@ -206,6 +216,8 @@ typedef struct XtdGrow {
     size_t size, step, committed;
 } XtdGrow;
 static XtdGrow xtd_code_grow = { XTD_CODE_SIZE, 2 * MiB };
+static XtdGrow xtd_units_grow = { XTD_UNITS * sizeof(XtdUnitInfo),
+                                  512 * KiB };
 static XtdGrow xtd_pcs_grow = { XTD_PCS * sizeof(vaddr), 512 * KiB };
 static XtdGrow xtd_ins_grow = { XTD_INS * sizeof(uint16_t), 512 * KiB };
 
@@ -973,8 +985,10 @@ static bool xtd_ok(void)
                             PAGE_EXECUTE_READWRITE);
     lut = VirtualAlloc(NULL, 32u << XTD_LUT_BITS, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
-    xtd_routes = g_new0(XtdRoute, 1u << XTD_ROUTE_BITS);
-    xtd_units = g_new0(XtdUnitInfo, XTD_UNITS);
+    xtd_routes = VirtualAlloc(NULL, XTD_ROUTES * sizeof(XtdRoute),
+                              MEM_RESERVE, PAGE_READWRITE);
+    xtd_units = VirtualAlloc(NULL, xtd_units_grow.size, MEM_RESERVE,
+                             PAGE_READWRITE);
     xtd_grain = VirtualAlloc(NULL, (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
@@ -986,8 +1000,17 @@ static bool xtd_ok(void)
     xtd_joins = VirtualAlloc(NULL, sizeof(XtdJoin) << XTD_JOIN_BITS,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!xtd_code || !lut || !xtd_recs || !xtd_joins || !xtd_grain ||
-        !xtd_pcs || !xtd_ins || !code_room(1)) {
+        !xtd_pcs || !xtd_ins || !xtd_units || !xtd_routes ||
+        !VirtualAlloc(xtd_routes, sizeof(XtdRoute) << XTD_ROUTE_BITS,
+                      MEM_COMMIT, PAGE_READWRITE) || !code_room(1)) {
         return false;
+    }
+    if (getenv("XTCG_DIRECT_TEST_FULL")) {
+        unsigned n = MAX(atoi(getenv("XTCG_DIRECT_TEST_FULL")), 1);
+
+        xtd_routes_max = MIN(n, xtd_routes_max);
+        xtd_routes2_max = MIN(2 * n, xtd_routes2_max);
+        xtd_units_max = MIN(n, XTD_UNITS);
     }
     if (getenv("XTCG_DIRECT_CALLS") && !atoi(getenv("XTCG_DIRECT_CALLS"))) {
         xtd_calls = false;
@@ -1039,7 +1062,7 @@ static bool xtd_ok(void)
         return false;
     }
     if (getenv("XTCG_DIRECT_PROF")) {
-        xtd_route_why = g_new0(uint8_t, 1u << XTD_ROUTE_BITS);
+        xtd_route_why = g_new0(uint8_t, XTD_ROUTES);
         xtd_p.ends.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
         xtd_p.starts.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
         xtd_p.pairs.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
@@ -1083,7 +1106,7 @@ static bool xtd_ok(void)
                           !strcmp(e, "all") ? XTD_BOUNCE_ALL : XTD_BOUNCE_PAGE;
     }
     if (xtd_bounce_min && !xtd_route_why) {
-        xtd_route_why = g_new0(uint8_t, 1u << XTD_ROUTE_BITS);
+        xtd_route_why = g_new0(uint8_t, XTD_ROUTES);
     }
 
     /*
@@ -1156,32 +1179,75 @@ void xt_direct_exit_lean(void)
 }
 #endif
 
-static XtdRoute *route_find(vaddr pc, bool insert)
+static XtdRoute *route_probe(XtdRoute *tab, unsigned bits, vaddr pc,
+                             bool insert)
 {
-    unsigned mask = (1u << XTD_ROUTE_BITS) - 1;
-    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_ROUTE_BITS);
+    unsigned mask = (1u << bits) - 1;
+    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - bits);
 
-    /* A key of 0 marks a free slot: RIP 0, never code, has no route. */
-    if (!pc) {
-        return NULL;
-    }
     for (unsigned i = 0; i < 64; i++) {
-        XtdRoute *r = &xtd_routes[(h + i) & mask];
+        XtdRoute *r = &tab[(h + i) & mask];
         vaddr k = qatomic_load_acquire(&r->pc);
 
         if (k == pc) {
             return r;
         }
         if (k == 0) {
-            if (!insert || xtd_nroutes >= (mask + 1) / 4 * 3) {
+            if (!insert) {
                 return NULL;
             }
             r->host = 0;
             qatomic_store_release(&r->pc, pc);
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/* The second table in use, from now on: false if it can't be committed. */
+static bool routes2_open(void)
+{
+    if (!xtd_routes2 &&
+        VirtualAlloc(xtd_routes + (1u << XTD_ROUTE_BITS),
+                     sizeof(XtdRoute) << XTD_ROUTE2_BITS, MEM_COMMIT,
+                     PAGE_READWRITE)) {
+        qatomic_store_release(&xtd_routes2, true);
+    }
+    return xtd_routes2;
+}
+
+static XtdRoute *route_find(vaddr pc, bool insert)
+{
+    XtdRoute *r;
+
+    /* A key of 0 marks a free slot: RIP 0, never code, has no route. */
+    if (!pc) {
+        return NULL;
+    }
+    r = route_probe(xtd_routes, XTD_ROUTE_BITS, pc, false);
+    if (!r && qatomic_load_acquire(&xtd_routes2)) {
+        r = route_probe(xtd_routes + (1u << XTD_ROUTE_BITS), XTD_ROUTE2_BITS,
+                        pc, false);
+    }
+    if (r || !insert) {
+        return r;
+    }
+    if (!xtd_routes2 && xtd_nroutes < xtd_routes_max) {
+        r = route_probe(xtd_routes, XTD_ROUTE_BITS, pc, true);
+        if (r) {
             xtd_nroutes++;
             return r;
         }
     }
+    if (xtd_nroutes2 < xtd_routes2_max && routes2_open()) {
+        r = route_probe(xtd_routes + (1u << XTD_ROUTE_BITS), XTD_ROUTE2_BITS,
+                        pc, true);
+        if (r) {
+            xtd_nroutes2++;
+            return r;
+        }
+    }
+    qatomic_set(&xtd_routes_full, true);
     return NULL;
 }
 
@@ -1930,8 +1996,10 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi; p += TARGET_PAGE_SIZE) {
         xtd_stats.bad_pages += !page_eligible(p) && !xtd_build_check;
     }
-    if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits == XTD_UNITS ||
+    if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits >= xtd_units_max ||
         !code_room(xtd_code_used + need) || !recs_room(v->nrec) ||
+        !grow_to(&xtd_units_grow, xtd_units,
+                 (xtd_nunits + 1) * sizeof(*xtd_units), PAGE_READWRITE) ||
         !grow_to(&xtd_pcs_grow, xtd_pcs,
                  (xtd_npcs + 1 + v->nland + v->njoin) * sizeof(*xtd_pcs),
                  PAGE_READWRITE)) {
@@ -3246,6 +3314,11 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
         qatomic_read(&xtd_lut[2 * (pc & ((1u << XTD_LUT_BITS) - 1))]) != pc) {
         /* The table missed (another RIP took the entry): refill it. */
         lut_refill(t, r, pc);
+    }
+    if (!r && qatomic_read(&xtd_routes_full)) {
+        /* No room to note a unit, or that there is none: not even asked. */
+        *why = XTD_END_TABLE;
+        return 0;
     }
     if (!host) {
         bool ok;
