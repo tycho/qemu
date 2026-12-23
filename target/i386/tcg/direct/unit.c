@@ -8115,15 +8115,16 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
     case XTD_CVTTSX2SI: case XTD_CVTSX2SI: {
         MemOp ot = o[0].ot;
         bool rnd = in->op == XTD_CVTSX2SI;
+        bool sd2si = rnd && sz == 8 && ot == MO_32;
         int c;
 
         /*
-         * CVTSD2SI to 32 bits is TCG's helper: rounding can carry a double
+         * CVTSD2SI to 32 bits needs FEAT_FRINTTS: FRINTX can carry a double
          * to 2^31, raising inexact where x86 raises only invalid.
          */
         if (!sz || o[0].unit != X86_OP_INT || o[0].has_ea ||
             (ot != MO_32 && ot != MO_64) || (o[2].has_ea && o[2].ot != lg) ||
-            (rnd && sz == 8 && ot != MO_64)) {
+            (sd2si && !(cpuinfo & CPUINFO_FRINTTS))) {
             return NO(u);
         }
         l = vsrc(u, in, 2, lg);
@@ -8131,6 +8132,23 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
             return NO(u);
         }
         c = l;
+        if (sd2si) {
+            /*
+             * FRINT32X gives x86's integer indefinite, -2^31, for a NaN or
+             * a value that rounds out of range, raising invalid alone, and
+             * raises inexact for a fraction in range; FCVTZS of its result
+             * is exact.  Under FPCR.NEP the scalar FRINT keeps its
+             * destination's other elements, so a scratch is zeroed first,
+             * not to wait for its last writer.
+             */
+            if (l != XTD_VT0 && l != XTD_VT1) {
+                c = XTD_VT0;
+                emit(u, a64_movi16b(c, 0));
+            }
+            emit(u, a64_frint32x_d(c, l));
+            emit(u, a64_fcvtzs(false, true, XTD_T3, c));
+            return write_reg(u, in, o[0].n, ot, XTD_T3);
+        }
         if (rnd) {
             c = l == XTD_VT0 ? XTD_VT1 : XTD_VT0;
             emit(u, a64_frintx(sz == 8, c, l));

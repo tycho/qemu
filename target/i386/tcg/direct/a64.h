@@ -905,6 +905,12 @@ static inline uint32_t a64_vfrint32(bool x, bool dbl, int rd, int rn)
            (rn << 5) | rd;
 }
 
+/* FRINT32X Dd, Dn: to an integral value in int32's range, else -2^31 */
+static inline uint32_t a64_frint32x_d(int rd, int rn)
+{
+    return 0x1e68c000 | (rn << 5) | rd;
+}
+
 /* XTN Vd.T, Vn: the halves of 16 << SIZE-bit elements; the upper 64 zeroed */
 static inline uint32_t a64_xtn(int size, int rd, int rn)
 {
