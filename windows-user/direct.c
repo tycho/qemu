@@ -190,6 +190,25 @@ static unsigned xtd_nunits, xtd_units_max = XTD_UNITS;
  */
 #define XTD_GRAIN_SHIFT 8
 static uint32_t *xtd_grain;
+/*
+ * The units by the guest pages they cover, for direct_invalidate (the mmap
+ * lock held): 1 + the first node of a page's chain, or 0, and the nodes.
+ * Pages share chains, so a walk checks each unit's range.  A node goes
+ * once its unit is retired.  When no node can be had, xtd_nodes_full:
+ * every unit is checked instead.
+ */
+typedef struct XtdPageNode {
+    uint32_t unit;
+    uint32_t next;          /* 1 + the next node, or 0 */
+} XtdPageNode;
+#define XTD_PAGE_BITS   16
+#define XTD_NODES       (2 * XTD_UNITS)     /* reserved; committed as used */
+static uint32_t *xtd_page_head;
+static XtdPageNode *xtd_nodes;
+static uint32_t xtd_nnodes, xtd_nodes_max = XTD_NODES, xtd_node_free;
+static bool xtd_nodes_full;
+/* XTCG_DIRECT_TEST_PAGES: 1 checks each walk against every unit */
+static bool xtd_test_pages;
 static XtdRec *xtd_recs;
 static unsigned xtd_recs_committed;
 static unsigned xtd_nrecs;
@@ -225,6 +244,8 @@ static XtdGrow xtd_code_grow = { XTD_CODE_SIZE, 2 * MiB };
 static XtdGrow xtd_grain_grow = { (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
                                   512 * KiB };
 static XtdGrow xtd_units_grow = { XTD_UNITS * sizeof(XtdUnitInfo),
+                                  512 * KiB };
+static XtdGrow xtd_nodes_grow = { XTD_NODES * sizeof(XtdPageNode),
                                   512 * KiB };
 static XtdGrow xtd_pcs_grow = { XTD_PCS * sizeof(vaddr), 512 * KiB };
 static XtdGrow xtd_ins_grow = { XTD_INS * sizeof(uint16_t), 512 * KiB };
@@ -1040,6 +1061,10 @@ static bool xtd_ok(void)
                              PAGE_READWRITE);
     xtd_grain = VirtualAlloc(NULL, xtd_grain_grow.size, MEM_RESERVE,
                              PAGE_READWRITE);
+    xtd_page_head = VirtualAlloc(NULL, sizeof(uint32_t) << XTD_PAGE_BITS,
+                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    xtd_nodes = VirtualAlloc(NULL, xtd_nodes_grow.size, MEM_RESERVE,
+                             PAGE_READWRITE);
     xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
                             PAGE_READWRITE);
     xtd_pcs = VirtualAlloc(NULL, xtd_pcs_grow.size, MEM_RESERVE,
@@ -1049,6 +1074,7 @@ static bool xtd_ok(void)
     xtd_joins = VirtualAlloc(NULL, sizeof(XtdJoin) << XTD_JOIN_BITS,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!xtd_code || !lut || !xtd_recs || !xtd_joins || !xtd_grain ||
+        !xtd_page_head || !xtd_nodes ||
         !xtd_pcs || !xtd_ins || !xtd_units || !xtd_routes ||
         !VirtualAlloc(xtd_routes, sizeof(XtdRoute) << XTD_ROUTE_BITS,
                       MEM_COMMIT, PAGE_READWRITE) || !code_room(1)) {
@@ -1065,6 +1091,11 @@ static bool xtd_ok(void)
         size_t n = atoi(getenv("XTCG_DIRECT_TEST_SEG")) * KiB;
 
         xtd_seg_size = MIN(MAX(n, 512 * KiB), XTD_SEG_SIZE);
+    }
+    if (getenv("XTCG_DIRECT_TEST_PAGES")) {
+        xtd_test_pages = true;
+        xtd_nodes_max = MAX(atoi(getenv("XTCG_DIRECT_TEST_PAGES")), 1);
+        xtd_nodes_max = xtd_nodes_max == 1 ? XTD_NODES : xtd_nodes_max;
     }
     if (getenv("XTCG_DIRECT_CALLS") && !atoi(getenv("XTCG_DIRECT_CALLS"))) {
         xtd_calls = false;
@@ -2036,6 +2067,36 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
     return true;
 }
 
+static uint32_t *page_head(vaddr page)
+{
+    return &xtd_page_head[(page >> TARGET_PAGE_BITS) &
+                          ((1u << XTD_PAGE_BITS) - 1)];
+}
+
+/* Unit I, covering [LO, HI), listed under its pages. */
+static void pages_add(uint32_t i, vaddr lo, vaddr hi)
+{
+    for (vaddr p = lo & TARGET_PAGE_MASK; p < hi && !xtd_nodes_full;
+         p += TARGET_PAGE_SIZE) {
+        uint32_t *head = page_head(p), n = xtd_node_free;
+
+        if (n) {
+            xtd_node_free = xtd_nodes[n - 1].next;
+        } else if (xtd_nnodes < xtd_nodes_max &&
+                   grow_to(&xtd_nodes_grow, xtd_nodes,
+                           (xtd_nnodes + 1) * sizeof(*xtd_nodes),
+                           PAGE_READWRITE)) {
+            n = ++xtd_nnodes;
+        } else {
+            xtd_nodes_full = true;
+            return;
+        }
+        xtd_nodes[n - 1].unit = i;
+        xtd_nodes[n - 1].next = *head;
+        *head = n;
+    }
+}
+
 /*
  * Publish unit V for route R (the mmap lock held): placed, linked, its
  * records, landings and joins listed.  Its entry, or XTD_TCG if there is
@@ -2150,6 +2211,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
             qatomic_set(&xtd_grain[g], xtd_nunits + 1);
         }
     }
+    pages_add(xtd_nunits, ui->lo, ui->hi);
     qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
     if (xtd_nunits == XTD_PF_TABLES) {
         prefault_tables();
@@ -3654,45 +3716,82 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
     return 0;
 }
 
+/*
+ * Retire unit UI if it has code in [START, LAST], its links' branches
+ * for *Y: true if a thread may be in it, or its rings lead there.
+ */
+static bool retire_in(XtdUnitInfo *ui, vaddr start, vaddr last, XtdSync *y)
+{
+    if (ui->lo > last || ui->hi <= start) {
+        return false;
+    }
+    if (ui->retired) {
+        /*
+         * make_resident retired it with its code still valid, so rings
+         * may lead into it: they start again now, once.
+         */
+        bool any = ui->resident;
+
+        qatomic_set(&ui->resident, false);
+        return any;
+    }
+    unlink_unit(ui, y);
+    ui->retired = true;
+    qatomic_set(&ui->resident, false);
+    for (unsigned k = 0; k < ui->npcs; k++) {
+        XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+
+        if (r) {
+            uintptr_t h = qatomic_read(&r->host);
+
+            if (h >= ui->start && h < ui->end) {
+                qatomic_store_release(&r->host, 0);
+            }
+        }
+    }
+    lut_clear_unit(ui);
+    xtd_stats.retired++;
+    return true;
+}
+
 /* tcg_direct_invalidate: retire the units with code in [START, LAST]. */
 static void direct_invalidate(vaddr start, vaddr last)
 {
     unsigned n = qatomic_read(&xtd_nunits);
+    vaddr npages = (last >> TARGET_PAGE_BITS) - (start >> TARGET_PAGE_BITS) + 1;
     bool any = false;
     XtdSync y = { 0 };
     CPUState *cs;
 
-    for (unsigned i = 0; i < n; i++) {
-        XtdUnitInfo *ui = &xtd_units[i];
-
-        if (ui->lo > last || ui->hi <= start) {
-            continue;
+    if (xtd_nodes_full || npages >= n) {
+        for (unsigned i = 0; i < n; i++) {
+            any |= retire_in(&xtd_units[i], start, last, &y);
         }
-        if (ui->retired) {
-            /*
-             * make_resident retired it with its code still valid, so rings
-             * may lead into it: they start again now, once.
-             */
-            any |= ui->resident;
-            qatomic_set(&ui->resident, false);
-            continue;
-        }
-        unlink_unit(ui, &y);
-        ui->retired = true;
-        any = true;
-        for (unsigned k = 0; k < ui->npcs; k++) {
-            XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+    } else {
+        for (vaddr k = 0; k < npages; k++) {
+            uint32_t *at = page_head(start + k * TARGET_PAGE_SIZE);
 
-            if (r) {
-                uintptr_t h = qatomic_read(&r->host);
+            while (*at) {
+                uint32_t node = *at;
+                XtdPageNode *pn = &xtd_nodes[node - 1];
+                XtdUnitInfo *ui = &xtd_units[pn->unit];
 
-                if (h >= ui->start && h < ui->end) {
-                    qatomic_store_release(&r->host, 0);
+                any |= retire_in(ui, start, last, &y);
+                if (ui->retired && !ui->resident) {
+                    *at = pn->next;
+                    pn->next = xtd_node_free;
+                    xtd_node_free = node;
+                } else {
+                    at = &pn->next;
                 }
             }
         }
-        lut_clear_unit(ui);
-        xtd_stats.retired++;
+        for (unsigned i = 0; xtd_test_pages && i < n; i++) {
+            XtdUnitInfo *ui = &xtd_units[i];
+
+            g_assert(ui->lo > last || ui->hi <= start ||
+                     (ui->retired && !ui->resident));
+        }
     }
     /* No core follows a link into the retired units after this. */
     link_sync(&y, false);
