@@ -74,6 +74,9 @@ typedef enum XtdOp {
     XTD_SHLX,       /* SHLX, SHRX, SARX r32/64, r/m, r */
     XTD_SHRX,
     XTD_SARX,
+    XTD_MULX,       /* MULX r32/64, r, r/m: no flags */
+    XTD_ADCX,       /* ADCX, ADOX r32/64, r/m: CF or OF alone */
+    XTD_ADOX,
     XTD_CRC32,      /* CRC32 r32/64, r/m8 to 64 */
     XTD_XADD,       /* LOCK XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
@@ -179,6 +182,11 @@ typedef enum XtdOp {
     XTD_PMADDWD,
     XTD_PMULUDQ,
     XTD_PMULDQ,
+    XTD_PCLMULQDQ,
+    XTD_PABSB,          /* one source: PABSB, W, D; AESIMC */
+    XTD_PABSW,
+    XTD_PABSD,
+    XTD_AESIMC,
     XTD_AESENC,         /* AESENC, AESENCLAST, AESDEC, AESDECLAST */
     XTD_AESENCLAST,
     XTD_AESDEC,
