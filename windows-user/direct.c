@@ -497,6 +497,7 @@ static struct {
     /* Units outside images (x-direct-cache=copies), and hashing pages */
     uint64_t uc_copy_lookups, uc_copy_hits, uc_copy_unread, uc_copy_put;
     uint64_t uc_copy_put_bytes, uc_copy_hash_ticks, uc_copy_far;
+    uint64_t uc_test_misses;    /* XTCG_DIRECT_TEST_MISS */
     /* The shifted-build test (XTCG_DIRECT_TEST_RELOC) */
     uint64_t reloc_tested, reloc_differ, reloc_unbuilt, built_moving;
     /* Ticks: unpacking; a hit's lookup and checks; a miss's lookup; capture */
@@ -530,6 +531,13 @@ static unsigned xtd_test_uc;
  * that costs, with the cache off.
  */
 static unsigned xtd_test_reloc;
+
+/*
+ * Test: XTCG_DIRECT_TEST_MISS=SEED leaves half of the units, as SEED picks
+ * them by address, out of what the files give: units from there run beside
+ * others built here than the ones they were built beside.
+ */
+static unsigned xtd_test_miss;
 
 /*
  * Development: XTCG_DIRECT_CALLS=0 leaves native calls to cpu_exec, both
@@ -1111,6 +1119,9 @@ static bool xtd_ok(void)
     }
     if (getenv("XTCG_DIRECT_TEST_UC")) {
         xtd_test_uc = atoi(getenv("XTCG_DIRECT_TEST_UC"));
+    }
+    if (getenv("XTCG_DIRECT_TEST_MISS")) {
+        xtd_test_miss = atoi(getenv("XTCG_DIRECT_TEST_MISS"));
     }
     if (getenv("XTCG_DIRECT_TEST_RELOC")) {
         xtd_test_reloc = atoi(getenv("XTCG_DIRECT_TEST_RELOC"));
@@ -2621,6 +2632,11 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
     uint64_t id, rva, cs_base;
 
     xtd_stats.uc_lookups++;
+    if (xtd_test_miss &&
+        ((pc ^ (uint64_t)xtd_test_miss << 32) * 0x9e3779b97f4a7c15ull) >> 63) {
+        xtd_stats.uc_test_misses++;
+        return 0;
+    }
     if (tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &img)) {
         id = img.id;
         rva = pc - img.base;
@@ -4428,6 +4444,10 @@ void xt_direct_print_stats(void)
                 "; built to move %" PRIu64 "\n",
                 xtd_stats.reloc_tested, xtd_stats.reloc_differ,
                 xtd_stats.reloc_unbuilt, xtd_stats.built_moving);
+    }
+    if (xtd_test_miss) {
+        fprintf(stderr, "direct: unit cache: lookups left out %" PRIu64 "\n",
+                xtd_stats.uc_test_misses);
     }
     if (xtd_test_rt) {
         fprintf(stderr, "direct: unit records: installed %" PRIu64
