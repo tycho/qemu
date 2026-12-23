@@ -54,6 +54,7 @@ typedef enum XtdOp {
     XTD_BSR,
     XTD_TZCNT,
     XTD_LZCNT,
+    XTD_POPCNT,
     XTD_BSWAP,
     XTD_MUL,        /* MUL r/m: rDX:rAX = rAX * r/m */
     XTD_IMUL1,      /* IMUL r/m */
@@ -89,7 +90,7 @@ typedef enum XtdOp {
     XTD_WAIT,       /* WAIT/FWAIT, in 32-bit code */
     XTD_LAHF,       /* LAHF, in 32-bit code */
     XTD_SAHF,       /* SAHF, in 32-bit code */
-    XTD_MOVS,       /* MOVS and REP MOVS, in 32-bit code */
+    XTD_MOVS,       /* MOVS and REP MOVS */
     XTD_CMPXCHG8B,  /* LOCK CMPXCHG8B m64, in 32-bit code */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of

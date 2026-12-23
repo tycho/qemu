@@ -5570,6 +5570,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_RCL, XTD_RCL }, { gen_RCR, XTD_RCR },
         { gen_BSF, XTD_BSF }, { gen_BSR, XTD_BSR },
         { gen_TZCNT, XTD_TZCNT }, { gen_LZCNT, XTD_LZCNT },
+        { gen_POPCNT, XTD_POPCNT },
         { gen_BSWAP, XTD_BSWAP }, { gen_MUL, XTD_MUL }, { gen_IMUL, XTD_IMUL1 },
         { gen_DIV, XTD_DIV }, { gen_IDIV, XTD_IDIV },
         { gen_BTC, XTD_BTC }, { gen_BTS, XTD_BTS }, { gen_BTR, XTD_BTR },
