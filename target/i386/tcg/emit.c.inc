@@ -8187,6 +8187,38 @@ static void gen_VCVTSx2SI(DisasContext *s, X86DecodedInsn *decode)
 }
 
 /*
+ * CVTSD2SI to 32 bits with x-ssefp=native: FRINT32 rounds in MXCSR's mode
+ * to an integral double in int32's range, or gives -2^31, whose conversion
+ * is x86's integer indefinite, for a NaN or a value that rounds out of
+ * range.  It raises invalid alone for those and inexact for a fraction in
+ * range, as x86 does.  The source is in both elements, so that the second
+ * raises nothing else.
+ */
+static bool gen_cvtsd2si_frint32(DisasContext *s, X86DecodedInsn *decode)
+{
+    X86DecodedOp *op = &decode->op[2];
+    TCGv_vec a;
+    TCGv_i32 r;
+
+    if (!fp_native_s(INDEX_op_frint32_vec, MO_64) ||
+        !fp_native_s(INDEX_op_fcvtzsi_vec, MO_64)) {
+        return false;
+    }
+    if (op->has_ea) {
+        a = fp_scalar_operand(decode, 2, MO_64);
+    } else {
+        a = tcg_temp_new_vec(TCG_TYPE_V128);
+        tcg_gen_dup_mem_vec(MO_64, a, tcg_env,
+                            ZMM_OFFSET(op->n) + xmm_offset(MO_64));
+    }
+    tcg_gen_frint32_vec(MO_64, a, a, TCG_FRINT_CURRENT);
+    r = tcg_temp_new_i32();
+    tcg_gen_fcvtzsi_i32_vec(MO_64, r, a);
+    tcg_gen_extu_i32_tl(s->T0, r);
+    return true;
+}
+
+/*
  * CVTSS2SI/CVTSD2SI and the truncating CVTTSS2SI/CVTTSD2SI with
  * x-ssefp=native.  The rounding forms first round element 0 to an integer
  * in the current rounding mode (the host's follows MXCSR), which raises
@@ -8200,7 +8232,8 @@ static void gen_VCVTSx2SI(DisasContext *s, X86DecodedInsn *decode)
  * NaN, infinity and overflow, and -2^31 (-2^63), whose result is the same
  * value anyway.  Rounding can carry a double just below 2^31 in magnitude
  * to 2^31, where x86 raises only invalid but the host's rounding has
- * raised inexact: that conversion, CVTSD2SI to 32 bits, keeps the helper.
+ * raised inexact: that conversion, CVTSD2SI to 32 bits, takes
+ * gen_cvtsd2si_frint32, or the helper.
  * Every float beyond the 32-bit range, and every double beyond the 64-bit
  * range, is already an integer, so rounding raises nothing there.
  */
@@ -8218,9 +8251,11 @@ static bool gen_cvtsx2si_native(DisasContext *s, X86DecodedInsn *decode,
 #ifdef TARGET_X86_64
     is64 = decode->op[0].ot == MO_64;
 #endif
+    if (round && vece == MO_64 && !is64) {
+        return gen_cvtsd2si_frint32(s, decode);
+    }
     if (!fp_native_s(INDEX_op_fcvtzsi_vec, vece) ||
-        (round && (!fp_native_s(INDEX_op_frintxs_vec, vece) ||
-                   (vece == MO_64 && !is64)))) {
+        (round && !fp_native_s(INDEX_op_frintxs_vec, vece))) {
         return false;
     }
     a = fp_scalar_operand(decode, 2, vece);
