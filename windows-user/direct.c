@@ -1432,7 +1432,8 @@ NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
 
 #define XTD_CORPUS_PAGES (1u << 16)
 static HANDLE xtd_corpus;
-static vaddr xtd_corpus_pages[XTD_CORPUS_PAGES];    /* page + 1; 0 free */
+/* Hashes of the pages written, each with its bytes; 0 free. */
+static uint64_t xtd_corpus_pages[XTD_CORPUS_PAGES];
 
 /* DIR\\NAME-<pid>.EXT, created for appending, or NULL. */
 static HANDLE out_open(const char *dir, const char *name0, const char *ext)
@@ -1533,19 +1534,20 @@ static void corpus_rec(uint32_t tag, uint32_t hflags, uint64_t addr,
     }
 }
 
-/* PAGE's bytes, once. */
+/* PAGE's bytes, once for each contents it has. */
 static void corpus_page(vaddr page, const uint8_t *bytes)
 {
-    unsigned h = (uint32_t)((page >> 12) * 0x9e3779b97f4a7c15ull >> 48);
+    uint64_t key = tcg_cache_hash64(page, bytes, TARGET_PAGE_SIZE) | 1;
 
     for (unsigned i = 0; i < XTD_CORPUS_PAGES; i++) {
-        vaddr *e = &xtd_corpus_pages[(h + i) & (XTD_CORPUS_PAGES - 1)];
+        uint64_t *e = &xtd_corpus_pages[((key >> 1) + i) &
+                                        (XTD_CORPUS_PAGES - 1)];
 
-        if (*e == page + 1) {
+        if (*e == key) {
             return;
         }
         if (!*e) {
-            *e = page + 1;
+            *e = key;
             corpus_rec('P', 0, page, 0, bytes);
             return;
         }
