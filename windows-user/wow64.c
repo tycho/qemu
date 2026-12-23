@@ -17,6 +17,7 @@
 #include "user/page-protection.h"
 #include "tcg/tcg.h"
 #include "tcg/startup.h"
+#include "accel/tcg/internal-common.h"
 #include "xtajit.h"
 
 #define WOW64_TLS_WOW64INFO 10
@@ -56,7 +57,6 @@ NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
  * native test harness can load this module too.
  */
 static NTSTATUS (WINAPI *p_Wow64SystemServiceEx)(UINT, UINT *);
-static void (WINAPI *p_Wow64ProcessPendingCrossProcessItems)(void);
 static NTSTATUS (WINAPI *p_Wow64RaiseException)(int, EXCEPTION_RECORD *);
 static void (WINAPI *p_Wow64NotifyUnsimulateComplete)(void);
 
@@ -218,6 +218,7 @@ int xt_process_init(bool wow64)
     settings = settings_string();
     xt_log_open();
     xt_direct_init();
+    xt_track_init();
     xt_engine_init(XT_SCAFFOLD, settings, &init_applied, &init_rejected);
     if (tcg_direct) {
         xt_direct_wow64_init();
@@ -250,8 +251,8 @@ XTEXPORT NTSTATUS WINAPI BTCpuProcessInit(void)
     void **slots = (void **)((char *)NtCurrentTeb() + TEB_TLS_SLOTS);
 
     p_Wow64SystemServiceEx = (void *)GetProcAddress(w, "Wow64SystemServiceEx");
-    p_Wow64ProcessPendingCrossProcessItems =
-        (void *)GetProcAddress(w, "Wow64ProcessPendingCrossProcessItems");
+    xt_work = (void (*)(void))
+        GetProcAddress(w, "Wow64ProcessPendingCrossProcessItems");
     p_Wow64RaiseException = (void *)GetProcAddress(w, "Wow64RaiseException");
     p_Wow64NotifyUnsimulateComplete =
         (void *)GetProcAddress(w, "Wow64NotifyUnsimulateComplete");
@@ -376,6 +377,7 @@ XTEXPORT void WINAPI BTCpuProcessTerm(HANDLE h, BOOL after, ULONG status)
         (xt_exit_report || getenv("XTCG_DIRECT_STATS"))) {
         direct_stats_done = true;
         xt_direct_print_stats();
+        xt_track_report();
     }
     /* A process ending itself never returns from the "before" call. */
     if (xt_log_handle() && xt_tls_ready()) {
@@ -566,6 +568,7 @@ XTEXPORT void WINAPI BTCpuSimulate(void)
     WOW64_CONTEXT *c = cpu_area_context();
     XtExit x;
 
+    xt_track_late();
     if (cache_selftest && qatomic_xchg(&cache_selftest, false)) {
         xt_cache_selftest();
     }
@@ -581,15 +584,18 @@ XTEXPORT void WINAPI BTCpuSimulate(void)
 
             xt_publish(t, c);
             notify(t);
-            if (p_Wow64ProcessPendingCrossProcessItems) {
-                p_Wow64ProcessPendingCrossProcessItems();
-            }
+            xt_work_ask();
             st = p_Wow64SystemServiceEx(x.nr, (UINT *)(uintptr_t)x.args);
             if (x.nr == nr_query_vm && st >= 0) {
                 fix_query((uint32_t *)(uintptr_t)x.args);
             } else if (x.nr == nr_protect_vm && st >= 0) {
                 guard_added((uint32_t *)(uintptr_t)x.args);
             }
+            /* Its writes to tracked pages, before the guest runs them. */
+            if (xt_work_due()) {
+                xt_work_ask();
+            }
+            xt_track_tick();
             c = cpu_area_context();
             xt_acquire(t, c);
             t->env->regs[R_EAX] = st;
@@ -677,9 +683,39 @@ XTEXPORT NTSTATUS WINAPI BTCpuSuspendLocalThread(HANDLE thread, void *info,
  */
 XTEXPORT NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS *p)
 {
+    const EXCEPTION_RECORD *er = p->ExceptionRecord;
+
+    if (xt_touch_take(p->ExceptionRecord, &p->ContextRecord->Pc)) {
+        NtContinue(p->ContextRecord, FALSE);
+    }
+    /*
+     * The first store to a tracked page (x-smc=track): the engine's own
+     * into its code buffers; native code's; or xt_fault_redirect's.
+     */
+    if (xt_track_fault(er)) {
+        vaddr at = er->ExceptionInformation[1];
+
+        if (xt_track_own(at)) {
+            NtContinue(p->ContextRecord, FALSE);
+        }
+        if (!xt_tls_ready() || !xt_self || xt_self->state == XT_WINDOWS) {
+            bool began;
+
+            xt_enter();
+            began = xt_adapter_begin();
+            xt_track_write(NULL, at, 0);
+            xt_adapter_end(began);
+            NtContinue(p->ContextRecord, FALSE);
+        }
+    }
     /* Threads that never entered the engine have no TLS block. */
     if (xt_tls_ready() &&
         xt_fault_redirect(p->ExceptionRecord, p->ContextRecord)) {
+        NtContinue(p->ContextRecord, FALSE);
+    }
+    if (xt_track_fault(er)) {
+        /* The engine's own store to guest memory, outside a helper. */
+        xt_track_write(NULL, er->ExceptionInformation[1], 0);
         NtContinue(p->ContextRecord, FALSE);
     }
     xt_log_native(p->ExceptionRecord, p->ContextRecord);
@@ -752,7 +788,7 @@ static void fix_query(uint32_t *args)
     bool began;
 
     if (args[0] != 0xffffffff || args[2] != 0 || args[4] < sizeof(Mbi32) ||
-        !m) {
+        !m || tcg_smc_check) {
         return;
     }
     began = xt_adapter_begin();
@@ -810,8 +846,10 @@ XTEXPORT void WINAPI BTCpuFlushInstructionCacheHeavy(const void *addr,
 
 XTEXPORT void WINAPI BTCpuNotifyMemoryDirty(void *addr, SIZE_T len)
 {
-    xt_enter();
-    xt_note_flush(addr, len);
+    if (!xt_track_note((uintptr_t)addr)) {
+        xt_enter();
+        xt_note_dirty(addr, len);
+    }
 }
 
 XTEXPORT void WINAPI BTCpuNotifyMemoryAlloc(void *addr, SIZE_T len, ULONG type,

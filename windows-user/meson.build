@@ -14,6 +14,7 @@ windows_user_ss.add(files(
   'memory.c',
   'runtime.c',
   'thread.c',
+  'track.c',
   'runtime/crt.c',
   'runtime/glib.c',
   'runtime/heap.c',

@@ -201,16 +201,6 @@ static int64_t nr_continue = -1, nr_raise = -1, nr_alloc = -1,
 /* ntdll's native KiUserExceptionDispatcher, for the guest's system calls. */
 static uintptr_t ki_exception_dispatcher;
 
-/*
- * Work other processes queued for this one's emulator (a flush of code
- * they wrote, a protection change): ntdll delivers it through the
- * notification exports when asked, which takes a lock of its own.  Asked
- * where what it reports matters to the engine: before a translation
- * (ec_foreign_pc), at a system call and at a continuation (xt_ec_begin);
- * not at every call to or return from native code.
- */
-static void (*cross_process_work)(void);
-
 /* An x64 ret instruction, for native callees on an unaligned stack. */
 uintptr_t xt_x64_ret;
 
@@ -375,7 +365,7 @@ static bool init_syscalls(void)
     nr_protect = find_syscall_nr(md, "NtProtectVirtualMemory");
     nr_flush_buffers = find_syscall_nr(md, "NtFlushProcessWriteBuffers");
     ki_exception_dispatcher = ntdll_native(md, "KiUserExceptionDispatcher");
-    cross_process_work = (void (*)(void))
+    xt_work = (void (*)(void))
         ntdll_native(md, "ProcessPendingCrossProcessEmulatorWork");
     if (nr_continue < 0 || nr_raise < 0 || nr_alloc < 0 || nr_protect < 0 ||
         !ki_exception_dispatcher) {
@@ -435,7 +425,7 @@ static unsigned __stdcall doorbell_watcher(void *arg);
  * call follows a tb_lookup of the same PC that found no TB, whose own
  * call has just classified it: that answer is kept for it.  Guest code
  * that found no TB is translated next, so work other processes queued
- * (cross_process_work) is asked for first.
+ * (xt_work) is asked for first.
  */
 static bool ec_foreign_pc(CPUState *cs, vaddr pc, bool exit)
 {
@@ -463,9 +453,7 @@ static bool ec_foreign_pc(CPUState *cs, vaddr pc, bool exit)
         return true;
     }
     if (!(t->ec_seen && t->ec_seen_pc == pc) && !xt_is_ec_code(pc)) {
-        if (cross_process_work) {
-            cross_process_work();
-        }
+        xt_work_ask();
         return false;
     }
     t->ec_seen = false;
@@ -591,6 +579,7 @@ static unsigned __stdcall reader_retirer(void *arg)
         if (xt_internal_stopping()) {
             xt_internal_park();
         }
+        xt_track_tick();
         n = qatomic_xchg(&readers, NULL);
 
         while (n) {
@@ -703,6 +692,7 @@ static int process_init(void)
                       (const void *)xt_ec_exit_native_env_inj :
                       (const void *)xt_ec_exit_native_env;
     xt_direct_init();
+    xt_track_init();
     xt_engine_init(XT_SCAFFOLD, settings, &init_applied, &init_rejected);
     xt_ec_fast_asm = ec_fast_asm_ok();
     if (xtd_fast && xt_ec_fast_asm && !xt_inject_point) {
@@ -2338,6 +2328,9 @@ static void ec_process_term(HANDLE h, BOOL after, NTSTATUS status)
         if (xt_exit_report || getenv("XTCG_DIRECT_STATS")) {
             xt_direct_print_stats();
         }
+        if (getenv("XTCG_DIRECT_STATS")) {
+            xt_track_report();
+        }
         if (xt_exit_report && tcg_ecfast) {
             char line[160];
 
@@ -2464,8 +2457,12 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
         native->Pc = (uintptr_t)xt_ec_exit_resume_point;
         ec_continue_level(NULL, native);
     }
-    /* The start-up probes (xt_cross_probe), before any gate can close. */
-    if (xt_cross_probe_take(er->ExceptionCode, &native->Pc) ||
+    /*
+     * track.c's guarded store, and the start-up probes (xt_cross_probe),
+     * before any gate can close.
+     */
+    if (xt_touch_take(er, &native->Pc) ||
+        xt_cross_probe_take(er->ExceptionCode, &native->Pc) ||
         xt_ec_probe_rtcs(er, guest, native)) {
         ec_continue_level(NULL, native);
     }
@@ -2496,6 +2493,27 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
         ec_continue_level(g, native);
     }
     /*
+     * The first store to a tracked page (x-smc=track): the engine's own
+     * into its code buffers; one that finds no engine to tell, before it
+     * is up; or native code's, and the rest is xt_fault_redirect's.
+     */
+    if (xt_track_fault(er)) {
+        vaddr at = er->ExceptionInformation[1];
+
+        if (xt_track_own(at)) {
+            ec_continue_level(g, native);
+        }
+        if (!(t && t == xt_self && t->state != XT_WINDOWS)) {
+            bool began;
+
+            note_ready();
+            began = xt_adapter_begin();
+            xt_track_write(NULL, at, 0);
+            xt_adapter_end(began);
+            ec_continue_level(g, native);
+        }
+    }
+    /*
      * Generated code's return stack push or pop ran into its ring's guard
      * pages: back to the ring's middle, as linux-user's signal handler
      * does.  Its top is in tcg_retstack_reg, which the full native context
@@ -2521,6 +2539,11 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
         handled = xt_fault_redirect(er, native);
         area->InSyscallCallback = prev;
         if (handled) {
+            ec_continue_level(g, native);
+        }
+        if (xt_track_fault(er)) {
+            /* The engine's own store to guest memory, outside a helper. */
+            xt_track_write(NULL, er->ExceptionInformation[1], 0);
             ec_continue_level(g, native);
         }
         /* An exception in the engine it doesn't recover: logged. */
@@ -2641,8 +2664,8 @@ static void ec_btcpu64_flush_instruction_cache(const void *addr, SIZE_T len)
 
 static void ec_btcpu64_notify_memory_dirty(void *addr, SIZE_T len)
 {
-    if (note_ready()) {
-        xt_note_flush(addr, len);
+    if (!xt_track_note((uintptr_t)addr) && note_ready()) {
+        xt_note_dirty(addr, len);
     }
 }
 
@@ -2895,9 +2918,7 @@ static G_NORETURN void leave_syscall(XtThread *t)
 
     memset(&k.rec, 0, sizeof(k.rec));
     leave(t, &k.ctx, true);
-    if (cross_process_work) {
-        cross_process_work();
-    }
+    xt_work_ask();
     k.rec.ExceptionCode = STATUS_EMULATION_SYSCALL;
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
     /* K is ntdll's from here: the engine's last access is behind. */
@@ -3921,6 +3942,10 @@ uintptr_t xt_ec_enter(XtEcFrame *f)
 {
     XtThread *t = ec_thread();
 
+    /* Writes by the kernel to tracked pages, in the call this ends. */
+    if (xt_work_due()) {
+        xt_work_ask();
+    }
     /* Native code's FP mode and flags first (x-ncfpcr), as it left them. */
     x86_host_fp_return(t->env);
     if (unlikely(f->resume_sp)) {
@@ -3995,9 +4020,7 @@ void xt_ec_begin(void)
             host_fp_control_write(HOST_FP_CONTROL_QEMU);
         }
     }
-    if (cross_process_work) {
-        cross_process_work();
-    }
+    xt_work_ask();
 
     memset(&c, 0, sizeof(c));
     xt_export(t, &c);
