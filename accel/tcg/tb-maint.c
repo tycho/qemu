@@ -1592,6 +1592,10 @@ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
     addr &= TARGET_PAGE_MASK;
     current_tb_modified = false;
 
+    if (tcg_direct_invalidate) {
+        tcg_direct_invalidate(addr, last);
+    }
+
     PAGE_FOR_EACH_TB(addr, last, unused, tb, n) {
         if (current_tb == tb &&
             (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {

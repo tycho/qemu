@@ -798,7 +798,7 @@ void tcg_gen_discard(TCGType type, TCGTemp *src)
 
 void tcg_gen_flags_use(unsigned mask)
 {
-    if (tcg_faultflags) {
+    if (tcg_fault_loose()) {
         tcg_gen_op1(INDEX_op_flags_use, TCG_TYPE_I32, mask);
     }
 }

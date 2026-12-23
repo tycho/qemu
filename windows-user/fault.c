@@ -19,6 +19,7 @@
 #include "accel/tcg/helper-retaddr.h"
 #include "user/cpu_loop.h"
 #include "user/page-protection.h"
+#include "accel/tcg/internal-common.h"
 #include "host/cpuinfo.h"
 #include "tcg/tcg-cache.h"
 #include "xtajit.h"
@@ -100,6 +101,12 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
     xt_event(t, XT_EV_RESUME, f->kind, f->addr);
 
     if (f->kind == XT_FK_ADAPTER) {
+        if (f->tracked) {
+            xt_track_write(NULL, f->addr, 0);
+            t->active = prev;
+            f->busy = 0;
+            xt_continue_native(&f->ctx);
+        }
         f->busy = 0;
         siglongjmp(t->adapter_jmp, 1);
     }
@@ -118,9 +125,20 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
          * form): the invalidation and the page flags' lookup read under it.
          */
         rcu_read_lock();
-        unprotected = f->is_write && f->code == STATUS_ACCESS_VIOLATION &&
-                      !xt_mem_stale_write(f->addr) &&
-                      page_unprotect(NULL, f->addr, 0);  /* not in a TB */
+        if (f->tracked) {
+            /*
+             * This unit may have gone, or those it goes on to without
+             * asking, now or by another thread's store since the fault: it
+             * leaves here, and TCG does the store.
+             */
+            xt_track_write(NULL, f->addr, 0);
+            unprotected = false;
+        } else {
+            unprotected = f->is_write && !tcg_smc_check &&
+                          f->code == STATUS_ACCESS_VIOLATION &&
+                          !xt_mem_stale_write(f->addr) &&
+                          page_unprotect(NULL, f->addr, 0);  /* not in a TB */
+        }
         if (!unprotected) {
             stub = xt_direct_fault(t, f);
         }
@@ -206,9 +224,12 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
      * page whose flags are stale, which page_unprotect would take for
      * another thread's unprotect and resume for ever.
      */
-    if (f->is_write && f->code == STATUS_ACCESS_VIOLATION &&
-        f->kind != XT_FK_TRANSLATE && !xt_mem_stale_write(f->addr)) {
-        int r = page_unprotect(cs, f->addr, f->host_pc);
+    if (f->tracked ||
+        (f->is_write && f->code == STATUS_ACCESS_VIOLATION &&
+         f->kind != XT_FK_TRANSLATE && !tcg_smc_check &&
+         !xt_mem_stale_write(f->addr))) {
+        int r = f->tracked ? xt_track_write(cs, f->addr, f->host_pc)
+                           : page_unprotect(cs, f->addr, f->host_pc);
 
         xt_event(t, XT_EV_SMC, r, f->addr);
         if (r == 1) {
@@ -457,6 +478,7 @@ bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx)
     f->kind = kind;
     f->code = er->ExceptionCode;
     f->is_write = is_write;
+    f->tracked = xt_track_fault(er);
     f->access = access;
     f->addr = addr;
     f->host_pc = hpc;

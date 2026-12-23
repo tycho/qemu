@@ -289,7 +289,10 @@ static inline uint32_t a64_ror_i(bool sf, int rd, int rn, unsigned sh)
            (sh << 10) | (rn << 5) | rd;
 }
 
-/* One-source data processing: OP 0 rbit, 2 rev (32), 3 rev (64), 4 clz */
+/*
+ * One-source data processing: OP 0 rbit, 2 rev (32), 3 rev (64), 4 clz,
+ * 7 cnt (CSSC)
+ */
 static inline uint32_t a64_dp1(int op, bool sf, int rd, int rn)
 {
     return 0x5ac00000 | a64_sf(sf) | (op << 10) | (rn << 5) | rd;
@@ -715,6 +718,17 @@ static inline uint32_t a64_add_sxtw(int rd, int rn, int rm, int amt)
 static inline uint32_t a64_addv(int size, int rd, int rn)
 {
     return 0x4e31b800 | (size << 22) | (rn << 5) | rd;
+}
+
+/* CNT Vd.8b, Vn.8b; ADDV Bd, Vn.8b */
+static inline uint32_t a64_cnt_8b(int rd, int rn)
+{
+    return 0x0e205800 | (rn << 5) | rd;
+}
+
+static inline uint32_t a64_addv_8b(int rd, int rn)
+{
+    return 0x0e31b800 | (rn << 5) | rd;
 }
 
 static inline uint32_t a64_addp_d(int rd, int rn)

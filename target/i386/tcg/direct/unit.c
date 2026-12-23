@@ -1089,6 +1089,7 @@ static void flag_effects(XtdInsn *in)
         in->fdef = F_ALL & ~F_Z;        /* ZF kept; all but CF undefined */
         break;
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
+    case XTD_POPCNT:
     case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR: case XTD_ANDN:
     case XTD_BLSR: case XTD_BLSMSK: case XTD_BLSI:
     case XTD_UCOMI: case XTD_COMI: case XTD_PTEST: case XTD_VTESTP:
@@ -1381,7 +1382,7 @@ static bool c32_ok(const XtdInsn *in)
 static bool c32_only(XtdOp op)
 {
     return op == XTD_X87 || op == XTD_WAIT || op == XTD_LAHF ||
-           op == XTD_SAHF || op == XTD_MOVS || op == XTD_CMPXCHG8B;
+           op == XTD_SAHF || op == XTD_CMPXCHG8B;
 }
 
 /* A PC as U's code size wraps it. */
@@ -5203,6 +5204,44 @@ static bool lower_bitscan(XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * POPCNT, 32 and 64 bits: ZF as the source is 0, which the count is too;
+ * the other flags 0.  By CSSC's CNT, or AdvSIMD's of the bytes, summed.
+ */
+static bool lower_popcnt(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    uint8_t live = in->flive & in->fdef;
+    int r = greg(u, in, in->d.op[0].n, ot), s;
+    bool simm;
+    uint64_t sval;
+
+    if (ot < MO_32 || r < 0 || in->d.op[0].has_ea ||
+        !operand(u, in, 1, XTD_T1, &s, &simm, &sval) || simm) {
+        return NO(u);
+    }
+    if ((cpuinfo & CPUINFO_CSSC) && !dt_off("cssc")) {
+        emit(u, a64_dp1(7, sf, r, s));
+    } else {
+        emit(u, a64_fmov_gv(true, sf, XTD_VT0, s));
+        emit(u, a64_cnt_8b(XTD_VT0, XTD_VT0));
+        emit(u, a64_addv_8b(XTD_VT0, XTD_VT0));
+        emit(u, a64_fmov_gv(false, false, r, XTD_VT0));
+    }
+    if (live & F_NZCV) {
+        emit(u, a64_logic_r(3, false, A64_ZR, r, r));
+        u->c_normal = true;
+    }
+    if (live & F_PA) {
+        emit(u, a64_movw(2, false, XTD_PF, 1, 0));  /* odd parity: PF 0 */
+    }
+    if (live & F_A) {
+        emit(u, a64_mov_r(false, XTD_AF, XTD_PF));
+    }
+    return true;
+}
+
+/*
  * BEXTR: the source shifted right by the control's START (bits 7:0) and
  * masked to its LEN low bits (15:8); a START of the width or more gives 0,
  * a LEN of the width or more the whole.  The flags as a logic result's (as
@@ -5429,21 +5468,21 @@ static bool lower_mul(XtdUnit *u, XtdInsn *in)
 }
 
 /*
- * LEAVE in 32-bit code: the word at EBP loaded first, as POP's stack
- * access (unordered), then ESP = EBP + 4 (W form, as x86's wraps) and EBP
- * the word; a fault leaves both as they were.  64-bit code's is TCG's.
+ * LEAVE: the word at RBP loaded first, as POP's stack access (unordered),
+ * then RSP = RBP + 8, or in 32-bit code ESP = EBP + 4 (W form, as x86's
+ * wraps), and RBP the word; a fault leaves both as they were.
  */
 static bool lower_leave(XtdUnit *u, XtdInsn *in)
 {
-    int bp = xtd_gpr[R_EBP];
+    int bp = xtd_gpr[R_EBP], size = u->c32 ? 2 : 3;
 
-    if (!u->c32 || (in->ds.prefix & PREFIX_DATA)) {
+    if ((in->ds.prefix & PREFIX_DATA) || (!u->c32 && dt_off("leave"))) {
         return NO(u);
     }
     record(u);
-    emit(u, a64_ldst_u(2, true, XTD_T1, bp, 0));
-    emit(u, a64_addsub_i(0, false, XTD_RSP, bp, 4, false));
-    emit(u, a64_mov_r(false, bp, XTD_T1));
+    emit(u, a64_ldst_u(size, true, XTD_T1, bp, 0));
+    emit(u, a64_addsub_i(0, !u->c32, XTD_RSP, bp, 1 << size, false));
+    emit(u, a64_mov_r(!u->c32, bp, XTD_T1));
     return true;
 }
 
@@ -6387,31 +6426,34 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
 }
 
 /*
- * MOVS and REP MOVS (REP and REPNZ alike) in 32-bit code, of bytes, words
- * or dwords: an element from [ESI] (its segment flat: FS and GS decline)
- * to [EDI] (ES), both advanced in W form; under REP, ECX times, ECX
- * counted down.  DF set leaves for TCG to run the instruction
+ * MOVS and REP MOVS (REP and REPNZ alike), 64-bit addressing, or 32-bit in
+ * 32-bit code: an element from [RSI] (its segment flat: FS and GS decline)
+ * to [RDI] (ES), both advanced; under REP, RCX times, RCX counted down.
+ * In 32-bit code the three change in W form (they wrap at 2^32).
+ * DF set leaves for TCG to run the instruction
  * (XTD_RIP_TCG).  Each element's load and store are ordered (LDAPR,
  * STLR), as a MOV's, and both come before any register changes:
  *   ldr w11, [x28, #df]; tbnz w11, #31, <TCG>
- *   cbz w0, done
- *   loop: <poll: EIP the instruction>
- *         <record> ldapr wT, [x25]; <record> stlr wT, [x26]
- *         add w25, w25, #n; add w26, w26, #n; sub w0, w0, #1; cbnz w0, loop
+ *   cbz x0, done
+ *   loop: <poll: RIP the instruction>
+ *         <record> ldapr rT, [x25]; <record> stlr rT, [x26]
+ *         add x25, x25, #n; add x26, x26, #n; sub x0, x0, #1; cbnz x0, loop
  *   done:
- * A fault at either access, or the poll, leaves ESI, EDI and ECX past the
- * elements done and EIP the instruction, which continues the rest; the
+ * A fault at either access, or the poll, leaves RSI, RDI and RCX past the
+ * elements done and RIP the instruction, which continues the rest; the
  * elements in order give an overlapping copy x86's result.  A lone MOVS
- * leaves ECX alone.
+ * leaves RCX alone.
  */
 static bool lower_movs(XtdUnit *u, XtdInsn *in)
 {
     int size = in->d.b & 1 ? in->ds.dflag : MO_8;
     int cx = xtd_gpr[R_ECX], si = xtd_gpr[R_ESI], di = xtd_gpr[R_EDI];
     int top, done, s;
+    bool sf = !u->c32;              /* ESI, EDI and ECX wrap at 2^32 */
 
-    if (!u->c32 || in->ds.aflag != MO_32 || in->ds.override == R_FS ||
-        in->ds.override == R_GS || dt_off("movs")) {
+    if (in->ds.aflag != (u->c32 ? MO_32 : MO_64) ||
+        in->ds.override == R_FS || in->ds.override == R_GS ||
+        dt_off("movs")) {
         return NO(u);
     }
     emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV,
@@ -6422,12 +6464,12 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
         emit(u, a64_ldapr(size, XTD_T2, si));
         record(u);
         emit(u, a64_stlr(size, XTD_T2, di));
-        emit(u, a64_addsub_i(0, false, si, si, 1 << size, false));
-        emit(u, a64_addsub_i(0, false, di, di, 1 << size, false));
+        emit(u, a64_addsub_i(0, sf, si, si, 1 << size, false));
+        emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
         return true;
     }
     done = u->nc;
-    emit(u, a64_cb(false, false, cx, 0));
+    emit(u, a64_cb(false, sf, cx, 0));
     top = u->nc;
     s = add_stub(in->pc, u->c_normal, true);
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
@@ -6439,11 +6481,11 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     emit(u, a64_ldapr(size, XTD_T2, si));
     record(u);
     emit(u, a64_stlr(size, XTD_T2, di));
-    emit(u, a64_addsub_i(0, false, si, si, 1 << size, false));
-    emit(u, a64_addsub_i(0, false, di, di, 1 << size, false));
-    emit(u, a64_addsub_i(2, false, cx, cx, 1, false));
-    emit(u, a64_cb(true, false, cx, 4 * (top - u->nc)));
-    u->code[done] = a64_cb(false, false, cx, 4 * (u->nc - done));
+    emit(u, a64_addsub_i(0, sf, si, si, 1 << size, false));
+    emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
+    emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
+    emit(u, a64_cb(true, sf, cx, 4 * (top - u->nc)));
+    u->code[done] = a64_cb(false, sf, cx, 4 * (u->nc - done));
     return true;
 }
 
@@ -11643,7 +11685,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_ROL] = "rot", [XTD_ROR] = "rot", [XTD_RCL] = "rot",
         [XTD_RCR] = "rot", [XTD_BSF] = "bitscan",
         [XTD_BSR] = "bitscan", [XTD_TZCNT] = "bitscan",
-        [XTD_LZCNT] = "bitscan", [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
+        [XTD_LZCNT] = "bitscan", [XTD_POPCNT] = "popcnt",
+        [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
         [XTD_BEXTR] = "bextr", [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
@@ -11773,6 +11816,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_rc1(u, in);
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
         return lower_bitscan(u, in);
+    case XTD_POPCNT:
+        return lower_popcnt(u, in);
     case XTD_BSWAP:
         return lower_bswap(u, in);
     case XTD_BEXTR:
@@ -12086,6 +12131,7 @@ static void compile(XtdUnit *u, vaddr entry)
         if (in->fdef & F_P) {
             u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
                          in->op == XTD_SAHF || in->op == XTD_X87 ||
+                         in->op == XTD_POPCNT ||
                          in->op == XTD_PTEST || in->op == XTD_VTESTP;
         }
         address_after(u, in);
@@ -13585,6 +13631,8 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
         return (undef & F_Z) | (F_ALL & ~F_Z & ~F_C);
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
         return F_A;
+    case XTD_POPCNT:
+        return 0;
     case XTD_MUL: case XTD_IMUL1:
         return F_S | F_Z | F_A | F_P;
     case XTD_DIV: case XTD_IDIV:

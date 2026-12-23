@@ -732,9 +732,13 @@ void tb_lock_page0(tb_page_addr_t address)
     if (prot & PAGE_WRITE) {
         /*
          * With x-smc=check the page stays writable: the TB checks its
-         * guest bytes at entry instead.
+         * guest bytes at entry instead, unless the OS layer reports the
+         * next store to the page (x-smc=track).
          */
         if (tcg_smc_check) {
+            if (tcg_smc_track && tcg_smc_tracker->track(start)) {
+                pageflags_set_clear(start, last, 0, PAGE_WRITE);
+            }
             return;
         }
         pageflags_set_clear(start, last, 0, PAGE_WRITE);
@@ -852,9 +856,11 @@ int page_unprotect(CPUState *cpu, tb_page_addr_t address, uintptr_t pc)
 
     /*
      * If this address was not really writable, nothing to do; nor with
-     * x-smc=check, where QEMU never write-protects a page.
+     * x-smc=check, where QEMU never write-protects a page, but for the
+     * pages x-smc=track tracks.
      */
-    if (!p || !(p->flags & PAGE_WRITE_ORG) || tcg_smc_check) {
+    if (!p || !(p->flags & PAGE_WRITE_ORG) ||
+        (tcg_smc_check && !tcg_smc_track)) {
         mmap_unlock();
         return 0;
     }
@@ -868,8 +874,10 @@ int page_unprotect(CPUState *cpu, tb_page_addr_t address, uintptr_t pc)
          */
         if (pc && cpu->cc->tcg_ops->precise_smc) {
             TranslationBlock *current_tb = tcg_tb_lookup(pc);
-            if (current_tb) {
-                current_tb_invalidated = tb_cflags(current_tb) & CF_INVALID;
+            if (current_tb && (tb_cflags(current_tb) & CF_INVALID)) {
+                /* As tb_invalidate_phys_page_unwind does for its caller. */
+                current_tb_invalidated = true;
+                cpu_restore_state(cpu, pc);
             }
         }
     } else {
@@ -912,7 +920,10 @@ int page_unprotect(CPUState *cpu, tb_page_addr_t address, uintptr_t pc)
         if (prot & PAGE_EXEC) {
             prot = (prot & ~PAGE_EXEC) | PAGE_READ;
         }
-        mprotect((void *)g2h_untagged_vaddr(start), len, prot & PAGE_RWX);
+        /* A tracked page's protection is as it was: the OS layer goes on. */
+        if (!tcg_smc_check) {
+            mprotect((void *)g2h_untagged_vaddr(start), len, prot & PAGE_RWX);
+        }
     }
     mmap_unlock();
 

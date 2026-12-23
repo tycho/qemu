@@ -56,6 +56,9 @@
 #include "accel/accel-cpu-ops.h"
 #include "accel/tcg/cpu-ops.h"
 #include "internal-common.h"
+#ifdef CONFIG_USER_ONLY
+#include "user/page-protection.h"
+#endif
 #include "tb-jmp-cache.h"
 #include "qapi/visitor.h"
 #include "tcg-accel-ops-mttcg.h"
@@ -188,6 +191,10 @@ static void tcg_accel_instance_init(Object *obj)
 
 bool one_insn_per_tb;
 bool tcg_smc_check;
+bool tcg_smc_track;
+#ifdef CONFIG_USER_ONLY
+const TCGSmcTracker *tcg_smc_tracker;
+#endif
 uint32_t tcg_smc_loop;
 /* x-faultflags=auto: loose where x-smc=check makes it safe. */
 static bool tcg_faultflags_auto;
@@ -504,6 +511,13 @@ static void tcg_follow_settings(void)
     tcg_retalign = tcg_retstack && tcg_ec_callout_fn;
 #endif
 
+#ifdef CONFIG_USER_ONLY
+    /* x-smc=track: where this host can't, every page is checked */
+    if (tcg_smc_track && !tcg_smc_tracker->start()) {
+        tcg_smc_track = false;
+    }
+#endif
+
     /* x-smc=check: a failing check leaves through the TB-start exit */
     tcg_smc_lean = tcg_smc_check;
 
@@ -679,7 +693,8 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     /*
      * x-faultflags=loose: a TB of code that may change ends after each
      * store that may change it (x-smc=check), so no restart retranslates
-     * changed code at an access that dropped a flag value.
+     * changed code at an access that dropped a flag value.  One that
+     * doesn't, on a page x-smc=track tracks, has exact flags.
      */
     if (tcg_faultflags_auto) {
         tcg_faultflags = tcg_smc_check;
@@ -1683,7 +1698,7 @@ static void tcg_set_tlbpin(Object *obj, bool value, Error **errp)
 
 static char *tcg_get_smc(Object *obj, Error **errp)
 {
-    return g_strdup(!tcg_smc_check ? "protect" :
+    return g_strdup(!tcg_smc_check ? "protect" : tcg_smc_track ? "track" :
                     tcg_smc_call ? "check-call" : "check");
 }
 
@@ -1692,15 +1707,27 @@ static void tcg_set_smc(Object *obj, const char *value, Error **errp)
     if (!strcmp(value, "protect")) {
         tcg_smc_check = false;
         tcg_smc_call = false;
+        tcg_smc_track = false;
     } else if (!strcmp(value, "check") || !strcmp(value, "check-call")) {
 #ifdef CONFIG_USER_ONLY
         tcg_smc_check = true;
         tcg_smc_call = !strcmp(value, "check-call");
+        tcg_smc_track = false;
 #else
         error_setg(errp, "x-smc=check is only available in user mode");
 #endif
+    } else if (!strcmp(value, "track")) {
+#ifdef CONFIG_USER_ONLY
+        if (tcg_smc_tracker) {
+            tcg_smc_check = true;
+            tcg_smc_call = false;
+            tcg_smc_track = true;
+            return;
+        }
+#endif
+        error_setg(errp, "x-smc=track: no tracking of guest writes here");
     } else {
-        error_setg(errp, "x-smc must be protect, check or check-call");
+        error_setg(errp, "x-smc must be protect, check, check-call or track");
     }
 }
 
@@ -2161,8 +2188,9 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "How self-modifying code is detected: protect (write-protect "
         "translated pages), check (a CRC of each TB's code at its entry, "
         "and TBs of code that may change end after each insn that may "
-        "store; user mode only) or check-call (the same, the CRC always "
-        "by a helper call)");
+        "store; user mode only), check-call (the same, the CRC always "
+        "by a helper call) or track (check, except on pages the OS reports "
+        "the first store to; the Windows modules only)");
 
     object_class_property_add(oc, "x-smc-loop", "uint32", &uint32_type_info,
                               tcg_get_smc_loop, tcg_set_smc_loop, NULL, NULL);

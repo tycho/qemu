@@ -558,17 +558,35 @@ static bool region_page_has_breakpoint(CPUState *cpu, vaddr page)
 }
 
 #ifdef CONFIG_USER_ONLY
+/* x-smc=track: whether the next store to PAGE is reported. */
+static bool smc_page_tracked(vaddr page)
+{
+    return tcg_smc_track &&
+           (page_get_flags(page) & (PAGE_WRITE_ORG | PAGE_WRITE)) ==
+           PAGE_WRITE_ORG;
+}
+
+/*
+ * x-smc=check: whether code on PAGE may change without QEMU hearing of it:
+ * unless it is fixed (PAGE_FIXED_CODE: the OS layer vouches that only
+ * mapping and protection changes, which reach the page flags and drop the
+ * TBs, change it) and not writable, or its writes are tracked.
+ */
+static bool smc_page_needs_check(vaddr page)
+{
+    return (page_get_flags(page) & (PAGE_FIXED_CODE | PAGE_WRITE)) !=
+           PAGE_FIXED_CODE && !smc_page_tracked(page);
+}
+
 /*
  * x-smc=check: whether code on PAGE needs no check at TB entry (fixed and
- * not writable).  TBs of several blocks are made only from such pages: a
- * checked TB's CRC covers the bytes between its blocks too, and data
- * stored there would fail its check at every entry.
+ * not writable, or tracked).  TBs of several blocks are made only from
+ * such pages: a checked TB's CRC covers the bytes between its blocks too,
+ * and data stored there would fail its check at every entry.
  */
 static bool smc_page_unchecked(vaddr page)
 {
-    return !tcg_smc_check ||
-           (page_get_flags(page) & (PAGE_FIXED_CODE | PAGE_WRITE)) ==
-           PAGE_FIXED_CODE;
+    return !tcg_smc_check || !smc_page_needs_check(page);
 }
 #else
 static bool smc_page_unchecked(vaddr page)
@@ -1104,18 +1122,10 @@ void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc,
 
 #ifdef CONFIG_USER_ONLY
 /*
- * x-smc=check: whether TB's code may change without QEMU hearing of it:
- * unless every page it reads is fixed (PAGE_FIXED_CODE: the OS layer
- * vouches that only mapping and protection changes, which reach the page
- * flags and drop the TBs, change it) and not writable.  The pages are
- * those of the TB's extent: tb_page_addr1() isn't valid until tb_record.
+ * x-smc=check: whether TB's code may change without QEMU hearing of it, on
+ * either of its pages.  The pages are those of the TB's extent:
+ * tb_page_addr1() isn't valid until tb_record.
  */
-static bool smc_page_needs_check(vaddr page)
-{
-    return (page_get_flags(page) & (PAGE_FIXED_CODE | PAGE_WRITE)) !=
-           PAGE_FIXED_CODE;
-}
-
 static bool smc_needs_check(const DisasContextBase *db,
                             const TranslationBlock *tb)
 {
@@ -1129,14 +1139,41 @@ static bool smc_needs_check(const DisasContextBase *db,
  * may store to guest memory, so that a store into the TB's own later code
  * is seen by the entry check of the TB that starts after the store, as an
  * x86 CPU sees it at the next fetch.  Decided at the TB's start: its code
- * lies on its first page and at most the one after.
+ * lies on its first page and at most the one after.  A TB that starts on a
+ * tracked page takes the next page to be tracked too, once it gets there,
+ * unless that is known not to be; if it then isn't, the TB is translated
+ * again, split (smc_second_page).
  */
 static bool smc_may_split(const DisasContextBase *db)
 {
     vaddr page = db->pc_first & TARGET_PAGE_MASK;
+    vaddr next = page + TARGET_PAGE_SIZE;
 
-    return smc_page_needs_check(page) ||
-           smc_page_needs_check(page + TARGET_PAGE_SIZE);
+    if (smc_page_needs_check(page) || tcg_ctx->smc_split_next) {
+        return true;
+    }
+    if (!smc_page_needs_check(next)) {
+        return false;
+    }
+    if (smc_page_tracked(page)) {
+        const int code = PAGE_WRITE | PAGE_EXEC;
+
+        return (page_get_flags(next) & code) == code &&
+               !tcg_smc_tracker->wants(next);
+    }
+    return true;
+}
+
+/*
+ * x-smc=track: a TB not split at its stores has reached its second page,
+ * just locked: if that needs a check after all, start again, split.
+ */
+static void smc_second_page(vaddr page)
+{
+    if (tcg_ctx->smc_unsplit && smc_page_needs_check(page)) {
+        tcg_ctx->smc_split_next = true;
+        siglongjmp(tcg_ctx->jmp_trans, -7);
+    }
 }
 
 /*
@@ -1538,6 +1575,21 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     tcg_ctx->smc_len = 0;
     tcg_ctx->smc_torn_at = UINT32_MAX;
     smc_split = tcg_smc_check && smc_may_split(db);
+    tcg_ctx->smc_unsplit = false;
+    if (tcg_smc_track && !smc_split) {
+        vaddr page = db->pc_first & TARGET_PAGE_MASK;
+
+        /*
+         * A store into the TB's own page restarts it at the store, and
+         * what follows may be translated anew: it needs exact flags.
+         */
+        tcg_ctx->smc_unsplit = smc_page_tracked(page);
+        tcg_ctx->fault_exact = tcg_ctx->smc_unsplit ||
+                               smc_page_tracked(page + TARGET_PAGE_SIZE);
+        if (tcg_ctx->fault_exact) {
+            tcg_cache_exclude(tcg_ctx, TCG_CACHE_X_SMC);
+        }
+    }
 #endif
 
     /* Start translating.  */
@@ -1938,6 +1990,9 @@ static bool translator_ld_1(CPUArchState *env, DisasContextBase *db,
             mmap_lock();
             tb_lock_page1(page0, new_page1);
             mmap_unlock();
+#ifdef CONFIG_USER_ONLY
+            smc_second_page(base);
+#endif
         }
         host = db->host_addr[1];
     }
