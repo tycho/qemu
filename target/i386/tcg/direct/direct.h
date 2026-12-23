@@ -67,6 +67,13 @@ typedef enum XtdOp {
     XTD_BEXTR,      /* BEXTR r32/64, r/m, r */
     XTD_RORX,       /* RORX r32/64, r/m, imm8 */
     XTD_ANDN,       /* ANDN r32/64, r, r/m */
+    XTD_BLSR,       /* BLSR, BLSMSK, BLSI r32/64, r/m */
+    XTD_BLSMSK,
+    XTD_BLSI,
+    XTD_SHLX,       /* SHLX, SHRX, SARX r32/64, r/m, r */
+    XTD_SHRX,
+    XTD_SARX,
+    XTD_CRC32,      /* CRC32 r32/64, r/m8 to 64 */
     XTD_XADD,       /* LOCK XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_XCHG,       /* XCHG r/m, r (with memory, locked) */
@@ -284,7 +291,7 @@ typedef enum XtdOp {
     XTD_CVTDQ2PS,
     XTD_CVTTPS2DQ,
     XTD_CVTPS2DQ,
-    XTD_CVTDQ2PD,   /* CVTDQ2PD, CVTTPD2DQ, CVTPD2DQ: 128-bit */
+    XTD_CVTDQ2PD,   /* CVTDQ2PD, CVTTPD2DQ, CVTPD2DQ */
     XTD_CVTTPD2DQ,
     XTD_CVTPD2DQ,
     XTD_CVTPS2PD,
@@ -293,9 +300,9 @@ typedef enum XtdOp {
     XTD_RCP,
     XTD_UCOMI,      /* UCOMISS/UCOMISD */
     XTD_COMI,       /* COMISS/COMISD */
-    XTD_FCMP,       /* CMPPS/PD/SS/SD, predicates 0-7 */
+    XTD_FCMP,       /* CMPPS/PD/SS/SD: SSE's 8 predicates, VEX's 32 */
     XTD_DPPS,       /* DPPS, VDPPS (128 bits) */
-    XTD_CVTPD2PS,   /* CVTPD2PS, VCVTPD2PS (128 bits) */
+    XTD_CVTPD2PS,   /* CVTPD2PS, VCVTPD2PS */
     XTD_HADDP,      /* HADDPS, HADDPD, VEX's 128 bits */
     /*
      * The FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB), by kind then form: 231,

@@ -335,6 +335,13 @@ static inline uint32_t a64_crc32cx(int rd, int rn, int rm)
     return 0x9ac05c00 | (rm << 16) | (rn << 5) | rd;
 }
 
+/* CRC32C{B,H,W,X} Wd, Wn, Rm: SIZE 0-3 */
+static inline uint32_t a64_crc32c(int size, int rd, int rn, int rm)
+{
+    return 0x1ac05000 | ((uint32_t)(size == 3) << 31) | (size << 10) |
+           (rm << 16) | (rn << 5) | rd;
+}
+
 /* PRFUM: prefetch operation PRFOP for [Rn, #imm9] (unscaled) */
 static inline uint32_t a64_prfum(int prfop, int rn, int imm9)
 {
@@ -1103,6 +1110,12 @@ static inline uint32_t a64_vfneg(bool dbl, int rd, int rn)
 static inline uint32_t a64_fcvtn(int rd, int rn)
 {
     return 0x0e616800 | (rn << 5) | rd;
+}
+
+/* FCVTN2 Vd.4s, Vn.2d: into the upper half, the lower kept */
+static inline uint32_t a64_fcvtn2(int rd, int rn)
+{
+    return 0x4e616800 | (rn << 5) | rd;
 }
 
 /* FCVTL Vd.2d, Vn.2s; TWO: FCVTL2, from Vn's upper half (.4s) */
