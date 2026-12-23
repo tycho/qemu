@@ -373,6 +373,12 @@ static inline uint32_t a64_msr_fpsr(int rt)
     return 0xd51b4420 | rt;
 }
 
+/* MSR FPCR, Xt */
+static inline uint32_t a64_msr_fpcr(int rt)
+{
+    return 0xd51b4400 | rt;
+}
+
 /* Plain LDR/STR [rn, rm, lsl #size] (register offset, scaled when S) */
 static inline uint32_t a64_ldst_rr(int size, bool load, int rt, int rn,
                                    int rm, bool s)

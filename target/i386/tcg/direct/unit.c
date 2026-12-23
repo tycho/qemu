@@ -6149,6 +6149,141 @@ static bool xtd_sf_ok(void)
 }
 
 /*
+ * Where a float_status keeps what MXCSR's control bits set, by setting
+ * each: *RND, *FTZ, *DAZ the bit numbers (from the structure's start) of
+ * the rounding mode, whose three bits are in one byte and x86's RC, and of
+ * the two flushes.  False if they aren't kept so.
+ */
+static int sf_bits(const float_status *a, int *n)
+{
+    const uint8_t *b = (const uint8_t *)a;
+    int first = -1;
+
+    *n = 0;
+    for (int i = 0; i < 8 * (int)sizeof(*a); i++) {
+        if (b[i / 8] >> (i % 8) & 1) {
+            first = first < 0 ? i : first;
+            ++*n;
+        }
+    }
+    return first;
+}
+
+static bool xtd_sf_modes(int *rnd, int *ftz, int *daz)
+{
+    static int ok = -1, pos[3];
+
+    if (ok < 0) {
+        float_status a;
+        int n[5], hi, hi2;
+
+        memset(&a, 0, sizeof(a));
+        set_float_rounding_mode(float_round_down, &a);
+        pos[0] = sf_bits(&a, &n[0]);
+        memset(&a, 0, sizeof(a));
+        set_float_rounding_mode(float_round_up, &a);
+        hi = sf_bits(&a, &n[1]);
+        memset(&a, 0, sizeof(a));
+        set_float_rounding_mode(float_round_to_zero, &a);
+        hi2 = sf_bits(&a, &n[2]);
+        memset(&a, 0, sizeof(a));
+        set_flush_to_zero(true, &a);
+        pos[1] = sf_bits(&a, &n[3]);
+        memset(&a, 0, sizeof(a));
+        set_flush_inputs_to_zero(true, &a);
+        pos[2] = sf_bits(&a, &n[4]);
+        ok = float_round_nearest_even == 0 && n[0] == 1 && n[1] == 1 &&
+             n[2] == 2 && n[3] == 1 && n[4] == 1 && hi == pos[0] + 1 &&
+             hi2 == pos[0] && pos[0] % 8 < 6 && pos[0] >= 16 &&
+             pos[1] >= 16 && pos[2] >= 16;
+    }
+    *rnd = pos[0];
+    *ftz = pos[1];
+    *daz = pos[2];
+    return ok;
+}
+
+/* The bits of MXCSR that LDMXCSR's lowering changes itself (lower_mxcsr). */
+#define XTD_MXCSR_MODES 0xe040u
+#define XTD_MXCSR_FLAGS 0x003fu
+
+/*
+ * MXCSR, in T3, with another rounding mode, FTZ or DAZ: the host's mode, as
+ * guest_fpcr() makes it, into env->host_fpcr_guest and FPCR, what native
+ * code is given beside it (guest_modes()), and softfloat's mode.  T0, T1
+ * and T2 are scratches.
+ */
+static void mxcsr_modes(XtdUnit *u, int rnd, int ftz, int daz)
+{
+    const struct { int from, to, n; } f[] = {
+        { 13, rnd, 2 }, { 15, ftz, 1 }, { 6, daz, 1 },
+    };
+    uint32_t go = offsetof(CPUX86State, host_fpcr_guest);
+    uint32_t no = offsetof(CPUX86State, host_fpcr_native);
+    uint32_t ho = offsetof(CPUX86State, host_fpcr_held);
+    uint32_t sfo = offsetof(CPUX86State, sse_status), enc = 0;
+    uint32_t done = 0;
+
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_guest) % 4 ||
+                      offsetof(CPUX86State, host_fpcr_held) >= 4096 * 4 ||
+                      offsetof(CPUX86State, sse_status) +
+                      sizeof(float_status) > 4096);
+    /* AH and NEP; RMode, RC with its bits exchanged; FZ; FIZ */
+    emit(u, a64_movw(2, false, XTD_T0, 6, 0));
+    emit(u, a64_lsr_i(false, XTD_T2, XTD_T3, 13));
+    emit(u, a64_bitfield(1, false, XTD_T0, XTD_T2, 32 - 23, 0));
+    emit(u, a64_lsr_i(false, XTD_T2, XTD_T3, 14));
+    emit(u, a64_bitfield(1, false, XTD_T0, XTD_T2, 32 - 22, 0));
+    emit(u, a64_lsr_i(false, XTD_T2, XTD_T3, 15));
+    emit(u, a64_bitfield(1, false, XTD_T0, XTD_T2, 32 - 24, 0));
+    emit(u, a64_lsr_i(false, XTD_T2, XTD_T3, 6));
+    emit(u, a64_bitfield(1, false, XTD_T0, XTD_T2, 0, 0));
+    switch (tcg_ncfpcr) {
+    case TCG_NCFPCR_GUEST:
+        /* Bit 19 is DAZ too; native code's mode is this one. */
+        emit(u, a64_bitfield(1, false, XTD_T0, XTD_T2, 32 - 19, 0));
+        emit(u, a64_ldst_u(2, false, XTD_T0, XTD_ENV, no));
+        break;
+    case TCG_NCFPCR_NATIVE:
+        /* RMode, FZ, DAZ as bit 19; the trap enables, the masks', kept. */
+        emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV, no));
+        emit(u, a64_bitfield(1, false, XTD_T1, XTD_T2, 32 - 19, 0));
+        emit(u, a64_lsr_i(false, XTD_T2, XTD_T0, 22));
+        emit(u, a64_bitfield(1, false, XTD_T1, XTD_T2, 32 - 22, 2));
+        emit(u, a64_ldst_u(2, false, XTD_T1, XTD_ENV, no));
+        break;
+    default:
+        /* Native code's is QEMU's: SAME (2) if this one is, else GUEST. */
+        a64_limm(6, false, &enc);
+        emit(u, a64_logic_i(2, false, XTD_T1, XTD_T0, enc));
+        emit(u, a64_dp1(4, false, XTD_T1, XTD_T1));
+        emit(u, a64_lsr_i(false, XTD_T1, XTD_T1, 5));
+        emit(u, a64_lsl_i(false, XTD_T1, XTD_T1, 1));
+        emit(u, a64_ldst_u(2, false, XTD_T1, XTD_ENV, ho));
+        break;
+    }
+    emit(u, a64_ldst_u(2, false, XTD_T0, XTD_ENV, go));
+    emit(u, a64_msr_fpcr(XTD_T0));
+    for (int i = 0; i < ARRAY_SIZE(f); i++) {
+        int byte = f[i].to / 8;
+
+        if (done >> byte & 1) {
+            continue;
+        }
+        done |= 1u << byte;
+        emit(u, a64_ldst_u(0, true, XTD_T1, XTD_ENV, sfo + byte));
+        for (int j = i; j < ARRAY_SIZE(f); j++) {
+            if (f[j].to / 8 == byte) {
+                emit(u, a64_lsr_i(false, XTD_T2, XTD_T3, f[j].from));
+                emit(u, a64_bitfield(1, false, XTD_T1, XTD_T2,
+                                     (32 - f[j].to % 8) % 32, f[j].n - 1));
+            }
+        }
+        emit(u, a64_ldst_u(0, false, XTD_T1, XTD_ENV, sfo + byte));
+    }
+}
+
+/*
  * STOS and REP STOS (REP and REPNZ alike), 64-bit addressing, or 32-bit
  * in 32-bit code: rAX's low bytes to [RDI], RDI advanced; under REP, RCX
  * times, RCX counted down.  In 32-bit code EDI and ECX change in W form
@@ -6289,15 +6424,18 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
  *
  * LDMXCSR of a value whose other bits are env->mxcsr's (only the flags
  * change): env->mxcsr the value, softfloat's flags and FPSR its flags,
- * FPCR unchanged, as cpu_set_mxcsr leaves them.  A value that changes the
- * rounding, DAZ, FTZ, the masks or the reserved bits leaves for TCG to
- * run the instruction (XTD_RIP_TCG).
+ * FPCR unchanged, as cpu_set_mxcsr leaves them.  One that changes the
+ * rounding, DAZ or FTZ loads the new mode too (mxcsr_modes), as Intel's
+ * math library does around single operations.  One that changes the masks
+ * or the reserved bits leaves for TCG to run the instruction
+ * (XTD_RIP_TCG).
  */
 static bool lower_mxcsr(XtdUnit *u, XtdInsn *in)
 {
     uint32_t sfo = offsetof(CPUX86State, sse_status);
     uint32_t mxo = offsetof(CPUX86State, mxcsr);
     uint32_t enc = 0;
+    int rnd, ftz, daz, skip;
 
     QEMU_BUILD_BUG_ON(offsetof(CPUX86State, mxcsr) % 4 ||
                       offsetof(CPUX86State, mxcsr) >= 4096 * 4 ||
@@ -6338,9 +6476,22 @@ static bool lower_mxcsr(XtdUnit *u, XtdInsn *in)
     }
     emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV, mxo));
     emit(u, a64_logic_r(2, false, XTD_T2, XTD_T3, XTD_T1));
-    a64_limm(0xffffffc0, false, &enc);
+    a64_limm(~XTD_MXCSR_FLAGS, false, &enc);
     emit(u, a64_logic_i(0, false, XTD_T2, XTD_T2, enc));
-    self_exit(u, in, 1, a64_cb(true, false, XTD_T2, 0));
+    u->a_valid = false;
+    if (dt_off("mxmode") || !xtd_sf_modes(&rnd, &ftz, &daz)) {
+        self_exit(u, in, 1, a64_cb(true, false, XTD_T2, 0));
+    } else {
+        skip = u->nc;
+        emit(u, 0);
+        a64_limm(~(XTD_MXCSR_MODES & 0xff00u), false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T2, XTD_T2, enc));
+        a64_limm(~(XTD_MXCSR_MODES & 0xffu), false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T2, XTD_T2, enc));
+        self_exit(u, in, 1, a64_cb(true, false, XTD_T2, 0));
+        mxcsr_modes(u, rnd, ftz, daz);
+        u->code[skip] = a64_cb(false, false, XTD_T2, 4 * (u->nc - skip));
+    }
     emit(u, a64_ldst_u(2, false, XTD_T3, XTD_ENV, mxo));
     /* Softfloat's flags and FPSR's: IE, then ZE, OE, UE, PE at bits 1-4 */
     emit(u, a64_lsr_i(false, XTD_T2, XTD_T3, 1));
@@ -6349,7 +6500,6 @@ static bool lower_mxcsr(XtdUnit *u, XtdInsn *in)
     emit(u, a64_logic_i(0, false, XTD_T2, XTD_T2, enc));
     /* DE: FPSR.IDC, softfloat's input_denormal_used */
     emit(u, a64_bitfield(2, false, XTD_T1, XTD_T3, 1, 1));
-    u->a_valid = false;
     emit(u, a64_logic_rs(1, false, XTD_T0, XTD_T2, XTD_T1, A64_LSL, 7));
     emit(u, a64_msr_fpsr(XTD_T0));
     emit(u, a64_logic_rs(1, false, XTD_T2, XTD_T2, XTD_T1, A64_LSL, 14));
@@ -13681,9 +13831,15 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
         return env->df < 0;     /* DF set (lower_stos, lower_movs) */
     }
     if (in->op == XTD_LDMXCSR) {
-        /* A change of the control bits (lower_mxcsr). */
+        /* A change of the masks or the reserved bits (lower_mxcsr). */
+        int rnd, ftz, daz;
+        uint32_t own = XTD_MXCSR_FLAGS;
+
+        if (!dt_off("mxmode") && xtd_sf_modes(&rnd, &ftz, &daz)) {
+            own |= XTD_MXCSR_MODES;
+        }
         return ea_of(env, in, &a) >= 0 &&
-               ((ldl_le_p(g2h_untagged(a)) ^ env->mxcsr) & ~0x3fu);
+               ((ldl_le_p(g2h_untagged(a)) ^ env->mxcsr) & ~own);
     }
     if (in->op != XTD_DIV && in->op != XTD_IDIV) {
         return false;
@@ -14570,6 +14726,32 @@ static void x87_print(const char *who, const XtdX87 *x)
     fprintf(stderr, " ft0 %04x:%016" PRIx64 "\n", x->ft0.high, x->ft0.low);
 }
 
+/* The host FP mode held (host-fpenv.h): FPCR, and env's modes. */
+typedef struct FpHeld {
+    uint32_t fpcr, guest, native, held;
+} FpHeld;
+
+static FpHeld fp_held(const CPUX86State *env)
+{
+    uint64_t fpcr;
+
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return (FpHeld) { fpcr, env->host_fpcr_guest, env->host_fpcr_native,
+                      env->host_fpcr_held };
+}
+
+/* The modes for MXCSR as cpu_set_mxcsr leaves them. */
+static FpHeld fp_held_for(CPUX86State *env, uint32_t mxcsr)
+{
+    FpHeld h;
+
+    cpu_set_mxcsr(env, mxcsr);
+    x86_host_fp_enter(env);
+    h = fp_held(env);
+    x86_host_fp_exit(env);
+    return h;
+}
+
 /*
  * MXCSR, softfloat's state, the x87 state and the segment registers into
  * the fake env the unit runs on, and back (but the segments): the units
@@ -14581,6 +14763,9 @@ static void fp_to_fenv(void *fenv, const CPUX86State *env)
 
     e->mxcsr = env->mxcsr;
     e->sse_status = env->sse_status;
+    e->host_fpcr_guest = env->host_fpcr_guest;
+    e->host_fpcr_native = env->host_fpcr_native;
+    e->host_fpcr_held = env->host_fpcr_held;
     x87_copy(e, env);
     memcpy(e->segs, env->segs, sizeof(env->segs));
 }
@@ -14658,7 +14843,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
         uint32_t mx;
         int fx_t, fx_d, fm_t, fm_d;
         uint32_t mx_t, mx_d;
-        uint64_t fpcr_in, fpcr_d;
+        FpHeld fh_t, fh_d;
         bool x_ok;
         uint8_t undef;
         int nback, r, fail, last = -1;
@@ -14872,16 +15057,16 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             fx_t = get_float_exception_flags(&cpu_env(cs)->sse_status);
             mx_t = cpu_env(cs)->mxcsr;
             fm_t = fp_mode(&cpu_env(cs)->sse_status);
+            fh_t = fp_held_for(cpu_env(cs), mx_t);
             x87_save(cpu_env(cs), &xt);
             x87_load(cpu_env(cs), &xin);
             cpu_set_mxcsr(cpu_env(cs), mx);
             x86_host_fp_enter(cpu_env(cs));
-            asm volatile("mrs %0, fpcr" : "=r"(fpcr_in));
             ymm_to_env(fenv + XTD_FENV_AT, &d);
             fp_to_fenv(fenv + XTD_FENV_AT, cpu_env(cs));
             xtd_enter_asm(&d, code + enter_word(u, start, mode),
                           fenv + XTD_FENV_AT);
-            asm volatile("mrs %0, fpcr" : "=r"(fpcr_d));
+            fh_d = fp_held((CPUX86State *)(fenv + XTD_FENV_AT));
             fp_from_fenv(fenv + XTD_FENV_AT, cpu_env(cs));
             ymm_from_env(fenv + XTD_FENV_AT, &d);
             x86_host_fp_exit(cpu_env(cs));
@@ -14968,13 +15153,15 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                 fprintf(stderr, "   MXCSR %04x: FP flags tcg %02x direct %02x"
                         "\n", mx, fx_t, fx_d);
             }
-            /* env->mxcsr, softfloat's mode, FPCR as the unit found it. */
-            if ((mx_t != mx_d || fm_t != fm_d || fpcr_in != fpcr_d) &&
-                rs.bad < 8) {
+            /* env->mxcsr, softfloat's mode, FPCR and env's modes for it. */
+            if ((mx_t != mx_d || fm_t != fm_d ||
+                 memcmp(&fh_t, &fh_d, sizeof(fh_t))) && rs.bad < 8) {
                 fprintf(stderr, "   MXCSR %04x: env->mxcsr tcg %04x direct"
-                        " %04x, softfloat mode %02x %02x, FPCR %" PRIx64
-                        " then %" PRIx64 "\n", mx, mx_t, mx_d, fm_t, fm_d,
-                        fpcr_in, fpcr_d);
+                        " %04x, softfloat mode %02x %02x, FPCR and the"
+                        " modes %x %x %x %x, %x %x %x %x\n", mx, mx_t, mx_d,
+                        fm_t, fm_d, fh_t.fpcr, fh_t.guest, fh_t.native,
+                        fh_t.held, fh_d.fpcr, fh_d.guest, fh_d.native,
+                        fh_d.held);
             }
             x_ok = x87_same(&xt, &xd, mode == 3 && stopped);
             if (!x_ok && rs.bad < 8) {
@@ -14987,7 +15174,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                         &t, ef_t, undef, &d, post, dscr, &rs,
                         x_ok && xpages_are(xpost) &&
                         fx_mxcsr(fx_t) == fx_mxcsr(fx_d) && mx_t == mx_d &&
-                        fm_t == fm_d && fpcr_in == fpcr_d)) {
+                        fm_t == fm_d && !memcmp(&fh_t, &fh_d, sizeof(fh_t)))) {
                 rs.rec_compared += stopped;
             }
             for (int e = 0;; e++) {
@@ -15164,6 +15351,10 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     /* Every unit a checked one: its code is where its RIPs say. */
     xtd_build_check = getenv("XTCG_DT_CHECK") != NULL;
+    /* The mode native code is given, as x-ncfpcr has it in the module. */
+    if (getenv("XTCG_DT_NCFPCR")) {
+        tcg_ncfpcr = atoi(getenv("XTCG_DT_NCFPCR"));
+    }
     fprintf(stderr, "xtd run: seed %" PRIx64 ", %" PRIu64 " states per"
             " region, guest_base %" PRIxPTR "%s%s\n", xtd_rng, nstates,
             guest_base, c32 ? ", 32-bit code, policy " : "", c32 ? c32 : "");
