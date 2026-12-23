@@ -102,13 +102,19 @@ QEMU_BUILD_BUG_ON(offsetof(XtDirectState, rip) != 32);
 
 
 /*
- * The code buffer: the dispatcher and the exit's glue at its start, then
- * the units, all within a branch's reach of the start.
+ * The code buffer: segments, each with the dispatcher and the exit's glue
+ * at its start, then units, all within a branch's reach of the start.  A
+ * segment is begun when a unit doesn't fit the last one.  Units branch to
+ * their own segment's dispatcher, and are linked to units of their own
+ * segment alone; the dispatcher takes them to any.
  */
-#define XTD_CODE_SIZE   (120 * MiB)
+#define XTD_SEG_SIZE    (120 * MiB)
+#define XTD_CODE_SIZE   (4 * XTD_SEG_SIZE)  /* reserved; committed as used */
+#define XTD_DISP_SIZE   96
+static size_t xtd_seg_size = XTD_SEG_SIZE;
 static uint8_t *xtd_code;
 static size_t xtd_code_used;
-static uintptr_t xtd_disp, xtd_out;
+static uintptr_t xtd_out;       /* the first segment's, for tables' misses */
 /* The dispatcher's literal of the units' exit (xt_direct_exit_lean) */
 static uint32_t *xtd_exit_lit;
 
@@ -119,17 +125,27 @@ static uint64_t *xtd_lut;
  * The routing map: a RIP's unit entry (a host address), XTD_TCG for a RIP
  * a build declined, 0 for none yet.  Open addressing; keys are written
  * once, under the mmap lock, and read without it.
+ *
+ * Two tables, one after the other in xtd_routes: most programs fit the
+ * first.  The second is committed when the first is full, and takes every
+ * new key from then on.
  */
 #define XTD_TCG         1
 #define XTD_ROUTE_BITS  19
+#define XTD_ROUTE2_BITS 22
+#define XTD_ROUTES      ((1u << XTD_ROUTE_BITS) + (1u << XTD_ROUTE2_BITS))
 typedef struct XtdRoute {
     vaddr pc;
     uintptr_t host;
 } XtdRoute;
 static XtdRoute *xtd_routes;
-static unsigned xtd_nroutes;
+static unsigned xtd_nroutes, xtd_nroutes2;
+static unsigned xtd_routes_max = (1u << XTD_ROUTE_BITS) / 4 * 3;
+static unsigned xtd_routes2_max = (1u << XTD_ROUTE2_BITS) / 2;
+static bool xtd_routes2;        /* the second table is in use */
+static bool xtd_routes_full;    /* neither takes another key */
 /* The routes a checked unit was ever published at: a bit each, never clear. */
-static uint32_t xtd_route_checked[1 << (XTD_ROUTE_BITS - 5)];
+static uint32_t xtd_route_checked[DIV_ROUND_UP(XTD_ROUTES, 32)];
 
 /*
  * Units, in the order (and so at the addresses) they were made, with
@@ -160,13 +176,13 @@ typedef struct XtdUnitInfo {
     uint64_t ticks;         /* their time, in counter ticks */
     uint32_t bounces;       /* of its last acts % 1024, those that bounced */
 } XtdUnitInfo;
-#define XTD_UNITS       (128 * 1024)
+#define XTD_UNITS       (2 * 1024 * 1024)   /* reserved; committed as used */
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
 #define XTD_RECS_STEP   (64 * 1024)
-#define XTD_PCS         (2 * 1024 * 1024)
-#define XTD_INS         (8 * 1024 * 1024)
+#define XTD_PCS         (16 * 1024 * 1024)
+#define XTD_INS         (32 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
-static unsigned xtd_nunits;
+static unsigned xtd_nunits, xtd_units_max = XTD_UNITS;
 /*
  * For each 256-byte granule of the code buffer, 1 + the first unit that
  * ends above its start, or 0: unit_at's index (units are in address
@@ -174,6 +190,25 @@ static unsigned xtd_nunits;
  */
 #define XTD_GRAIN_SHIFT 8
 static uint32_t *xtd_grain;
+/*
+ * The units by the guest pages they cover, for direct_invalidate (the mmap
+ * lock held): 1 + the first node of a page's chain, or 0, and the nodes.
+ * Pages share chains, so a walk checks each unit's range.  A node goes
+ * once its unit is retired.  When no node can be had, xtd_nodes_full:
+ * every unit is checked instead.
+ */
+typedef struct XtdPageNode {
+    uint32_t unit;
+    uint32_t next;          /* 1 + the next node, or 0 */
+} XtdPageNode;
+#define XTD_PAGE_BITS   16
+#define XTD_NODES       (2 * XTD_UNITS)     /* reserved; committed as used */
+static uint32_t *xtd_page_head;
+static XtdPageNode *xtd_nodes;
+static uint32_t xtd_nnodes, xtd_nodes_max = XTD_NODES, xtd_node_free;
+static bool xtd_nodes_full;
+/* XTCG_DIRECT_TEST_PAGES: 1 checks each walk against every unit */
+static bool xtd_test_pages;
 static XtdRec *xtd_recs;
 static unsigned xtd_recs_committed;
 static unsigned xtd_nrecs;
@@ -206,6 +241,12 @@ typedef struct XtdGrow {
     size_t size, step, committed;
 } XtdGrow;
 static XtdGrow xtd_code_grow = { XTD_CODE_SIZE, 2 * MiB };
+static XtdGrow xtd_grain_grow = { (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
+                                  512 * KiB };
+static XtdGrow xtd_units_grow = { XTD_UNITS * sizeof(XtdUnitInfo),
+                                  512 * KiB };
+static XtdGrow xtd_nodes_grow = { XTD_NODES * sizeof(XtdPageNode),
+                                  512 * KiB };
 static XtdGrow xtd_pcs_grow = { XTD_PCS * sizeof(vaddr), 512 * KiB };
 static XtdGrow xtd_ins_grow = { XTD_INS * sizeof(uint16_t), 512 * KiB };
 
@@ -229,6 +270,47 @@ static bool grow_to(XtdGrow *g, void *base, size_t end, DWORD prot)
 static bool code_room(size_t end)
 {
     return grow_to(&xtd_code_grow, xtd_code, end, PAGE_EXECUTE_READWRITE);
+}
+
+/* The segment P is in: its start, where its dispatcher is. */
+static uint8_t *seg_of(uintptr_t p)
+{
+    size_t off = p - (uintptr_t)xtd_code;
+
+    return xtd_code + off / xtd_seg_size * xtd_seg_size;
+}
+
+/* A branch at SITE may be linked to TO. */
+static bool same_seg(const uint32_t *site, uintptr_t to)
+{
+    return seg_of((uintptr_t)site) == seg_of(to);
+}
+
+/*
+ * Room for a unit of NEED bytes, in a new segment if the last has none:
+ * its offset, or 0 if there is no more.  Under the lock.
+ */
+static size_t code_place(size_t need)
+{
+    size_t at = xtd_code_used, in = at % xtd_seg_size;
+    bool begin = !in || in + need > xtd_seg_size;
+
+    if (begin) {
+        at = DIV_ROUND_UP(at, xtd_seg_size) * xtd_seg_size + XTD_DISP_SIZE;
+    }
+    if (at + need > XTD_CODE_SIZE || !code_room(at + need) ||
+        !grow_to(&xtd_grain_grow, xtd_grain,
+                 (((at + need) >> XTD_GRAIN_SHIFT) + 1) * 4, PAGE_READWRITE)) {
+        return 0;
+    }
+    if (begin) {
+        /* The dispatcher and its literals: the same anywhere. */
+        uint8_t *seg = xtd_code + at - XTD_DISP_SIZE;
+
+        memcpy(seg, xtd_code, XTD_DISP_SIZE);
+        FlushInstructionCache(GetCurrentProcess(), seg, XTD_DISP_SIZE);
+    }
+    return at;
 }
 
 /*
@@ -398,7 +480,7 @@ static struct {
     uint64_t join_entries, stops_unit, joins_full;
     uint64_t kept, refills, resident_refused;
     uint64_t natives, first_entries, exec_activations;
-    uint64_t links_built, links_published, unlinks, links_dropped;
+    uint64_t links_built, links_published, unlinks, links_dropped, links_far;
     uint64_t ring_pops;
     uint64_t kept_departs, kept_resumes, native_returns;
     uint64_t admit_changed, admit_forced, bad_pages;
@@ -973,10 +1055,16 @@ static bool xtd_ok(void)
                             PAGE_EXECUTE_READWRITE);
     lut = VirtualAlloc(NULL, 32u << XTD_LUT_BITS, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
-    xtd_routes = g_new0(XtdRoute, 1u << XTD_ROUTE_BITS);
-    xtd_units = g_new0(XtdUnitInfo, XTD_UNITS);
-    xtd_grain = VirtualAlloc(NULL, (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
-                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    xtd_routes = VirtualAlloc(NULL, XTD_ROUTES * sizeof(XtdRoute),
+                              MEM_RESERVE, PAGE_READWRITE);
+    xtd_units = VirtualAlloc(NULL, xtd_units_grow.size, MEM_RESERVE,
+                             PAGE_READWRITE);
+    xtd_grain = VirtualAlloc(NULL, xtd_grain_grow.size, MEM_RESERVE,
+                             PAGE_READWRITE);
+    xtd_page_head = VirtualAlloc(NULL, sizeof(uint32_t) << XTD_PAGE_BITS,
+                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    xtd_nodes = VirtualAlloc(NULL, xtd_nodes_grow.size, MEM_RESERVE,
+                             PAGE_READWRITE);
     xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
                             PAGE_READWRITE);
     xtd_pcs = VirtualAlloc(NULL, xtd_pcs_grow.size, MEM_RESERVE,
@@ -986,8 +1074,28 @@ static bool xtd_ok(void)
     xtd_joins = VirtualAlloc(NULL, sizeof(XtdJoin) << XTD_JOIN_BITS,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!xtd_code || !lut || !xtd_recs || !xtd_joins || !xtd_grain ||
-        !xtd_pcs || !xtd_ins || !code_room(1)) {
+        !xtd_page_head || !xtd_nodes ||
+        !xtd_pcs || !xtd_ins || !xtd_units || !xtd_routes ||
+        !VirtualAlloc(xtd_routes, sizeof(XtdRoute) << XTD_ROUTE_BITS,
+                      MEM_COMMIT, PAGE_READWRITE) || !code_room(1)) {
         return false;
+    }
+    if (getenv("XTCG_DIRECT_TEST_FULL")) {
+        unsigned n = MAX(atoi(getenv("XTCG_DIRECT_TEST_FULL")), 1);
+
+        xtd_routes_max = MIN(n, xtd_routes_max);
+        xtd_routes2_max = MIN(2 * n, xtd_routes2_max);
+        xtd_units_max = MIN(n, XTD_UNITS);
+    }
+    if (getenv("XTCG_DIRECT_TEST_SEG")) {
+        size_t n = atoi(getenv("XTCG_DIRECT_TEST_SEG")) * KiB;
+
+        xtd_seg_size = MIN(MAX(n, 512 * KiB), XTD_SEG_SIZE);
+    }
+    if (getenv("XTCG_DIRECT_TEST_PAGES")) {
+        xtd_test_pages = true;
+        xtd_nodes_max = MAX(atoi(getenv("XTCG_DIRECT_TEST_PAGES")), 1);
+        xtd_nodes_max = xtd_nodes_max == 1 ? XTD_NODES : xtd_nodes_max;
     }
     if (getenv("XTCG_DIRECT_CALLS") && !atoi(getenv("XTCG_DIRECT_CALLS"))) {
         xtd_calls = false;
@@ -1039,7 +1147,7 @@ static bool xtd_ok(void)
         return false;
     }
     if (getenv("XTCG_DIRECT_PROF")) {
-        xtd_route_why = g_new0(uint8_t, 1u << XTD_ROUTE_BITS);
+        xtd_route_why = g_new0(uint8_t, XTD_ROUTES);
         xtd_p.ends.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
         xtd_p.starts.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
         xtd_p.pairs.e = g_new0(XtdProfEnt, 1u << XTD_PROF_BITS);
@@ -1083,7 +1191,7 @@ static bool xtd_ok(void)
                           !strcmp(e, "all") ? XTD_BOUNCE_ALL : XTD_BOUNCE_PAGE;
     }
     if (xtd_bounce_min && !xtd_route_why) {
-        xtd_route_why = g_new0(uint8_t, 1u << XTD_ROUTE_BITS);
+        xtd_route_why = g_new0(uint8_t, XTD_ROUTES);
     }
 
     /*
@@ -1126,10 +1234,9 @@ static bool xtd_ok(void)
 
         memcpy(w + 12, &exit_addr, 8);
     }
-    xtd_disp = (uintptr_t)w;
     xtd_out = (uintptr_t)(w + 8);
     xtd_exit_lit = w + 12;
-    qatomic_set(&xtd_code_used, 96);
+    qatomic_set(&xtd_code_used, XTD_DISP_SIZE);
     FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     for (unsigned i = 0; i < 2u << XTD_LUT_BITS; i += 2) {
         xtd_lut[i] = 0;                 /* empty: {0, the miss path} */
@@ -1156,32 +1263,75 @@ void xt_direct_exit_lean(void)
 }
 #endif
 
-static XtdRoute *route_find(vaddr pc, bool insert)
+static XtdRoute *route_probe(XtdRoute *tab, unsigned bits, vaddr pc,
+                             bool insert)
 {
-    unsigned mask = (1u << XTD_ROUTE_BITS) - 1;
-    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_ROUTE_BITS);
+    unsigned mask = (1u << bits) - 1;
+    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - bits);
 
-    /* A key of 0 marks a free slot: RIP 0, never code, has no route. */
-    if (!pc) {
-        return NULL;
-    }
     for (unsigned i = 0; i < 64; i++) {
-        XtdRoute *r = &xtd_routes[(h + i) & mask];
+        XtdRoute *r = &tab[(h + i) & mask];
         vaddr k = qatomic_load_acquire(&r->pc);
 
         if (k == pc) {
             return r;
         }
         if (k == 0) {
-            if (!insert || xtd_nroutes >= (mask + 1) / 4 * 3) {
+            if (!insert) {
                 return NULL;
             }
             r->host = 0;
             qatomic_store_release(&r->pc, pc);
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/* The second table in use, from now on: false if it can't be committed. */
+static bool routes2_open(void)
+{
+    if (!xtd_routes2 &&
+        VirtualAlloc(xtd_routes + (1u << XTD_ROUTE_BITS),
+                     sizeof(XtdRoute) << XTD_ROUTE2_BITS, MEM_COMMIT,
+                     PAGE_READWRITE)) {
+        qatomic_store_release(&xtd_routes2, true);
+    }
+    return xtd_routes2;
+}
+
+static XtdRoute *route_find(vaddr pc, bool insert)
+{
+    XtdRoute *r;
+
+    /* A key of 0 marks a free slot: RIP 0, never code, has no route. */
+    if (!pc) {
+        return NULL;
+    }
+    r = route_probe(xtd_routes, XTD_ROUTE_BITS, pc, false);
+    if (!r && qatomic_load_acquire(&xtd_routes2)) {
+        r = route_probe(xtd_routes + (1u << XTD_ROUTE_BITS), XTD_ROUTE2_BITS,
+                        pc, false);
+    }
+    if (r || !insert) {
+        return r;
+    }
+    if (!xtd_routes2 && xtd_nroutes < xtd_routes_max) {
+        r = route_probe(xtd_routes, XTD_ROUTE_BITS, pc, true);
+        if (r) {
             xtd_nroutes++;
             return r;
         }
     }
+    if (xtd_nroutes2 < xtd_routes2_max && routes2_open()) {
+        r = route_probe(xtd_routes + (1u << XTD_ROUTE_BITS), XTD_ROUTE2_BITS,
+                        pc, true);
+        if (r) {
+            xtd_nroutes2++;
+            return r;
+        }
+    }
+    qatomic_set(&xtd_routes_full, true);
     return NULL;
 }
 
@@ -1698,6 +1848,10 @@ static void link_pending(vaddr rip, uintptr_t host, XtdSync *y)
             xtd_stats.links_dropped++;
             continue;
         }
+        if (!same_seg((uint32_t *)xtd_code + l->site, host)) {
+            xtd_stats.links_far++;
+            continue;
+        }
         link_point(y, (uint32_t *)xtd_code + l->site, host);
         l->target = v - xtd_units;
         l->next = v->in;
@@ -1889,11 +2043,13 @@ static void lit_add(uint32_t *w, uint64_t d)
 static bool view_emit(uint32_t *dst, const XtdUnitView *v)
 {
     intptr_t reach = 128 * MiB - 4;
+    uintptr_t disp = (uintptr_t)seg_of((uintptr_t)dst);
+    uintptr_t out = disp + (xtd_out - (uintptr_t)xtd_code);
 
     memcpy(dst, v->code, 4 * (size_t)v->words);
     for (int i = 0; i < v->ndisp + v->nflt; i++) {
         int at = i < v->ndisp ? v->disp_at[i] : v->flt_at[i - v->ndisp];
-        intptr_t d = (intptr_t)(i < v->ndisp ? xtd_disp : xtd_out) -
+        intptr_t d = (intptr_t)(i < v->ndisp ? disp : out) -
                      (intptr_t)(dst + at);
 
         if (d < -reach || d > reach) {
@@ -1911,6 +2067,36 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
     return true;
 }
 
+static uint32_t *page_head(vaddr page)
+{
+    return &xtd_page_head[(page >> TARGET_PAGE_BITS) &
+                          ((1u << XTD_PAGE_BITS) - 1)];
+}
+
+/* Unit I, covering [LO, HI), listed under its pages. */
+static void pages_add(uint32_t i, vaddr lo, vaddr hi)
+{
+    for (vaddr p = lo & TARGET_PAGE_MASK; p < hi && !xtd_nodes_full;
+         p += TARGET_PAGE_SIZE) {
+        uint32_t *head = page_head(p), n = xtd_node_free;
+
+        if (n) {
+            xtd_node_free = xtd_nodes[n - 1].next;
+        } else if (xtd_nnodes < xtd_nodes_max &&
+                   grow_to(&xtd_nodes_grow, xtd_nodes,
+                           (xtd_nnodes + 1) * sizeof(*xtd_nodes),
+                           PAGE_READWRITE)) {
+            n = ++xtd_nnodes;
+        } else {
+            xtd_nodes_full = true;
+            return;
+        }
+        xtd_nodes[n - 1].unit = i;
+        xtd_nodes[n - 1].next = *head;
+        *head = n;
+    }
+}
+
 /*
  * Publish unit V for route R (the mmap lock held): placed, linked, its
  * records, landings and joins listed.  Its entry, or XTD_TCG if there is
@@ -1918,7 +2104,7 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
  */
 static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
 {
-    size_t need = ROUND_UP(4 * (size_t)v->words, 16);
+    size_t need = ROUND_UP(4 * (size_t)v->words, 16), at;
     uint64_t *pt = xtd_stats.pub_ticks[b != NULL], t0 = ticks_now(), t1;
     vaddr pc = v->pc;
     XtdSync y = { 0 };
@@ -1930,8 +2116,10 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi; p += TARGET_PAGE_SIZE) {
         xtd_stats.bad_pages += !page_eligible(p) && !xtd_build_check;
     }
-    if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits == XTD_UNITS ||
-        !code_room(xtd_code_used + need) || !recs_room(v->nrec) ||
+    at = xtd_nunits < xtd_units_max ? code_place(need) : 0;
+    if (!at || !recs_room(v->nrec) ||
+        !grow_to(&xtd_units_grow, xtd_units,
+                 (xtd_nunits + 1) * sizeof(*xtd_units), PAGE_READWRITE) ||
         !grow_to(&xtd_pcs_grow, xtd_pcs,
                  (xtd_npcs + 1 + v->nland + v->njoin) * sizeof(*xtd_pcs),
                  PAGE_READWRITE)) {
@@ -1939,13 +2127,13 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         route_tcg(r, XTD_END_FULL);
         return XTD_TCG;
     }
-    dst = (uint32_t *)(xtd_code + xtd_code_used);
+    dst = (uint32_t *)(xtd_code + at);
     if (!view_emit(dst, v)) {
         xtd_stats.full++;
         route_tcg(r, XTD_END_FULL);
         return XTD_TCG;
     }
-    qatomic_set(&xtd_code_used, xtd_code_used + need);
+    qatomic_store_release(&xtd_code_used, at + need);
     if (xtd_code_used >= xtd_pf_code_next) {
         prefault_code();
     }
@@ -1955,7 +2143,9 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         int word = v->link_word[k];
         uintptr_t to = link_host(rip, v->hflags, &y);
 
-        if (to) {
+        if (to && !same_seg(dst + word, to)) {
+            xtd_stats.links_far++;
+        } else if (to) {
             /* Patched only once recorded, so that unlinking finds it. */
             if (link_add(dst + word, xtd_nunits, rip,
                          unit_at(to) - xtd_units)) {
@@ -2021,6 +2211,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
             qatomic_set(&xtd_grain[g], xtd_nunits + 1);
         }
     }
+    pages_add(xtd_nunits, ui->lo, ui->hi);
     qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
     if (xtd_nunits == XTD_PF_TABLES) {
         prefault_tables();
@@ -3247,6 +3438,11 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
         /* The table missed (another RIP took the entry): refill it. */
         lut_refill(t, r, pc);
     }
+    if (!r && qatomic_read(&xtd_routes_full)) {
+        /* No room to note a unit, or that there is none: not even asked. */
+        *why = XTD_END_TABLE;
+        return 0;
+    }
     if (!host) {
         bool ok;
 
@@ -3470,7 +3666,7 @@ static XtdUnitInfo *unit_at(uintptr_t pc)
     uintptr_t off = pc - (uintptr_t)xtd_code;
     unsigned i;
 
-    if (!xtd_code || off >= XTD_CODE_SIZE) {
+    if (!xtd_code || off >= qatomic_load_acquire(&xtd_code_used)) {
         return NULL;
     }
     i = qatomic_read(&xtd_grain[off >> XTD_GRAIN_SHIFT]);
@@ -3520,45 +3716,82 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
     return 0;
 }
 
+/*
+ * Retire unit UI if it has code in [START, LAST], its links' branches
+ * for *Y: true if a thread may be in it, or its rings lead there.
+ */
+static bool retire_in(XtdUnitInfo *ui, vaddr start, vaddr last, XtdSync *y)
+{
+    if (ui->lo > last || ui->hi <= start) {
+        return false;
+    }
+    if (ui->retired) {
+        /*
+         * make_resident retired it with its code still valid, so rings
+         * may lead into it: they start again now, once.
+         */
+        bool any = ui->resident;
+
+        qatomic_set(&ui->resident, false);
+        return any;
+    }
+    unlink_unit(ui, y);
+    ui->retired = true;
+    qatomic_set(&ui->resident, false);
+    for (unsigned k = 0; k < ui->npcs; k++) {
+        XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+
+        if (r) {
+            uintptr_t h = qatomic_read(&r->host);
+
+            if (h >= ui->start && h < ui->end) {
+                qatomic_store_release(&r->host, 0);
+            }
+        }
+    }
+    lut_clear_unit(ui);
+    xtd_stats.retired++;
+    return true;
+}
+
 /* tcg_direct_invalidate: retire the units with code in [START, LAST]. */
 static void direct_invalidate(vaddr start, vaddr last)
 {
     unsigned n = qatomic_read(&xtd_nunits);
+    vaddr npages = (last >> TARGET_PAGE_BITS) - (start >> TARGET_PAGE_BITS) + 1;
     bool any = false;
     XtdSync y = { 0 };
     CPUState *cs;
 
-    for (unsigned i = 0; i < n; i++) {
-        XtdUnitInfo *ui = &xtd_units[i];
-
-        if (ui->lo > last || ui->hi <= start) {
-            continue;
+    if (xtd_nodes_full || npages >= n) {
+        for (unsigned i = 0; i < n; i++) {
+            any |= retire_in(&xtd_units[i], start, last, &y);
         }
-        if (ui->retired) {
-            /*
-             * make_resident retired it with its code still valid, so rings
-             * may lead into it: they start again now, once.
-             */
-            any |= ui->resident;
-            qatomic_set(&ui->resident, false);
-            continue;
-        }
-        unlink_unit(ui, &y);
-        ui->retired = true;
-        any = true;
-        for (unsigned k = 0; k < ui->npcs; k++) {
-            XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+    } else {
+        for (vaddr k = 0; k < npages; k++) {
+            uint32_t *at = page_head(start + k * TARGET_PAGE_SIZE);
 
-            if (r) {
-                uintptr_t h = qatomic_read(&r->host);
+            while (*at) {
+                uint32_t node = *at;
+                XtdPageNode *pn = &xtd_nodes[node - 1];
+                XtdUnitInfo *ui = &xtd_units[pn->unit];
 
-                if (h >= ui->start && h < ui->end) {
-                    qatomic_store_release(&r->host, 0);
+                any |= retire_in(ui, start, last, &y);
+                if (ui->retired && !ui->resident) {
+                    *at = pn->next;
+                    pn->next = xtd_node_free;
+                    xtd_node_free = node;
+                } else {
+                    at = &pn->next;
                 }
             }
         }
-        lut_clear_unit(ui);
-        xtd_stats.retired++;
+        for (unsigned i = 0; xtd_test_pages && i < n; i++) {
+            XtdUnitInfo *ui = &xtd_units[i];
+
+            g_assert(ui->lo > last || ui->hi <= start ||
+                     (ui->retired && !ui->resident));
+        }
     }
     /* No core follows a link into the retired units after this. */
     link_sync(&y, false);
