@@ -102,13 +102,19 @@ QEMU_BUILD_BUG_ON(offsetof(XtDirectState, rip) != 32);
 
 
 /*
- * The code buffer: the dispatcher and the exit's glue at its start, then
- * the units, all within a branch's reach of the start.
+ * The code buffer: segments, each with the dispatcher and the exit's glue
+ * at its start, then units, all within a branch's reach of the start.  A
+ * segment is begun when a unit doesn't fit the last one.  Units branch to
+ * their own segment's dispatcher, and are linked to units of their own
+ * segment alone; the dispatcher takes them to any.
  */
-#define XTD_CODE_SIZE   (120 * MiB)
+#define XTD_SEG_SIZE    (120 * MiB)
+#define XTD_CODE_SIZE   (4 * XTD_SEG_SIZE)  /* reserved; committed as used */
+#define XTD_DISP_SIZE   96
+static size_t xtd_seg_size = XTD_SEG_SIZE;
 static uint8_t *xtd_code;
 static size_t xtd_code_used;
-static uintptr_t xtd_disp, xtd_out;
+static uintptr_t xtd_out;       /* the first segment's, for tables' misses */
 /* The dispatcher's literal of the units' exit (xt_direct_exit_lean) */
 static uint32_t *xtd_exit_lit;
 
@@ -126,7 +132,7 @@ static uint64_t *xtd_lut;
  */
 #define XTD_TCG         1
 #define XTD_ROUTE_BITS  19
-#define XTD_ROUTE2_BITS 21
+#define XTD_ROUTE2_BITS 22
 #define XTD_ROUTES      ((1u << XTD_ROUTE_BITS) + (1u << XTD_ROUTE2_BITS))
 typedef struct XtdRoute {
     vaddr pc;
@@ -170,11 +176,11 @@ typedef struct XtdUnitInfo {
     uint64_t ticks;         /* their time, in counter ticks */
     uint32_t bounces;       /* of its last acts % 1024, those that bounced */
 } XtdUnitInfo;
-#define XTD_UNITS       (512 * 1024)        /* reserved; committed as used */
+#define XTD_UNITS       (2 * 1024 * 1024)   /* reserved; committed as used */
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
 #define XTD_RECS_STEP   (64 * 1024)
-#define XTD_PCS         (4 * 1024 * 1024)
-#define XTD_INS         (8 * 1024 * 1024)
+#define XTD_PCS         (16 * 1024 * 1024)
+#define XTD_INS         (32 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
 static unsigned xtd_nunits, xtd_units_max = XTD_UNITS;
 /*
@@ -216,6 +222,8 @@ typedef struct XtdGrow {
     size_t size, step, committed;
 } XtdGrow;
 static XtdGrow xtd_code_grow = { XTD_CODE_SIZE, 2 * MiB };
+static XtdGrow xtd_grain_grow = { (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
+                                  512 * KiB };
 static XtdGrow xtd_units_grow = { XTD_UNITS * sizeof(XtdUnitInfo),
                                   512 * KiB };
 static XtdGrow xtd_pcs_grow = { XTD_PCS * sizeof(vaddr), 512 * KiB };
@@ -241,6 +249,47 @@ static bool grow_to(XtdGrow *g, void *base, size_t end, DWORD prot)
 static bool code_room(size_t end)
 {
     return grow_to(&xtd_code_grow, xtd_code, end, PAGE_EXECUTE_READWRITE);
+}
+
+/* The segment P is in: its start, where its dispatcher is. */
+static uint8_t *seg_of(uintptr_t p)
+{
+    size_t off = p - (uintptr_t)xtd_code;
+
+    return xtd_code + off / xtd_seg_size * xtd_seg_size;
+}
+
+/* A branch at SITE may be linked to TO. */
+static bool same_seg(const uint32_t *site, uintptr_t to)
+{
+    return seg_of((uintptr_t)site) == seg_of(to);
+}
+
+/*
+ * Room for a unit of NEED bytes, in a new segment if the last has none:
+ * its offset, or 0 if there is no more.  Under the lock.
+ */
+static size_t code_place(size_t need)
+{
+    size_t at = xtd_code_used, in = at % xtd_seg_size;
+    bool begin = !in || in + need > xtd_seg_size;
+
+    if (begin) {
+        at = DIV_ROUND_UP(at, xtd_seg_size) * xtd_seg_size + XTD_DISP_SIZE;
+    }
+    if (at + need > XTD_CODE_SIZE || !code_room(at + need) ||
+        !grow_to(&xtd_grain_grow, xtd_grain,
+                 (((at + need) >> XTD_GRAIN_SHIFT) + 1) * 4, PAGE_READWRITE)) {
+        return 0;
+    }
+    if (begin) {
+        /* The dispatcher and its literals: the same anywhere. */
+        uint8_t *seg = xtd_code + at - XTD_DISP_SIZE;
+
+        memcpy(seg, xtd_code, XTD_DISP_SIZE);
+        FlushInstructionCache(GetCurrentProcess(), seg, XTD_DISP_SIZE);
+    }
+    return at;
 }
 
 /*
@@ -410,7 +459,7 @@ static struct {
     uint64_t join_entries, stops_unit, joins_full;
     uint64_t kept, refills, resident_refused;
     uint64_t natives, first_entries, exec_activations;
-    uint64_t links_built, links_published, unlinks, links_dropped;
+    uint64_t links_built, links_published, unlinks, links_dropped, links_far;
     uint64_t ring_pops;
     uint64_t kept_departs, kept_resumes, native_returns;
     uint64_t admit_changed, admit_forced, bad_pages;
@@ -989,8 +1038,8 @@ static bool xtd_ok(void)
                               MEM_RESERVE, PAGE_READWRITE);
     xtd_units = VirtualAlloc(NULL, xtd_units_grow.size, MEM_RESERVE,
                              PAGE_READWRITE);
-    xtd_grain = VirtualAlloc(NULL, (XTD_CODE_SIZE >> XTD_GRAIN_SHIFT) * 4,
-                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    xtd_grain = VirtualAlloc(NULL, xtd_grain_grow.size, MEM_RESERVE,
+                             PAGE_READWRITE);
     xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
                             PAGE_READWRITE);
     xtd_pcs = VirtualAlloc(NULL, xtd_pcs_grow.size, MEM_RESERVE,
@@ -1011,6 +1060,11 @@ static bool xtd_ok(void)
         xtd_routes_max = MIN(n, xtd_routes_max);
         xtd_routes2_max = MIN(2 * n, xtd_routes2_max);
         xtd_units_max = MIN(n, XTD_UNITS);
+    }
+    if (getenv("XTCG_DIRECT_TEST_SEG")) {
+        size_t n = atoi(getenv("XTCG_DIRECT_TEST_SEG")) * KiB;
+
+        xtd_seg_size = MIN(MAX(n, 512 * KiB), XTD_SEG_SIZE);
     }
     if (getenv("XTCG_DIRECT_CALLS") && !atoi(getenv("XTCG_DIRECT_CALLS"))) {
         xtd_calls = false;
@@ -1149,10 +1203,9 @@ static bool xtd_ok(void)
 
         memcpy(w + 12, &exit_addr, 8);
     }
-    xtd_disp = (uintptr_t)w;
     xtd_out = (uintptr_t)(w + 8);
     xtd_exit_lit = w + 12;
-    qatomic_set(&xtd_code_used, 96);
+    qatomic_set(&xtd_code_used, XTD_DISP_SIZE);
     FlushInstructionCache(GetCurrentProcess(), xtd_code, xtd_code_used);
     for (unsigned i = 0; i < 2u << XTD_LUT_BITS; i += 2) {
         xtd_lut[i] = 0;                 /* empty: {0, the miss path} */
@@ -1764,6 +1817,10 @@ static void link_pending(vaddr rip, uintptr_t host, XtdSync *y)
             xtd_stats.links_dropped++;
             continue;
         }
+        if (!same_seg((uint32_t *)xtd_code + l->site, host)) {
+            xtd_stats.links_far++;
+            continue;
+        }
         link_point(y, (uint32_t *)xtd_code + l->site, host);
         l->target = v - xtd_units;
         l->next = v->in;
@@ -1955,11 +2012,13 @@ static void lit_add(uint32_t *w, uint64_t d)
 static bool view_emit(uint32_t *dst, const XtdUnitView *v)
 {
     intptr_t reach = 128 * MiB - 4;
+    uintptr_t disp = (uintptr_t)seg_of((uintptr_t)dst);
+    uintptr_t out = disp + (xtd_out - (uintptr_t)xtd_code);
 
     memcpy(dst, v->code, 4 * (size_t)v->words);
     for (int i = 0; i < v->ndisp + v->nflt; i++) {
         int at = i < v->ndisp ? v->disp_at[i] : v->flt_at[i - v->ndisp];
-        intptr_t d = (intptr_t)(i < v->ndisp ? xtd_disp : xtd_out) -
+        intptr_t d = (intptr_t)(i < v->ndisp ? disp : out) -
                      (intptr_t)(dst + at);
 
         if (d < -reach || d > reach) {
@@ -1984,7 +2043,7 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
  */
 static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
 {
-    size_t need = ROUND_UP(4 * (size_t)v->words, 16);
+    size_t need = ROUND_UP(4 * (size_t)v->words, 16), at;
     uint64_t *pt = xtd_stats.pub_ticks[b != NULL], t0 = ticks_now(), t1;
     vaddr pc = v->pc;
     XtdSync y = { 0 };
@@ -1996,8 +2055,8 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi; p += TARGET_PAGE_SIZE) {
         xtd_stats.bad_pages += !page_eligible(p) && !xtd_build_check;
     }
-    if (xtd_code_used + need > XTD_CODE_SIZE || xtd_nunits >= xtd_units_max ||
-        !code_room(xtd_code_used + need) || !recs_room(v->nrec) ||
+    at = xtd_nunits < xtd_units_max ? code_place(need) : 0;
+    if (!at || !recs_room(v->nrec) ||
         !grow_to(&xtd_units_grow, xtd_units,
                  (xtd_nunits + 1) * sizeof(*xtd_units), PAGE_READWRITE) ||
         !grow_to(&xtd_pcs_grow, xtd_pcs,
@@ -2007,13 +2066,13 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         route_tcg(r, XTD_END_FULL);
         return XTD_TCG;
     }
-    dst = (uint32_t *)(xtd_code + xtd_code_used);
+    dst = (uint32_t *)(xtd_code + at);
     if (!view_emit(dst, v)) {
         xtd_stats.full++;
         route_tcg(r, XTD_END_FULL);
         return XTD_TCG;
     }
-    qatomic_set(&xtd_code_used, xtd_code_used + need);
+    qatomic_store_release(&xtd_code_used, at + need);
     if (xtd_code_used >= xtd_pf_code_next) {
         prefault_code();
     }
@@ -2023,7 +2082,9 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         int word = v->link_word[k];
         uintptr_t to = link_host(rip, v->hflags, &y);
 
-        if (to) {
+        if (to && !same_seg(dst + word, to)) {
+            xtd_stats.links_far++;
+        } else if (to) {
             /* Patched only once recorded, so that unlinking finds it. */
             if (link_add(dst + word, xtd_nunits, rip,
                          unit_at(to) - xtd_units)) {
@@ -3543,7 +3604,7 @@ static XtdUnitInfo *unit_at(uintptr_t pc)
     uintptr_t off = pc - (uintptr_t)xtd_code;
     unsigned i;
 
-    if (!xtd_code || off >= XTD_CODE_SIZE) {
+    if (!xtd_code || off >= qatomic_load_acquire(&xtd_code_used)) {
         return NULL;
     }
     i = qatomic_read(&xtd_grain[off >> XTD_GRAIN_SHIFT]);
