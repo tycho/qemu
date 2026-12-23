@@ -236,19 +236,21 @@ typedef struct XtdUnit {
     int cf_at[XTD_MAX_INSNS];
     uint8_t cf_why[XTD_MAX_INSNS];
     /*
-     * Two address caches: XTD_T0 holds base + (index << scale) while
-     * a_valid (computed by an access); guest register L_DST (host L_REG)
-     * holds l_base + (l_index << l_scale) while l_valid (a LEA's result).
+     * Two address caches: XTD_T0 holds base + (index << scale) + a_disp
+     * while a_valid (computed by an access); guest register L_DST (host
+     * L_REG) holds l_base + (l_index << l_scale) while l_valid (a LEA's
+     * result).
      */
     bool a_valid;
     int a_base, a_index, a_scale;
     int a_reg, a_dst;
     /*
-     * 32-bit code: T0 also holds the cached address's displacement and FS
-     * base; the words of this instruction that wrote it as an address.
+     * In 32-bit code T0 also holds the FS base (a_fs).  A_OWN: the words of
+     * this instruction (from A_FROM) that wrote T0 as the cache's.
      */
     int64_t a_disp;
     bool a_fs;
+    int a_from;
     int a_own[8], a_nown;
     bool l_valid;
     int l_base, l_index, l_scale, l_reg, l_dst;
@@ -2365,9 +2367,9 @@ static uint32_t vldst(int size, bool load, int vt, int rn, int off)
 #define XTD_FS 19
 
 /*
- * T0, just written by address32 from M (and the FS base if FS) plus DISP,
- * as the address cache's; the word is the instruction's own (address_after's
- * scan skips it).
+ * T0, just written from M (and the FS base if FS) with DISP for M's
+ * displacement, as the address cache's; the word is the cache's own
+ * (address_check skips it).
  */
 static void a_own(XtdUnit *u, const AddressParts *m, int64_t disp, bool fs)
 {
@@ -2526,13 +2528,54 @@ static bool address32(XtdUnit *u, const XtdInsn *in, int *base_out,
                           scale, plain, m, fs);
 }
 
+/*
+ * T0 = BASE + DISP but for *OFF, which the access takes as its offset
+ * (plain_off's, at SCALE).  Through the constant register where neither one
+ * immediate nor two would do.
+ */
+static void add_disp(XtdUnit *u, int base, target_long disp, int scale,
+                     target_long *off)
+{
+    *off = 0;
+    if (disp > -4096 && disp < 4096) {
+        emit(u, a64_addsub_i(disp < 0 ? 2 : 0, true, XTD_T0, base,
+                             disp < 0 ? -disp : disp, false));
+        return;
+    }
+    if (!dt_off("adisp")) {
+        for (int up = 0; up <= 4096; up += 4096) {
+            target_long hi = (disp & ~(target_long)4095) + up;
+            target_long n = (hi < 0 ? -hi : hi) >> 12;
+
+            if (n < 4096 && plain_off(scale, disp - hi)) {
+                *off = disp - hi;
+                emit(u, a64_addsub_i(hi < 0 ? 2 : 0, true, XTD_T0, base, n,
+                                     true));
+                return;
+            }
+        }
+    }
+    if (!u->k_valid || u->k_val != (uint64_t)disp ||
+        (u->k_mv && xtd_build_reloc)) {
+        movi(u, XTD_K, disp);
+        u->k_valid = true;
+        u->k_mv = false;
+        u->k_val = disp;
+    }
+    emit(u, a64_addsub_r(0, true, XTD_T0, base, XTD_K, A64_LSL, 0));
+}
+
+static void address_check(XtdUnit *u);
+
 static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
                       int *off_out, bool *ordered, int scale, bool plain)
 {
     const AddressParts *m = &in->d.mem;
     target_long disp = m->disp;
+    bool cache = in->ds.override < 0, hit;
     int base;
 
+    address_check(u);
     if (u->c32) {
         return address32(u, in, base_out, off_out, ordered, scale, plain);
     }
@@ -2589,9 +2632,11 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         return true;
     }
     base = m->base >= 0 ? xtd_gpr[m->base] : -1;
-    if (m->index >= 0 && u->a_valid && u->a_base == m->base &&
-        u->a_index == m->index && u->a_scale == m->scale) {
+    hit = u->a_valid && u->a_base == m->base && u->a_index == m->index &&
+          (m->index < 0 || u->a_scale == m->scale);
+    if (m->index >= 0 && hit) {
         base = XTD_T0;      /* computed by an earlier access */
+        disp -= u->a_disp;
     } else if (m->index >= 0 && u->l_valid && u->l_base == m->base &&
                u->l_index == m->index && u->l_scale == m->scale) {
         base = u->l_reg;    /* a LEA's result */
@@ -2606,13 +2651,8 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
                                  m->scale));
         }
         base = XTD_T0;
-        if (in->ds.override < 0) {
-            u->a_valid = true;
-            u->a_base = m->base;
-            u->a_index = m->index;
-            u->a_scale = m->scale;
-            u->a_reg = XTD_T0;
-            u->a_dst = -1;
+        if (cache) {
+            a_own(u, m, 0, false);
         }
     } else if (base < 0) {
         int k = add_lit(u, disp);
@@ -2623,6 +2663,14 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         emit(u, a64_ldr_lit(XTD_T0, 0));
         base = XTD_T0;
         disp = 0;
+        cache = false;
+    } else if (hit && cache &&
+               !plain_off((plain || !*ordered) ? scale : -1, disp) &&
+               plain_off((plain || !*ordered) ? scale : -1,
+                         disp - u->a_disp)) {
+        /* In reach of an earlier access's base and displacement. */
+        base = XTD_T0;
+        disp -= u->a_disp;
     }
     if (in->ds.override == R_GS) {
         u->a_valid = false;
@@ -2630,24 +2678,15 @@ static bool address_s(XtdUnit *u, const XtdInsn *in, int *base_out,
         base = XTD_T0;
     }
     if (!plain_off((plain || !*ordered) ? scale : -1, disp)) {
-        u->a_valid = false;     /* T0 is base + disp, not the cache's */
-        if (disp >= 0 && disp < 4096) {
-            emit(u, a64_addsub_i(0, true, XTD_T0, base, disp, false));
-        } else if (disp < 0 && -disp < 4096) {
-            emit(u, a64_addsub_i(2, true, XTD_T0, base, -disp, false));
-        } else {
-            /* Through the constant register (x14). */
-            if (!u->k_valid || u->k_val != (uint64_t)disp ||
-                (u->k_mv && xtd_build_reloc)) {
-                movi(u, XTD_K, disp);
-                u->k_valid = true;
-                u->k_mv = false;
-                u->k_val = disp;
-            }
-            emit(u, a64_addsub_r(0, true, XTD_T0, base, XTD_K, A64_LSL, 0));
+        target_long off;
+
+        u->a_valid = false;
+        add_disp(u, base, disp, (plain || !*ordered) ? scale : -1, &off);
+        if (cache && !dt_off("adisp")) {
+            a_own(u, m, m->disp - off, false);
         }
         base = XTD_T0;
-        disp = 0;
+        disp = off;
     }
     *base_out = base;
     *off_out = disp;
@@ -7199,8 +7238,83 @@ static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
     return true;
 }
 
+/*
+ * Whether the word X writes the general register R, erring on the side of
+ * yes.
+ */
+static bool word_writes(uint32_t x, int r)
+{
+    bool rd = (x & 31) == r, rn = (x >> 5 & 31) == r;
+
+    if ((x & 0x0a000000) == 0x08000000) {
+        bool v = x & 0x04000000;
+
+        if ((x & 0x3a000000) == 0x28000000) {
+            /* A pair: a load's two registers; the base, where updated. */
+            return (rn && (x & 0x00800000)) ||
+                   (!v && (x & 0x00400000) &&
+                    (rd || (x >> 10 & 31) == r));
+        }
+        if ((x & 0x3f000000) == 0x08000000) {
+            /* Exclusives, CAS and ordered: Rs too, but in the ordered. */
+            return ((x & 0x00400000) && rd) ||
+                   ((x & 0x00a00000) != 0x00800000 &&
+                    ((x >> 16 & 31) == r || rd));
+        }
+        if ((x & 0x3b000000) == 0x18000000) {
+            return !v && rd;                    /* literal */
+        }
+        if ((x & 0x3b200400) == 0x38000400 && rn) {
+            return true;                        /* the base updated */
+        }
+        /* A load, or an atomic operation, which returns the old value. */
+        return !v && rd && ((x & 0x00c00000) ||
+                            (x & 0x3b200c00) == 0x38200000);
+    }
+    if ((x & 0x1c000000) == 0x14000000) {
+        /* Branches: a call's anything; of the system instructions MRS. */
+        return (x & 0xfc000000) == 0x94000000 ||
+               (x & 0xfffffc1f) == 0xd63f0000 ||
+               ((x & 0xfff00000) == 0xd5300000 && rd);
+    }
+    if ((x & 0x0e000000) == 0x0e000000) {
+        /* SIMD and FP: conversions and moves to a general register. */
+        return rd && (((x & 0x7f000000) == 0x1e000000 &&
+                       (!(x & 0x00200000) || !(x & 0x0000fc00))) ||
+                      (x & 0xbfe0ec00) == 0x0e002c00);
+    }
+    return rd && (x & 0x3fe00000) != 0x3a400000;    /* but CCMP, CCMN */
+}
+
+/* Whether the word X ends the address cache. */
+static bool word_clobbers(const XtdUnit *u, uint32_t x)
+{
+    return word_writes(x, XTD_T0) ||
+           (u->a_base >= 0 && word_writes(x, xtd_gpr[u->a_base])) ||
+           (u->a_index >= 0 && word_writes(x, xtd_gpr[u->a_index]));
+}
+
+/*
+ * The address cache ends where the code since the last instruction's end has
+ * written T0 as data, or the cached address's base or index.
+ */
+static void address_check(XtdUnit *u)
+{
+    for (int w = u->a_from; w < u->nc && u->a_valid; w++) {
+        bool own = false;
+
+        for (int k = 0; k < u->a_nown; k++) {
+            own |= u->a_own[k] == w;
+        }
+        if (own) {
+            continue;
+        }
+        u->a_valid = !word_clobbers(u, u->code[w]);
+    }
+}
+
 /* Whether the cached address survives IN (run after lowering it). */
-static void address_after(XtdUnit *u, const XtdInsn *in, int words_before)
+static void address_after(XtdUnit *u, const XtdInsn *in)
 {
     const X86DecodedOp *d = &in->d.op[0];
 
@@ -7239,23 +7353,7 @@ static void address_after(XtdUnit *u, const XtdInsn *in, int words_before)
         u->a_valid = false;
         return;
     }
-    /* T0 written as data by this instruction's code (not as the address). */
-    for (int w = words_before; w < u->nc; w++) {
-        uint32_t x = u->code[w];
-        bool is_ldst = (x & 0x0a000000) == 0x08000000, own = false;
-
-        for (int k = 0; k < u->a_nown; k++) {
-            own |= u->a_own[k] == w;
-        }
-        if (own) {
-            continue;
-        }
-        if (!is_ldst && (x & 31) == XTD_T0 &&
-            !((x & 0xff200000) == 0x8b000000 && w == words_before)) {
-            u->a_valid = false;
-            return;
-        }
-    }
+    address_check(u);
 }
 
 /*
@@ -11889,6 +11987,7 @@ static void compile(XtdUnit *u, vaddr entry)
     u->fused = u->deferred_mat = u->ncf = 0;
     u->dfr = 0;
     u->a_valid = u->k_valid = u->a_new = u->l_valid = false;
+    u->a_nown = u->a_from = 0;
     u->zx_reg = -1;
     u->zx_set = false;
     u->pf_bool = false;
@@ -11942,7 +12041,6 @@ static void compile(XtdUnit *u, vaddr entry)
     }
     for (int i = 0; i < u->n; i++) {
         XtdInsn *in = &u->insn[i];
-        int mark;
 
         if (in->join) {
             /* Every edge in arrives normalized; the caches hold for none. */
@@ -11955,7 +12053,7 @@ static void compile(XtdUnit *u, vaddr entry)
             u->yz = 0;
             vjoin_enter(u, &u->jv[i]);
         }
-        in->code_start = mark = u->nc;
+        in->code_start = u->nc;
         u->cur = in;
         if (in->landing && poll_all()) {
             poll(u, in->pc);        /* XTCG_DIRECT_POLL=all: landings poll */
@@ -11990,8 +12088,9 @@ static void compile(XtdUnit *u, vaddr entry)
                          in->op == XTD_SAHF || in->op == XTD_X87 ||
                          in->op == XTD_PTEST || in->op == XTD_VTESTP;
         }
-        address_after(u, in, mark);
+        address_after(u, in);
         u->a_nown = 0;
+        u->a_from = u->nc;
         if (!u->zx_set) {
             u->zx_reg = -1;
         }
