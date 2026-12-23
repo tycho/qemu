@@ -252,12 +252,17 @@ static void page_written(vaddr page)
  * their code, for new ones on a tracked page; one that couldn't be tracked
  * keeps them, and is asked about again at its next translation.  Every
  * 20 ms or so: on a thread of the x64 module's own, at the guest's system
- * calls in the other.
+ * calls in the other.  There the thread is in Windows' hands, where another
+ * may terminate it at any point: an adapter scope keeps it from ending with
+ * the locks held.
  */
 void xt_track_tick(void)
 {
     static uint64_t seen, next;
     uint64_t now;
+#ifndef TARGET_X86_64
+    bool began;
+#endif
 
     if (!tracking || qatomic_read(&xt_track_stats.paused) == seen) {
         return;
@@ -269,6 +274,8 @@ void xt_track_tick(void)
     qatomic_set(&next, now + 20 * SCALE_MS);
 #ifdef TARGET_X86_64
     xt_rcu_ensure();
+#else
+    began = xt_adapter_begin();
 #endif
     WITH_MMAP_LOCK_GUARD() {
         uint64_t ended = xt_track_stats.resumed;
@@ -288,6 +295,9 @@ void xt_track_tick(void)
         qatomic_set(&xt_track_stats.resumed, ended);
         seen = ended;
     }
+#ifndef TARGET_X86_64
+    xt_adapter_end(began);
+#endif
 }
 
 static bool track_page(vaddr page)
