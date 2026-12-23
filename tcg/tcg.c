@@ -409,6 +409,7 @@ int tcg_direct_cache = TCG_DIRECT_CACHE_ON;
 bool tcg_direct_stay;
 bool tcg_direct_prefault;
 bool tcg_direct_resident_entry;
+int tcg_direct_checked;
 bool (*tcg_direct_ok)(void);
 void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 TCGEcCallout (*tcg_ec_callout_fn)(uintptr_t sp, void *env);

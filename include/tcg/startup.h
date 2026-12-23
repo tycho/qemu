@@ -943,6 +943,14 @@ extern bool tcg_direct_prefault;
  * units that call it still running it (entry).
  */
 extern bool tcg_direct_resident_entry;
+/*
+ * x-direct-checked: with x-direct, units for code on pages the guest may
+ * write, which compare their guest bytes at each entry: none (off), on the
+ * pages of loaded images alone (image), or anywhere (all).
+ */
+enum { TCG_DIRECT_CHECKED_OFF, TCG_DIRECT_CHECKED_IMAGE,
+       TCG_DIRECT_CHECKED_ALL };
+extern int tcg_direct_checked;
 extern bool (*tcg_direct_ok)(void);
 extern void (*tcg_direct_invalidate)(vaddr start, vaddr last);
 

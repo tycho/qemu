@@ -17,14 +17,17 @@
 
 /*
  * x64 user mode's selectors: in long mode only FS and GS have bases, and
- * x64 Windows' GS is the thread's TEB.
+ * x64 Windows' GS is the thread's TEB.  A context has no place for the FS
+ * base, which WRFSBASE sets: the thread keeps it while the selector stays.
  */
 static void load_seg(XtThread *t, X86Seg r, int sel)
 {
     CPUX86State *env = t->env;
     uint64_t *gdt = (uint64_t *)(uintptr_t)env->gdt.base;
     uint64_t d;
-    uint64_t base = r == R_GS ? (uintptr_t)t->teb : 0;
+    uint64_t base = r == R_GS ? (uintptr_t)t->teb :
+                    r == R_FS && env->segs[r].selector == (sel & 0xffff) ?
+                    env->segs[r].base : 0;
     uint32_t limit;
 
     sel &= 0xffff;
@@ -44,6 +47,8 @@ static void set_breakpoints(XtThread *t, const CONTEXT *c)
 {
     const DWORD64 dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
 
+    memcpy(t->dr, dr, sizeof(t->dr));
+    t->dr7 = c->Dr7;
     for (int i = 0; i < 4; i++) {
         bool on = ((c->Dr7 >> (2 * i)) & 3) &&
                   !((c->Dr7 >> (16 + 4 * i)) & 3);

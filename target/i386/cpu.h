@@ -2343,7 +2343,8 @@ typedef struct CPUArchState {
      * tcg_tsc_counter: the vCPU's last read of host counter + offset.  An
      * x86 CPU's TSC reads strictly increase, but a host counter coarser
      * than the CPU (19.2 MHz on some hosts) repeats: reads return at least
-     * this + 1.
+     * this + 1.  A read takes longer than the 1 ns that adds, so a vCPU
+     * gets ahead of the counter within one of its ticks at most.
      */
     uint64_t tsc_counter_last;
     void *xsave_buf;
@@ -2904,6 +2905,12 @@ void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7);
 
 /* hw/pc.c */
 uint64_t cpu_get_tsc(CPUX86State *env);
+#ifdef CONFIG_WINDOWS_USER
+/* The number of the host CPU the thread runs on. */
+uint32_t cpu_get_processor_number(void);
+/* CPUID[0x15]'s TSC rate: the result times *CRYSTAL Hz. */
+uint32_t cpu_tsc_ratio(uint32_t *crystal);
+#endif
 void x86_tsc_counter_set(CPUX86State *env, uint64_t tsc);
 void x86_tsc_counter_reset(CPUX86State *env);
 uint64_t x86_tsc_counter_partition(void);

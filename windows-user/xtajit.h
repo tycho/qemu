@@ -106,7 +106,9 @@ typedef struct XtEvent {
     uint64_t a, b;
 } XtEvent;
 
+/* The process ring's events; a thread's ring has them only with a log. */
 #define XT_RING 1024
+#define XT_RING_SHORT 64
 
 /* The fault being continued: filled by the handler, read by the continuation. */
 typedef enum XtFaultKind {
@@ -235,7 +237,12 @@ typedef struct XtThread {
     /* x-direct: the direct engine's per-thread state (direct.c) */
     struct XtDirectThread *direct;
     vaddr direct_seen;      /* ec_foreign_pc: a RIP the engine routes */
-    XtEvent ring[XT_RING];
+#ifdef TARGET_X86_64
+    vaddr bp_raised;        /* the last breakpoint raised (xt_ec_begin) */
+    uint64_t dr[4], dr7;    /* DR0-DR3 and DR7 as last set */
+#endif
+    XtEvent *ring;          /* RING_SIZE of them, a power of two */
+    unsigned ring_size;
 } XtThread;
 
 extern __thread XtThread *xt_self;
@@ -244,7 +251,8 @@ extern uint32_t xt_inject_point;    /* XTAJIT_INJECT: see xt_inject */
 
 /* engine.c */
 extern CPUState *xt_spare_cpu;      /* made at init, for the first thread */
-int xt_engine_init(const char *settings, int *applied, int *rejected);
+int xt_engine_init(const char *defaults, const char *settings, int *applied,
+                   int *rejected);
 
 /*
  * Set before xt_engine_init where the host's fault contexts may lack
@@ -511,6 +519,7 @@ void xt_record_tp_publish(void);
 /* thread.c */
 void *xt_alloc_high(size_t len);
 bool xt_tls_ready(void);
+void NTAPI RtlGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER);
 void xt_tls_attach(void);
 void xt_emutls_init(void);
 bool xt_syscalls_ready(void);
@@ -574,6 +583,7 @@ void xt_reap_later(void *thread_handle, void *alloc);
 void xt_park(XtThread *t);
 int xt_reap(void);
 void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx);
+void xt_report_native(EXCEPTION_RECORD *er, XtNativeContext *ctx);
 extern NTSTATUS xt_log_status;      /* the event log's opening */
 
 /* context-wow64.c, context-amd64.c: the guest context and CPUX86State */
@@ -601,7 +611,7 @@ static inline bool xt_ec_seg_loaded(XtThread *t, X86Seg r, int sel)
     const SegmentCache *s = &t->env->segs[r];
 
     return s->selector == sel &&
-           s->base == (r == R_GS ? (uintptr_t)t->teb : 0);
+           (r == R_FS || s->base == (r == R_GS ? (uintptr_t)t->teb : 0));
 }
 
 /* The selectors an entry from native code loads (xt_ec_import_entry). */
@@ -816,6 +826,11 @@ void xt_cache_init(void);
 bool xt_is_own_image(const void *alloc_base);
 void xt_cache_forget(int kind, vaddr start, vaddr last);
 void xt_cache_fault(int64_t code);
+/*
+ * LEN bytes of guest memory at SRC to DST, false if they can't be read.  A
+ * guard page isn't read, and keeps its guard for the guest's own access.
+ */
+bool xt_code_read(void *dst, vaddr src, size_t len);
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);
@@ -837,6 +852,8 @@ void xt_cache_files_init(CPUState *first);
  * activation); a ring push or pop into the ring's guard, recentred.
  */
 void xt_direct_init(void);
+/* The WOW64 module's, after the settings: the band at 4 GiB reserved. */
+void xt_direct_wow64_init(void);
 /* x-direct-prefault's helper, started once the settings are applied. */
 void xt_direct_prefault_start(void);
 /*
@@ -846,6 +863,8 @@ void xt_direct_prefault_start(void);
  */
 void xtd_mod_enter(void *state, uintptr_t code, CPUX86State *env);
 extern char xtd_mod_exit[];
+/* direct-asm32.S: 32-bit units' call stub (xtd_call_stub). */
+void xtd_call32(void);
 /*
  * arm64ec.S: the units' way out (the dispatcher's miss path): a call to
  * native code leaves from there when it can (xtd_fast), else
@@ -900,6 +919,14 @@ void xt_direct_print_stats(void);
 
 /* fault.c */
 bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx);
+/*
+ * Testing: where the module faults on purpose: traplocked, with the mmap
+ * lock held; trapengine, while the engine owns the thread.
+ */
+enum { XT_TRAP_LOCKED = 1, XT_TRAP_ENGINE };
+extern int xt_module_trap;
+void xt_module_trap_now(void);
+void xt_fault_fatal(EXCEPTION_RECORD *er, XtNativeContext *ctx);
 bool xt_cache_guard_fault(EXCEPTION_RECORD *er, XtNativeContext *ctx);
 uint32_t xt_fault_count(void);
 /* Resume at CTX, all of it (wow64.c, arm64ec.c); returns only on failure. */

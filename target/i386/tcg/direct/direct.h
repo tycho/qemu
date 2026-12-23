@@ -48,6 +48,8 @@ typedef enum XtdOp {
     XTD_SBB,
     XTD_ROL,
     XTD_ROR,
+    XTD_RCL,
+    XTD_RCR,
     XTD_BSF,
     XTD_BSR,
     XTD_TZCNT,
@@ -65,6 +67,13 @@ typedef enum XtdOp {
     XTD_BEXTR,      /* BEXTR r32/64, r/m, r */
     XTD_RORX,       /* RORX r32/64, r/m, imm8 */
     XTD_ANDN,       /* ANDN r32/64, r, r/m */
+    XTD_BLSR,       /* BLSR, BLSMSK, BLSI r32/64, r/m */
+    XTD_BLSMSK,
+    XTD_BLSI,
+    XTD_SHLX,       /* SHLX, SHRX, SARX r32/64, r/m, r */
+    XTD_SHRX,
+    XTD_SARX,
+    XTD_CRC32,      /* CRC32 r32/64, r/m8 to 64 */
     XTD_XADD,       /* LOCK XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_XCHG,       /* XCHG r/m, r (with memory, locked) */
@@ -75,6 +84,13 @@ typedef enum XtdOp {
     XTD_STMXCSR,    /* STMXCSR, VSTMXCSR m32 */
     XTD_LDMXCSR,    /* LDMXCSR, VLDMXCSR m32 */
     XTD_STOS,       /* STOS and REP STOS */
+    XTD_LEAVE,      /* LEAVE */
+    XTD_X87,        /* x87 (D8-DF), in 32-bit code */
+    XTD_WAIT,       /* WAIT/FWAIT, in 32-bit code */
+    XTD_LAHF,       /* LAHF, in 32-bit code */
+    XTD_SAHF,       /* SAHF, in 32-bit code */
+    XTD_MOVS,       /* MOVS and REP MOVS, in 32-bit code */
+    XTD_CMPXCHG8B,  /* LOCK CMPXCHG8B m64, in 32-bit code */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
      * some, 128 or 256 bits (the YMM upper halves in env).
@@ -275,7 +291,7 @@ typedef enum XtdOp {
     XTD_CVTDQ2PS,
     XTD_CVTTPS2DQ,
     XTD_CVTPS2DQ,
-    XTD_CVTDQ2PD,   /* CVTDQ2PD, CVTTPD2DQ, CVTPD2DQ: 128-bit */
+    XTD_CVTDQ2PD,   /* CVTDQ2PD, CVTTPD2DQ, CVTPD2DQ */
     XTD_CVTTPD2DQ,
     XTD_CVTPD2DQ,
     XTD_CVTPS2PD,
@@ -284,9 +300,9 @@ typedef enum XtdOp {
     XTD_RCP,
     XTD_UCOMI,      /* UCOMISS/UCOMISD */
     XTD_COMI,       /* COMISS/COMISD */
-    XTD_FCMP,       /* CMPPS/PD/SS/SD, predicates 0-7 */
+    XTD_FCMP,       /* CMPPS/PD/SS/SD: SSE's 8 predicates, VEX's 32 */
     XTD_DPPS,       /* DPPS, VDPPS (128 bits) */
-    XTD_CVTPD2PS,   /* CVTPD2PS, VCVTPD2PS (128 bits) */
+    XTD_CVTPD2PS,   /* CVTPD2PS, VCVTPD2PS */
     XTD_HADDP,      /* HADDPS, HADDPD, VEX's 128 bits */
     /*
      * The FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB), by kind then form: 231,
@@ -333,20 +349,22 @@ G_NORETURN void xtd_compile_tool(CPUX86State *env, uint32_t hflags,
                                  const char *file);
 
 /*
- * The run tool (XTCG_DT_RUN=FILE, qemu-x86_64 on aarch64 hosts): run each
- * region's unit from random states against TCG, report, and exit.
+ * The run tool (XTCG_DT_RUN=FILE, qemu-x86_64 or qemu-i386 on aarch64
+ * hosts): run each region's unit from random states against TCG, report,
+ * and exit.
  */
 G_NORETURN void xtd_run_tool(CPUX86State *env, const char *file);
 
 /*
  * The run tool's trampolines, in unit.c's top-level assembly: enter a
  * unit's code from a saved state, and its exits back (a landing's hit
- * through xtd_exit_hit_asm).
+ * through xtd_exit_hit_asm); its call stub (xtd_call_stub's).
  */
 struct XtdState;
 void xtd_enter_asm(struct XtdState *s, const void *code, void *env);
 void xtd_exit_asm(void);
 void xtd_exit_hit_asm(void);
+void xtd_call_asm(void);
 
 /*
  * The corpus (development): a stream of these, each 'P' followed by the
@@ -393,6 +411,17 @@ typedef struct XtdBuild {
     int nlink;              /* exits that may link (xtd_build_link) */
     vaddr lo, hi;           /* the guest bytes its instructions span */
 } XtdBuild;
+
+/*
+ * Set for units of code that may change unseen (a writable page): the
+ * unit is one straight run of instructions, at most XTD_CHECK_MAX bytes
+ * but for the last's end, which ends with the first branch, call or
+ * instruction that may store, and compares its guest bytes at its entry,
+ * its only one.  If they changed, or can't be read, it leaves for TCG to
+ * run the instruction there (XTD_RIP_TCG).
+ */
+#define XTD_CHECK_MAX   64
+extern bool xtd_build_check;
 
 /*
  * Build the unit at ENTRY from BYTES (guest BASE .. BASE + SIZE) under
@@ -447,6 +476,21 @@ extern bool xtd_build_linkable;
  */
 extern bool xtd_build_counter;
 /*
+ * 32-bit code's address policy (xtd_build_policy): how a displacement
+ * joins an address, whose x86 sum wraps at 2^32.
+ *   XTD_POL_W: every sum a W-form ADD into a temporary;
+ *   XTD_POL_ESP: ESP's displacements in [0, 64 KiB - 64), with no index
+ *     or segment, folded into the access;
+ *   XTD_POL_GUARD: every such displacement folded, after a W-form sum of
+ *     the base, the scaled index and the FS base.
+ * Folding rests on [4 GiB, 4 GiB + 64 KiB) never being accessible (the
+ * module reserves it): a zero-extended 32-bit value plus such a
+ * displacement either is x86's address or lands there, as x86's wrapped
+ * address lands in its first 64 KiB, which is never mapped either.
+ */
+enum { XTD_POL_W, XTD_POL_ESP, XTD_POL_GUARD };
+extern int xtd_build_policy;
+/*
  * With xtd_build_reloc, the unit's code depends on where it is only
  * through its moving literals, each a 64-bit word pair at a word of
  * xtd_build_moving's, in the literal pool that ends the code: a build of
@@ -460,7 +504,20 @@ extern bool xtd_build_counter;
  * moving literals).
  */
 extern bool xtd_build_reloc;
+/*
+ * The stub 32-bit units call TCG's x87 helpers through (unit.c), set by
+ * the platform; NULL: they call none, and decline x87.
+ */
+extern void *xtd_call_stub;
 const int *xtd_build_moving(int *n, int *pool);
+/*
+ * The unit's literals that are addresses of host code, xtd_call_stub's or
+ * a helper's (32-bit code's x87 alone), each a 64-bit word pair at a word
+ * of this, in order: *N of them.  All else in the code but the lookup
+ * table's literal is the same in every process running the same program
+ * image.
+ */
+const int *xtd_build_host(int *n);
 void xtd_build_link(int k, int *word, vaddr *rip);
 void xtd_build_join(int k, vaddr *rip, int *word);
 /* The RIP of the unit's instruction K, of B->insns, in address order. */

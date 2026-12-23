@@ -14,9 +14,18 @@
 #include "qemu/bitops.h"
 #include "exec/cpu-common.h"
 
-/* log2 of the entries per vCPU; a compile-time constant, overridable. */
+/*
+ * log2 of the entries per vCPU; a compile-time constant, overridable.  The
+ * Windows modules have few: a guest thread is a vCPU, Windows charges for
+ * memory whether or not it is used, and the direct translator, with its own
+ * lookup, leaves TCG little to run.
+ */
 #ifndef TB_JMP_CACHE_BITS
+#if defined(_WIN32) && defined(CONFIG_USER_ONLY)
+#define TB_JMP_CACHE_BITS 12
+#else
 #define TB_JMP_CACHE_BITS 16
+#endif
 #endif
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 

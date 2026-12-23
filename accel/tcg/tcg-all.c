@@ -1233,8 +1233,8 @@ static bool tcg_get_direct(Object *obj, Error **errp)
 static void tcg_set_direct(Object *obj, bool value, Error **errp)
 {
     if (value && !(tcg_direct_ok && tcg_direct_ok())) {
-        error_setg(errp, "x-direct: the x64 Windows module only, on a host "
-                   "with FlagM2, LRCPC2 and LSE2");
+        error_setg(errp, "x-direct: the Windows modules only, on a host "
+                   "with LSE2, LRCPC2 and SHA1");
         return;
     }
     tcg_direct = value;
@@ -1281,6 +1281,29 @@ static void tcg_set_direct_resident(Object *obj, const char *value,
     } else {
         error_setg(errp, "x-direct-resident must be all or entry");
     }
+}
+
+static const char *const tcg_direct_checked_names[] = {
+    [TCG_DIRECT_CHECKED_OFF] = "off",
+    [TCG_DIRECT_CHECKED_IMAGE] = "image",
+    [TCG_DIRECT_CHECKED_ALL] = "all",
+};
+
+static char *tcg_get_direct_checked(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_direct_checked_names[tcg_direct_checked]);
+}
+
+static void tcg_set_direct_checked(Object *obj, const char *value,
+                                   Error **errp)
+{
+    for (int i = 0; i < ARRAY_SIZE(tcg_direct_checked_names); i++) {
+        if (!strcmp(value, tcg_direct_checked_names[i])) {
+            tcg_direct_checked = i;
+            return;
+        }
+    }
+    error_setg(errp, "x-direct-checked must be off, image or all");
 }
 
 static const char *const tcg_direct_cache_names[] = {
@@ -1923,7 +1946,7 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "x-direct", tcg_get_direct,
                                    tcg_set_direct);
     object_class_property_set_description(oc, "x-direct",
-        "In the x64 Windows module: run guest code with the direct "
+        "In the Windows modules: run guest code with the direct "
         "translator where it can, TCG the rest");
 
     object_class_property_add_str(oc, "x-direct-exec", tcg_get_direct_exec,
@@ -1958,6 +1981,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "With x-direct: a unit made TCG-resident is retired, every entry "
         "into it going to TCG (all), or keeps running for the units that "
         "call it, only TCG's entries going to TCG (entry)");
+
+    object_class_property_add_str(oc, "x-direct-checked",
+                                  tcg_get_direct_checked,
+                                  tcg_set_direct_checked);
+    object_class_property_set_description(oc, "x-direct-checked",
+        "With x-direct: units for code on writable pages, which compare "
+        "their guest bytes at each entry (off, image: loaded images' pages "
+        "alone, or all)");
 
     object_class_property_add_str(oc, "x-ncfpcr", tcg_get_ncfpcr,
                                   tcg_set_ncfpcr);

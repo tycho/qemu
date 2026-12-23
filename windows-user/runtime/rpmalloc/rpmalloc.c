@@ -142,6 +142,11 @@ madvise(caddr_t, size_t, int);
 //! Enable decommitting memory pages
 #define ENABLE_DECOMMIT 1
 #endif
+#ifndef ENABLE_LARGE_PAGES
+//! Allocate blocks above the medium limit from large pages, each committed whole. If disabled, each
+//! such block is a mapping of its own, which commits only the size of the block
+#define ENABLE_LARGE_PAGES 1
+#endif
 #ifndef ENABLE_DYNAMIC_LINK
 //! Enable building as dynamic library
 #define ENABLE_DYNAMIC_LINK 0
@@ -170,6 +175,12 @@ madvise(caddr_t, size_t, int);
 #define MEDIUM_BLOCK_SIZE_LIMIT (256 * 1024)
 #define LARGE_BLOCK_SIZE_LIMIT (8 * 1024 * 1024)
 
+#if ENABLE_LARGE_PAGES
+#define HUGE_BLOCK_SIZE_THRESHOLD LARGE_BLOCK_SIZE_LIMIT
+#else
+#define HUGE_BLOCK_SIZE_THRESHOLD MEDIUM_BLOCK_SIZE_LIMIT
+#endif
+
 #define SMALL_SIZE_CLASS_COUNT 73
 #define MEDIUM_SIZE_CLASS_COUNT 24
 #define LARGE_SIZE_CLASS_COUNT 20
@@ -181,6 +192,10 @@ madvise(caddr_t, size_t, int);
 #define MEDIUM_PAGE_SIZE_SHIFT 22
 #define MEDIUM_PAGE_SIZE (1 << MEDIUM_PAGE_SIZE_SHIFT)
 #define MEDIUM_PAGE_MASK (~((uintptr_t)MEDIUM_PAGE_SIZE - 1))
+//! The memory of small and medium pages is committed in steps of this size, as their blocks are first used
+#define PAGE_COMMIT_STEP (16 * 1024)
+//! A page with this much committed goes on in steps of as much
+#define PAGE_COMMIT_LARGE_STEP (256 * 1024)
 #define LARGE_PAGE_SIZE_SHIFT 26
 #define LARGE_PAGE_SIZE (1 << LARGE_PAGE_SIZE_SHIFT)
 #define LARGE_PAGE_MASK (~((uintptr_t)LARGE_PAGE_SIZE - 1))
@@ -404,6 +419,8 @@ struct page_t {
 	uint32_t has_aligned_block : 1;
 	//! Fast combination flag for either huge, fully allocated or has aligned blocks
 	uint32_t generic_free : 1;
+	//! Small and medium pages: number of steps committed, from the page's start
+	uint32_t commit_steps : 9;
 	//! Local free list count
 	uint32_t local_free_count;
 	//! Local free list
@@ -490,6 +507,10 @@ static RPMALLOC_CACHE_ALIGNED heap_t global_heap_fallback;
 static heap_t* global_heap_default = &global_heap_fallback;
 //! Available heaps
 static heap_t* global_heap_queue;
+//! The last of them
+static heap_t* global_heap_queue_tail;
+//! Number of available heaps
+static uint32_t global_heap_queue_count;
 //! In use heaps
 static heap_t* global_heap_used;
 //! Lock for heap queue
@@ -1087,6 +1108,10 @@ page_commit_memory_pages(page_t* page) {
 		return;
 	void* extra_page = pointer_offset(page, global_config.page_size);
 	size_t extra_page_size = page_get_size(page) - global_config.page_size;
+	if (page->page_type <= PAGE_MEDIUM) {
+		extra_page_size = PAGE_COMMIT_STEP - global_config.page_size;
+		page->commit_steps = 1;
+	}
 	global_memory_interface->memory_commit(extra_page, extra_page_size);
 	page->is_decommitted = 0;
 #if ENABLE_DECOMMIT
@@ -1231,10 +1256,33 @@ page_push_local_free_to_heap(page_t* page) {
 	page->local_free_count = 0;
 }
 
+//! Commit a page's memory up to the end of the given block
+static inline void
+page_commit_block(page_t* page, block_t* block) {
+	size_t end = (size_t)pointer_diff(block, page) + page->block_size;
+	size_t committed = (size_t)page->commit_steps * PAGE_COMMIT_STEP;
+	if (end <= committed)
+		return;
+	if (committed >= PAGE_COMMIT_LARGE_STEP) {
+		size_t grown = committed + PAGE_COMMIT_LARGE_STEP;
+		size_t page_size = page_get_size(page);
+		if (end < grown)
+			end = grown < page_size ? grown : page_size;
+	}
+	uint32_t steps = (uint32_t)((end + PAGE_COMMIT_STEP - 1) / PAGE_COMMIT_STEP);
+	global_memory_interface->memory_commit(pointer_offset(page, committed),
+	                                       (size_t)steps * PAGE_COMMIT_STEP - committed);
+	page->commit_steps = steps;
+}
+
 static NOINLINE void*
 page_initialize_blocks(page_t* page) {
 	rpmalloc_assert(page->block_initialized < page->block_count, "Block initialization internal failure");
 	block_t* block = page_block(page, page->block_initialized);
+#if ENABLE_DECOMMIT
+	if (page->page_type <= PAGE_MEDIUM)
+		page_commit_block(page, block);
+#endif
 	++page->block_initialized;
 	++page->block_used;
 
@@ -1255,6 +1303,10 @@ page_initialize_blocks(page_t* page) {
 		}
 		if (list_count) {
 			last_block->next = 0;
+#if ENABLE_DECOMMIT
+			// The last one may end in the next memory page
+			page_commit_block(page, last_block);
+#endif
 			page->local_free = first_block;
 			page->block_initialized += list_count;
 			page->local_free_count = list_count;
@@ -1335,7 +1387,9 @@ span_allocate_page(span_t* span) {
 #if ENABLE_DECOMMIT
 	// The first page is always committed on initial span map of memory
 	if (span->page_initialized)
-		global_memory_interface->memory_commit(page, span->page_size);
+		global_memory_interface->memory_commit(
+		    page, span->page_type <= PAGE_MEDIUM ? PAGE_COMMIT_STEP : span->page_size);
+	page->commit_steps = 1;
 #endif
 	++span->page_initialized;
 
@@ -1486,7 +1540,12 @@ heap_allocate(int first_class) {
 	if (!first_class) {
 		heap_lock_acquire();
 		heap = global_heap_queue;
-		global_heap_queue = heap ? heap->next : 0;
+		if (heap) {
+			global_heap_queue = heap->next;
+			if (!global_heap_queue)
+				global_heap_queue_tail = 0;
+			--global_heap_queue_count;
+		}
 		heap_lock_release();
 	}
 	if (!heap)
@@ -1505,8 +1564,66 @@ heap_allocate(int first_class) {
 	return heap;
 }
 
+//! Owner of a heap no thread has: neither a thread's ID nor 0, which any thread would take for its own
+#define HEAP_OWNER_NONE 1
+
+//! Available heaps that keep their free pages committed, for the next threads
+#define HEAP_QUEUE_WARM 64
+
+static inline void
+block_deallocate(block_t* block);
+
+//! Decommit what the blocks freed so far leave unused.  The calling thread takes the heap, which no thread uses:
+//! others may only defer deallocations to it, now or later.
+static NOINLINE void
+heap_trim(heap_t* heap) {
+	heap->owner_thread = get_thread_id();
+	for (uint32_t itype = 0; itype < 3; ++itype) {
+		block_t* block = (void*)atomic_exchange_explicit(&heap->thread_free[itype], 0, memory_order_acquire);
+		while (block) {
+			block_t* next_block = block->next;
+			block_deallocate(block);
+			block = next_block;
+		}
+	}
+	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
+		block_t* block = heap->local_free[iclass];
+		heap->local_free[iclass] = 0;
+		while (block) {
+			block_t* next_block = block->next;
+			page_put_local_free_block(span_get_page_from_block(block_get_span(block), block), block);
+			block = next_block;
+		}
+		page_t* page = heap->page_available[iclass];
+		while (page) {
+			// The page leaves the list with its last block
+			page_t* next_page = page->next;
+			unsigned long long thread_free = atomic_exchange_explicit(&page->thread_free, 0, memory_order_acquire);
+			uint32_t count = page_block_from_thread_free_list(page, thread_free, &block);
+			while (count--) {
+				block_t* next_block = block->next;
+				page_put_local_free_block(page, block);
+				block = next_block;
+			}
+			page = next_page;
+		}
+	}
+	heap_page_free_decommit(heap, PAGE_SMALL, 0);
+	heap_page_free_decommit(heap, PAGE_MEDIUM, 0);
+	heap_page_free_decommit(heap, PAGE_LARGE, 0);
+}
+
 static inline void
 heap_release(heap_t* heap) {
+#if ENABLE_DECOMMIT
+	int trim = (global_heap_queue_count >= HEAP_QUEUE_WARM);
+	if (trim)
+		heap_trim(heap);
+#else
+	int trim = 0;
+#endif
+	// Its thread's ID may be another thread's next
+	heap->owner_thread = HEAP_OWNER_NONE;
 	heap_lock_acquire();
 	if (heap->prev)
 		heap->prev->next = heap->next;
@@ -1514,8 +1631,18 @@ heap_release(heap_t* heap) {
 		heap->next->prev = heap->prev;
 	if (global_heap_used == heap)
 		global_heap_used = heap->next;
-	heap->next = global_heap_queue;
-	global_heap_queue = heap;
+	// The heaps with their pages committed go first
+	if (trim && global_heap_queue_tail) {
+		heap->next = 0;
+		global_heap_queue_tail->next = heap;
+		global_heap_queue_tail = heap;
+	} else {
+		heap->next = global_heap_queue;
+		global_heap_queue = heap;
+		if (!heap->next)
+			global_heap_queue_tail = heap;
+	}
+	++global_heap_queue_count;
 	heap_lock_release();
 }
 
@@ -1587,7 +1714,7 @@ heap_get_span(heap_t* heap, page_type_t page_type) {
 			page_address_mask = LARGE_PAGE_MASK;
 		}
 #if ENABLE_DECOMMIT
-		global_memory_interface->memory_commit(span, page_size);
+		global_memory_interface->memory_commit(span, page_type <= PAGE_MEDIUM ? PAGE_COMMIT_STEP : page_size);
 #endif
 		span->heap = heap;
 		span->page_type = page_type;
@@ -1723,10 +1850,9 @@ heap_allocate_block_huge(heap_t* heap, size_t size, unsigned int zero) {
 			span->next = heap->span_used[PAGE_HUGE];
 			heap->span_used[PAGE_HUGE] = span;
 		}
-		void* ptr = pointer_offset(block, SPAN_HEADER_SIZE);
-		if (zero)
-			memset(ptr, 0, size);
-		return ptr;
+		// Newly mapped memory is zero, as for the blocks of a new page
+		(void)zero;
+		return pointer_offset(block, SPAN_HEADER_SIZE);
 	}
 	return 0;
 }
@@ -1734,7 +1860,7 @@ heap_allocate_block_huge(heap_t* heap, size_t size, unsigned int zero) {
 static RPMALLOC_ALLOCATOR NOINLINE void*
 heap_allocate_block_generic(heap_t* heap, size_t size, unsigned int zero) {
 	uint32_t size_class = get_size_class(size);
-	if (EXPECTED(size_class < SIZE_CLASS_COUNT)) {
+	if (EXPECTED(size_class < SIZE_CLASS_COUNT) && EXPECTED(size <= HUGE_BLOCK_SIZE_THRESHOLD)) {
 		block_t* block = heap_pop_local_free(heap, size_class);
 		if (EXPECTED(block != 0)) {
 			// Fast track with small block available in heap level local free list
@@ -1823,7 +1949,7 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 			void* block_start = pointer_offset(span, SPAN_HEADER_SIZE);
 			if (!old_size)
 				old_size = ((size_t)span->page_size * (size_t)span->page_count) - SPAN_HEADER_SIZE;
-			if ((size < old_size) && (size > LARGE_BLOCK_SIZE_LIMIT)) {
+			if ((size < old_size) && (size > HUGE_BLOCK_SIZE_THRESHOLD)) {
 				// Still fits in block and still huge, never mind trying to save memory,
 				// but preserve data if alignment changed
 				if ((block_start != block) && !(flags & RPMALLOC_NO_PRESERVE))

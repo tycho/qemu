@@ -172,7 +172,7 @@ static uint64_t ev_seq;
  */
 void xt_event(XtThread *t, XtEv kind, uint64_t a, uint64_t b)
 {
-    XtEvent *e = &t->ring[t->ring_pos++ % XT_RING];
+    XtEvent *e = &t->ring[t->ring_pos++ & (t->ring_size - 1)];
 
     e->seq = qatomic_fetch_inc(&ev_seq);
     e->cnt = read_cntvct();
@@ -224,7 +224,13 @@ QEMU_BUILD_BUG_ON(offsetof(XtThread, ec_doorbell) + sizeof(ULONG *) >
 
 XtThread *xt_thread_new(bool wow64)
 {
-    XtThread *t = g_new0(XtThread, 1);
+    /* The record and its events in one block. */
+    unsigned events = xt_log_file ? XT_RING : XT_RING_SHORT;
+    XtThread *t = g_malloc0(ROUND_UP(sizeof(XtThread), 16) +
+                            events * sizeof(XtEvent));
+
+    t->ring = (void *)((char *)t + ROUND_UP(sizeof(XtThread), 16));
+    t->ring_size = events;
 
     t->tid = GetCurrentThreadId();
     t->teb = NtCurrentTeb();
@@ -318,8 +324,8 @@ static void free_record(XtThread *t)
     void *heap = t->heap;
 
     xt_log_flush(t);
-#ifdef TARGET_X86_64
     xt_direct_thread_end(t);
+#ifdef TARGET_X86_64
     xt_rcu_ensure();
     xt_cpu_free(cs);
 #else
@@ -806,13 +812,13 @@ void xt_log_text(const char *s)
     }
 }
 
-static void dump_range(HANDLE h, const XtEvent *ring, unsigned start,
-                       unsigned pos, const char *who)
+static void dump_range(HANDLE h, const XtEvent *ring, unsigned size,
+                       unsigned start, unsigned pos, const char *who)
 {
     char line[200];
 
     for (unsigned i = start; i < pos; i++) {
-        const XtEvent *e = &ring[i % XT_RING];
+        const XtEvent *e = &ring[i % size];
         int n;
 
         if (e->kind == XT_EV_PLACE) {
@@ -839,10 +845,10 @@ static void dump_range(HANDLE h, const XtEvent *ring, unsigned start,
  * Format T's ring (and the process ring) to HANDLE, or the log, or
  * stderr.  Only at safe points: never from the exception handler.
  */
-static void dump_ring(HANDLE h, const XtEvent *ring, unsigned pos,
-                      const char *who)
+static void dump_ring(HANDLE h, const XtEvent *ring, unsigned size,
+                      unsigned pos, const char *who)
 {
-    dump_range(h, ring, pos > XT_RING ? pos - XT_RING : 0, pos, who);
+    dump_range(h, ring, size, pos > size ? pos - size : 0, pos, who);
 }
 
 /*
@@ -857,27 +863,23 @@ void xt_log_flush(XtThread *t)
         return;
     }
     snprintf(who, sizeof(who), "t%lu", (unsigned long)t->tid);
-    dump_range(xt_log_file, t->ring, MAX(t->logged, t->ring_pos > XT_RING ?
-                                         t->ring_pos - XT_RING : 0),
+    dump_range(xt_log_file, t->ring, t->ring_size,
+               MAX(t->logged, t->ring_pos > t->ring_size ?
+                              t->ring_pos - t->ring_size : 0),
                t->ring_pos, who);
     t->logged = t->ring_pos;
 }
 
 /*
- * With XTAJIT_LOG, a native exception that isn't the engine's, written at
- * once (dispatch may end the process): its code, address, and the pc and
- * lr as offsets into the allocations (modules) holding them.  Diagnostic
- * only: it formats in the exception path.
+ * A native exception as a line of text: its code, address, and the pc and
+ * lr as offsets into the allocations (modules) holding them.  It calls
+ * nothing that allocates or takes a lock: it runs in the exception path.
  */
-void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx)
+static int native_line(char *line, size_t len, EXCEPTION_RECORD *er,
+                       XtNativeContext *ctx)
 {
     MEMORY_BASIC_INFORMATION pm, lm;
-    char line[200];
-    int n;
 
-    if (!xt_log_file) {
-        return;
-    }
     if (NtQueryVirtualMemory(GetCurrentProcess(), (void *)ctx->Pc, 0, &pm,
                              sizeof(pm), NULL) < 0) {
         pm.AllocationBase = NULL;
@@ -886,18 +888,46 @@ void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx)
                              sizeof(lm), NULL) < 0) {
         lm.AllocationBase = NULL;
     }
-    n = snprintf(line, sizeof(line),
-                 "native t%lu code %08lx addr %llx info %llx %llx "
-                 "pc %llx (%p+%llx) lr %llx (%p+%llx) sp %llx\n",
-                 GetCurrentThreadId(), er->ExceptionCode,
-                 (unsigned long long)(uintptr_t)er->ExceptionAddress,
-                 (unsigned long long)er->ExceptionInformation[0],
-                 (unsigned long long)er->ExceptionInformation[1],
-                 ctx->Pc, pm.AllocationBase,
-                 ctx->Pc - (uintptr_t)pm.AllocationBase, ctx->Lr,
-                 lm.AllocationBase, ctx->Lr - (uintptr_t)lm.AllocationBase,
-                 ctx->Sp);
-    put(xt_log_file, line, n);
+    return snprintf(line, len,
+                    "native t%lu code %08lx addr %llx info %llx %llx "
+                    "pc %llx (%p+%llx) lr %llx (%p+%llx) sp %llx\n",
+                    GetCurrentThreadId(), er->ExceptionCode,
+                    (unsigned long long)(uintptr_t)er->ExceptionAddress,
+                    (unsigned long long)er->ExceptionInformation[0],
+                    (unsigned long long)er->ExceptionInformation[1],
+                    ctx->Pc, pm.AllocationBase,
+                    ctx->Pc - (uintptr_t)pm.AllocationBase, ctx->Lr,
+                    lm.AllocationBase, ctx->Lr - (uintptr_t)lm.AllocationBase,
+                    ctx->Sp);
+}
+
+/*
+ * With XTAJIT_LOG, a native exception that isn't the engine's, written at
+ * once (dispatch may end the process).
+ */
+void xt_log_native(EXCEPTION_RECORD *er, XtNativeContext *ctx)
+{
+    char line[200];
+
+    if (xt_log_file) {
+        put(xt_log_file, line, native_line(line, sizeof(line), er, ctx));
+    }
+}
+
+/* The report of a fault that ends the process: stderr, and the log. */
+void xt_report_native(EXCEPTION_RECORD *er, XtNativeContext *ctx)
+{
+    static const char head[] =
+        "xtajit: a fault in the emulator itself; ending the process\n";
+    char line[200];
+    int n = native_line(line, sizeof(line), er, ctx);
+
+    put(NULL, head, sizeof(head) - 1);
+    put(NULL, line, n);
+    if (xt_log_file) {
+        put(xt_log_file, head, sizeof(head) - 1);
+        put(xt_log_file, line, n);
+    }
 }
 
 void xt_dump(XtThread *t, void *handle)
@@ -913,8 +943,8 @@ void xt_dump(XtThread *t, void *handle)
                      "%u events\n", who, t->cpu->cpu_index, t->activation,
                      t->violations, t->ring_pos);
         put(h, line, n);
-        dump_ring(h, t->ring, t->ring_pos, who);
+        dump_ring(h, t->ring, t->ring_size, t->ring_pos, who);
     } else {
-        dump_ring(h, gring, gring_pos, "g");
+        dump_ring(h, gring, XT_RING, gring_pos, "g");
     }
 }

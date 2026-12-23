@@ -19,14 +19,18 @@ windows_user_ss.add(files(
   'runtime/heap.c',
   'runtime/kernel32.c',
   'runtime/libc.c',
+  'runtime/random.c',
 ))
 # The WOW64 interface for i386; ntdll's ARM64EC interface for x86_64.
 windows_user_ss.add(when: 'TARGET_X86_64',
                     if_true: files('arm64ec.c', 'arm64ec-gate.c', 'arm64ec.S',
-                                   'context-amd64.c', 'direct.c', 'direct-asm.S',
+                                   'context-amd64.c', 'direct-asm.S',
                                    'runtime/emutls.c', 'runtime/setjmp-ec.S',
                                    'test-ec.c', 'test-ec.S', 'test-tp.c'),
-                    if_false: files('context-wow64.c', 'test.c', 'wow64.c'))
+                    if_false: files('context-wow64.c', 'direct-asm32.S', 'test.c',
+                                    'wow64.c'))
+# The direct engine (x-direct), in both modules.
+windows_user_ss.add(files('direct.c'))
 
 # rpmalloc, with its own configuration and its own code's warnings.
 rpmalloc = static_library('rpmalloc', files('runtime/rpmalloc/rpmalloc.c'),
@@ -34,6 +38,7 @@ rpmalloc = static_library('rpmalloc', files('runtime/rpmalloc/rpmalloc.c'),
                                    '-DENABLE_DYNAMIC_LINK=0',
                                    '-DENABLE_STATISTICS=0',
                                    '-DENABLE_DECOMMIT=1',
+                                   '-DENABLE_LARGE_PAGES=0',
                                    '-DENABLE_ASSERTS=0',
                                    '-DRPMALLOC_FIRST_CLASS_HEAPS=1',
                                    '-fms-extensions', '-w'],

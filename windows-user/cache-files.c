@@ -34,6 +34,7 @@
 #include "qom/object.h"
 #include "qemu/accel.h"
 #include "host/cpuinfo.h"
+#include "host/counter.h"
 #include "tcg/startup.h"
 #include "tcg/tcg.h"
 #include "tcg/tcg-cache.h"
@@ -688,6 +689,9 @@ static bool fingerprint(CPUState *first, WCHAR *hex)
                            xt_fault_context_partial, xt_native_harness,
                            tcg_retstack, tcg_tso_cross_faults);
     g_string_append_printf(g, "loglevel %x\n", qemu_loglevel);
+    /* RDTSC's scale is in the code. */
+    g_string_append_printf(g, "tsc %" PRIx64 " %u\n", host_counter_mult,
+                           host_counter_shift);
     g_string_append_printf(g, "sizes env %zu tb %zu slots %d\n",
                            sizeof(CPUArchState), sizeof(TranslationBlock),
                            TB_JMP_SLOTS);
@@ -699,7 +703,8 @@ static bool fingerprint(CPUState *first, WCHAR *hex)
          */
         if (prop->get && strcmp(prop->name, "x-direct-cache") &&
             strcmp(prop->name, "x-direct-prefault") &&
-            strcmp(prop->name, "x-direct-resident")) {
+            strcmp(prop->name, "x-direct-resident") &&
+            strcmp(prop->name, "x-direct-checked")) {
             g_autofree char *v = object_property_print(accel, prop->name,
                                                        true, NULL);
 

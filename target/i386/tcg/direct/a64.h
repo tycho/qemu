@@ -329,6 +329,19 @@ static inline uint32_t a64_ldur(int size, bool load, int rt, int rn, int imm9)
            ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
 }
 
+/* CRC32CX Wd, Wn, Xm */
+static inline uint32_t a64_crc32cx(int rd, int rn, int rm)
+{
+    return 0x9ac05c00 | (rm << 16) | (rn << 5) | rd;
+}
+
+/* CRC32C{B,H,W,X} Wd, Wn, Rm: SIZE 0-3 */
+static inline uint32_t a64_crc32c(int size, int rd, int rn, int rm)
+{
+    return 0x1ac05000 | ((uint32_t)(size == 3) << 31) | (size << 10) |
+           (rm << 16) | (rn << 5) | rd;
+}
+
 /* PRFUM: prefetch operation PRFOP for [Rn, #imm9] (unscaled) */
 static inline uint32_t a64_prfum(int prfop, int rn, int imm9)
 {
@@ -358,6 +371,12 @@ static inline uint32_t a64_mrs_fpsr(int rt)
 static inline uint32_t a64_msr_fpsr(int rt)
 {
     return 0xd51b4420 | rt;
+}
+
+/* MSR FPCR, Xt */
+static inline uint32_t a64_msr_fpcr(int rt)
+{
+    return 0xd51b4400 | rt;
 }
 
 /* Plain LDR/STR [rn, rm, lsl #size] (register offset, scaled when S) */
@@ -413,6 +432,18 @@ static inline uint32_t a64_str_pre(int rt, int rn, int imm9)
 static inline uint32_t a64_ldr_post(int rt, int rn, int imm9)
 {
     return 0xf8400400 | ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
+}
+
+/* STR Wt, [Xn, #imm9]! (pre-index) */
+static inline uint32_t a64_str_pre_w(int rt, int rn, int imm9)
+{
+    return 0xb8000c00 | ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
+}
+
+/* LDR Wt, [Xn], #imm9 (post-index) */
+static inline uint32_t a64_ldr_post_w(int rt, int rn, int imm9)
+{
+    return 0xb8400400 | ((imm9 & 0x1ff) << 12) | (rn << 5) | rt;
 }
 
 /* STRB/STRH/STR Wt/STR Xt (SIZE 0-3), [Xn], #imm9 (post-index) */
@@ -477,6 +508,17 @@ static inline uint32_t a64_cb(bool nz, bool sf, int rt, int offset)
 static inline uint32_t a64_br(int rn)
 {
     return 0xd61f0000 | (rn << 5);
+}
+
+static inline uint32_t a64_blr(int rn)
+{
+    return 0xd63f0000 | (rn << 5);
+}
+
+/* MRS Xt, NZCV */
+static inline uint32_t a64_mrs_nzcv(int rt)
+{
+    return 0xd53b4200 | rt;
 }
 
 /*
@@ -876,6 +918,12 @@ static inline uint32_t a64_vfrint32(bool x, bool dbl, int rd, int rn)
            (rn << 5) | rd;
 }
 
+/* FRINT32X Dd, Dn: to an integral value in int32's range, else -2^31 */
+static inline uint32_t a64_frint32x_d(int rd, int rn)
+{
+    return 0x1e68c000 | (rn << 5) | rd;
+}
+
 /* XTN Vd.T, Vn: the halves of 16 << SIZE-bit elements; the upper 64 zeroed */
 static inline uint32_t a64_xtn(int size, int rd, int rn)
 {
@@ -1068,6 +1116,12 @@ static inline uint32_t a64_vfneg(bool dbl, int rd, int rn)
 static inline uint32_t a64_fcvtn(int rd, int rn)
 {
     return 0x0e616800 | (rn << 5) | rd;
+}
+
+/* FCVTN2 Vd.4s, Vn.2d: into the upper half, the lower kept */
+static inline uint32_t a64_fcvtn2(int rd, int rn)
+{
+    return 0x4e616800 | (rn << 5) | rd;
 }
 
 /* FCVTL Vd.2d, Vn.2s; TWO: FCVTL2, from Vn's upper half (.4s) */

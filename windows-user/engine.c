@@ -6,6 +6,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/cutils.h"
 #include "tcg/tcg-cache.h"
 #include "qemu/module.h"
 #include "qemu/error-report.h"
@@ -34,6 +36,7 @@
 #include "exec/gdbstub.h"
 #include "disas/disas.h"
 #include "host/cpuinfo.h"
+#include "host/counter.h"
 #include "xtajit.h"
 #ifdef TARGET_X86_64
 #include "arm64ec.h"
@@ -51,6 +54,13 @@ NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR, PSIZE_T,
 NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
                                     PSIZE_T);
 NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
+NTSTATUS NTAPI NtPowerInformation(int, PVOID, ULONG, PVOID, ULONG);
+
+/* PROCESSOR_POWER_INFORMATION, one for each CPU of the caller's group */
+#define XT_PROCESSOR_INFORMATION 11
+typedef struct {
+    ULONG number, max_mhz, current_mhz, mhz_limit, max_idle, current_idle;
+} XtProcessorPower;
 
 /*
  * The mmap lock: recursive per thread, as in linux-user/mmap.c.  It
@@ -578,6 +588,8 @@ const GDBFeature *gdb_find_static_feature(const char *xmlname)
  * stub) and 0x81 (the host counter).
  */
 #define GDT_ENTRIES 16
+/* x64 Windows' task register, which STR gives any program */
+#define KERNEL_TR 0x40
 static uint64_t *gdt;
 static uint32_t *idt;
 
@@ -645,6 +657,7 @@ static void setup_mode(CPUX86State *env)
     env->gdt.limit = GDT_ENTRIES * 8 - 1;
     env->idt.base = (uintptr_t)idt;
     env->idt.limit = 256 * 16 - 1;
+    env->tr.selector = KERNEL_TR;
 }
 #else
 static void setup_tables(void)
@@ -685,7 +698,9 @@ static void setup_mode(CPUX86State *env)
     env->gdt.base = (uintptr_t)gdt;
     env->gdt.limit = GDT_ENTRIES * 8 - 1;
     env->idt.base = (uintptr_t)idt;
-    env->idt.limit = 256 * 8 - 1;
+    /* SIDT gives the 64-bit kernel's; the entries past ours aren't read. */
+    env->idt.limit = 256 * 16 - 1;
+    env->tr.selector = KERNEL_TR;
 }
 #endif
 
@@ -695,41 +710,191 @@ static QemuMutex cpu_create_mutex;
  * The guest's CPU: QEMU's qemu32 or qemu64 with the features Windows on
  * Arm's own x86 emulator offers, all of which TCG implements.  WOW64's
  * has no XSAVE or AVX: its context has no place for the YMM state.  The
- * x64 module's AVX2 model adds what Windows' emulator offers x64 code,
- * but RDRAND and FSGSBASE (which would move GS off the TEB).
+ * x64 module's AVX2 model adds what Windows' emulator offers x64 code.
+ * With FSGSBASE the FS base is the program's own and GS stays the TEB.
+ * RDRAND and RDSEED are in every model, in software (runtime/random.c).
  *
  * Its max model is QEMU's, without what Windows' x64 contexts can't
  * carry or the module can't give:
  *   - APX, MPX and PKU: their XSAVE state would be live and lost at every
  *     context Windows saves, edits or restores (without APX alone, max
  *     picks MPX);
- *   - FSGSBASE: a GS base the guest set wouldn't survive a context, which
- *     takes GS from the TEB;
- *   - RDRAND and RDSEED: QEMU takes their numbers from the host's
- *     generator through a call the module's runtime doesn't provide;
  *   - MONITOR and MWAIT: kernel instructions in practice;
  *   - ERMS and the fast short string features (FSRM, FZRM, FSRS, FSRC):
  *     REP MOVS and STOS take a helper call and more per instruction, so
  *     code these lead to string instructions is slower than the vector
- *     loops it would otherwise use.
+ *     loops it would otherwise use;
+ *   - LA57 and what only AMD's CPUs have, 3DNow! and SSE4a among it.
+ *
+ * What programs are told of the CPU beside its features is one Intel CPU's,
+ * with the max model and in WOW64: Alder Lake's P-cores.  Programs choose
+ * code by the vendor, family and model as well as by the features, and take
+ * a vendor's CPU without what its family has for a broken or a virtual one.
+ * The speed is ours, and so is the name.
  */
+#define XT_CPU_IDENTITY                                                 \
+    "vendor=GenuineIntel,family=6,model=151,stepping=2,"                \
+    "level=0x20,xlevel=0x80000008,x-force-cpuid-0x1f=on"
 #ifdef TARGET_X86_64
 #define XT_CPU_X64                                                      \
     "qemu64,ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on," \
-    "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on"
+    "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on,rdrand=on," \
+    "rdseed=on,fsgsbase=on"
 const char *xt_cpu_model = XT_CPU_X64;
 static const char xt_cpu_model_avx2[] =
     XT_CPU_X64 ",xsave=on,avx=on,avx2=on,fma=on,f16c=on,bmi1=on,bmi2=on,"
     "movbe=on,abm=on";
 static const char xt_cpu_model_max[] =
-    "max,apxf=off,mpx=off,pku=off,fsgsbase=off,rdrand=off,rdseed=off,"
-    "monitor=off,erms=off,fsrm=off,fzrm=off,fsrs=off,fsrc=off";
+    "max," XT_CPU_IDENTITY ",apxf=off,mpx=off,pku=off,"
+    "monitor=off,erms=off,fsrm=off,fzrm=off,fsrs=off,fsrc=off,la57=off,"
+    "mmxext=off,3dnow=off,3dnowext=off,fxsr-opt=off,svm=off,cr8legacy=off,"
+    "sse4a=off,osvw=off,cmp-legacy=off,xsaveerptr=off,wbnoinvd=off,"
+    "ibpb=off,ibrs=off,amd-stibp=off,stibp-always-on=off,amd-ssbd=off,"
+    "amd-psfd=off";
 #else
 const char *xt_cpu_model =
-    "qemu32,ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on,"
-    "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on";
+    "qemu32," XT_CPU_IDENTITY ",clflush=on,mtrr=on,mca=on,pse36=on,"
+    "ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on,"
+    "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on,rdrand=on,"
+    "rdseed=on";
 #endif
 static const char *cpu_type;
+
+/*
+ * One package of as many single-threaded cores as Windows has CPUs, which
+ * CPUID.1:EDX.HTT and the topology leaves then tell of.
+ */
+static unsigned host_cpus(void)
+{
+    static unsigned n;
+    XtBasicInfo sbi;
+
+    if (!n) {
+        n = NtQuerySystemInformation(SystemBasicInformation, &sbi,
+                                     sizeof(sbi), NULL) < 0 ||
+            sbi.NumberOfProcessors < 1 ? 1 : sbi.NumberOfProcessors;
+    }
+    return n;
+}
+
+static uint64_t counter_freq(void)
+{
+    uint64_t freq;
+
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+}
+
+/*
+ * The TSC at the speed Windows gives for the CPU, as on an x86 CPU and
+ * under Windows' own emulator: programs take one for the other when they
+ * turn ticks into time.  The host's counter times the largest whole number
+ * that stays within the fastest CPU's speed; at 1 GHz, as elsewhere in
+ * QEMU, where Windows doesn't say or the counter is as fast.  Before
+ * anything is translated.
+ */
+static void tsc_rate_init(void)
+{
+    unsigned n = host_cpus();
+    g_autofree XtProcessorPower *p = g_new0(XtProcessorPower, n);
+    uint64_t mhz = 0, mult;
+
+    if (NtPowerInformation(XT_PROCESSOR_INFORMATION, NULL, 0, p,
+                           n * sizeof(*p)) < 0) {
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        mhz = MAX(mhz, p[i].max_mhz);
+    }
+    mult = mhz * 1000000 / counter_freq();
+    if (mult > 1 && mult <= UINT32_MAX) {
+        host_counter_mult = mult;
+        host_counter_shift = 0;
+    }
+}
+
+uint32_t cpu_tsc_ratio(uint32_t *crystal)
+{
+    if (host_counter_shift) {
+        *crystal = NANOSECONDS_PER_SECOND;
+        return 1;
+    }
+    *crystal = counter_freq();
+    return host_counter_mult;
+}
+
+uint32_t cpu_get_processor_number(void)
+{
+    PROCESSOR_NUMBER n;
+
+    RtlGetCurrentProcessorNumberEx(&n);
+    return n.Group * 64 + n.Number;
+}
+
+/* The caches of XT_CPU_IDENTITY's CPU. */
+static const CPUCaches identity_caches = {
+    .l1d_cache = &(CPUCacheInfo) {
+        .type = DATA_CACHE,
+        .level = 1,
+        .size = 48 * KiB,
+        .line_size = 64,
+        .associativity = 12,
+        .partitions = 1,
+        .sets = 64,
+        .self_init = true,
+        .share_level = CPU_TOPOLOGY_LEVEL_CORE,
+    },
+    .l1i_cache = &(CPUCacheInfo) {
+        .type = INSTRUCTION_CACHE,
+        .level = 1,
+        .size = 32 * KiB,
+        .line_size = 64,
+        .associativity = 8,
+        .partitions = 1,
+        .sets = 64,
+        .self_init = true,
+        .share_level = CPU_TOPOLOGY_LEVEL_CORE,
+    },
+    .l2_cache = &(CPUCacheInfo) {
+        .type = UNIFIED_CACHE,
+        .level = 2,
+        .size = 1280 * KiB,
+        .line_size = 64,
+        .associativity = 10,
+        .partitions = 1,
+        .sets = 2048,
+        .self_init = true,
+        .share_level = CPU_TOPOLOGY_LEVEL_CORE,
+    },
+    .l3_cache = &(CPUCacheInfo) {
+        .type = UNIFIED_CACHE,
+        .level = 3,
+        .size = 18 * MiB,
+        .line_size = 64,
+        .associativity = 9,
+        .partitions = 1,
+        .sets = 32768,
+        .self_init = true,
+        .complex_indexing = true,
+        .share_level = CPU_TOPOLOGY_LEVEL_SOCKET,
+    },
+};
+
+/* XT_CPU_IDENTITY's caches, and a name with the speed, as Intel's have. */
+static void set_identity(CPUState *cs)
+{
+    CPUX86State *env = cpu_env(cs);
+    uint32_t crystal, ratio = cpu_tsc_ratio(&crystal);
+    unsigned ghz100 = ((uint64_t)crystal * ratio + 5000000) / 10000000;
+    char name[49];
+
+    env->cache_info = identity_caches;
+    env->enable_legacy_cpuid2_cache = false;
+    env->enable_legacy_vendor_cache = false;
+    snprintf(name, sizeof(name), "XTCG Virtual CPU @ %u.%02uGHz",
+             ghz100 / 100, ghz100 % 100);
+    object_property_set_str(OBJECT(cs), "model-id", name, &error_abort);
+}
 
 /* A CPU for the calling thread, in parallel mode from the start. */
 CPUState *xt_cpu_new(void)
@@ -737,11 +902,22 @@ CPUState *xt_cpu_new(void)
     CPUState *cs;
 
     qemu_mutex_lock(&cpu_create_mutex);
-    cs = cpu_create(cpu_type);
+    cs = CPU(object_new(cpu_type));
+    cpu_env(cs)->topo_info.cores_per_module = host_cpus();
+    qdev_realize(DEVICE(cs), NULL, &error_fatal);
+    if (IS_INTEL_CPU(cpu_env(cs))) {
+        set_identity(cs);
+    }
     /* Resettable keeps the phase of a reset in progress in a global. */
     cpu_reset(cs);
     qemu_mutex_unlock(&cpu_create_mutex);
     setup_mode(cpu_env(cs));
+    /*
+     * Windows starts threads with the x87 rounding to 53 bits, where reset
+     * and FNINIT leave 64.  An ARM64EC thread begins in native code, so no
+     * context brings the guest's control word.
+     */
+    cpu_set_fpuc(cpu_env(cs), 0x27f);
     cs->tcg_cflags |= CF_PARALLEL;
     return cs;
 }
@@ -780,6 +956,9 @@ void xt_invalidate(vaddr start, vaddr len)
     }
     last = MIN(start + len - 1, (vaddr)guest_addr_max);
     mmap_lock();
+    if (unlikely(xt_module_trap == XT_TRAP_LOCKED)) {
+        xt_module_trap_now();
+    }
     tb_invalidate_phys_range(NULL, start, last);
     mmap_unlock();
 }
@@ -808,7 +987,12 @@ static void reject(const char *setting, Error *err)
     error_free(err);
 }
 
-static void set_settings(Object *accel, const char *settings)
+/*
+ * Apply SETTINGS (comma-separated).  With DEFAULTS they are the module's
+ * own: one the property refuses, such as a feature this CPU lacks, stays
+ * at QEMU's value, with a line in the log.  One asked for is refused.
+ */
+static void set_settings(Object *accel, const char *settings, bool defaults)
 {
     char **kv = g_strsplit(settings, ",", 0);
 
@@ -826,6 +1010,12 @@ static void set_settings(Object *accel, const char *settings)
                 applied++;
             } else if (!strcmp(kv[i], "crossprobefault")) {
                 cross_probe_fault = true;
+                applied++;
+            } else if (!strcmp(kv[i], "traplocked") ||
+                       !strcmp(kv[i], "trapengine")) {
+                /* Testing a fault of the module's own (xt_fault_fatal). */
+                xt_module_trap = kv[i][4] == 'l' ? XT_TRAP_LOCKED
+                                                 : XT_TRAP_ENGINE;
                 applied++;
             } else if (!strcmp(kv[i], "crossinject")) {
                 /* Testing the crossing fault's path (xt_cross_inject). */
@@ -992,6 +1182,13 @@ static void set_settings(Object *accel, const char *settings)
 
             if (object_property_parse(accel, name, eq + 1, &err)) {
                 applied++;
+            } else if (defaults) {
+                g_autofree char *line =
+                    g_strdup_printf("default left out: %s: %s\n", kv[i],
+                                    error_get_pretty(err));
+
+                xt_log_text(line);
+                error_free(err);
             } else {
                 reject(kv[i], err);
             }
@@ -1081,12 +1278,16 @@ static void G_NORETURN refuse_settings(const char *why)
 
 /*
  * The process-wide bring-up, as linux-user's main() without a loader:
- * QOM, the TCG accelerator with SETTINGS (comma-separated
- * accelerator properties, x- ones without the prefix), page size, the
- * descriptor tables, a first CPU and the prologue.
+ * QOM, the TCG accelerator with DEFAULTS, the module's own, and then
+ * SETTINGS, which override them (both comma-separated accelerator
+ * properties, x- ones without the prefix), page size, the descriptor
+ * tables, a first CPU and the prologue.
  */
-int xt_engine_init(const char *settings, int *n_applied, int *n_rejected)
+int xt_engine_init(const char *defaults, const char *settings,
+                   int *n_applied, int *n_rejected)
 {
+    const char *hide = getenv("XTAJIT_HIDE_CPUINFO");
+    unsigned hidden;
     AccelState *accel;
     AccelClass *ac;
     CPUState *first;
@@ -1104,6 +1305,10 @@ int xt_engine_init(const char *settings, int *n_applied, int *n_rejected)
     guest_addr_max = UINT32_MAX;
 #endif
 
+    /* Testing: host features (CPUINFO_*, a mask) taken for missing. */
+    if (hide && !qemu_strtoui(hide, NULL, 0, &hidden)) {
+        cpuinfo &= ~hidden;
+    }
     module_call_init(MODULE_INIT_TRACE);
     qemu_init_cpu_list();
     /* A thread's record binds current_cpu (xt_thread_new). */
@@ -1113,9 +1318,8 @@ int xt_engine_init(const char *settings, int *n_applied, int *n_rejected)
     accel = current_accel();
     ac = ACCEL_GET_CLASS(accel);
     accel_init_interfaces(ac);
-    if (settings) {
-        set_settings(OBJECT(accel), settings);
-    }
+    set_settings(OBJECT(accel), defaults, true);
+    set_settings(OBJECT(accel), settings, false);
     if (rejected) {
         refuse_settings(first_rejected);
     }
@@ -1184,6 +1388,10 @@ int xt_engine_init(const char *settings, int *n_applied, int *n_rejected)
         break;
     }
 #endif
+    tsc_rate_init();
+    if (!xt_random_init()) {
+        xt_log_text("random: no key from Windows, RDRAND will fail\n");
+    }
     cpu_type = parse_cpu_option(xt_cpu_model);
 
     set_preferred_target_page_bits(ctz32(qemu_real_host_page_size()));

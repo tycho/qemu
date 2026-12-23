@@ -3577,12 +3577,12 @@ static void gen_sty_env_A0(DisasContext *s, int offset, bool align)
 
 /*
  * tcg_tsc_counter: RDTSC (and RDTSCP's TSC) without a helper: the host
- * counter scaled to the guest's 1 GHz TSC (host/counter.h), in system
- * mode plus the vCPU's offset (and SVM's, as helper_rdtsc).  With @ordered
- * the counter isn't read before earlier instructions complete.  The
- * helper stays for the SVM intercept, icount, and, checked at run time
- * outside ring 0, CR4.TSD.  Returns false, emitting nothing, where the
- * helper is needed.
+ * counter scaled to the guest's TSC (host/counter.h: to 1 GHz, but in the
+ * Windows modules), in system mode plus the vCPU's offset (and SVM's, as
+ * helper_rdtsc).  With @ordered the counter isn't read before earlier
+ * instructions complete.  The helper stays for the SVM intercept, icount,
+ * and, checked at run time outside ring 0, CR4.TSD.  Returns false,
+ * emitting nothing, where the helper is needed.
  */
 static bool gen_tsc_counter(DisasContext *s, bool ordered)
 {
@@ -3618,11 +3618,13 @@ static bool gen_tsc_counter(DisasContext *s, bool ordered)
 #ifndef CONFIG_USER_ONLY
     tcg_gen_ld_i64(o, tcg_env, offsetof(CPUX86State, tsc_counter_offset));
     tcg_gen_add_i64(t, t, o);
+#endif
     /* Strictly increasing on this vCPU (tsc_counter_last). */
     tcg_gen_ld_i64(o, tcg_env, offsetof(CPUX86State, tsc_counter_last));
     tcg_gen_addi_i64(o, o, 1);
     tcg_gen_umax_i64(t, t, o);
     tcg_gen_st_i64(t, tcg_env, offsetof(CPUX86State, tsc_counter_last));
+#ifndef CONFIG_USER_ONLY
     tcg_gen_ld_i64(o, tcg_env, offsetof(CPUX86State, tsc_offset));
     tcg_gen_add_i64(t, t, o);
 #endif
@@ -5533,9 +5535,17 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_NEG, XTD_NEG }, { gen_NOT, XTD_NOT },
         { gen_IMUL3, XTD_IMUL3 }, { gen_BEXTR, XTD_BEXTR },
         { gen_RORX, XTD_RORX }, { gen_ANDN, XTD_ANDN },
+        { gen_BLSR, XTD_BLSR }, { gen_BLSMSK, XTD_BLSMSK },
+        { gen_BLSI, XTD_BLSI }, { gen_SHLX, XTD_SHLX },
+        { gen_SHRX, XTD_SHRX }, { gen_SARX, XTD_SARX },
+        { gen_CRC32, XTD_CRC32 },
         { gen_SHL, XTD_SHL }, { gen_SHR, XTD_SHR }, { gen_SAR, XTD_SAR },
         { gen_Jcc, XTD_JCC }, { gen_JMP, XTD_JMP },
         { gen_PUSH, XTD_PUSH }, { gen_POP, XTD_POP },
+        { gen_LEAVE, XTD_LEAVE },
+        { gen_x87, XTD_X87 }, { gen_WAIT, XTD_WAIT },
+        { gen_LAHF, XTD_LAHF }, { gen_SAHF, XTD_SAHF },
+        { gen_MOVS, XTD_MOVS }, { gen_CMPXCHG8B, XTD_CMPXCHG8B },
         { gen_CALL, XTD_CALL }, { gen_CALL_m, XTD_CALLM },
         { gen_RET, XTD_RET }, { gen_JMP_m, XTD_JMPM },
         { gen_CMOVcc, XTD_CMOV },
@@ -5551,6 +5561,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_SHA256RNDS2, XTD_SHA256RNDS2 },
         { gen_SHA256MSG1, XTD_SHA256MSG1 }, { gen_SHA256MSG2, XTD_SHA256MSG2 },
         { gen_ROL, XTD_ROL }, { gen_ROR, XTD_ROR },
+        { gen_RCL, XTD_RCL }, { gen_RCR, XTD_RCR },
         { gen_BSF, XTD_BSF }, { gen_BSR, XTD_BSR },
         { gen_TZCNT, XTD_TZCNT }, { gen_LZCNT, XTD_LZCNT },
         { gen_BSWAP, XTD_BSWAP }, { gen_MUL, XTD_MUL }, { gen_IMUL, XTD_IMUL1 },
