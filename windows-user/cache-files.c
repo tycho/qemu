@@ -703,7 +703,8 @@ static bool fingerprint(CPUState *first, WCHAR *hex)
          */
         if (prop->get && strcmp(prop->name, "x-direct-cache") &&
             strcmp(prop->name, "x-direct-prefault") &&
-            strcmp(prop->name, "x-direct-resident")) {
+            strcmp(prop->name, "x-direct-resident") &&
+            strcmp(prop->name, "x-direct-checked")) {
             g_autofree char *v = object_property_print(accel, prop->name,
                                                        true, NULL);
 

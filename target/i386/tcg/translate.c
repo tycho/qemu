@@ -5557,6 +5557,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_SHA256RNDS2, XTD_SHA256RNDS2 },
         { gen_SHA256MSG1, XTD_SHA256MSG1 }, { gen_SHA256MSG2, XTD_SHA256MSG2 },
         { gen_ROL, XTD_ROL }, { gen_ROR, XTD_ROR },
+        { gen_RCL, XTD_RCL }, { gen_RCR, XTD_RCR },
         { gen_BSF, XTD_BSF }, { gen_BSR, XTD_BSR },
         { gen_TZCNT, XTD_TZCNT }, { gen_LZCNT, XTD_LZCNT },
         { gen_BSWAP, XTD_BSWAP }, { gen_MUL, XTD_MUL }, { gen_IMUL, XTD_IMUL1 },

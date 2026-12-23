@@ -1283,6 +1283,29 @@ static void tcg_set_direct_resident(Object *obj, const char *value,
     }
 }
 
+static const char *const tcg_direct_checked_names[] = {
+    [TCG_DIRECT_CHECKED_OFF] = "off",
+    [TCG_DIRECT_CHECKED_IMAGE] = "image",
+    [TCG_DIRECT_CHECKED_ALL] = "all",
+};
+
+static char *tcg_get_direct_checked(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_direct_checked_names[tcg_direct_checked]);
+}
+
+static void tcg_set_direct_checked(Object *obj, const char *value,
+                                   Error **errp)
+{
+    for (int i = 0; i < ARRAY_SIZE(tcg_direct_checked_names); i++) {
+        if (!strcmp(value, tcg_direct_checked_names[i])) {
+            tcg_direct_checked = i;
+            return;
+        }
+    }
+    error_setg(errp, "x-direct-checked must be off, image or all");
+}
+
 static const char *const tcg_direct_cache_names[] = {
     [TCG_DIRECT_CACHE_OFF] = "off",
     [TCG_DIRECT_CACHE_ON] = "on",
@@ -1958,6 +1981,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "With x-direct: a unit made TCG-resident is retired, every entry "
         "into it going to TCG (all), or keeps running for the units that "
         "call it, only TCG's entries going to TCG (entry)");
+
+    object_class_property_add_str(oc, "x-direct-checked",
+                                  tcg_get_direct_checked,
+                                  tcg_set_direct_checked);
+    object_class_property_set_description(oc, "x-direct-checked",
+        "With x-direct: units for code on writable pages, which compare "
+        "their guest bytes at each entry (off, image: loaded images' pages "
+        "alone, or all)");
 
     object_class_property_add_str(oc, "x-ncfpcr", tcg_get_ncfpcr,
                                   tcg_set_ncfpcr);
