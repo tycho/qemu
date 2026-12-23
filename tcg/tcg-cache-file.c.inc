@@ -907,7 +907,7 @@ static uint64_t env_content(const TCGCacheEnv *e, uint64_t ah)
     return qemu_xxh3_64(k, e->kind ? sizeof(k) : 5 * sizeof(k[0]));
 }
 
-int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env);
+int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env, bool hit);
 
 /*
  * An envelope's artifact against its key and validated, the envelope's
@@ -924,7 +924,7 @@ static int env_art_check(const TCGCacheEnv *env, bool hit)
             !tcg_cache_kind_validate[env->kind]) {
             return TCG_CACHE_V_HEADER;
         }
-        return tcg_cache_kind_validate[env->kind](env);
+        return tcg_cache_kind_validate[env->kind](env, hit);
     }
     if (alen < sizeof(TCGCacheArt) || h->tb_flags != env->flags
         || h->cflags != env->cflags || h->cs_base != env->cs_base) {
