@@ -526,6 +526,14 @@ struct TCGContext {
     uint8_t op_facts;
     /* The fault_bit of every fault-optional global. */
     uint8_t fault_all;
+    /* This TB's guest faults show every global (tcg_fault_loose). */
+    bool fault_exact;
+    /*
+     * x-smc=track: this TB isn't split at its stores, on the ground that a
+     * second page of its would be tracked; and, for the attempts after one
+     * whose second page wasn't, that it must be split.
+     */
+    bool smc_unsplit, smc_split_next;
     TCGTemp *pinned[64];
     /*
      * Boundary globals (tcg_boundary_global_add): in their host registers

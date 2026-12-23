@@ -3067,6 +3067,7 @@ void tcg_func_start(TCGContext *s)
     s->chain_dead_used = false;
     s->smc_fault_base = NULL;
     s->smc_fault_label = NULL;
+    s->fault_exact = false;
     tcg_pool_reset(s);
     s->boundary_in = false;
     s->boundary_undef = 0;
@@ -6019,7 +6020,7 @@ static bool op_is_guest_access(TCGOpcode opc);
  */
 static bool la_access_drops(const TCGOp *op)
 {
-    return tcg_faultflags && op->opc != INDEX_op_qemu_atomic &&
+    return tcg_fault_loose() && op->opc != INDEX_op_qemu_atomic &&
            !(TCGOP_FLAGS(op) & TCGOP_LDST_EXACT);
 }
 
@@ -7714,7 +7715,7 @@ liveness_pass_1(TCGContext *s)
     s->lazy_map = tcg_malloc(sizeof(TCGLazyMap) * s->nb_ops);
     s->nb_lazy_map = 0;
 
-    if (tcg_faultflags) {
+    if (tcg_fault_loose()) {
         la_fault_readers(s);
     }
 

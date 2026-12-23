@@ -25,6 +25,7 @@
 #ifndef TCG_INTERNAL_H
 #define TCG_INTERNAL_H
 
+#include "tcg/startup.h"
 #include "tcg/helper-info.h"
 
 #define TCG_HIGHWATER 1024
@@ -336,5 +337,11 @@ void tcg_tso_run_end(void);
 /* @ret = @addr, with an address dependency on @dep (INDEX_op_addr_dep). */
 void tcg_gen_addr_dep(TCGType type, TCGTemp *ret, TCGTemp *addr,
                       TCGTemp *dep);
+
+/* Whether the TB under way may drop fault-optional globals at an access. */
+static inline bool tcg_fault_loose(void)
+{
+    return tcg_faultflags && !tcg_ctx->fault_exact;
+}
 
 #endif /* TCG_INTERNAL_H */
