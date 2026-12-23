@@ -40,6 +40,27 @@ G_NORETURN void tb_smc_stale_exit(CPUState *cpu, TranslationBlock *tb);
  */
 uintptr_t tb_smc_inline_fault(uintptr_t host_pc, uintptr_t host_addr);
 
+/*
+ * x-smc=track: an OS layer that can have the guest's next store to a page
+ * reported before it is done (tcg_smc_tracker, set before the accelerator's
+ * initialization).  On the report it calls page_unprotect, and only then
+ * lets the store through; both under the mmap lock, so that no store gets
+ * through while translations of the page can still be entered.
+ */
+typedef struct TCGSmcTracker {
+    /* Once, first: whether the host can. */
+    bool (*start)(void);
+    /*
+     * Whether PAGE, writable and executable, is to be tracked: the same
+     * answer until the mmap lock is taken outside a translation.
+     */
+    bool (*wants)(vaddr page);
+    /* Track PAGE, writable: false if it isn't.  Under the mmap lock. */
+    bool (*track)(vaddr page);
+} TCGSmcTracker;
+
+extern const TCGSmcTracker *tcg_smc_tracker;
+
 int page_get_flags(vaddr address);
 
 /**

@@ -12,6 +12,7 @@
 #include "exec/mmap-lock.h"
 #include "exec/page-protection.h"
 #include "user/page-protection.h"
+#include "accel/tcg/internal-common.h"
 #include "xtajit.h"
 
 NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
@@ -139,7 +140,15 @@ static void invalidate(vaddr start, vaddr len)
                  (len & 0xffffffff), start);
     }
 
-    xt_invalidate(start, len);
+    if (tcg_smc_track && len && start <= guest_addr_max) {
+        WITH_MMAP_LOCK_GUARD() {
+            xt_track_flushed(start,
+                             MIN(start + len - 1, (vaddr)guest_addr_max));
+            xt_invalidate(start, len);
+        }
+    } else {
+        xt_invalidate(start, len);
+    }
     xt_adapter_end(began);
 }
 
@@ -178,7 +187,7 @@ bool xt_unprotect_for_native(vaddr addr)
 {
     bool began, done;
 
-    if (addr > guest_addr_max) {
+    if (addr > guest_addr_max || tcg_smc_check) {
         return false;
     }
     began = xt_adapter_begin();
@@ -222,6 +231,26 @@ void xt_note_flush(const void *addr, SIZE_T len)
         return;
     }
     invalidate((uintptr_t)addr, len);
+}
+
+/*
+ * The kernel, or another process, wrote to the range.  Pages of it that
+ * were tracked no longer are; the next translation tracks them again.
+ */
+void xt_note_dirty(void *addr, SIZE_T len)
+{
+    vaddr start = (uintptr_t)addr;
+
+    if (tcg_smc_track && len && start <= guest_addr_max) {
+        bool began = xt_adapter_begin();
+
+        mmap_lock();
+        unprotect_range(start, len);
+        xt_track_noted(start, MIN(start + len - 1, (vaddr)guest_addr_max));
+        mmap_unlock();
+        xt_adapter_end(began);
+    }
+    xt_note_flush(addr, len);
 }
 
 void xt_note_alloc(void *addr, SIZE_T len, ULONG type, ULONG prot, BOOL after,

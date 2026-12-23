@@ -844,6 +844,17 @@ ExitToX64:
 xt_ec_entry_tail:
     entry_tail 0
 
+/* Writes by the kernel to tell the engine of first (xt_ec_enter): declined. */
+.macro fr_work
+    adrp    x10, xt_work_head
+    ldr     x10, [x10, :lo12:xt_work_head]
+    ldar    w10, [x10]
+    adrp    x11, xt_work_busy
+    ldr     w11, [x11, :lo12:xt_work_busy]
+    orr     w10, w10, w11
+    cbnz    w10, .Lfr_decline
+.endm
+
 /*
  * The resumes' request checks (ec_resume_clear's), the record in x12 and
  * the CPU in x13: any request, a one-shot cflags, an exception pending, the
@@ -926,6 +937,7 @@ xt_ec_fast_resume:
     adrp    x10, xt_inject_point
     ldr     w10, [x10, :lo12:xt_inject_point]
     cbnz    w10, .Lfr_decline
+    fr_work
     ldr     x12, [x16, #F_FR_T]         /* the record */
     ldr     x13, [x16, #(F_FR_T + 8)]   /* the CPU */
     ldr     x14, [x16, #F_FR_READER]
@@ -1051,6 +1063,7 @@ xt_ec_fast_resume:
     adrp    x10, xt_inject_point
     ldr     w10, [x10, :lo12:xt_inject_point]
     cbnz    w10, .Lfr_decline
+    fr_work
     adrp    x10, xtd_gen
     ldr     w10, [x10, :lo12:xtd_gen]
     ldr     w11, [x16, #(F_FR_NEXT + 8)]
@@ -1153,6 +1166,7 @@ xt_ec_fast_resume:
     cmp     w10, #XT_EC_KEPT_DIRECT_LEAN
     b.ne    .Lfr_decline
     tbnz    w24, #21, .Lfr_decline
+    fr_work
     ldr     x11, [x16, #F_ENV]
     mrs     x10, fpcr
     ldr     w12, [x11, #E_FPCR_NATIVE]

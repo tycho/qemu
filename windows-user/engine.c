@@ -21,6 +21,7 @@
 #include "exec/cpu-common.h"
 #include "user/guest-base.h"
 #include "user/page-protection.h"
+#include "accel/tcg/internal-common.h"
 #include "tcg/startup.h"
 #include "tcg/tcg.h"
 #include "accel/accel-ops.h"
@@ -314,6 +315,25 @@ static void set_region_flags(vaddr start, vaddr last, int flags)
 }
 
 /*
+ * Whether the page whose flags are OLD is one QEMU write-protected for its
+ * translations, or tracks (x-smc=track), and Windows, which shows it as
+ * NOW, agrees: a protected page without write permission, a tracked one
+ * with.
+ */
+static bool kept_by_qemu(int old, int now)
+{
+    const int prot = PAGE_VALID | PAGE_READ | PAGE_EXEC;
+
+    if (!(old & PAGE_WRITE_ORG) || (old & PAGE_WRITE)) {
+        return false;
+    }
+    if (tcg_smc_check) {
+        return (now & PAGE_WRITE) && (now & prot) == (old & prot);
+    }
+    return (now & (prot | PAGE_WRITE | PAGE_WRITE_ORG)) == (old & prot);
+}
+
+/*
  * A refreshed region's flags, except on the pages QEMU write-protected for
  * its translations where Windows still shows the protection QEMU left
  * (their flags without write): those keep their flags, PAGE_WRITE_ORG
@@ -340,8 +360,7 @@ static void refresh_region_flags(vaddr start, vaddr last, int flags)
             keep &= ~PAGE_EXEC;
         }
 #endif
-        if (keep ==
-            (page_get_flags(p) & (PAGE_VALID | PAGE_READ | PAGE_EXEC))) {
+        if (kept_by_qemu(page_get_flags(p), keep)) {
             if (p > from) {
                 set_region_flags(from, p - 1, flags);
             }
@@ -422,9 +441,8 @@ bool xt_mem_refresh(vaddr addr, MMUAccessType access, bool *changed_out)
         page &= ~PAGE_EXEC;
     }
 #endif
-    if ((old & PAGE_WRITE_ORG) && !(old & PAGE_WRITE) &&
-        page == (old & (PAGE_VALID | PAGE_READ | PAGE_EXEC))) {
-        /* Write-protected by tb_lock_page0, not by the guest. */
+    if (kept_by_qemu(old, page)) {
+        /* Write-protected by tb_lock_page0, not by the guest; or tracked. */
         flags = old;
     } else if ((page | fixed) != old) {
         changed = true;

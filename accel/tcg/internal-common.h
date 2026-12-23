@@ -120,6 +120,15 @@ extern bool tcg_ijlean;
 extern bool tcg_smc_check;
 
 /*
+ * x-smc=track (user mode): x-smc=check, except on the pages the OS layer
+ * tracks the guest's writes to (tcg_smc_tracker): there, the first store
+ * after a translation is reported before it is done, as a store to a page
+ * write-protected for its translations is.  Such a page has PAGE_WRITE_ORG
+ * without PAGE_WRITE.
+ */
+extern bool tcg_smc_track;
+
+/*
  * x-smc-loop (user mode, with x-smc=check): 0, or the period N, a power of
  * two: a TB that loops back to its start without storing checks its code
  * at entry and on every Nth back edge, rather than on every iteration.
