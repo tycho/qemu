@@ -1939,6 +1939,12 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
         tcg_gen_subi_tl(cx_next, cx_next, 1);
         tcg_gen_brcondi_tl(TCG_COND_TSTNE, cx_next, REP_MAX, loop);
         tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cx_next, cx_mask, last);
+    } else {
+        /*
+         * The iteration that empties CX/ECX/RCX ends the instruction: the
+         * trap after it is at the next one.
+         */
+        tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cx_next, cx_mask, done);
     }
 
     /*
