@@ -515,13 +515,13 @@ static unsigned xtd_test_admit, xtd_admit_n;
 static unsigned xtd_test_rt;          /* roundtrip() */
 /*
  * Testing: XTCG_DIRECT_TEST_UC=1 changes a guest byte of every candidate
- * the files give (so that none matches memory); 2 keeps units under their
- * image's base plus 64 KiB (as if the image had moved since).
+ * the files give (so that none matches memory); 2 keeps units under an
+ * image base 64 KiB too high (so that lookups find other code's, or none).
  */
 static unsigned xtd_test_uc;
 /*
- * Test: XTCG_DIRECT_TEST_RELOC=1 builds every unit kept outside images
- * twice, first as if its bytes were 4.5 GiB and up to 16 MiB more on (or
+ * Test: XTCG_DIRECT_TEST_RELOC=1 builds every unit kept as a relative
+ * record twice, first as if its bytes were 4.5 GiB and up to 16 MiB more on (or
  * back), and checks that both builds succeed or fail together and that
  * their records, made relative to their entry pages, are the same bytes
  * (xtd_build_reloc's contract).  Each difference is printed as found.
@@ -2307,19 +2307,19 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
  * padded to 8 bytes with zeros.  The lookup table's literal is zero:
  * records of the same unit are the same bytes wherever they were built.
  *
- * A relative record (a unit built with xtd_build_reloc, kept outside
- * images) holds its addresses less its entry's page: the RIPs of the
- * header and the arrays, and each moving literal, mod 2^64.  Its last
- * array, before the bytes, has nreloc words: the literal pool's first
- * word, then each moving literal's (none: an image's record, whose nreloc
- * is 0).  urec_move adds another page's address back.
+ * A relative record (a unit built with xtd_build_reloc) holds its
+ * addresses less its entry's page: the RIPs of the header and the arrays,
+ * and each moving literal, mod 2^64.  Its last array, before the bytes,
+ * has nreloc words: the literal pool's first word, then each moving
+ * literal's (none: an absolute record, whose nreloc is 0).  urec_move
+ * adds another page's address back.
  *
  * The literals that are host code's addresses (a 32-bit unit's calls of
  * TCG's helpers: nhost of them, their words the array after that one) are
  * all in this module, whose layout the fingerprint's build ID fixes: a
  * record holds them less the module's base, which is the process's.
  */
-#define XTD_UREC_MAGIC 0x3243455255445458ull     /* "XTDUREC2" */
+#define XTD_UREC_MAGIC 0x3343455255445458ull     /* "XTDUREC3" */
 typedef struct XtdURecHdr {
     uint64_t magic;
     uint64_t check;         /* tcg_cache_hash64 of the bytes after it */
@@ -2821,34 +2821,38 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v,
 /*
  * The unit cache (x-direct-cache): records of units kept in the
  * translation cache's files as their own kind (TCG_CACHE_KIND_UNIT),
- * keyed by the entry's image, its RVA, the image's base (records hold
- * guest addresses: another base is another key) and hflags.  A unit is
- * kept only if every page it covers is in that image (the cache's
- * page_image) and no instruction was left out of it.  A build first asks
- * the files; a record is installed only if, under the mmap lock, every
- * page it covers is eligible and in the same image, and its guest bytes
- * are what memory holds.  Installed, it is an ordinary unit.
+ * keyed by the entry's image, its RVA and hflags.  A unit is kept only if
+ * every page it covers is in that image (the cache's page_image) and no
+ * instruction was left out of it.  A build first asks the files; a record
+ * is installed only if, under the mmap lock, every page it covers is
+ * eligible and in the same image, and its guest bytes are what memory
+ * holds.  Installed, it is an ordinary unit.
+ *
+ * A 64-bit unit that may be kept is built to move (xtd_build_reloc) and
+ * kept as a relative record, which is moved to its entry's page
+ * (urec_move) before it is installed: a unit of an image serves it at
+ * any base.  Entry pages from 4 GiB to 2^47 less two pages only
+ * (ucache_rel), where no RIP-relative address or branch target within
+ * 2 GiB of the unit wraps.  Any other unit's record holds its addresses
+ * as they are, and its key the image's base too.
  *
  * With x-direct-cache=copies, units whose entry page is in no image (code
  * a program wrote and made read-only, such as a copy of an image's code)
- * are kept too, as TCG_CACHE_KIND_UNIT_COPY: built to move
- * (xtd_build_reloc) and kept as relative records, keyed by the entry's
- * offset in its page, a hash of the whole page's bytes and hflags, under
- * one ID (XTD_COPY_ID).  The same bytes at another page give the same
- * key and record, which is moved there (urec_move) and installed where
- * every page it covers is eligible, image or not, and its guest bytes are
- * what memory holds.  Entry pages from 4 GiB to 2^47 less two pages only
- * (ucache_far), where no RIP-relative address or branch target within
- * 2 GiB of the unit wraps.
+ * are kept too if they can be relative, as TCG_CACHE_KIND_UNIT_COPY,
+ * keyed by the entry's offset in its page, a hash of the whole page's
+ * bytes and hflags, under one ID (XTD_COPY_ID).  The same bytes at
+ * another page give the same key and record, installed where every page
+ * it covers is eligible, image or not, and its guest bytes are what
+ * memory holds.
  */
 #define XTD_COPY_ID 0x3159504f43445458ull       /* "XTDCOPY1" */
 static int xtd_uc_state;                /* 0 unknown, 1 on, 2 off */
 
-/* Whether a unit at page BASE can't be kept relative (outside images). */
-static bool ucache_far(vaddr base)
+/* Whether units at page BASE are kept as relative records. */
+static bool ucache_rel(vaddr base)
 {
-    return base < 4 * GiB ||
-           base > (1ull << 47) - 2 * TARGET_PAGE_SIZE;
+    return TARGET_LONG_BITS == 64 && base >= 4 * GiB &&
+           base <= (1ull << 47) - 2 * TARGET_PAGE_SIZE;
 }
 static uint8_t *xtd_uc_buf, *xtd_uc_wbuf;
 static size_t xtd_uc_wcap;
@@ -2961,10 +2965,13 @@ static int ucache_valid(const void *e)
         return v_of[why];
     }
     if (h->size != alen || h->hflags != env->flags || env->cflags ||
-        (env->kind == TCG_CACHE_KIND_UNIT
-         ? h->pc != env->cs_base + env->rva || h->nreloc
-         : env->id != XTD_COPY_ID || h->pc != env->rva || !h->nreloc ||
-           h->pc >= TARGET_PAGE_SIZE)) {
+        (h->nreloc
+         ? h->pc != (env->rva & ~TARGET_PAGE_MASK) ||
+           (env->kind == TCG_CACHE_KIND_UNIT
+            ? env->cs_base != 0
+            : env->id != XTD_COPY_ID || env->rva >= TARGET_PAGE_SIZE)
+         : env->kind != TCG_CACHE_KIND_UNIT || !env->cs_base ||
+           h->pc != env->cs_base + env->rva)) {
         return TCG_CACHE_V_KEY;
     }
     return TCG_CACHE_V_OK;
@@ -2983,6 +2990,7 @@ typedef struct XtdUcUse {
     XtdRoute *r;
     const TCGCacheImage *img;   /* the entry's image; NULL: none */
     vaddr pc;
+    bool rel;                   /* its records are relative */
     uintptr_t host;
     uint64_t t_use;
 } XtdUcUse;
@@ -2997,8 +3005,8 @@ static bool ucache_use(const TCGCacheEnv *env, void *opaque)
     XtdUnitView v;
     int64_t d;
 
-    if (!u->img) {
-        /* A relative record, in the buffer the files copied it to. */
+    if (u->rel) {
+        /* In the buffer the files copied it to. */
         urec_move((uint8_t *)rec, base);
     }
     urec_layout((const XtdURecHdr *)rec, rec, &v, &bytes);
@@ -3051,7 +3059,8 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
     static uint8_t page[TARGET_PAGE_SIZE];
     TCGCacheImage img;
     TCGCacheSnap *snap;
-    XtdUcUse u = { .r = r, .img = &img, .pc = pc };
+    XtdUcUse u = { .r = r, .img = &img, .pc = pc,
+                   .rel = ucache_rel(pc & TARGET_PAGE_MASK) };
     uint64_t t0 = ticks_now();
     uint32_t kind = TCG_CACHE_KIND_UNIT;
     uint64_t id, rva, cs_base;
@@ -3060,10 +3069,10 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
     if (tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &img)) {
         id = img.id;
         rva = pc - img.base;
-        cs_base = img.base;
+        cs_base = u.rel ? 0 : img.base;
     } else if (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
         xtd_stats.uc_copy_lookups++;
-        if (ucache_far(pc & TARGET_PAGE_MASK)) {
+        if (!u.rel) {
             xtd_stats.uc_copy_far++;
             return 0;
         }
@@ -3116,7 +3125,7 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
     uint64_t t0 = ticks_now();
     TCGCacheImage img;
     TCGCacheEnv key;
-    bool copy = false;
+    bool copy = false, rel = ucache_rel(v->pc & TARGET_PAGE_MASK);
     size_t n;
 
     if (tcg_cache_host->page_image(v->pc & TARGET_PAGE_MASK, &img)) {
@@ -3127,7 +3136,7 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
                 return;
             }
         }
-    } else if (xtd_build_reloc) {
+    } else if (rel && tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
         for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi;
              p += TARGET_PAGE_SIZE) {
             if (!page_eligible(p)) {
@@ -3139,7 +3148,7 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
     } else {
         return;
     }
-    n = urec_write(v, bytes, &xtd_uc_wbuf, &xtd_uc_wcap, copy);
+    n = urec_write(v, bytes, &xtd_uc_wbuf, &xtd_uc_wcap, rel);
     if (n > TCG_CACHE_ART_MAX) {
         xtd_stats.uc_put_big++;
         return;
@@ -3159,8 +3168,8 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
         }
         key = (TCGCacheEnv){
             .kind = TCG_CACHE_KIND_UNIT, .born = qatomic_read(&tcg_cache_born),
-            .id = img.id, .rva = v->pc - img.base, .cs_base = img.base,
-            .flags = v->hflags,
+            .id = img.id, .rva = v->pc - img.base,
+            .cs_base = rel ? 0 : img.base, .flags = v->hflags,
         };
     }
     tcg_cache_sink_put_key(&key, xtd_uc_wbuf, n, get_clock());
@@ -3196,11 +3205,11 @@ static void reloc_build(CPUX86State *env, uint32_t hflags, vaddr pc,
     XtdUnitView v;
     XtdBuild b;
 
-    if (ucache_far(base + d)) {
+    if (!ucache_rel(base + d)) {
         d = -d;
     }
     xtd_reloc_n = 0;
-    if (ucache_far(base + d)) {
+    if (!ucache_rel(base + d)) {
         return;
     }
     for (unsigned i = 0; i < nexcl; i++) {
@@ -3368,13 +3377,10 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
         corpus_rec('E', hflags, pc, base + size - pc, NULL);
     }
     xtd_build_hflags = hflags;
-    /*
-     * Units outside images that may be kept are built to move: their
-     * records hold their addresses less their page's.
-     */
-    xtd_build_reloc = files && tcg_direct_cache == TCG_DIRECT_CACHE_COPIES &&
-                      !ucache_far(base) &&
-                      !tcg_cache_host->page_image(base, &img);
+    /* A unit that may be kept as a relative record is built to move. */
+    xtd_build_reloc = files && ucache_rel(base) &&
+                      (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES ||
+                       tcg_cache_host->page_image(base, &img));
     if (xtd_build_reloc && xtd_test_reloc) {
         reloc_build(env, hflags, pc, bytes, base, size, excl, nexcl);
     }
