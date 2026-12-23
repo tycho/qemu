@@ -74,6 +74,9 @@ typedef enum XtdOp {
     XTD_SHLX,       /* SHLX, SHRX, SARX r32/64, r/m, r */
     XTD_SHRX,
     XTD_SARX,
+    XTD_MULX,       /* MULX r32/64, r, r/m: no flags */
+    XTD_ADCX,       /* ADCX, ADOX r32/64, r/m: CF or OF alone */
+    XTD_ADOX,
     XTD_CRC32,      /* CRC32 r32/64, r/m8 to 64 */
     XTD_XADD,       /* LOCK XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */

@@ -5544,6 +5544,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_BLSR, XTD_BLSR }, { gen_BLSMSK, XTD_BLSMSK },
         { gen_BLSI, XTD_BLSI }, { gen_SHLX, XTD_SHLX },
         { gen_SHRX, XTD_SHRX }, { gen_SARX, XTD_SARX },
+        { gen_MULX, XTD_MULX }, { gen_ADCX, XTD_ADCX }, { gen_ADOX, XTD_ADOX },
         { gen_CRC32, XTD_CRC32 },
         { gen_SHL, XTD_SHL }, { gen_SHR, XTD_SHR }, { gen_SAR, XTD_SAR },
         { gen_Jcc, XTD_JCC }, { gen_JMP, XTD_JMP },

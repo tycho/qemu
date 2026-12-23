@@ -1085,6 +1085,12 @@ static void flag_effects(XtdInsn *in)
     case XTD_INC: case XTD_DEC:
         in->fdef = F_ALL & ~F_C;
         break;
+    case XTD_ADCX:
+        in->fdef = in->fuse = F_C;
+        break;
+    case XTD_ADOX:
+        in->fdef = in->fuse = F_O;
+        break;
     case XTD_BT: case XTD_BTC: case XTD_BTS: case XTD_BTR:
         in->fdef = F_ALL & ~F_Z;        /* ZF kept; all but CF undefined */
         break;
@@ -1769,6 +1775,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return 1u << R_EAX | 1u << R_EDX;
     case XTD_MUL: case XTD_IMUL1:
         return 1u << R_EAX | 1u << R_EDX;
+    case XTD_MULX:
+        return 1u << in->ds.vex_v;
     case XTD_INT:
         return 1u << R_EAX;
     case XTD_STOS:
@@ -5375,6 +5383,86 @@ static bool lower_shx(XtdUnit *u, XtdInsn *in)
         return NO(u);
     }
     emit(u, a64_shiftv(in->op - XTD_SHLX, ot == MO_64, r, s, c));
+    return true;
+}
+
+/*
+ * MULX: the product of rDX and r/m, its low half to VEX.vvvv, then its high
+ * half to the destination, which may be the same register; no flags.
+ */
+static bool lower_mulx(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    int r = greg(u, in, in->d.op[0].n, ot), lo = xtd_gpr[in->ds.vex_v], b, d;
+    bool simm, direct;
+    uint64_t sval;
+
+    if (ot < MO_32 || r < 0 || lo == XTD_RSP ||
+        !operand(u, in, 1, XTD_T1, &b, &simm, &sval) || simm ||
+        !operand(u, in, 2, XTD_T2, &d, &simm, &sval) || simm) {
+        return NO(u);
+    }
+    if (ot == MO_32) {
+        emit(u, a64_umull(XTD_T2, b, d));
+        emit(u, a64_mov_r(false, lo, XTD_T2));
+        emit(u, a64_lsr_i(true, r, XTD_T2, 32));
+        return true;
+    }
+    direct = r == lo || (r != b && r != d);
+    emit(u, a64_umulh(direct ? r : XTD_T2, b, d));
+    if (r != lo) {
+        emit(u, a64_madd(true, lo, b, d, A64_ZR));
+        if (!direct) {
+            emit(u, a64_mov_r(true, r, XTD_T2));
+        }
+    }
+    return true;
+}
+
+/*
+ * ADCX and ADOX: ADC with CF, or OF, as its carry in and out, the other
+ * flags kept.  ADCX is ADCS if none of NZCV's others is live.  Otherwise
+ * the sum leaves the flags, and the carry out of its top bit, the majority
+ * of a, b and the sum's complement there, goes into C or V by RMIF.
+ */
+static bool lower_adcox(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, cx = in->op == XTD_ADCX;
+    bool want = in->flive & in->fdef;
+    bool keep = in->flive & F_NZCV & ~in->fdef;
+    int r = greg(u, in, in->d.op[0].n, ot), a, b;
+    bool simm;
+    uint64_t sval;
+
+    if (ot < MO_32 || r < 0 ||
+        !operand(u, in, 1, XTD_T1, &a, &simm, &sval) || simm ||
+        !operand(u, in, 2, XTD_T2, &b, &simm, &sval) || simm) {
+        return NO(u);
+    }
+    if (cx && !u->c_normal) {
+        cfinv(u, CF_ADC);
+        u->c_normal = true;
+    }
+    if (cx && !(want && keep)) {
+        emit(u, a64_adc(want ? 1 : 0, sf, r, a, b));
+        return true;
+    }
+    if (want) {
+        emit(u, a64_logic_r(0, sf, XTD_T1, a, b));
+        emit(u, a64_logic_r(1, sf, XTD_T3, a, b));
+    }
+    if (cx) {
+        emit(u, a64_adc(0, sf, r, a, b));
+    } else {
+        emit(u, a64_addsub_r(0, sf, r, a, b, A64_LSL, 0));
+        emit(u, a64_csinc(sf, r, r, r, A64_VC));
+    }
+    if (want) {
+        emit(u, a64_bic(sf, XTD_T3, XTD_T3, r));
+        emit(u, a64_logic_r(1, sf, XTD_T1, XTD_T1, XTD_T3));
+        emit(u, a64_rmif(XTD_T1, (sf ? 63 : 31) - cx, cx ? 2 : 1));
+    }
     return true;
 }
 
@@ -11715,6 +11803,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_BEXTR] = "bextr", [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
         [XTD_BLSR] = "bls", [XTD_BLSMSK] = "bls", [XTD_BLSI] = "bls",
         [XTD_SHLX] = "shx", [XTD_SHRX] = "shx", [XTD_SARX] = "shx",
+        [XTD_MULX] = "mulx", [XTD_ADCX] = "adcox", [XTD_ADOX] = "adcox",
         [XTD_CRC32] = "crc32",
     };
 
@@ -11853,6 +11942,10 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_bls(u, in);
     case XTD_SHLX: case XTD_SHRX: case XTD_SARX:
         return lower_shx(u, in);
+    case XTD_MULX:
+        return lower_mulx(u, in);
+    case XTD_ADCX: case XTD_ADOX:
+        return lower_adcox(u, in);
     case XTD_CRC32:
         return lower_crc32(u, in);
     case XTD_MUL: case XTD_IMUL1:
@@ -13674,6 +13767,8 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
         return F_A | F_P;
     case XTD_INC: case XTD_DEC:
         return undef & F_C;
+    case XTD_ADCX: case XTD_ADOX:
+        return undef & ~(in->op == XTD_ADCX ? F_C : F_O);
     case XTD_IMUL3:
         return F_S | F_Z | F_A | F_P;
     case XTD_SHLD: case XTD_SHRD:
