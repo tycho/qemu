@@ -50,6 +50,8 @@
 #include "accel/tcg/dispatch.h"
 #include "user/cpu_loop.h"
 #include "user/page-protection.h"
+#include "accel/tcg/internal-common.h"
+#include "accel/tcg/tb-internal.h"
 #include "host/cpuinfo.h"
 #include "tcg/tcg-cache.h"
 #include "target/i386/tcg/direct/direct.h"
@@ -402,7 +404,7 @@ typedef struct XtDirectThread {
      */
     uint8_t lean;
     struct {
-        bool pending, cross, maperr, replay;
+        bool pending, cross, maperr, replay, tracked;
         uint32_t code;
         vaddr addr;
         MMUAccessType access;
@@ -912,6 +914,7 @@ static unsigned __stdcall prefault_main(void *arg)
     if (xt_internal_stopping()) {
         xt_internal_park();
     }
+    xt_track_own_thread();
 #ifdef TARGET_X86_64
     xt_rcu_ensure();
 #else
@@ -1546,7 +1549,18 @@ static void corpus_page(vaddr page, const uint8_t *bytes)
     }
 }
 
-/* Executable, mapped, never writable: the guest's stores can't change it. */
+/* x-smc=track: the guest's next store to PAGE is reported (track.c). */
+static bool page_tracked(vaddr page)
+{
+    return tcg_smc_track &&
+           (page_get_flags(page) & (PAGE_WRITE_ORG | PAGE_WRITE)) ==
+           PAGE_WRITE_ORG;
+}
+
+/*
+ * Executable, mapped, and never writable, so that the guest's stores can't
+ * change it, or tracked.
+ */
 static bool page_eligible(vaddr page)
 {
     int f;
@@ -1557,7 +1571,28 @@ static bool page_eligible(vaddr page)
     f = page_get_flags(page);
     return (f & (PAGE_VALID | PAGE_EXEC | PAGE_READ)) ==
            (PAGE_VALID | PAGE_EXEC | PAGE_READ) &&
-           !(f & (PAGE_WRITE | PAGE_WRITE_ORG));
+           (!(f & (PAGE_WRITE | PAGE_WRITE_ORG)) || page_tracked(page));
+}
+
+/* Whether PAGE, not eligible, may be once it is tracked. */
+static bool page_trackable(vaddr page)
+{
+    const int rwx = PAGE_VALID | PAGE_EXEC | PAGE_READ | PAGE_WRITE;
+
+    return tcg_smc_track && page <= guest_addr_max && !xt_is_ec_code(page) &&
+           (page_get_flags(page) & rwx) == rwx && tcg_smc_tracker->wants(page);
+}
+
+/*
+ * PAGE eligible, tracked for it if need be: before the code there is read,
+ * so that no store after that is missed.  Under the mmap lock.
+ */
+static bool page_admit(vaddr page)
+{
+    if (!page_eligible(page) && page_trackable(page)) {
+        tb_lock_page0(page);
+    }
+    return page_eligible(page);
 }
 
 NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
@@ -3275,6 +3310,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     uintptr_t host;
     XtdSync y = { 0 };
     TCGCacheImage img;
+    bool files;
 
     r = route_find(pc, true);
     if (!r) {
@@ -3299,13 +3335,15 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
         return host;
     }
     xtd_build_check = check;
-    if (!check && ucache_on()) {
+    /* A tracked page's code is the program's own, and may change yet. */
+    files = !check && !page_tracked(base) && ucache_on();
+    if (files) {
         host = ucache_get(r, pc, hflags);
         if (host) {
             return host;
         }
     }
-    if (!check && page_eligible(base + TARGET_PAGE_SIZE)) {
+    if (!check && page_admit(base + TARGET_PAGE_SIZE)) {
         size *= 2;
     }
     if (!xt_code_read(bytes, base, size)) {
@@ -3334,8 +3372,8 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
      * Units outside images that may be kept are built to move: their
      * records hold their addresses less their page's.
      */
-    xtd_build_reloc = !check && tcg_direct_cache == TCG_DIRECT_CACHE_COPIES &&
-                      ucache_on() && !ucache_far(base) &&
+    xtd_build_reloc = files && tcg_direct_cache == TCG_DIRECT_CACHE_COPIES &&
+                      !ucache_far(base) &&
                       !tcg_cache_host->page_image(base, &img);
     if (xtd_build_reloc && xtd_test_reloc) {
         reloc_build(env, hflags, pc, bytes, base, size, excl, nexcl);
@@ -3368,7 +3406,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
                                          b.hi - b.lo);
     }
     host = publish(r, &v, &b);
-    if (!check && host != XTD_TCG && !nexcl && ucache_on()) {
+    if (files && host != XTD_TCG && !nexcl) {
         ucache_put(&v, bytes + (b.lo - base), bytes);
     }
     return host;
@@ -3447,6 +3485,7 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
         bool ok;
 
         if (!page_eligible(pc & TARGET_PAGE_MASK) &&
+            !page_trackable(pc & TARGET_PAGE_MASK) &&
             !page_checkable(pc & TARGET_PAGE_MASK)) {
             xtd_stats.declined_page++;
             *why = XTD_END_PAGE;
@@ -3467,7 +3506,7 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
              * changed since the check above would miss that change's
              * invalidation.
              */
-            ok = page_eligible(pc & TARGET_PAGE_MASK);
+            ok = page_admit(pc & TARGET_PAGE_MASK);
             if (ok || page_checkable(pc & TARGET_PAGE_MASK)) {
                 host = build_unit(t, pc, !ok);
                 ok = true;
@@ -3708,7 +3747,8 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
                                                      : f->access;
             d->f.maperr = !(page_get_flags(f->addr) & PAGE_VALID);
             d->f.live = rc->live & ~(XTD_REC_REPLAY | XTD_REC_RMW);
-            d->f.replay = rc->live & XTD_REC_REPLAY;
+            d->f.tracked = f->tracked;
+            d->f.replay = f->tracked || (rc->live & XTD_REC_REPLAY);
             qatomic_inc(&xtd_stats.faults);
             return rc->stub;
         }
@@ -4464,8 +4504,12 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
              * where x86 leaves the elements before it loaded.  TCG runs
              * the instruction, then units go on, and a fault is raised
              * at its own instruction with its own state.  A guard the
-             * fault took is put back for that.
+             * fault took is put back for that.  A store to a tracked page
+             * runs in a block of one instruction, which it may change.
              */
+            if (d->f.tracked) {
+                cs->cflags_next_tb = 1 | CF_NOIRQ | curr_cflags(cs);
+            }
             qatomic_inc(&xtd_stats.pairs);
             d->tcg_once = env->eip;
             end = XTD_END_ONCE;

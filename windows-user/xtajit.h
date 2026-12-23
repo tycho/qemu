@@ -127,6 +127,7 @@ typedef struct XtFault {
     XtFaultKind kind;
     uint32_t code;          /* the native exception code */
     bool is_write;
+    bool tracked;           /* the first store to a tracked page */
     MMUAccessType access;
     vaddr addr;
     uintptr_t host_pc;      /* for cpu_restore_state, 0 for none */
@@ -640,6 +641,7 @@ typedef struct XtUnprotect {
 int xt_find_protected(void *opaque, vaddr start, vaddr end, int flags);
 void xt_mem_forget(int kind, ULONG prot, vaddr start, vaddr len);
 void xt_note_flush(const void *addr, SIZE_T len);
+void xt_note_dirty(void *addr, SIZE_T len);
 void xt_note_alloc(void *addr, SIZE_T len, ULONG type, ULONG prot, BOOL after,
                    NTSTATUS status);
 void xt_note_protect(void *addr, SIZE_T len, ULONG prot, BOOL after,
@@ -660,6 +662,53 @@ void xt_processor_info(void *info, USHORT arch);
  */
 bool xt_adapter_begin(void);
 void xt_adapter_end(bool began);
+
+/* track.c: Windows' reports of writes to executable pages (x-smc=track) */
+typedef struct XtTrackStats {
+    uint64_t tracked;           /* pages, each time */
+    uint64_t writes, foreign;   /* reported stores; to pages QEMU hasn't */
+    uint64_t own;               /* blocks of the engine's own code buffers */
+    uint64_t notes;             /* writes by the kernel, reported after */
+    uint64_t paused, resumed;   /* pages sent back to checks, and ended */
+} XtTrackStats;
+extern XtTrackStats xt_track_stats;
+/* Labels in touch()'s code. */
+extern const char xt_touch_start[], xt_touch_end[], xt_touch_failed[];
+void xt_track_init(void);
+void xt_track_report(void);
+void xt_track_tick(void);
+/* Whether ER is the first store to a tracked page. */
+bool xt_track_fault(const EXCEPTION_RECORD *er);
+/* A store to a tracked page: page_unprotect's result, never 0. */
+int xt_track_write(CPUState *cs, vaddr addr, uintptr_t pc);
+/* ... to one of the engine's code buffers, which may be written now. */
+bool xt_track_own(uintptr_t addr);
+void xt_track_own_thread(void);
+/* A note of a write by the kernel: true if it was the start-up test's. */
+bool xt_track_note(uintptr_t addr);
+void xt_track_noted(vaddr start, vaddr last);
+void xt_track_flushed(vaddr start, vaddr last);
+/*
+ * A fault of track.c's own guarded store: *PC moved past it.  Before any
+ * state of the thread's is looked at.
+ */
+bool xt_touch_take(EXCEPTION_RECORD *er, uint64_t *pc);
+/* 0 while nothing is queued for this process's emulator. */
+extern const uint32_t *xt_work_head;
+/* The delivery of what is, through the notifications; or NULL. */
+extern void (*xt_work)(void);
+extern uint32_t xt_work_busy;
+void xt_work_ask(void);
+
+/* Whether writes to tracked pages have yet to be heard of (xt_work_ask). */
+static inline bool xt_work_due(void)
+{
+    return unlikely(qatomic_load_acquire(xt_work_head) ||
+                    qatomic_read(&xt_work_busy));
+}
+#ifndef TARGET_X86_64
+void xt_track_late(void);
+#endif
 
 /* runtime.c: the guest's protection of pages QEMU write-protected */
 ULONG xt_guest_prot(uintptr_t page);
@@ -911,6 +960,8 @@ G_NORETURN void xt_direct_resume(XtThread *t);
  */
 void xt_direct_kept_top(XtThread *t, uint64_t top);
 G_NORETURN void xt_ec_direct_depart(XtThread *t, uintptr_t sp);
+/* Raised whenever units go: what an activation holds may be stale. */
+extern uint32_t xtd_gen;
 bool xt_direct_pc(uintptr_t pc);
 uintptr_t xt_direct_fault(XtThread *t, const XtFault *f);
 bool xt_direct_ring_fault(XtThread *t, vaddr addr, XtNativeContext *ctx);
