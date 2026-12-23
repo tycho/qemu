@@ -868,8 +868,10 @@ int page_unprotect(CPUState *cpu, tb_page_addr_t address, uintptr_t pc)
          */
         if (pc && cpu->cc->tcg_ops->precise_smc) {
             TranslationBlock *current_tb = tcg_tb_lookup(pc);
-            if (current_tb) {
-                current_tb_invalidated = tb_cflags(current_tb) & CF_INVALID;
+            if (current_tb && (tb_cflags(current_tb) & CF_INVALID)) {
+                /* As tb_invalidate_phys_page_unwind does for its caller. */
+                current_tb_invalidated = true;
+                cpu_restore_state(cpu, pc);
             }
         }
     } else {
