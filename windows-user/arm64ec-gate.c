@@ -1023,7 +1023,8 @@ void xt_gate_report(char *line, size_t size)
 }
 
 /*
- * G's thread ended, or will, unsafely: its record is never reclaimed.
+ * G's thread ended, or will, unsafely: its record is never reclaimed,
+ * unless it already has been (G kept: it is only marked as counted).
  * Whether this call quarantined it (it wasn't, and isn't being retired).
  */
 bool xt_gate_quarantine(XtGate *g)
@@ -1032,7 +1033,8 @@ bool xt_gate_quarantine(XtGate *g)
 
     do {
         r = qatomic_read(&g->ret);
-        if ((r & RET_STATE) != RET_LIVE || (r & RET_QUARANTINED)) {
+        if (((r & RET_STATE) != RET_LIVE && (r & RET_STATE) != RET_RETIRED) ||
+            (r & RET_QUARANTINED)) {
             return false;
         }
     } while (qatomic_cmpxchg(&g->ret, r, r | RET_QUARANTINED) != r);
