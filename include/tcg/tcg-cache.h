@@ -706,7 +706,8 @@ typedef struct TCGCacheStats {
     uint64_t flushes, inj_promote, copies, checks, guard_lost;
     /* Files */
     uint64_t file_lookups, file_hits, file_reject[TCG_CACHE_V_MAX];
-    uint64_t sink_put, sink_dropped, published, publish_fail, publish_ns;
+    uint64_t sink_put, sink_raw, sink_dropped;
+    uint64_t published, publish_fail, publish_ns;
     uint64_t snaps, snap_skipped, snap_files, startup_ns, refresh_ns;
     uint64_t open_waits, open_wait_ns, asks, ask_late, ask_ns;
     uint64_t opens, open_ns, publish_busy, publish_bytes, img_full;

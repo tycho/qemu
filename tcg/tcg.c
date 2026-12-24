@@ -13976,6 +13976,9 @@ void tcg_expand_vec_op(TCGOpcode o, TCGType t, unsigned e, TCGArg a0, ...)
 #endif
 
 #include "tcg-cache.c.inc"
+#ifdef CONFIG_USER_ONLY
+#include "tcg-cache-pack.c.inc"
+#endif
 #include "tcg-cache-file.c.inc"
 #ifdef CONFIG_USER_ONLY
 #include "tcg-cache-images.c.inc"
