@@ -4744,7 +4744,7 @@ static bool rmw_out(XtdUnit *u, XtdInsn *in, MemOp ot, int res)
  * stored before any flag is written, so that the store's record leaves
  * with the flags as they were.
  */
-static bool lower_incdec(XtdUnit *u, XtdInsn *in)
+static bool lower_incdec(XtdUnit *u, XtdInsn *in, int i)
 {
     MemOp ot = in->d.op[0].ot;
     bool sf = ot == MO_64, narrow = ot < MO_32, mem = in->d.op[0].has_ea;
@@ -4752,6 +4752,7 @@ static bool lower_incdec(XtdUnit *u, XtdInsn *in)
     uint8_t want = in->flive & in->fdef;
     bool nzv = want & (F_Z | F_S | F_O), keep_c = in->flive & F_C;
     int op = in->op == XTD_INC ? 0 : 2;
+    uint8_t later = 0;
     uint32_t one = 0;
     int a, r;
 
@@ -4760,6 +4761,14 @@ static bool lower_incdec(XtdUnit *u, XtdInsn *in)
         r = greg(u, in, in->d.op[0].n, ot);
         emit(u, a64_addsub_i(op, sf, r, r, 1, false));
         return true;
+    }
+    if (!mem && !narrow && !dt_off("incpa")) {
+        /* PF and AF for the exports alone: a recipe, from the result. */
+        later = want & ~in->freal & F_PA;
+        if (later && (exported_soon(u, i) || joined_soon(u, i, later))) {
+            later = 0;
+        }
+        want &= ~later;
     }
     if (lock) {
         /* LOCK INC/DEC [m]: an atomic add of 1 or -1, the old value in a. */
@@ -4814,6 +4823,9 @@ static bool lower_incdec(XtdUnit *u, XtdInsn *in)
     }
     if (want & F_P) {
         emit(u, a64_mov_r(sf, XTD_PF, r));
+    }
+    if (later) {
+        defer(u, later, op ? 6 : 5, sf, r, -1, -1, true, 1, 0);
     }
     return true;
 }
@@ -12726,7 +12738,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
     case XTD_IMUL3:
         return lower_imul(u, in, i);
     case XTD_INC: case XTD_DEC:
-        return lower_incdec(u, in);
+        return lower_incdec(u, in, i);
     case XTD_XADD:
         return lower_xadd(u, in);
     case XTD_CMPXCHG:
