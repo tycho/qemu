@@ -944,14 +944,18 @@ void HELPER(fbst_ST0)(CPUX86State *env, target_ulong ptr)
  * the interval [-1/64, 1/64].
  */
 #define f2xm1_coeff_0 make_floatx80(0x3ffe, 0xb17217f7d1cf79acULL)
-#define f2xm1_coeff_0_low make_floatx80(0xbfbc, 0xd87edabf495b3762ULL)
-#define f2xm1_coeff_1 make_floatx80(0x3ffc, 0xf5fdeffc162c7543ULL)
-#define f2xm1_coeff_2 make_floatx80(0x3ffa, 0xe35846b82505fcc7ULL)
-#define f2xm1_coeff_3 make_floatx80(0x3ff8, 0x9d955b7dd273b899ULL)
-#define f2xm1_coeff_4 make_floatx80(0x3ff5, 0xaec3ff3c4ef4ac0cULL)
-#define f2xm1_coeff_5 make_floatx80(0x3ff2, 0xa184897c3a7f0de9ULL)
-#define f2xm1_coeff_6 make_floatx80(0x3fee, 0xffe634d0ec30d504ULL)
-#define f2xm1_coeff_7 make_floatx80(0x3feb, 0xb160111d2db515e4ULL)
+
+/* The low part of coefficient 0, then the other coefficients. */
+static const floatx80 f2xm1_poly[] = {
+    make_floatx80_init(0xbfbc, 0xd87edabf495b3762ULL),
+    make_floatx80_init(0x3ffc, 0xf5fdeffc162c7543ULL),
+    make_floatx80_init(0x3ffa, 0xe35846b82505fcc7ULL),
+    make_floatx80_init(0x3ff8, 0x9d955b7dd273b899ULL),
+    make_floatx80_init(0x3ff5, 0xaec3ff3c4ef4ac0cULL),
+    make_floatx80_init(0x3ff2, 0xa184897c3a7f0de9ULL),
+    make_floatx80_init(0x3fee, 0xffe634d0ec30d504ULL),
+    make_floatx80_init(0x3feb, 0xb160111d2db515e4ULL),
+};
 
 struct f2xm1_data {
     /*
@@ -1237,20 +1241,8 @@ void HELPER(f2xm1)(CPUX86State *env)
              * Compute the lower parts of a polynomial expansion for
              * (2^y - 1) / y.
              */
-            accum = floatx80_mul(f2xm1_coeff_7, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_6, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_5, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_4, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_3, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_2, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_1, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_0_low, accum, &env->fp_status);
+            accum = floatx80_poly(f2xm1_poly, ARRAY_SIZE(f2xm1_poly), y,
+                                  &env->fp_status);
 
             /*
              * The full polynomial expansion is f2xm1_coeff_0 + accum
@@ -1365,12 +1357,16 @@ void HELPER(fptan)(CPUX86State *env)
  * exactly 1.)
  */
 #define fpatan_coeff_0 make_floatx80(0x3fff, 0x8000000000000000ULL)
-#define fpatan_coeff_1 make_floatx80(0xbffd, 0xaaaaaaaaaaaaaa43ULL)
-#define fpatan_coeff_2 make_floatx80(0x3ffc, 0xccccccccccbfe4f8ULL)
-#define fpatan_coeff_3 make_floatx80(0xbffc, 0x92492491fbab2e66ULL)
-#define fpatan_coeff_4 make_floatx80(0x3ffb, 0xe38e372881ea1e0bULL)
-#define fpatan_coeff_5 make_floatx80(0xbffb, 0xba2c0104bbdd0615ULL)
-#define fpatan_coeff_6 make_floatx80(0x3ffb, 0x9baf7ebf898b42efULL)
+
+/* The coefficients after coefficient 0. */
+static const floatx80 fpatan_poly[] = {
+    make_floatx80_init(0xbffd, 0xaaaaaaaaaaaaaa43ULL),
+    make_floatx80_init(0x3ffc, 0xccccccccccbfe4f8ULL),
+    make_floatx80_init(0xbffc, 0x92492491fbab2e66ULL),
+    make_floatx80_init(0x3ffb, 0xe38e372881ea1e0bULL),
+    make_floatx80_init(0xbffb, 0xba2c0104bbdd0615ULL),
+    make_floatx80_init(0x3ffb, 0x9baf7ebf898b42efULL),
+};
 
 struct fpatan_data {
     /* High and low parts of atan(x).  */
@@ -1716,16 +1712,8 @@ void HELPER(fpatan)(CPUX86State *env)
                                                    &env->fp_status);
 
                 /* Compute the lower parts of the polynomial expansion.  */
-                accum = floatx80_mul(fpatan_coeff_6, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_5, accum, &env->fp_status);
-                accum = floatx80_mul(accum, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_4, accum, &env->fp_status);
-                accum = floatx80_mul(accum, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_3, accum, &env->fp_status);
-                accum = floatx80_mul(accum, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_2, accum, &env->fp_status);
-                accum = floatx80_mul(accum, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_1, accum, &env->fp_status);
+                accum = floatx80_poly(fpatan_poly, ARRAY_SIZE(fpatan_poly),
+                                      z2, &env->fp_status);
                 accum = floatx80_mul(accum, z2, &env->fp_status);
 
                 /*
@@ -1968,16 +1956,20 @@ void HELPER(fprem)(CPUX86State *env)
  * interval [sqrt(2)/2, sqrt(2)].
  */
 #define fyl2x_coeff_0 make_floatx80(0x4000, 0xb8aa3b295c17f0bcULL)
-#define fyl2x_coeff_0_low make_floatx80(0xbfbf, 0x834972fe2d7bab1bULL)
-#define fyl2x_coeff_1 make_floatx80(0x3ffe, 0xf6384ee1d01febb8ULL)
-#define fyl2x_coeff_2 make_floatx80(0x3ffe, 0x93bb62877cdfa2e3ULL)
-#define fyl2x_coeff_3 make_floatx80(0x3ffd, 0xd30bb153d808f269ULL)
-#define fyl2x_coeff_4 make_floatx80(0x3ffd, 0xa42589eaf451499eULL)
-#define fyl2x_coeff_5 make_floatx80(0x3ffd, 0x864d42c0f8f17517ULL)
-#define fyl2x_coeff_6 make_floatx80(0x3ffc, 0xe3476578adf26272ULL)
-#define fyl2x_coeff_7 make_floatx80(0x3ffc, 0xc506c5f874e6d80fULL)
-#define fyl2x_coeff_8 make_floatx80(0x3ffc, 0xac5cf50cc57d6372ULL)
-#define fyl2x_coeff_9 make_floatx80(0x3ffc, 0xb1ed0066d971a103ULL)
+
+/* The low part of coefficient 0, then the other coefficients. */
+static const floatx80 fyl2x_poly[] = {
+    make_floatx80_init(0xbfbf, 0x834972fe2d7bab1bULL),
+    make_floatx80_init(0x3ffe, 0xf6384ee1d01febb8ULL),
+    make_floatx80_init(0x3ffe, 0x93bb62877cdfa2e3ULL),
+    make_floatx80_init(0x3ffd, 0xd30bb153d808f269ULL),
+    make_floatx80_init(0x3ffd, 0xa42589eaf451499eULL),
+    make_floatx80_init(0x3ffd, 0x864d42c0f8f17517ULL),
+    make_floatx80_init(0x3ffc, 0xe3476578adf26272ULL),
+    make_floatx80_init(0x3ffc, 0xc506c5f874e6d80fULL),
+    make_floatx80_init(0x3ffc, 0xac5cf50cc57d6372ULL),
+    make_floatx80_init(0x3ffc, 0xb1ed0066d971a103ULL),
+};
 
 /*
  * Compute an approximation of log2(1+arg), where 1+arg is in the
@@ -2046,24 +2038,8 @@ static void helper_fyl2x_common(CPUX86State *env, floatx80 arg, int32_t *exp,
                                        t2sig0, t2sig1, &env->fp_status);
 
     /* Compute the lower parts of the polynomial expansion.  */
-    accum = floatx80_mul(fyl2x_coeff_9, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_8, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_7, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_6, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_5, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_4, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_3, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_2, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_1, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_0_low, accum, &env->fp_status);
+    accum = floatx80_poly(fyl2x_poly, ARRAY_SIZE(fyl2x_poly), t2,
+                          &env->fp_status);
 
     /*
      * The full polynomial expansion is fyl2x_coeff_0 + accum (where

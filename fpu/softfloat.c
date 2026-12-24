@@ -2313,6 +2313,22 @@ floatx80_mul(floatx80 a, floatx80 b, float_status *status)
     return floatx80_round_pack_canonical(&pa, status);
 }
 
+floatx80 floatx80_poly(const floatx80 *c, int n, floatx80 x,
+                       float_status *status)
+{
+    floatx80 r = c[--n];
+
+    while (n--) {
+        if (unlikely(!floatx80_fast_mul(&r, r, x, status))) {
+            r = floatx80_mul(r, x, status);
+        }
+        if (unlikely(!floatx80_fast_addsub(&r, c[n], r, status, false))) {
+            r = floatx80_add(c[n], r, status);
+        }
+    }
+    return r;
+}
+
 /*
  * Fused multiply-add
  */
