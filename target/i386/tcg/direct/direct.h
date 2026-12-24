@@ -8,6 +8,8 @@
 #ifndef XTD_DIRECT_H
 #define XTD_DIRECT_H
 
+#define XTD_MAX_INSNS   512     /* the most guest instructions of a unit */
+
 typedef struct X86DecodedInsn X86DecodedInsn;
 
 /* The operations the direct translator lowers, as the decoder names them. */

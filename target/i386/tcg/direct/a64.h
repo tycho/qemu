@@ -194,6 +194,15 @@ static inline uint32_t a64_rmif(int rn, unsigned rot, unsigned mask)
     return 0xba000400 | (rot << 15) | (rn << 5) | mask;
 }
 
+/*
+ * AXFLAG (FEAT_FlagM2): an FP compare's flags into x86's, C as !CF: less
+ * 0000, equal 0110, greater 0010, unordered 0100
+ */
+static inline uint32_t a64_axflag(void)
+{
+    return 0xd500405f;
+}
+
 /* SETF8/SETF16 wn (FEAT_FlagM): N, Z, V of an 8- or 16-bit result; C kept */
 static inline uint32_t a64_setf(bool sixteen, int rn)
 {
@@ -986,6 +995,12 @@ static inline uint32_t a64_stp_q(int rt, int rt2, int rn, int imm)
 {
     return 0xad000000 | (((imm / 16) & 0x7f) << 15) | (rt2 << 10) |
            (rn << 5) | rt;
+}
+
+/* LDP Qt, Qt2, [Rn, #IMM], as a64_stp_q */
+static inline uint32_t a64_ldp_q(int rt, int rt2, int rn, int imm)
+{
+    return a64_stp_q(rt, rt2, rn, imm) | (1u << 22);
 }
 
 /* MUL Vd, Vn, Vm, 128-bit: SIZE 1 h, 2 s */
