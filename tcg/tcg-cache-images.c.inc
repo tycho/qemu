@@ -915,6 +915,7 @@ static bool dir_publish(const void *buf, size_t len, bool exit,
     }
     if (!tcg_upkeep_room(&dir_upkeep)) {
         tcg_cache_stats.publish_no_room++;
+        dir_account(0, exit);
         return true;
     }
     for (int try = 0; try < DIR_BUSY_TRIES && done; try++) {

@@ -14,6 +14,9 @@
  * image that goes takes only names with it: whoever has its files mapped
  * keeps them.  A removal can stop anywhere, and the next one goes on.
  *
+ * With too little free, nothing is written, and the budget shrinks until
+ * there is enough again.
+ *
  * What the stores take is kept in a file, "upkeep", which each process
  * adds to as it writes.  Only once that passes the budget, or is a week
  * old, does a process look at them all.  Every lock is only tried.
@@ -27,7 +30,10 @@
 typedef struct TCGUpkeep {
     const TCGStoreOps *ops;
     void *root;             /* the cache's directory */
-    /* The budget: a tenth of what is free and the cache, within these. */
+    /*
+     * The budget: a tenth of what is free and the cache, within these,
+     * unless free_min is not met.
+     */
     uint64_t min, max;
     uint64_t free_min;      /* nothing is written with less free */
     int again;              /* the seconds between two looks, at least */

@@ -309,6 +309,50 @@ static void test_budget(void)
     root_free(&u, path);
 }
 
+/* Too little free: the stores give way, the oldest first. */
+static void test_short(void)
+{
+    TCGUpkeep u;
+    char *path = root_new(&u);
+    char id[] = "0000000000000000";
+
+    u.min = u.max = 2000 * KIB;
+    u.free_min = 1000 * KIB;
+    for (int i = 0; i < 10; i++) {
+        id[15] = '0' + i;
+        image_make(&u, path, V1, FP("0a"), id, 100 * KIB, (10 - i) * DAY);
+    }
+    space_free = 1000 * KIB;
+    tcg_upkeep_look(&u);
+    g_assert_cmpuint(u.removed, ==, 0);
+    /* 100 KiB missing: 900 may stay, so an eighth less do. */
+    space_free = 900 * KIB;
+    g_assert_false(tcg_upkeep_room(&u));
+    clock_now += 100;
+    g_assert_true(tcg_upkeep_wrote(&u, 0));
+    tcg_upkeep_look(&u);
+    g_assert_cmpuint(u.total, ==, 700 * KIB);
+    g_assert_false(there(path, V1, FP("0a"), "0000000000000002"));
+    g_assert_true(there(path, V1, FP("0a"), "0000000000000003"));
+    space_free += 300 * KIB;
+    clock_now += 100;
+    g_assert_true(tcg_upkeep_room(&u));
+    g_assert_false(tcg_upkeep_wrote(&u, 0));
+    /* Nothing free, not even without them: a tenth of all there is. */
+    space_free = 200 * KIB;
+    g_assert_true(tcg_upkeep_wrote(&u, 0));
+    u.free_min = 5 * MIB;
+    space_free = 800 * KIB;
+    tcg_upkeep_look(&u);
+    g_assert_cmpuint(u.total, ==, 100 * KIB);
+    g_assert_true(there(path, V1, FP("0a"), "0000000000000009"));
+    /* And that is enough, though there still is no room. */
+    space_free += 600 * KIB;
+    clock_now += 100;
+    g_assert_false(tcg_upkeep_wrote(&u, 0));
+    root_free(&u, path);
+}
+
 /* What a cache wouldn't have made stays, and what holds it. */
 static void test_others(void)
 {
@@ -798,6 +842,7 @@ int main(int argc, char **argv)
     g_test_add_func("/cache-upkeep/tally", test_tally);
     g_test_add_func("/cache-upkeep/oldest", test_oldest);
     g_test_add_func("/cache-upkeep/budget", test_budget);
+    g_test_add_func("/cache-upkeep/short", test_short);
     g_test_add_func("/cache-upkeep/others", test_others);
     g_test_add_func("/cache-upkeep/in-use", test_in_use);
     g_test_add_func("/cache-upkeep/filled-anew", test_filled_anew);

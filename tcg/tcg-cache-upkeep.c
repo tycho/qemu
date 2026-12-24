@@ -42,11 +42,22 @@ bool tcg_upkeep_room(const TCGUpkeep *u)
     return u->ops->space(u->root) >= u->free_min;
 }
 
+/*
+ * What the stores may take, now that they take @total.  Where less is free
+ * than there should be, no more than leaves that much, however small; but a
+ * tenth stays, for the programs in use: on a disk that others fill, less
+ * and less of it.
+ */
 static uint64_t budget(const TCGUpkeep *u, uint64_t total)
 {
-    uint64_t space = u->ops->space(u->root);
+    uint64_t space = u->ops->space(u->root), all = space + total;
+    uint64_t most = MAX(u->min, MIN(u->max, all / 10));
 
-    return MAX(u->min, MIN(u->max, (space + total) / 10));
+    if (space < u->free_min) {
+        most = MIN(most, MAX(all / 10,
+                             all > u->free_min ? all - u->free_min : 0));
+    }
+    return most;
 }
 
 /* Whether @then is @s seconds past, or ahead: the clock was set back. */
