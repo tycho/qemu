@@ -11288,25 +11288,40 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
 
 /*
  * VPMOVMSKB, VMOVMSKPS and VMOVMSKPD r32, ymm: the low half's sign bits,
- * then the upper's.
+ * then the upper's, summed as one vector's.
  */
 static bool avx_movmsk(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = in->d.op;
-    int s = xreg(&o[2]), sz = msk_size(in), w, g;
+    int s = xreg(&o[2]), sz = msk_size(in), w, g, h;
 
     if (s < 0 || o[0].unit != X86_OP_INT || o[0].has_ea) {
         return NO(u);
     }
-    w = msk_weights(u, sz);
+    /* PS's signs packed into halfwords, PD's into words. */
+    w = sz == 2 ? vcache_lit(u, 0x0008000400020001ull, 0x0080004000200010ull)
+                : msk_weights(u, sz ? 2 : 0);
     vconv(u, s, VF_X);
     if (u->vfail) {
         return NO(u);
     }
     g = xtd_gpr[o[0].n];
-    msk_bits(u, sz, u->vs.x[s].loc, w, g);
-    msk_bits(u, sz, yr(u, s, XTD_VT0), w, XTD_T1);
-    emit(u, a64_logic_rs(1, false, g, g, XTD_T1, A64_LSL, 16 >> sz));
+    h = yr(u, s, XTD_VT0);
+    if (sz) {
+        emit(u, a64_uzp(true, sz - 1, XTD_VT0, u->vs.x[s].loc, h));
+        emit(u, a64_cmlt0(sz - 1, XTD_VT0, XTD_VT0));
+        emit(u, a64_v3(0, XTD_VT0, XTD_VT0, w));
+        emit(u, a64_addv(sz - 1, XTD_VT0, XTD_VT0));
+    } else {
+        emit(u, a64_cmlt0(0, XTD_VT1, h));
+        emit(u, a64_cmlt0(0, XTD_VT0, u->vs.x[s].loc));
+        emit(u, a64_v3(0, XTD_VT1, XTD_VT1, w));
+        emit(u, a64_v3(0, XTD_VT0, XTD_VT0, w));
+        emit(u, a64_addp(0, XTD_VT0, XTD_VT0, XTD_VT1));
+        emit(u, a64_addp(0, XTD_VT0, XTD_VT0, XTD_VT0));
+        emit(u, a64_addp(0, XTD_VT0, XTD_VT0, XTD_VT0));
+    }
+    emit(u, a64_fmov_gv(false, false, g, XTD_VT0));
     return !u->vfail;
 }
 
