@@ -64,6 +64,7 @@ tests += {
   'fxsave.c': {},
   'maskmov-page.c': {},
   'noexec.c': {},
+  'pcmpestr-len.c': {},
   'segment-prefixes.c': {},
   'sse-scalar-mem.c': {},
   'test-1648.c': {},
