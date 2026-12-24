@@ -80,6 +80,7 @@ enum {
     TCG_CACHE_X_REGION,     /* a region head, trial or probation counter */
     TCG_CACHE_X_PROMOTED,   /* a promoted TSO crossing site */
     TCG_CACHE_X_HOSTPTR,    /* a host pointer as an IR constant */
+    TCG_CACHE_X_GUARD,      /* a guarded pointer to code that isn't kept */
     TCG_CACHE_X_PLUGIN,
     TCG_CACHE_X_TORN,       /* a guest byte read twice, differently */
     TCG_CACHE_X_SPAN,       /* a guest read outside the TB's two pages */
@@ -156,7 +157,7 @@ enum {
  * every multi-byte field is in host order.
  */
 #define TCG_CACHE_MAGIC     0x41435458      /* "XTCA" */
-#define TCG_CACHE_VERSION   2
+#define TCG_CACHE_VERSION   3
 
 /* TCGCacheArt.flags */
 #define TCG_CACHE_ART_SPLIT     1   /* hot and cold parts (tcg_tblayout) */
@@ -194,7 +195,8 @@ typedef struct TCGCacheArt {
     uint32_t cold_len;      /* cold code */
     uint32_t search_len;    /* unwind data, after the cold code */
     uint32_t ext_bytes;     /* the guest bytes of all extents */
-    uint32_t pad2;
+    uint16_t n_guard;
+    uint16_t pad2;
 } TCGCacheArt;
 
 typedef struct TCGCacheArtSlot {
@@ -226,6 +228,19 @@ typedef struct TCGCacheArtExt {
     uint16_t len;
 } TCGCacheArtExt;
 
+/*
+ * A guard from translator_ptr_guard(): the code leaves directly to @val
+ * for the jump at @pc if the pointer at @addr holds it.  The artifact is
+ * for use only while it does.
+ */
+typedef struct TCGCacheArtGuard {
+    uint64_t pc;
+    uint64_t addr;
+    uint64_t val;
+    uint32_t size;          /* the pointer's: 4 or 8 */
+    uint32_t pad;
+} TCGCacheArtGuard;
+
 /* The artifact's arrays and parts, located and bounds-checked. */
 typedef struct TCGCacheArtView {
     const TCGCacheArt *h;
@@ -233,6 +248,7 @@ typedef struct TCGCacheArtView {
     const TCGCacheArtRel *rel;
     const TCGCacheArtCon *con;
     const uint64_t *acq;
+    const TCGCacheArtGuard *guard;
     const TCGCacheArtExt *ext;
     const uint8_t *ext_bytes;
     const uint8_t *hot;
@@ -247,6 +263,8 @@ void tcg_cache_tb_start(TCGContext *s, vaddr pc_first, unsigned page_bits);
 void tcg_cache_exclude(TCGContext *s, unsigned reason);
 void tcg_cache_read(TCGContext *s, vaddr pc, const void *p, size_t len);
 void tcg_cache_acqrel(TCGContext *s, uint64_t pc);
+void tcg_cache_guard(TCGContext *s, uint64_t pc, uint64_t addr, uint64_t val,
+                     unsigned size);
 
 /*
  * After translation, before the TB is published: the artifact (g_free
@@ -426,6 +444,7 @@ extern int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env);
 #define TCG_CACHE_MAX_EXT           64
 #define TCG_CACHE_MAX_REL           1024
 #define TCG_CACHE_MAX_ACQ           4096
+#define TCG_CACHE_MAX_GUARD         64
 
 /* The lazy-sync map's register byte for a constant. */
 #define TCG_CACHE_LAZY_WB_CONST     0xff
@@ -668,6 +687,7 @@ typedef struct TCGCacheStats {
     uint64_t tried, captured, bytes, excluded[TCG_CACHE_X_MAX];
     uint64_t installs, inst_fail_reserve, inst_fail_reloc, inst_fail_bytes;
     uint64_t inst_fail_con, inst_fail_promoted, inst_fail_key, inst_dup;
+    uint64_t inst_fail_guard;
     uint64_t rel_kind[TCG_CAP_UNSUPPORTED + 1], rel_form[TCG_CAPF_MAX];
     uint64_t hot_bytes, cold_bytes, search_bytes, ext_total;
     uint64_t capture_ns, install_ns, capture_val_ns;

@@ -521,9 +521,15 @@ static int val_artifact(const void *art, size_t len, bool unwind)
     }
     if (h->n_ext == 0 || h->n_ext > TCG_CACHE_MAX_EXT
         || h->n_rel > TCG_CACHE_MAX_REL || h->n_con > TB_JMP_SLOTS
-        || h->n_acq > TCG_CACHE_MAX_ACQ || h->icount == 0
+        || h->n_acq > TCG_CACHE_MAX_ACQ
+        || h->n_guard > TCG_CACHE_MAX_GUARD || h->icount == 0
         || h->icount > TCG_MAX_INSNS) {
         return TCG_CACHE_V_LIMIT;
+    }
+    for (int i = 0; i < h->n_guard; i++) {
+        if ((v.guard[i].size != 4 && v.guard[i].size != 8) || v.guard[i].pad) {
+            return TCG_CACHE_V_LIMIT;
+        }
     }
     tbsz = tb_struct_size(h->nb_slots);
     slots_mask = (1u << h->nb_slots) - 1;
@@ -897,6 +903,7 @@ typedef struct FuzzArt {
     TCGCacheArtSlot *slot;
     TCGCacheArtRel *rel;
     TCGCacheArtCon *con;
+    TCGCacheArtGuard *guard;
     TCGCacheArtExt *ext;
     uint8_t *hot, *cold, *search;
 } FuzzArt;
@@ -910,6 +917,7 @@ static bool fuzz_view(FuzzArt *a)
     a->slot = (TCGCacheArtSlot *)a->v.slot;
     a->rel = (TCGCacheArtRel *)a->v.rel;
     a->con = (TCGCacheArtCon *)a->v.con;
+    a->guard = (TCGCacheArtGuard *)a->v.guard;
     a->ext = (TCGCacheArtExt *)a->v.ext;
     a->hot = (uint8_t *)a->v.hot;
     a->cold = (uint8_t *)a->v.cold;
@@ -1287,6 +1295,24 @@ static int fuzz_slot(FuzzArt *a, uint64_t r, int want)
     return -1;
 }
 
+static bool fr_guard_size(FuzzArt *a, uint64_t r)
+{
+    if (!a->h->n_guard) {
+        return false;
+    }
+    a->guard[r % a->h->n_guard].size ^= 1 + (r >> 8) % 3;
+    return true;
+}
+
+static bool fr_guard_pad(FuzzArt *a, uint64_t r)
+{
+    if (!a->h->n_guard) {
+        return false;
+    }
+    a->guard[r % a->h->n_guard].pad = 1;
+    return true;
+}
+
 static bool fr_slot_dead(FuzzArt *a, uint64_t r)
 {
     if (!a->h->nb_slots) {
@@ -1621,6 +1647,8 @@ static const FuzzCase fuzz_cases[] = {
     { "rel-kind", fr_rel_kind, TCG_CACHE_V_REL_TARGET },
     { "rel-val", fr_rel_val, TCG_CACHE_V_REL_TARGET },
     { "thunk-packed", fr_thunk_packed, TCG_CACHE_V_REL_TARGET },
+    { "guard-size", fr_guard_size, TCG_CACHE_V_LIMIT },
+    { "guard-pad", fr_guard_pad, TCG_CACHE_V_LIMIT },
     { "slot-dead", fr_slot_dead, TCG_CACHE_V_SLOT },
     { "dead-unused", fr_dead_unused, TCG_CACHE_V_SLOT },
     { "slot-insn", fr_slot_insn, TCG_CACHE_V_SLOT },
