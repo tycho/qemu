@@ -10526,6 +10526,26 @@ static bool yaddress(XtdUnit *u, const XtdInsn *in, bool y, int *base,
 }
 
 /*
+ * A memory operand of 16 or 32 (Y) bytes at yaddress's BASE + OFF into LO
+ * and, if Y, HI: both by one LDP where its offset allows.  Neither holds
+ * anything of the guest's: a fault of the second access, or of the LDP, may
+ * leave with either written.
+ */
+static void yload(XtdUnit *u, bool y, int lo, int hi, int base, int off)
+{
+    record(u);
+    if (y && !(off & 15) && !dt_off("yldp")) {
+        emit(u, a64_ldp_q(lo, hi, base, off));
+        return;
+    }
+    emit(u, a64_vldur(4, true, lo, base, off));
+    if (y) {
+        record(u);
+        emit(u, a64_vldur(4, true, hi, base, off + 16));
+    }
+}
+
+/*
  * One 128-bit lane of a lane-wise operation (PADDD, PXOR, PSHUFB and the
  * group PUNPCKLBW to POR): RD = RN OP RM, in x86 order.  T is RM or free:
  * PSHUFB's index, RM & 0x8f (K holds 0x8f), is made in it, and a PACK
@@ -10951,12 +10971,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
         if (!yaddress(u, in, y, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (y && !shiftr) {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
-        }
+        yload(u, y && !shiftr, XTD_VT0, XTD_VT1, base, off);
         bl = XTD_VT0;
     }
     if (u->vfail) {
@@ -11191,12 +11206,7 @@ static bool avx_unop(XtdUnit *u, XtdInsn *in)
         if (!yaddress(u, in, y, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (y) {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
-        }
+        yload(u, y, XTD_VT0, XTD_VT1, base, off);
         sl = XTD_VT0;
     }
     if (u->vfail) {
@@ -11244,6 +11254,10 @@ static bool avx_mov(XtdUnit *u, XtdInsn *in)
         if (!yaddress(u, in, y, &base, &off)) {
             return NO(u);
         }
+        /*
+         * The low half last: into XMM D's own register, which a record of
+         * the upper half's access has as it was.
+         */
         if (y) {
             dh = yfresh(u, d, XTD_VT1);
             record(u);
@@ -11509,10 +11523,7 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
             if (!yaddress(u, in, true, &base, &off)) {
                 return NO(u);
             }
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+            yload(u, true, XTD_VT0, XTD_VT1, base, off);
         }
         if (u->vfail) {
             return NO(u);
@@ -11554,10 +11565,7 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
             emit(u, a64_vmov(XTD_VT0, u->vs.x[b].loc));
             yget(u, XTD_VT1, b);
         } else {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+            yload(u, true, XTD_VT0, XTD_VT1, base, off);
         }
         i0 = vtemp(u, -1);
         i1 = vtemp2(u, i0, i0);
@@ -11653,12 +11661,7 @@ static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex)
         if (!yaddress(u, in, y, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (y) {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
-        }
+        yload(u, y, XTD_VT0, XTD_VT1, base, off);
         bl = XTD_VT0;
     }
     p = vtemp(u, -1);
@@ -11956,12 +11959,7 @@ static bool avx_vnni(XtdUnit *u, XtdInsn *in)
         if (!yaddress(u, in, y, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (y) {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
-        }
+        yload(u, y, XTD_VT0, XTD_VT1, base, off);
         bl = XTD_VT0;
     }
     if (u->vfail) {
@@ -12023,12 +12021,7 @@ static bool avx_fma(XtdUnit *u, XtdInsn *in)
         if (!yaddress(u, in, y, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (y) {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
-        }
+        yload(u, y, XTD_VT0, XTD_VT1, base, off);
         v[2] = XTD_VT0;
     }
     if (u->vfail) {
@@ -12197,12 +12190,7 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
         if (!yaddress(u, in, !wide, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (!wide) {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
-        }
+        yload(u, !wide, XTD_VT0, XTD_VT1, base, off);
         bl = XTD_VT0;
     }
     if (u->vfail) {
@@ -12265,12 +12253,7 @@ static bool avx_cvtpd(XtdUnit *u, XtdInsn *in)
         if (!yaddress(u, in, !wide, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (!wide) {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
-        }
+        yload(u, !wide, XTD_VT0, XTD_VT1, base, off);
         bl = XTD_VT0;
     }
     if (u->vfail) {
@@ -12439,10 +12422,7 @@ static bool avx_dup(XtdUnit *u, XtdInsn *in)
         if (!o[2].has_ea || !yaddress(u, in, true, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
+        yload(u, true, XTD_VT0, XTD_VT1, base, off);
         sl = XTD_VT0;
     }
     if (u->vfail) {
@@ -12609,12 +12589,7 @@ static bool avx_permilps(XtdUnit *u, XtdInsn *in)
         if (!yaddress(u, in, y, &base, &off)) {
             return NO(u);
         }
-        record(u);
-        emit(u, a64_vldur(4, true, XTD_VT0, base, off));
-        if (y) {
-            record(u);
-            emit(u, a64_vldur(4, true, XTD_VT1, base, off + 16));
-        }
+        yload(u, y, XTD_VT0, XTD_VT1, base, off);
         bl = XTD_VT0;
     }
     if (u->vfail) {

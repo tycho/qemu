@@ -997,6 +997,12 @@ static inline uint32_t a64_stp_q(int rt, int rt2, int rn, int imm)
            (rn << 5) | rt;
 }
 
+/* LDP Qt, Qt2, [Rn, #IMM], as a64_stp_q */
+static inline uint32_t a64_ldp_q(int rt, int rt2, int rn, int imm)
+{
+    return a64_stp_q(rt, rt2, rn, imm) | (1u << 22);
+}
+
 /* MUL Vd, Vn, Vm, 128-bit: SIZE 1 h, 2 s */
 static inline uint32_t a64_vmul(int size, int rd, int rn, int rm)
 {
