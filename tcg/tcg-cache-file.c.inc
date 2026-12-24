@@ -1812,7 +1812,68 @@ typedef struct Fuzz {
     unsigned other[ARRAY_SIZE(fuzz_cases)], accepted[ARRAY_SIZE(fuzz_cases)];
     uint64_t sem[3][TCG_CACHE_V_MAX], sem_tried[3];
     uint64_t split_tried, split_mismatch, refused;
+    uint64_t packed, pack_len, pack_full, pack_tried, pack_none, pack_bad;
+    uint64_t pack_accepted, pack_over;
 } Fuzz;
+
+#ifdef CONFIG_USER_ONLY
+/*
+ * @art packed and unpacked, then its compact form damaged or cut short:
+ * nothing is written past the room given, and what comes out has the
+ * length asked for or is refused.
+ */
+static void fuzz_pack(Fuzz *o, uint64_t rva, const void *art, size_t len)
+{
+    const TCGCacheArt *h = art;
+    TCGStoreEnv env = {
+        .kind = TCG_CACHE_KIND_TB, .rva = rva, .cs_base = h->cs_base,
+        .flags = h->tb_flags, .cflags = h->cflags, .full = len,
+    };
+    enum { OVER = 64 };
+    /* Blocks of their own sizes: a checker sees what goes past them. */
+    g_autofree uint8_t *p = g_malloc(len);
+    g_autofree uint8_t *b = g_malloc(sizeof(env) + len + OVER);
+    TCGStoreEnv *e = (void *)b;
+    uint8_t over[OVER], *end = b + sizeof(env) + len;
+    size_t n = tcg_cache_pack(p, &env, art, len);
+
+    if (!n) {
+        return;
+    }
+    o->packed++;
+    o->pack_len += n;
+    o->pack_full += len;
+    memset(over, 0xa5, OVER);
+    memcpy(end, over, OVER);
+    for (int k = -1; k < 96; k++) {
+        bool cut = k >= 80, ok;
+        size_t m = cut ? fuzz_rng(&o->rng) % n : n;
+
+        env.method = TCG_STORE_PACKED;
+        env.len = sizeof(env) + m;
+        *e = env;
+        memcpy(tcg_store_stored(e), p, m);
+        if (k < 0) {
+            o->pack_bad += !tcg_cache_unpack(e) || memcmp(e + 1, art, len);
+            continue;
+        }
+        if (!cut) {
+            /* The header, which all the rest depends on, most often. */
+            size_t at = fuzz_rng(&o->rng)
+                        % (k & 1 ? n : MIN(n, sizeof(PackHdr)));
+
+            *((uint8_t *)tcg_store_stored(e) + at) = fuzz_rng(&o->rng);
+        }
+        ok = tcg_cache_unpack(e);
+        o->pack_tried++;
+        o->pack_none += !ok;
+        o->pack_bad += ok && e->len != sizeof(*e) + len;
+        o->pack_over += !!memcmp(end, over, OVER);
+        /* What damages neither a length nor a place is the checksum's. */
+        o->pack_accepted += ok && !tcg_cache_validate(e + 1, len);
+    }
+}
+#endif
 
 /* An artifact damaged on purpose, then at random, each time validated. */
 static void fuzz_one(void *opaque, uint64_t id, uint64_t rva, uint64_t base,
@@ -1830,6 +1891,9 @@ static void fuzz_one(void *opaque, uint64_t id, uint64_t rva, uint64_t base,
         o->refused++;
         return;
     }
+#ifdef CONFIG_USER_ONLY
+    fuzz_pack(o, rva, art, len);
+#endif
     for (int t = 0; t < ARRAY_SIZE(fuzz_cases); t++) {
         uint64_t rr = fuzz_rng(&o->rng);
 
@@ -1909,6 +1973,13 @@ int tcg_cache_fuzz(uint64_t seed, unsigned arts)
             " damaged artifacts, %" PRIu64 " disagree\n", o.split_tried,
             o.split_mismatch);
     fails += o.split_mismatch;
+    fprintf(stderr, "xtcg-cache fuzz: packed %" PRIu64 " of them, to %" PRIu64
+            " of %" PRIu64 " bytes; damaged %" PRIu64 ": refused %" PRIu64
+            ", valid as they are %" PRIu64 ", WRONG %" PRIu64
+            ", OVERRUN %" PRIu64 "\n", o.packed, o.pack_len, o.pack_full,
+            o.pack_tried, o.pack_none, o.pack_accepted, o.pack_bad,
+            o.pack_over);
+    fails += o.pack_bad + o.pack_over;
     for (int part = 0; part < 3; part++) {
         static const char *const pn[] = { "metadata", "code", "unwind" };
 

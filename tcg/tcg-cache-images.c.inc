@@ -416,13 +416,20 @@ typedef struct ImgUse {
     bool (*use)(const TCGStoreEnv *env, void *opaque);
     void *opaque;
     uint64_t *rejects;
+    TCGStoreEnv *buf;       /* the candidates', unpacked in it */
 } ImgUse;
 
 static bool img_use(const TCGStoreEnv *env, void *opaque)
 {
     ImgUse *u = opaque;
-    int v = env_art_check(env, true);
+    int v;
 
+    if (env->method == TCG_STORE_PACKED
+        && (env->kind != TCG_CACHE_KIND_TB || !tcg_cache_unpack(u->buf))) {
+        v = TCG_CACHE_V_HEADER;
+    } else {
+        v = env_art_check(env, true);
+    }
     if (v) {
         if (u->rejects) {
             u->rejects[v]++;
@@ -450,7 +457,7 @@ bool tcg_cache_files_select(uint32_t kind, uint64_t id, uint64_t rva,
         .flags = flags, .cflags = cflags,
     };
     uint64_t r[TCG_STORE_R_MAX] = { 0 };
-    ImgUse u = { use, opaque, rejects };
+    ImgUse u = { use, opaque, rejects, buf };
     Img *m = img_met(id);
     bool any = false;
     ImgSnap *p;
@@ -538,10 +545,13 @@ static SinkBuf sink[TCG_CACHE_BUFS];
 static int sink_cur = -1;
 static size_t sink_min = TCG_CACHE_BUF_MIN, sink_max = TCG_CACHE_BUF_MAX;
 static size_t sink_want;
+/* Room to unpack what was packed, under sink_lock. */
+static TCGStoreEnv *sink_check;
 
 static void sink_init(void)
 {
     qemu_mutex_init(&sink_lock);
+    sink_check = g_malloc(sizeof(*sink_check) + TCG_CACHE_ART_MAX);
     sink_want = sink_min;
     for (int i = 0; i < TCG_CACHE_BUFS; i++) {
         sink[i] = (SinkBuf){ .data = g_malloc(sink_min), .cap = sink_min };
@@ -558,6 +568,33 @@ static int sink_free_buf(void)
         }
     }
     return -1;
+}
+
+/*
+ * An envelope of @art at @out: a TB's in its compact form, if it has one
+ * that gives it back.
+ */
+static size_t sink_envelope(void *out, const TCGStoreEnv *key,
+                            const void *art, size_t len)
+{
+    if (key->kind == TCG_CACHE_KIND_TB) {
+        void *to = (TCGStoreEnv *)out + 1;
+        size_t n = tcg_cache_pack(to, key, art, len);
+
+        if (n) {
+            *sink_check = *key;
+            sink_check->method = TCG_STORE_PACKED;
+            sink_check->len = sizeof(*key) + n;
+            sink_check->full = len;
+            memcpy(tcg_store_stored(sink_check), to, n);
+            if (tcg_cache_unpack(sink_check)
+                && !memcmp(sink_check + 1, art, len)) {
+                return tcg_store_envelope_packed(out, key, n, art, len);
+            }
+        }
+        tcg_cache_stats.sink_raw++;
+    }
+    return tcg_store_envelope(out, key, art, len);
 }
 
 void tcg_cache_sink_put(const TCGStoreEnv *key, const void *art, size_t len,
@@ -606,9 +643,8 @@ void tcg_cache_sink_put(const TCGStoreEnv *key, const void *art, size_t len,
         }
         return;
     }
-    sink[sink_cur].len += tcg_store_envelope(sink[sink_cur].data
-                                             + sink[sink_cur].len,
-                                             key, art, len);
+    sink[sink_cur].len += sink_envelope(sink[sink_cur].data
+                                        + sink[sink_cur].len, key, art, len);
     tcg_cache_stats.sink_put++;
     qemu_mutex_unlock(&sink_lock);
     if (queued) {
