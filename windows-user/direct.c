@@ -2755,7 +2755,7 @@ static void reloc_build32(CPUX86State *env, uint32_t hflags, vaddr pc,
 {
     static uint8_t moved[2 * TARGET_PAGE_SIZE];
     static uint32_t seed;
-    int field[2 * 256], nfield = 0;
+    int field[2 * XTD_MAX_INSNS], nfield = 0;
     vaddr image = xtd_build_image;
     uint32_t places = (4 * GiB - 64 * KiB - xtd_build_image_size) / (64 * KiB);
     XtdUnitView v;

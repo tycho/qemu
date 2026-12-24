@@ -26,6 +26,7 @@
 #define CPUINFO_SHA2            (1u << 17)
 #define CPUINFO_FPTRAP          (1u << 18)  /* FPCR keeps its trap enables */
 #define CPUINFO_APPLE           (1u << 19)  /* an Apple core (MIDR 0x61) */
+#define CPUINFO_FLAGM2          (1u << 20)
 
 /* Initialized with a constructor. */
 extern unsigned cpuinfo;

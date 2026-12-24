@@ -174,6 +174,13 @@ static inline uint32_t a64_csinc(bool sf, int rd, int rn, int rm, int cond)
            rd;
 }
 
+/* CSNEG rd = cond ? rn : -rm */
+static inline uint32_t a64_csneg(bool sf, int rd, int rn, int rm, int cond)
+{
+    return 0x5a800400 | a64_sf(sf) | (rm << 16) | (cond << 12) | (rn << 5) |
+           rd;
+}
+
 /* CSEL rd = cond ? rn : rm */
 static inline uint32_t a64_csel(bool sf, int rd, int rn, int rm, int cond)
 {
@@ -185,6 +192,15 @@ static inline uint32_t a64_csel(bool sf, int rd, int rn, int rm, int cond)
 static inline uint32_t a64_rmif(int rn, unsigned rot, unsigned mask)
 {
     return 0xba000400 | (rot << 15) | (rn << 5) | mask;
+}
+
+/*
+ * AXFLAG (FEAT_FlagM2): an FP compare's flags into x86's, C as !CF: less
+ * 0000, equal 0110, greater 0010, unordered 0100
+ */
+static inline uint32_t a64_axflag(void)
+{
+    return 0xd500405f;
 }
 
 /* SETF8/SETF16 wn (FEAT_FlagM): N, Z, V of an 8- or 16-bit result; C kept */
@@ -882,6 +898,25 @@ static inline uint32_t a64_vfsqrt(bool dbl, int rd, int rn)
     return 0x6ea1f800 | ((uint32_t)dbl << 22) | (rn << 5) | rd;
 }
 
+/* CMGE (signed) / CMHS (unsigned) Vd, Vn, Vm, 128-bit: SIZE as a64_zip */
+static inline uint32_t a64_cmge(bool hs, int size, int rd, int rn, int rm)
+{
+    return 0x4e203c00 | ((uint32_t)hs << 29) | (size << 22) | (rm << 16) |
+           (rn << 5) | rd;
+}
+
+/* CMEQ Vd, Vn, #0, 128-bit: SIZE as a64_zip */
+static inline uint32_t a64_cmeq0(int size, int rd, int rn)
+{
+    return 0x4e209800 | (size << 22) | (rn << 5) | rd;
+}
+
+/* SHRN Vd.8b, Vn.8h, #4: a nibble of each byte of an all-ones/zero mask */
+static inline uint32_t a64_shrn4(int rd, int rn)
+{
+    return 0x0f0c8400 | (rn << 5) | rd;
+}
+
 /* CMGT (signed) / CMHI (unsigned) Vd, Vn, Vm, 128-bit: SIZE as a64_zip */
 static inline uint32_t a64_cmgt(bool hi, int size, int rd, int rn, int rm)
 {
@@ -960,6 +995,12 @@ static inline uint32_t a64_stp_q(int rt, int rt2, int rn, int imm)
 {
     return 0xad000000 | (((imm / 16) & 0x7f) << 15) | (rt2 << 10) |
            (rn << 5) | rt;
+}
+
+/* LDP Qt, Qt2, [Rn, #IMM], as a64_stp_q */
+static inline uint32_t a64_ldp_q(int rt, int rt2, int rn, int imm)
+{
+    return a64_stp_q(rt, rt2, rn, imm) | (1u << 22);
 }
 
 /* MUL Vd, Vn, Vm, 128-bit: SIZE 1 h, 2 s */
