@@ -2433,6 +2433,12 @@ rpmalloc_thread_heap_release(void* heap_ptr) {
 }
 
 extern void
+rpmalloc_heap_own(void* heap_ptr, int own) {
+	heap_t* heap = (heap_t*)heap_ptr;
+	heap->owner_thread = own ? get_thread_id() : HEAP_OWNER_NONE;
+}
+
+extern void
 rpmalloc_thread_collect(void) {
 }
 

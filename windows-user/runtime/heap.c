@@ -182,11 +182,14 @@ static rpmalloc_heap_t *late_begin(void)
     if (!late_heap) {
         late_heap = rpmalloc_heap_acquire();
     }
+    /* Owned while locked: others free its blocks at any time, unlocked. */
+    rpmalloc_heap_own(late_heap, true);
     return late_heap;
 }
 
 static void late_end(void)
 {
+    rpmalloc_heap_own(late_heap, false);
     __atomic_store_n(&late_lock, 0, __ATOMIC_RELEASE);
 }
 

@@ -240,12 +240,7 @@ XtThread *xt_thread_new(bool wow64)
                       DUPLICATE_SAME_ACCESS);
     t->wow64 = wow64;
     t->state = XT_WINDOWS;
-    if (xt_spare_cpu) {
-        t->cpu = qatomic_xchg(&xt_spare_cpu, NULL);
-    }
-    if (!t->cpu) {
-        t->cpu = xt_cpu_new();
-    }
+    t->cpu = xt_cpu_get(&t->cpu_image);
     t->env = cpu_env(t->cpu);
     t->cpu->opaque = t;
     /* The thread runs this CPU until its record is freed (tcg_cpu_bound). */
@@ -318,7 +313,7 @@ static void unlink_record(XtThread *t)
  * from whatever thread this is (the loader may have freed T's TLS, or T
  * may have been terminated).
  */
-static void free_record(XtThread *t)
+static void free_record(XtThread *t, bool own_end)
 {
     CPUState *cs = t->cpu;
     void *heap = t->heap;
@@ -327,10 +322,10 @@ static void free_record(XtThread *t)
     xt_direct_thread_end(t);
 #ifdef TARGET_X86_64
     xt_rcu_ensure();
-    xt_cpu_free(cs);
+    xt_cpu_put(cs, t->cpu_image, own_end);
 #else
     rcu_register_thread();
-    xt_cpu_free(cs);
+    xt_cpu_put(cs, t->cpu_image, own_end);
     rcu_unregister_thread();
 #endif
     if (t->handle) {
@@ -405,7 +400,7 @@ int xt_reap(void)
     while ((r = dead)) {
         dead = r->next;
         if (r->t) {
-            free_record(r->t);
+            free_record(r->t, false);
             nrec++;
         }
         if (r->tls) {
@@ -444,8 +439,10 @@ void xt_thread_free(XtThread *t)
     wait_record_users();
     if (xt_self == t) {
         xt_self = NULL;
+        /* The CPU may be another thread's next, while this one runs on. */
+        current_cpu = NULL;
     }
-    free_record(t);
+    free_record(t, true);
 #ifndef TARGET_X86_64
     if (self) {
         reap_add(self, tls_mine, NULL);

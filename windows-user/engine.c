@@ -28,6 +28,7 @@
 #include "accel/tcg/cpu-loop.h"
 #include "exec/mmap-lock.h"
 #include "exec/page-protection.h"
+#include "exec/tb-flush.h"
 #include "exec/translation-block.h"
 #include "tcg/helper-tcg.h"
 #include "qemu/thread.h"
@@ -723,6 +724,8 @@ static void setup_mode(CPUX86State *env)
 #endif
 
 static QemuMutex cpu_create_mutex;
+/* The bring-up's CPU, for the first thread. */
+static CPUState *xt_spare_cpu;
 
 /*
  * The guest's CPU: QEMU's qemu32 or qemu64 with the features Windows on
@@ -954,7 +957,7 @@ CPUState *xt_cpu_new(void)
  * looping TB and of retired units, and the jump-cache walk, all made
  * under the mmap lock, which the removal takes as well.
  */
-void xt_cpu_free(CPUState *cs)
+static void xt_cpu_free(CPUState *cs)
 {
     qemu_mutex_lock(&cpu_create_mutex);
     mmap_lock();
@@ -962,6 +965,94 @@ void xt_cpu_free(CPUState *cs)
     mmap_unlock();
     object_unref(OBJECT(cs));
     qemu_mutex_unlock(&cpu_create_mutex);
+}
+
+/*
+ * CPUs of ended threads, for the next threads: building a CPU object and
+ * freeing it takes several times as long as Windows takes for all the rest
+ * of a thread, and both are serialized.  Each thread's CPU has an image of
+ * itself, taken before the thread runs anything: all of it after the QOM
+ * header, so that whatever a CPU holds is as it was, but for what its
+ * pointers lead to.  Of that only the jump cache changes, and lists that
+ * must be empty for a CPU to be kept (cpu_keepable).
+ *
+ * A kept CPU isn't in the CPU list, so nothing kicks it or clears its jump
+ * cache, which the next thread does before it joins the list.
+ */
+#define KEPT_CPUS_MAX 64
+#define CPU_IMAGE_OFF sizeof(DeviceState)
+#define CPU_IMAGE_LEN (sizeof(X86CPU) - CPU_IMAGE_OFF)
+
+static struct {
+    CPUState *cs;
+    void *image;
+} kept_cpus[KEPT_CPUS_MAX];
+static int nkept_cpus;
+
+static bool cpu_keepable(CPUState *cs)
+{
+    return !cs->running && !cs->exclusive_context_count &&
+           QSIMPLEQ_EMPTY(&cs->work_list) && QTAILQ_EMPTY(&cs->breakpoints) &&
+           QTAILQ_EMPTY(&cs->watchpoints);
+}
+
+/* A CPU for the calling thread: a kept one, the bring-up's, or a new one. */
+CPUState *xt_cpu_get(void **image)
+{
+    CPUState *cs = NULL;
+
+    qemu_mutex_lock(&cpu_create_mutex);
+    if (nkept_cpus) {
+        nkept_cpus--;
+        cs = kept_cpus[nkept_cpus].cs;
+        *image = kept_cpus[nkept_cpus].image;
+    }
+    qemu_mutex_unlock(&cpu_create_mutex);
+    if (cs) {
+        memcpy((char *)cs + CPU_IMAGE_OFF, *image, CPU_IMAGE_LEN);
+        /* The image was in the list, under an index since given back. */
+        memset(&cs->node, 0, sizeof(cs->node));
+        cs->cpu_index = UNASSIGNED_CPU_INDEX;
+        tcg_clear_jmp_cache(cs);
+        cpu_list_add(cs);
+        return cs;
+    }
+    if (xt_spare_cpu) {
+        cs = qatomic_xchg(&xt_spare_cpu, NULL);
+    }
+    if (!cs) {
+        cs = xt_cpu_new();
+    }
+    *image = g_memdup2((char *)cs + CPU_IMAGE_OFF, CPU_IMAGE_LEN);
+    return cs;
+}
+
+/*
+ * The CPU's thread is done with it.  @keep: it ended by itself, so the CPU
+ * may serve another; else (terminated anywhere) it is freed.  The caller
+ * has an RCU reader (xt_cpu_free).
+ */
+void xt_cpu_put(CPUState *cs, void *image, bool keep)
+{
+    if (keep && cpu_keepable(cs)) {
+        /* As in xt_cpu_free: no walk of the list is under way. */
+        mmap_lock();
+        cpu_list_remove(cs);
+        mmap_unlock();
+        qemu_mutex_lock(&cpu_create_mutex);
+        if (nkept_cpus < KEPT_CPUS_MAX) {
+            kept_cpus[nkept_cpus].cs = cs;
+            kept_cpus[nkept_cpus].image = image;
+            nkept_cpus++;
+            cs = NULL;
+        }
+        qemu_mutex_unlock(&cpu_create_mutex);
+        if (!cs) {
+            return;
+        }
+    }
+    xt_cpu_free(cs);
+    g_free(image);
 }
 
 /* Drop translations of [start, start + len), as for a host write. */
@@ -981,7 +1072,6 @@ void xt_invalidate(vaddr start, vaddr len)
     mmap_unlock();
 }
 
-CPUState *xt_spare_cpu;
 static int applied, rejected;
 /* The first setting refused, and why. */
 static char *first_rejected;
