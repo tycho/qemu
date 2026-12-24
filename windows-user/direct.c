@@ -500,6 +500,7 @@ static struct {
     uint64_t uc_test_misses;    /* XTCG_DIRECT_TEST_MISS */
     /* The shifted-build test (XTCG_DIRECT_TEST_RELOC) */
     uint64_t reloc_tested, reloc_differ, reloc_unbuilt, built_moving;
+    uint64_t reloc_refused, reloc_unplaced;
     /* Ticks: unpacking; a hit's lookup and checks; a miss's lookup; capture */
     uint64_t uc_unpack_ticks, uc_hit_ticks, uc_check_ticks, uc_miss_ticks;
     uint64_t uc_put_ticks;
@@ -524,11 +525,12 @@ static unsigned xtd_test_rt;          /* roundtrip() */
 static unsigned xtd_test_uc;
 /*
  * Test: XTCG_DIRECT_TEST_RELOC=1 builds every unit that moves twice, first
- * as if its bytes were 4.5 GiB and up to 16 MiB more on (or back), and
- * checks that both builds succeed or fail together and that their records
- * are the same bytes (xtd_build_reloc's contract).  Each difference is
- * printed as found.  2 builds every unit it can to move, kept or not: what
- * that costs, with the cache off.
+ * as if its bytes were 4.5 GiB and up to 16 MiB more on (or back), or in
+ * 32-bit code as if its image were anywhere else in the 4 GiB, and checks
+ * that both builds succeed or fail together and that their records are the
+ * same bytes (xtd_build_reloc's contract).  Each difference is printed as
+ * found.  2 builds every unit it can to move, kept or not: what that costs,
+ * with the cache off.
  */
 static unsigned xtd_test_reloc;
 
@@ -1862,6 +1864,12 @@ static void unlink_unit(XtdUnitInfo *ui, XtdSync *y)
     }
 }
 
+/* Whether code under HFLAGS is 32-bit. */
+static bool hflags_c32(uint32_t hflags)
+{
+    return (hflags & HF_CS32_MASK) && !(hflags & HF_CS64_MASK);
+}
+
 /*
  * A view of the unit just built for PC under HFLAGS (B), from GUEST, the
  * bytes at B->lo.
@@ -1901,7 +1909,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     v->hi = b->hi;
     v->hflags = hflags;
     v->moves = xtd_build_reloc;
-    v->c32 = (hflags & HF_CS32_MASK) && !(hflags & HF_CS64_MASK);
+    v->c32 = hflags_c32(hflags);
     v->words = b->words;
     v->insns = b->insns;
     v->nrec = b->nrec;
@@ -2319,12 +2327,17 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v)
  * eligible and in the same image, and its guest bytes are what memory
  * holds.  Installed, it is an ordinary unit.
  *
- * A 64-bit unit that may be kept is built to move (xtd_build_reloc), so
- * that its record serves wherever its page is: a unit of an image serves
- * it at any base.  Entry pages from 4 GiB to 2^47 less two pages only
- * (ucache_rel), where no RIP-relative address or branch target within
- * 2 GiB of the unit wraps.  Any other unit's record serves at its own
- * address alone, and its key has the image's base too.
+ * A unit that may be kept is built to move (xtd_build_reloc), so that its
+ * record serves wherever its page is: a unit of an image serves it at any
+ * base.  In 64-bit code, entry pages from 4 GiB to 2^47 less two pages
+ * only (ucache_rel), where no RIP-relative address or branch target within
+ * 2 GiB of the unit wraps; any other unit's record serves at its own
+ * address alone, and its key has the image's base too.  In 32-bit code,
+ * units of images only: the guest's bytes hold addresses, which the loader
+ * changes with the base.  Those that look like the image's own are the
+ * unit's moving fields; a record moves them with it, and then compares all
+ * its bytes with memory's, so that a value taken for an address wrongly, or
+ * one missed, costs a miss at another base.
  *
  * With x-direct-cache=copies, units whose entry page is in no image (code
  * a program wrote and made read-only, such as a copy of an image's code)
@@ -2338,11 +2351,17 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v)
 #define XTD_COPY_ID 0x3159504f43445458ull       /* "XTDCOPY1" */
 static int xtd_uc_state;                /* 0 unknown, 1 on, 2 off */
 
-/* Whether units entered on page BASE are kept as ones that move. */
-static bool ucache_rel(vaddr base)
+/*
+ * Whether units entered on page BASE, of image IMG (NULL: none), are kept
+ * as ones that move.
+ */
+static bool ucache_rel(vaddr base, const TCGCacheImage *img)
 {
-    return TARGET_LONG_BITS == 64 && base >= 4 * GiB &&
-           base <= (1ull << 47) - 2 * TARGET_PAGE_SIZE;
+    if (TARGET_LONG_BITS == 32) {
+        return img && img->size && !(img->base & 0xffff) &&
+               img->base >= 64 * KiB && img->base + img->size <= 4 * GiB;
+    }
+    return base >= 4 * GiB && base <= (1ull << 47) - 2 * TARGET_PAGE_SIZE;
 }
 
 static uint8_t *xtd_uc_buf, *xtd_uc_wbuf;
@@ -2454,12 +2473,14 @@ static int ucache_valid(const void *e)
     if (env->cflags ||
         (env->kind == TCG_CACHE_KIND_UNIT
          ? moves != !env->cs_base
-         : !moves || env->id != XTD_COPY_ID || env->rva >= TARGET_PAGE_SIZE)) {
+         : TARGET_LONG_BITS == 32 || !moves || env->id != XTD_COPY_ID ||
+           env->rva >= TARGET_PAGE_SIZE)) {
         return TCG_CACHE_V_KEY;
     }
     t0 = ticks_now();
     ok = urec_unpack(rec, len, xtd_uc_hit.pc, env->flags, xtd_uc_hit.room,
-                     &xtd_uc_hit.v);
+                     &xtd_uc_hit.v) &&
+         xtd_uc_hit.v.c32 == hflags_c32(env->flags);
     xtd_stats.uc_unpack_ticks += ticks_now() - t0;
     if (!ok) {
         qatomic_inc(&xtd_uc_invalid);
@@ -2551,7 +2572,6 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
     static uint8_t page[TARGET_PAGE_SIZE];
     TCGCacheImage img;
     XtdUcUse u = { .r = r, .img = &img };
-    bool rel = ucache_rel(pc & TARGET_PAGE_MASK);
     uint64_t t0 = ticks_now();
     uint32_t kind = TCG_CACHE_KIND_UNIT;
     uint64_t id, rva, cs_base;
@@ -2565,10 +2585,10 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
     if (tcg_cache_host->page_image(pc & TARGET_PAGE_MASK, &img)) {
         id = img.id;
         rva = pc - img.base;
-        cs_base = rel ? 0 : img.base;
+        cs_base = ucache_rel(pc & TARGET_PAGE_MASK, &img) ? 0 : img.base;
     } else if (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
         xtd_stats.uc_copy_lookups++;
-        if (!rel) {
+        if (!ucache_rel(pc & TARGET_PAGE_MASK, NULL)) {
             xtd_stats.uc_copy_far++;
             return 0;
         }
@@ -2611,25 +2631,21 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
 
 /*
  * A unit just built (V, the bytes of its entry's page at PAGE) kept in the
- * files, if it can be.
+ * files, if it can be: as one of IMG, which it was built in (NULL: none).
  */
-static void ucache_put(const XtdUnitView *v, const uint8_t *page)
+static void ucache_put(const XtdUnitView *v, const uint8_t *page,
+                       const TCGCacheImage *img)
 {
     uint64_t t0 = ticks_now();
-    TCGCacheImage img;
+    uint64_t base = img ? img->base : 0;
     TCGStoreEnv key;
     bool copy = false;
     size_t n;
 
-    if (v->moves != ucache_rel(v->pc & TARGET_PAGE_MASK)) {
-        /* Not built as its key says: its image went, or came, since. */
-        return;
-    }
-
-    if (tcg_cache_host->page_image(v->pc & TARGET_PAGE_MASK, &img)) {
+    if (img) {
         for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi;
              p += TARGET_PAGE_SIZE) {
-            if (!ucache_page(p, &img)) {
+            if (!ucache_page(p, img)) {
                 xtd_stats.uc_put_image++;
                 return;
             }
@@ -2661,12 +2677,12 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page)
         xtd_stats.uc_copy_put_bytes += n;
     } else {
         if (xtd_test_uc == 2) {
-            img.base += 0x10000;
+            base += 0x10000;
         }
         key = (TCGStoreEnv){
-            .kind = TCG_CACHE_KIND_UNIT, .id = img.id,
-            .rva = v->pc - img.base,
-            .cs_base = v->moves ? 0 : img.base, .flags = v->hflags,
+            .kind = TCG_CACHE_KIND_UNIT, .id = img->id,
+            .rva = v->pc - base,
+            .cs_base = v->moves ? 0 : base, .flags = v->hflags,
         };
     }
     tcg_cache_sink_put(&key, xtd_uc_wbuf, n, get_clock());
@@ -2677,9 +2693,11 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page)
 
 /*
  * The shifted-build test (XTCG_DIRECT_TEST_RELOC): the unit at PC built
- * again as if BYTES (guest BASE .. BASE + SIZE) were XTD_RELOC_D and some
- * pages on (or back), its record into xtd_reloc_buf (xtd_reloc_n bytes, 0
- * if not built), for build_unit to compare with its own.
+ * again as if BYTES (guest BASE .. BASE + SIZE) were elsewhere, its record
+ * into xtd_reloc_buf (xtd_reloc_n bytes, 0 if not built), for build_unit to
+ * compare with its own.  In 64-bit code, XTD_RELOC_D and some pages on (or
+ * back).  In 32-bit code, with its image at another base, which varies over
+ * the 4 GiB, and its moving fields changed as the loader would.
  */
 #define XTD_RELOC_D 0x123456000ull
 static uint8_t *xtd_reloc_buf;
@@ -2691,38 +2709,100 @@ static bool join_query_shifted(vaddr pc, vaddr entry, bool *holds)
     return join_query(pc - xtd_reloc_d, entry - xtd_reloc_d, holds);
 }
 
-static void reloc_build(CPUX86State *env, uint32_t hflags, vaddr pc,
-                        const uint8_t *bytes, vaddr base, size_t size,
-                        const vaddr *excl, unsigned nexcl)
+/* The unit built with everything D on, *B and *V: whether it was. */
+static bool reloc_build_at(CPUX86State *env, uint32_t hflags, vaddr pc,
+                           const uint8_t *bytes, vaddr base, size_t size,
+                           const vaddr *excl, unsigned nexcl, vaddr d,
+                           XtdUnitView *v)
 {
-    vaddr d = XTD_RELOC_D +
-              (xtd_stats.reloc_tested * 0x9e3779b1u % 4096) * TARGET_PAGE_SIZE;
     vaddr ex[64];
-    XtdUnitView v;
     XtdBuild b;
 
-    if (!ucache_rel(base + d)) {
-        d = -d;
-    }
-    xtd_reloc_n = 0;
-    if (!ucache_rel(base + d)) {
-        return;
-    }
     for (unsigned i = 0; i < nexcl; i++) {
         ex[i] = excl[i] + d;
     }
     xtd_reloc_d = d;
     if (!xtd_build(env, hflags, pc + d, bytes, base + d, size, ex, nexcl,
                    join_query_shifted, &b)) {
+        return false;
+    }
+    view_built(v, &b, pc + d, hflags, bytes + (b.lo - (base + d)));
+    return true;
+}
+
+static void reloc_build(CPUX86State *env, uint32_t hflags, vaddr pc,
+                        const uint8_t *bytes, vaddr base, size_t size,
+                        const vaddr *excl, unsigned nexcl)
+{
+    vaddr d = XTD_RELOC_D +
+              (xtd_stats.reloc_tested * 0x9e3779b1u % 4096) * TARGET_PAGE_SIZE;
+    XtdUnitView v;
+
+    if (!ucache_rel(base + d, NULL)) {
+        d = -d;
+    }
+    xtd_reloc_n = 0;
+    if (ucache_rel(base + d, NULL) &&
+        reloc_build_at(env, hflags, pc, bytes, base, size, excl, nexcl, d,
+                       &v)) {
+        xtd_reloc_n = urec_pack(&v, &xtd_reloc_buf, &xtd_reloc_cap);
+    }
+}
+
+static void reloc_build32(CPUX86State *env, uint32_t hflags, vaddr pc,
+                          const uint8_t *bytes, vaddr base, size_t size,
+                          const vaddr *excl, unsigned nexcl)
+{
+    static uint8_t moved[2 * TARGET_PAGE_SIZE];
+    static uint32_t seed;
+    int field[2 * 256], nfield = 0;
+    vaddr image = xtd_build_image;
+    uint32_t places = (4 * GiB - 64 * KiB - xtd_build_image_size) / (64 * KiB);
+    XtdUnitView v;
+
+    xtd_reloc_n = 0;
+    if (!reloc_build_at(env, hflags, pc, bytes, base, size, excl, nexcl, 0,
+                        &v)) {
         return;
     }
-    view_built(&v, &b, pc + d, hflags, bytes + (b.lo - (base + d)));
-    xtd_reloc_n = urec_pack(&v, &xtd_reloc_buf, &xtd_reloc_cap);
+    /* Where in BYTES its fields are. */
+    for (int k = 0, at = 0; k < v.insns; at += v.insn_len[k++]) {
+        while (nfield < v.nfield && v.field_at[nfield] < at + v.insn_len[k]) {
+            field[nfield] = v.insn[k] - base + v.field_at[nfield] - at;
+            nfield++;
+        }
+    }
+    /*
+     * Not where a constant of the unit's would be taken for an address
+     * too: elsewhere then, a few times.
+     */
+    for (int i = 0; i < 8; i++) {
+        vaddr d;
+
+        seed = seed * 0x19660d + 0x3c6ef35f;
+        xtd_build_image = 64 * KiB * (1 + (vaddr)(seed >> 8) % places);
+        d = xtd_build_image - image;
+        memcpy(moved, bytes, size);
+        for (int k = 0; k < nfield; k++) {
+            stl_le_p(moved + field[k], ldl_le_p(moved + field[k]) + d);
+        }
+        if (!reloc_build_at(env, hflags, pc, moved, base, size, excl, nexcl,
+                            d, &v)) {
+            break;
+        }
+        if (v.nfield == nfield) {
+            xtd_reloc_n = urec_pack(&v, &xtd_reloc_buf, &xtd_reloc_cap);
+            break;
+        }
+        xtd_stats.reloc_unplaced++;
+    }
+    xtd_build_image = image;
 }
 
 /*
- * Compare unit V's record (BYTES its guest bytes; V NULL: not built) with
- * the shifted build's; and unpacked there, it is the same unit's still.
+ * Compare unit V's record (V NULL: not built) with the shifted build's; and
+ * unpacked there, it is the same unit's still.  Where an address wraps in
+ * one place only, the record must be refused there.
  */
 static void reloc_check(vaddr pc, const XtdUnitView *v)
 {
@@ -2746,10 +2826,10 @@ static void reloc_check(vaddr pc, const XtdUnitView *v)
                 " built %s only\n", (uint64_t)pc, n ? "in place" : "shifted");
         return;
     }
+    if (!room) {
+        room = g_malloc(XTD_UREC_ROOM);
+    }
     if (n == xtd_reloc_n && !memcmp(a, xtd_reloc_buf, n)) {
-        if (!room) {
-            room = g_malloc(XTD_UREC_ROOM);
-        }
         if (urec_unpack(a, n, pc + xtd_reloc_d, v->hflags, room, &w) &&
             urec_pack(&w, &z, &cz) == n && !memcmp(a, z, n)) {
             return;
@@ -2759,6 +2839,13 @@ static void reloc_check(vaddr pc, const XtdUnitView *v)
             fprintf(stderr, "direct: relocation test: unit at 0x%" PRIx64
                     " differs once moved\n", (uint64_t)pc);
         }
+        return;
+    }
+    if (!urec_unpack(a, n, pc + xtd_reloc_d, v->hflags, room, &w)) {
+        xtd_stats.reloc_refused++;
+        fprintf(stderr, "direct: relocation test: unit at 0x%" PRIx64
+                " refused 0x%" PRIx64 " on\n", (uint64_t)pc,
+                (uint64_t)xtd_reloc_d);
         return;
     }
     xtd_stats.reloc_differ++;
@@ -2791,7 +2878,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     uintptr_t host;
     XtdSync y = { 0 };
     TCGCacheImage img;
-    bool files;
+    bool files, move, image;
 
     r = route_find(pc, true);
     if (!r) {
@@ -2850,14 +2937,18 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     }
     xtd_build_hflags = hflags;
     /* A unit that may be kept so is built to move. */
-    xtd_build_reloc = ucache_rel(base) &&
-                      ((xtd_test_reloc == 2 && !check) ||
-                       (files &&
-                        (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES ||
-                         tcg_cache_host->page_image(base, &img))));
+    move = files || (xtd_test_reloc == 2 && !check);
+    image = move && tcg_cache_host &&
+            tcg_cache_host->page_image(base, &img);
+    xtd_build_reloc = move && ucache_rel(base, image ? &img : NULL) &&
+                      (image || xtd_test_reloc == 2 ||
+                       tcg_direct_cache == TCG_DIRECT_CACHE_COPIES);
+    xtd_build_image = image ? img.base : 0;
+    xtd_build_image_size = image ? img.size : 0;
     xtd_stats.built_moving += xtd_build_reloc;
     if (xtd_build_reloc && xtd_test_reloc == 1) {
-        reloc_build(env, hflags, pc, bytes, base, size, excl, nexcl);
+        (TARGET_LONG_BITS == 32 ? reloc_build32 : reloc_build)
+            (env, hflags, pc, bytes, base, size, excl, nexcl);
     }
     if (!xtd_build(env, hflags, pc, bytes, base, size, excl, nexcl,
                    join_query, &b)) {
@@ -2888,7 +2979,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     }
     host = publish(r, &v, &b);
     if (files && host != XTD_TCG && !nexcl) {
-        ucache_put(&v, bytes);
+        ucache_put(&v, bytes, image ? &img : NULL);
     }
     return host;
 }
@@ -4359,9 +4450,11 @@ void xt_direct_print_stats(void)
     if (xtd_test_reloc) {
         fprintf(stderr, "direct: relocation test: units %" PRIu64
                 ", different %" PRIu64 ", built at one address only %" PRIu64
-                "; built to move %" PRIu64 "\n",
+                ", refused at the other %" PRIu64 "; built to move %" PRIu64
+                "; places passed over for a constant %" PRIu64 "\n",
                 xtd_stats.reloc_tested, xtd_stats.reloc_differ,
-                xtd_stats.reloc_unbuilt, xtd_stats.built_moving);
+                xtd_stats.reloc_unbuilt, xtd_stats.reloc_refused,
+                xtd_stats.built_moving, xtd_stats.reloc_unplaced);
     }
     if (xtd_test_miss) {
         fprintf(stderr, "direct: unit cache: lookups left out %" PRIu64 "\n",
