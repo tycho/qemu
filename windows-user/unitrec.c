@@ -10,9 +10,11 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "unitrec.h"
 
 #define UNITREC_MOVES       1
+#define UNITREC_C32         2
 
 #define UNITREC_WORDS_MAX   (1 << 20)
 #define UNITREC_INSNS_MAX   4096
@@ -20,17 +22,23 @@
 
 #define A64_NOP             0xd503201f
 
-/* The 32-bit lists of V, in a record's order, and their counts. */
-#define UNITREC_LISTS32(X, v)       \
-    X(disp_at, (v)->ndisp)          \
-    X(flt_at, (v)->nflt)            \
-    X(link_word, (v)->nlink)        \
-    X(rec_at, (v)->nrec)            \
-    X(rec_stub, (v)->nrec)          \
-    X(land_word, (v)->nland)        \
-    X(join_word, (v)->njoin)        \
-    X(mov_at, (v)->nmov)            \
-    X(host_at, (v)->nhost)
+/*
+ * The 32-bit lists of V, in a record's order, their counts and what their
+ * elements are less than.
+ */
+#define UNITREC_LISTS32(X, v)                       \
+    X(disp_at, (v)->ndisp, (v)->words)              \
+    X(flt_at, (v)->nflt, (v)->words)                \
+    X(link_word, (v)->nlink, (v)->words)            \
+    X(rec_at, (v)->nrec, (v)->words)                \
+    X(rec_stub, (v)->nrec, (v)->words)              \
+    X(land_word, (v)->nland, (v)->words)            \
+    X(join_word, (v)->njoin, (v)->words)            \
+    X(mov_at, (v)->nmov, (v)->words)                \
+    X(host_at, (v)->nhost, (v)->words)              \
+    X(field_at, (v)->nfield, (v)->nbytes)           \
+    X(half_at, (v)->nhalf, (v)->words)              \
+    X(half_field, (v)->nhalf, (v)->nfield)
 
 /* The lists of RIPs but the instructions'. */
 #define UNITREC_LISTS64(X, v)       \
@@ -41,15 +49,16 @@
 /* The counts, and the other numbers of the header. */
 #define UNITREC_COUNTS(X)           \
     X(words) X(insns) X(nrec) X(nland) X(njoin) X(nlink) X(ndisp)   \
-    X(nflt) X(nmov) X(nhost) X(nstop_unit) X(nkept) X(nbytes)
+    X(nflt) X(nmov) X(nhost) X(nstop_unit) X(nkept) X(nbytes)   \
+    X(nfield) X(nhalf)
 
 size_t unitrec_bound(const XtdUnitView *v)
 {
     /* A 32-bit number takes 5 bytes at most, a 64-bit one 10. */
-    size_t n = 1 + 17 * 10 + 4 * (size_t)v->words + 11 * (size_t)v->insns +
+    size_t n = 1 + 19 * 10 + 4 * (size_t)v->words + 11 * (size_t)v->insns +
                v->nrec + v->nbytes;
 
-#define X(list, count) n += 5 * (size_t)(count);
+#define X(list, count, max) n += 5 * (size_t)(count);
     UNITREC_LISTS32(X, v)
 #undef X
 #define X(list, count) n += 10 * (size_t)(count);
@@ -95,13 +104,22 @@ static uint8_t *put_list64(uint8_t *p, const uint64_t *list, int n,
     return p;
 }
 
+/* A MOVZ's or MOVK's immediate. */
+#define HALF_IMM            (0xffffu << 5)
+
+/* The moving field at P, D added to it. */
+static void field_add(uint8_t *p, uint32_t d)
+{
+    stl_le_p(p, ldl_le_p(p) + d);
+}
+
 size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out)
 {
     uint8_t *p = out;
     uint32_t *code;
     int gaps = 0, last = 0;
 
-    *p++ = v->moves ? UNITREC_MOVES : 0;
+    *p++ = (v->moves ? UNITREC_MOVES : 0) | (v->c32 ? UNITREC_C32 : 0);
 #define X(count) p = put(p, v->count);
     UNITREC_COUNTS(X)
 #undef X
@@ -119,6 +137,9 @@ size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out)
     }
     for (int k = 0; k < v->nhost; k++) {
         unitrec_lit_add(code + v->host_at[k], v->host_base - host_base);
+    }
+    for (int k = 0; k < v->nhalf; k++) {
+        code[v->half_at[k]] &= ~HALF_IMM;
     }
     memcpy(p, code, 4 * (size_t)v->words);
     p += 4 * (size_t)v->words;
@@ -141,7 +162,7 @@ size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out)
             last = k;
         }
     }
-#define X(list, count) p = put_list32(p, v->list, count);
+#define X(list, count, max) p = put_list32(p, v->list, count);
     UNITREC_LISTS32(X, v)
 #undef X
 #define X(list, count) p = put_list64(p, v->list, count, v->lo);
@@ -150,14 +171,18 @@ size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out)
     memcpy(p, v->rec_live, v->nrec);
     p += v->nrec;
     memcpy(p, v->bytes, v->nbytes);
+    for (int k = 0; k < v->nfield; k++) {
+        field_add(p + v->field_at[k], -v->pc);
+    }
     return p + v->nbytes - out;
 }
 
 size_t unitrec_room(const XtdUnitView *v)
 {
-    size_t n = 9 * (size_t)v->insns + 4 * (size_t)v->words + v->nrec;
+    size_t n = 9 * (size_t)v->insns + 4 * (size_t)v->words + v->nrec +
+               (v->nfield ? v->nbytes : 0);
 
-#define X(list, count) n += 4 * (size_t)(count);
+#define X(list, count, max) n += 4 * (size_t)(count);
     UNITREC_LISTS32(X, v)
 #undef X
 #define X(list, count) n += 8 * (size_t)(count);
@@ -323,6 +348,99 @@ static bool literals_ok(const XtdUnitView *v, const int32_t *list, int n,
 }
 
 /*
+ * Whether V's moving fields are in order, each within one instruction, and
+ * the halves in order, each a MOVZ or MOVK of bits 16 to 31 alone (and the
+ * MOVK after a MOVZ of the lower half) of its field.
+ */
+static bool fields_ok(const XtdUnitView *v)
+{
+    int f = 0, at = 0;
+
+    if (!v->moves || !v->c32) {
+        return !v->nfield && !v->nhalf;
+    }
+    for (int k = 0; k < v->insns; k++) {
+        int end = at + v->insn_len[k];
+
+        while (f < v->nfield && v->field_at[f] >= at &&
+               v->field_at[f] + 4 <= end) {
+            at = v->field_at[f++] + 4;
+        }
+        at = end;
+    }
+    if (f != v->nfield) {
+        return false;
+    }
+    for (int k = 0; k < v->nhalf; k++) {
+        int32_t word = v->half_at[k];
+        uint32_t w = v->code[word];
+        uint16_t lo = lduw_le_p(v->bytes + v->field_at[v->half_field[k]]) +
+                      (uint16_t)v->pc;
+
+        if ((k && word <= v->half_at[k - 1]) || w & HALF_IMM ||
+            (lo ? (w & ~31) != 0xf2a00000 || !word ||
+                  v->code[word - 1] != (0xd2800000 | lo << 5 | (w & 31))
+                : (w & ~31) != 0xd2a00000)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Whether RIP, an exit's perhaps, is an address of V's code size. */
+static bool rip_ok(const XtdUnitView *v, uint64_t rip)
+{
+    return !v->c32 || (rip & ~UNITREC_RIP_TAG) <= UINT32_MAX;
+}
+
+/*
+ * V, its lists checked, moved to its PC: false if it can't be there, as an
+ * address of 32-bit code is not one.  BYTES, room for its guest bytes if it
+ * has moving fields.
+ */
+static bool view_move(XtdUnitView *v, uint32_t *code, uint8_t *bytes)
+{
+    for (int k = 0; k < v->nmov; k++) {
+        uint32_t *w = code + v->mov_at[k];
+
+        unitrec_lit_add(w, v->pc);
+        if (!rip_ok(v, (uint64_t)w[1] << 32 | w[0])) {
+            return false;
+        }
+    }
+    if (!v->moves) {
+        return true;
+    }
+    for (int k = 0; k < v->nlink; k++) {
+        if (!rip_ok(v, v->link_rip[k])) {
+            return false;
+        }
+    }
+    if (!rip_ok(v, v->hi - 1)) {
+        return false;
+    }
+    if (v->nfield) {
+        memcpy(bytes, v->bytes, v->nbytes);
+        v->bytes = bytes;
+    }
+    for (int k = 0; k < v->nfield; k++) {
+        uint8_t *p = bytes + v->field_at[k];
+        int64_t x = v->pc + (int32_t)ldl_le_p(p);
+
+        /* No image has an address below 64 KiB. */
+        if (x < 0x10000 || x > UINT32_MAX) {
+            return false;
+        }
+        stl_le_p(p, x);
+    }
+    for (int k = 0; k < v->nhalf; k++) {
+        code[v->half_at[k]] |=
+            lduw_le_p(bytes + v->field_at[v->half_field[k]] + 2) << 5;
+    }
+    return true;
+}
+
+/*
  * Whether V, whose lists are in bounds (every place in the code one of
  * its words), is consistent: what publishing it patches and enters are
  * words of the right kind, and its RIPs its own instructions'.
@@ -382,7 +500,11 @@ static bool view_ok(const XtdUnitView *v, uint64_t host_size)
     X(rec_stub, v->nrec)
     X(land_word, v->nland)
     X(join_word, v->njoin)
+    X(half_at, v->nhalf)
 #undef X
+    if (!fields_ok(v)) {
+        return false;
+    }
     if (v->moves) {
         /* The pool: word pairs from pool_at to the end. */
         if (v->pool_at < end || (v->pool_at | v->words) & 1 ||
@@ -425,12 +547,12 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
     uint32_t off = 0, entry;
     int gaps, at = 0, nbytes = 0;
 
-    if (!flags || *flags & ~UNITREC_MOVES) {
+    if (!flags || *flags & ~(UNITREC_MOVES | UNITREC_C32)) {
         return false;
     }
     *v = (XtdUnitView){
         .pc = pc, .hflags = hflags, .moves = *flags & UNITREC_MOVES,
-        .host_base = host_base,
+        .c32 = *flags & UNITREC_C32, .host_base = host_base,
     };
 #define X(count) v->count = get_max(&r, UNITREC_WORDS_MAX);
     UNITREC_COUNTS(X)
@@ -451,7 +573,7 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
     UNITREC_LISTS64(X, v)
 #undef X
     w32 = (int32_t *)w64;
-#define X(list, count) v->list = take32(&w32, count);
+#define X(list, count, max) v->list = take32(&w32, count);
     UNITREC_LISTS32(X, v)
 #undef X
     code = (uint32_t *)w32;
@@ -507,8 +629,8 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
     }
     w8 += v->insns;
 
-#define X(list, count)                                              \
-    if (!get_list32(&r, (int32_t *)v->list, count, v->words)) {     \
+#define X(list, count, max)                                         \
+    if (!get_list32(&r, (int32_t *)v->list, count, max)) {          \
         return false;                                               \
     }
     UNITREC_LISTS32(X, v)
@@ -526,8 +648,5 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
     if (r.bad || r.p != r.end || !view_ok(v, host_size)) {
         return false;
     }
-    for (int k = 0; k < v->nmov; k++) {
-        unitrec_lit_add(code + v->mov_at[k], pc);
-    }
-    return true;
+    return view_move(v, code, w8 + v->nrec);
 }

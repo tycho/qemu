@@ -1877,7 +1877,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     const int *mov = xtd_build_moving(&nmov, &pool);
     const int *hosts = xtd_build_host(&nhost);
     size_t need32 = b->nlink + 2 * b->nrec + b->nland + b->njoin + nmov +
-                    nhost;
+                    nhost + b->nfield + 2 * b->nhalf;
     size_t need64 = b->nlink + b->insns + b->nland + b->njoin;
     size_t need8 = 16 * (size_t)b->insns + b->nrec;
     int32_t *w32;
@@ -1901,6 +1901,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     v->hi = b->hi;
     v->hflags = hflags;
     v->moves = xtd_build_reloc;
+    v->c32 = (hflags & HF_CS32_MASK) && !(hflags & HF_CS64_MASK);
     v->words = b->words;
     v->insns = b->insns;
     v->nrec = b->nrec;
@@ -1931,7 +1932,14 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
         *w8++ = xtd_build_insn_len(k);
     }
     v->bytes = w8;
+    v->nfield = b->nfield;
+    v->field_at = w32;
     for (int k = 0; k < b->insns; k++) {
+        int at[2];
+
+        for (int i = 0, n = xtd_build_fields(k, at); i < n; i++) {
+            *w32++ = w8 - v->bytes + at[i];
+        }
         memcpy(w8, guest + (v->insn[k] - b->lo), v->insn_len[k]);
         w8 += v->insn_len[k];
     }
@@ -1977,6 +1985,17 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     v->host_base = 0;
     v->host_at = w32;
     memcpy(w32, hosts, nhost * sizeof(*w32));
+    w32 += nhost;
+    v->nhalf = b->nhalf;
+    v->half_at = w32;
+    v->half_field = w32 + b->nhalf;
+    for (int k = 0; k < b->nhalf; k++) {
+        int word, field;
+
+        xtd_build_half(k, &word, &field);
+        w32[k] = word;
+        w32[b->nhalf + k] = field;
+    }
 }
 
 /* Copy V's code to DST, placed: false if a branch can't reach. */
@@ -2431,6 +2450,7 @@ static int ucache_valid(const void *e)
     bool moves = unitrec_moves(rec, len), ok;
     uint64_t t0;
 
+    QEMU_BUILD_BUG_ON(UNITREC_RIP_TAG != XTD_RIP_TCG);
     if (env->cflags ||
         (env->kind == TCG_CACHE_KIND_UNIT
          ? moves != !env->cs_base
