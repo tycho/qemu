@@ -627,8 +627,9 @@ struct TCGContext {
      * (cap_adrp), the first reason it can't be captured (cap_fail), and
      * where the cold code went (cap_cold, cap_cold_end).  The front
      * end's: the first exclusion (cap_excl), the guest bytes read from
-     * the two pages at cap_page (cap_bytes, extents in cap_ext), and the
-     * acquire/release sites (cap_acq).
+     * the two pages at cap_page (cap_bytes, extents in cap_ext), the
+     * acquire/release sites (cap_acq), and the guarded pointers
+     * (cap_guard).
      */
     bool cap_on;
     uint8_t cap_kind;
@@ -651,6 +652,8 @@ struct TCGContext {
     int cap_next;
     uint64_t *cap_acq;
     int cap_nacq, cap_maxacq;
+    struct TCGCacheArtGuard *cap_guard;
+    int cap_nguard, cap_maxguard;
     /*
      * tcg_goto_tb_cold: the last label emitted, and its offset in the
      * code, for a goto_tb slot right at it (TranslationBlock.jmp_cond).

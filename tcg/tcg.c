@@ -2028,6 +2028,8 @@ static TCGContext *ctx_clone(void)
     s->cap_ext = NULL;
     s->cap_acq = NULL;
     s->cap_nacq = s->cap_maxacq = 0;
+    s->cap_guard = NULL;
+    s->cap_nguard = s->cap_maxguard = 0;
     s->cap_rec = NULL;
     s->cap_nrec = s->cap_maxrec = 0;
 #ifdef CONFIG_PLUGIN
@@ -3061,6 +3063,7 @@ void tcg_func_start(TCGContext *s)
     s->cap_excl = 0;
     s->cap_next = 0;
     s->cap_nacq = 0;
+    s->cap_nguard = 0;
     s->align_access = false;
     s->tso_run_ld = false;
     s->tso_run_st = false;

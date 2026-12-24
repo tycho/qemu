@@ -52,6 +52,9 @@ extern bool tcg_ijguard;
 #ifdef CONFIG_USER_ONLY
 bool ptr_guard_allowed(vaddr pc);
 void ptr_guard_respec(TranslationBlock *tb, vaddr pc);
+
+/* Whether the translation cache keeps translations of the code at @pc. */
+bool tcg_cache_code_kept(vaddr pc);
 #endif
 void tcg_jc_layout_init(void);
 

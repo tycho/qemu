@@ -556,6 +556,48 @@ static const TCGCacheHost *tb_cache_host(void)
     return tcg_cache_host ? tcg_cache_host : &tb_cache_host_user;
 }
 
+#ifdef CONFIG_USER_ONLY
+bool tcg_cache_code_kept(vaddr pc)
+{
+    TCGCacheImage img;
+
+    return tb_cache_host()->page_image(pc & TARGET_PAGE_MASK, &img);
+}
+#endif
+
+/*
+ * Whether each pointer that @v's code guards holds the value it was
+ * translated for, and translation would guard it again.
+ */
+static bool tb_cache_guards_hold(const TCGCacheHost *host,
+                                 const TCGCacheArtView *v)
+{
+#ifdef CONFIG_USER_ONLY
+    for (int i = 0; i < v->h->n_guard; i++) {
+        const TCGCacheArtGuard *g = &v->guard[i];
+        uint64_t val = g->size == 4 ? cpu_to_le32(g->val) : cpu_to_le64(g->val);
+        uint32_t val4 = val;
+        int64_t c;
+
+        if (!ptr_guard_allowed(g->pc) ||
+            !page_check_range(g->addr, g->size, PAGE_READ)) {
+            return false;
+        }
+        c = host->compare(g2h_untagged_vaddr(g->addr),
+                          g->size == 4 ? (void *)&val4 : (void *)&val, g->size);
+        if (c < 0) {
+            host->fault(c);
+        }
+        if (c) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 /*
  * Install the TB for @s from artifact @art, as a fresh translation is
  * published: NULL if it doesn't apply here (the reason counted), else the
@@ -690,6 +732,10 @@ static TranslationBlock *tb_cache_install(CPUState *cpu, TCGTBCPUState s,
             continue;
         }
         st->inj_promote++;
+    }
+    if (h->n_guard && !tb_cache_guards_hold(host, &v)) {
+        st->inst_fail_guard++;
+        return NULL;
     }
     /* A region head translates as a region now. */
     if (img && translator_region_is_head(phys_pc)) {
@@ -865,6 +911,8 @@ static TranslationBlock *tb_cache_install_traced(CPUState *cpu,
         why = "reserve";
     } else if (a->inst_fail_promoted != b.inst_fail_promoted) {
         why = "promoted";
+    } else if (a->inst_fail_guard != b.inst_fail_guard) {
+        why = "guard";
     } else if (a->miss_inel != b.miss_inel) {
         why = "inel";
     } else if (a->miss_region != b.miss_region) {
