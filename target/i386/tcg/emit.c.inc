@@ -3173,16 +3173,27 @@ static void gen_PAUSE(DisasContext *s, X86DecodedInsn *decode)
     s->base.is_jmp = DISAS_NORETURN;
 }
 
+/*
+ * The immediate for PCMPESTRI's and PCMPESTRM's helpers: bit 8 set if the
+ * lengths are in RAX and RDX instead of EAX and EDX, as REX.W and VEX.W
+ * have it in 64-bit code only.
+ */
+static TCGv_i32 pcmpestr_imm(DisasContext *s, X86DecodedInsn *decode)
+{
+    return tcg_constant_i32((uint8_t)decode->immediate |
+                            (CODE64(s) && REX_W(s) ? 0x100 : 0));
+}
+
 static void gen_PCMPESTRI(DisasContext *s, X86DecodedInsn *decode)
 {
-    TCGv_i32 imm = tcg_constant8u_i32(decode->immediate);
+    TCGv_i32 imm = pcmpestr_imm(s, decode);
     gen_helper_pcmpestri_xmm(tcg_env, OP_PTR1, OP_PTR2, imm);
     assume_cc_op(s, CC_OP_EFLAGS);
 }
 
 static void gen_PCMPESTRM(DisasContext *s, X86DecodedInsn *decode)
 {
-    TCGv_i32 imm = tcg_constant8u_i32(decode->immediate);
+    TCGv_i32 imm = pcmpestr_imm(s, decode);
     gen_helper_pcmpestrm_xmm(tcg_env, OP_PTR1, OP_PTR2, imm);
     assume_cc_op(s, CC_OP_EFLAGS);
     if ((s->prefix & PREFIX_VEX) && !s->vex_l) {
