@@ -16100,6 +16100,23 @@ static void fp_from_fenv(const void *fenv, CPUX86State *env)
     x87_copy(env, e);
 }
 
+/*
+ * Whether the instruction at PC is an FSTP m80.  Its two stores lie in one
+ * page (it leaves the unit otherwise), so the second never faults alone.
+ */
+static bool stores_two(const XtdUnit *u, vaddr pc)
+{
+    for (int k = 0; k < u->n; k++) {
+        const XtdInsn *in = &u->insn[k];
+
+        if (in->pc == pc) {
+            return in->op == XTD_X87 && x87_op(in) == 0x1f &&
+                   (in->ds.modrm >> 6) != 3;
+        }
+    }
+    return false;
+}
+
 static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                        uint64_t nstates, uint8_t *tscr, uint8_t *dscr)
 {
@@ -16259,6 +16276,8 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
          * state is the same on every edge in, so it is an entry for the test.
          */
         for (int mode = 0; mode < (u->records ? 4 : 3); mode++) {
+            /* Mode 3: one record alone, the accesses before it done. */
+            bool alone = false;
             int start = u->entry_idx;
             int rk = -1;
             static uint32_t rec_was[XTD_MAX_REC];
@@ -16336,6 +16355,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             if (mode == 3) {
                 int at = u->rec_at[rk];
 
+                alone = rnd() % 2 && !stores_two(u, stop_pc);
                 if (getenv("XTCG_DT_VERBOSE")) {
                     fprintf(stderr, "xtd: state %" PRIu64 " record %d at"
                             " word %d (%08x), stub %d, rip %" VADDR_PRIx
@@ -16346,7 +16366,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                     int ak = u->rec_at[k];
 
                     if (k != rk &&
-                        (u->rec_elem[k] >= 0 || u->rec_elem[rk] >= 0 ||
+                        (alone || u->rec_elem[k] >= 0 || u->rec_elem[rk] >= 0 ||
                          xtd_stub[u->rec_stub[k]].rip != stop_pc)) {
                         continue;
                     }
@@ -16418,7 +16438,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                     int ak = u->rec_at[k];
 
                     if (k != rk &&
-                        (u->rec_elem[k] >= 0 || u->rec_elem[rk] >= 0 ||
+                        (alone || u->rec_elem[k] >= 0 || u->rec_elem[rk] >= 0 ||
                          xtd_stub[u->rec_stub[k]].rip != stop_pc)) {
                         continue;
                     }
