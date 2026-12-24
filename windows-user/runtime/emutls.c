@@ -483,6 +483,14 @@ void xt_emutls_reader_retired(void *root)
 /* A root the sweep can free: its thread has ended, its reader retired. */
 static bool root_done(TlsRoot *r)
 {
+    /*
+     * Most ended threads' readers are yet to be retired: those need no
+     * system call.  The one that counts is read after the thread's end, as
+     * only the thread sets it.
+     */
+    if (qatomic_read(&r->reader)) {
+        return false;
+    }
     return thread_ended(r->thread) && !qatomic_load_acquire(&r->reader);
 }
 
