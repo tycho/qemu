@@ -3770,7 +3770,17 @@ static bool lower_alu_narrow(XtdUnit *u, XtdInsn *in, bool cmp, MemOp ot,
     if (in->op == XTD_TEST && bimm && bval &&
         a64_limm(bval << nsh, false, &enc) && a64_limm(bval, false, &enc2)) {
         /* TEST r/m, imm: from the operand alone. */
-        if (nzcv) {
+        if (nzcv && (!(want & F_S) || !(bval >> (31 - nsh))) &&
+            !dt_off("testlow")) {
+            /* SF dead, or 0: the bits where they are. */
+            bool pf = pa || (later && !stable_reg(a));
+
+            emit(u, a64_logic_i(3, false, pf ? XTD_PF : A64_ZR, a, enc2));
+            u->c_normal = true;
+            if (pf) {
+                return true;
+            }
+        } else if (nzcv) {
             emit(u, a64_lsl_i(false, XTD_T3, a, nsh));
             emit(u, a64_logic_i(3, false, A64_ZR, XTD_T3, enc));
             u->c_normal = true;
