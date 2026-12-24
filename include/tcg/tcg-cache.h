@@ -305,6 +305,12 @@ typedef struct TCGCacheHost {
     int64_t (*copy)(void *dst, const void *src, size_t len);
     int64_t (*compare)(const void *a, const void *b, size_t len);
     void (*fault)(int64_t code);
+    /*
+     * With files, artifacts are kept in them alone, not in memory too: what
+     * a flush of the code buffer drops is then translated again, or comes
+     * from the files if it has been published.
+     */
+    bool files_only;
     /* Testing: around the guest-byte comparison of a candidate. */
     void (*inject)(vaddr addr, bool before);
 } TCGCacheHost;
