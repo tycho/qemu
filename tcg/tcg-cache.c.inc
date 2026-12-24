@@ -979,7 +979,10 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         }
         slots[i].cond += cond ? 1 : 0;
         slots[i].dead = tb->jmp[i].dead;
-        slots[i].key = tb->jmp[i].key;
+        /* The front end's key stays on a slot whose code was optimized out. */
+        if (slots[i].insn != TB_JMP_OFFSET_INVALID) {
+            slots[i].key = tb->jmp[i].key;
+        }
     }
 
     cap_buf_size(a, 0);
