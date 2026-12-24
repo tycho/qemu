@@ -295,6 +295,44 @@ static void test_variants(void)
     tmp_free(&d, path);
 }
 
+/*
+ * What is in the index comes before what follows it, and neither keeps
+ * the other's out.
+ */
+static void test_order(void)
+{
+    static const uint32_t want[] = { 5, 4, 3, 2, 11, 10, 9, 8 };
+    TCGStoreDir d;
+    char *path = tmp_new(&d);
+    TCGStoreWriter *w = tcg_store_writer_new();
+    g_autofree TCGStoreSnap *s = g_new0(TCGStoreSnap, 1);
+    TCGStoreStats st = { 0 };
+    Got g;
+
+    for (uint32_t v = 0; v < 12; v++) {
+        Buf b = { 0 };
+
+        /* An index over the first six batches, and none after it. */
+        tcg_store_writer_limits(w, TCG_STORE_FILE_MAX,
+                                v == 6 ? 1 : TCG_STORE_TAIL_MAX, 100);
+        buf_add(&b, ID, 5, v);
+        g_assert_cmpint(tcg_store_publish(w, &d, b.b, b.len, &st), ==,
+                        TCG_STORE_OK);
+        g_free(b.b);
+    }
+    tcg_store_snap_open(s, &d);
+    g_assert_cmpint(s->g[0].idx_count, ==, 6);
+    g_assert_cmpint(s->g[0].n_tail, ==, 6);
+    g = get(s, 5);
+    g_assert_cmpint(g.n, ==, ARRAY_SIZE(want));
+    for (int i = 0; i < g.n; i++) {
+        g_assert_cmpint(g.variant[i], ==, want[i]);
+    }
+    tcg_store_snap_close(s);
+    tcg_store_writer_free(w);
+    tmp_free(&d, path);
+}
+
 /* A buffer of several images' envelopes, taken apart. */
 static void test_images(void)
 {
@@ -757,6 +795,8 @@ static void test_many_variants(void)
         for (uint32_t v = 0; v < MANY; v += way ? MANY : 1) {
             TCGStoreStats st = { 0 };
             Buf b = { 0 };
+            uint32_t newest;
+            Got g;
 
             for (uint32_t k = v; k < (way ? MANY : v + 1); k++) {
                 buf_add(&b, ID, 7, k);
@@ -771,8 +811,12 @@ static void test_many_variants(void)
                 continue;
             }
             tcg_store_snap_open(s, &d);
-            g_assert_cmpint(get(s, 7).variant[0], ==,
-                             MIN(way ? MANY : v, 63));
+            newest = 0;
+            g = get(s, 7);
+            for (int i = 0; i < g.n; i++) {
+                newest = MAX(newest, g.variant[i]);
+            }
+            g_assert_cmpint(newest, ==, MIN(way ? MANY : v, 63));
             tcg_store_snap_close(s);
         }
         tcg_store_host_ops.dir_close(d.dir);
@@ -1389,6 +1433,7 @@ int main(int argc, char **argv)
     g_test_add_func("/cache-store/basic", test_basic);
     g_test_add_func("/cache-store/large", test_large);
     g_test_add_func("/cache-store/variants", test_variants);
+    g_test_add_func("/cache-store/order", test_order);
     g_test_add_func("/cache-store/images", test_images);
     g_test_add_func("/cache-store/generations", test_generations);
     g_test_add_func("/cache-store/truncated", test_truncated);

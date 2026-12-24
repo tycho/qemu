@@ -57,6 +57,7 @@
 #include "signal-common.h"
 #include "loader.h"
 #include "user-mmap.h"
+#include "cache.h"
 #include "tcg/perf.h"
 #include "exec/page-vary.h"
 
@@ -896,6 +897,7 @@ int main(int argc, char **argv, char **envp)
             exit(EXIT_FAILURE);
         }
         tcg_pin_user = tcg_pin && host_signal_lazysync_ok() && !have_plugins;
+        cache_init(gdbstub);
         if (xtcg_show) {
             xtcg_show_accel_props(OBJECT(accel));
         }

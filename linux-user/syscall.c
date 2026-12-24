@@ -137,6 +137,8 @@
 #include "signal-common.h"
 #include "loader.h"
 #include "user-mmap.h"
+#include "cache.h"
+#include "tcg/tcg-cache.h"
 #include "user/page-protection.h"
 #include "user/safe-syscall.h"
 #include "user/signal.h"
@@ -9132,6 +9134,10 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
     if (is_proc_myself(p, "exe")) {
         exe = real_exec_path;
     }
+    /* A search of PATH tries many. */
+    if (is_execveat || !access(exe, X_OK)) {
+        tcg_cache_dir_flush();
+    }
     ret = is_execveat
         ? safe_execveat(dirfd, exe, argp, envp, flags)
         : safe_execve(exe, argp, envp);
@@ -14759,6 +14765,80 @@ static bool send_through_syscall_filters(CPUState *cpu, int num,
     return filtered;
 }
 
+/* What the translation cache's files need to know of @num's success. */
+static void cache_syscall_done(int num)
+{
+    switch (num) {
+#ifdef TARGET_NR_setuid
+    case TARGET_NR_setuid:
+#endif
+#ifdef TARGET_NR_setuid32
+    case TARGET_NR_setuid32:
+#endif
+#ifdef TARGET_NR_setgid
+    case TARGET_NR_setgid:
+#endif
+#ifdef TARGET_NR_setgid32
+    case TARGET_NR_setgid32:
+#endif
+#ifdef TARGET_NR_setreuid
+    case TARGET_NR_setreuid:
+#endif
+#ifdef TARGET_NR_setreuid32
+    case TARGET_NR_setreuid32:
+#endif
+#ifdef TARGET_NR_setregid
+    case TARGET_NR_setregid:
+#endif
+#ifdef TARGET_NR_setregid32
+    case TARGET_NR_setregid32:
+#endif
+#ifdef TARGET_NR_setresuid
+    case TARGET_NR_setresuid:
+#endif
+#ifdef TARGET_NR_setresuid32
+    case TARGET_NR_setresuid32:
+#endif
+#ifdef TARGET_NR_setresgid
+    case TARGET_NR_setresgid:
+#endif
+#ifdef TARGET_NR_setresgid32
+    case TARGET_NR_setresgid32:
+#endif
+        cache_creds_changed(false);
+        break;
+#ifdef TARGET_NR_setfsuid
+    case TARGET_NR_setfsuid:
+#endif
+#ifdef TARGET_NR_setfsuid32
+    case TARGET_NR_setfsuid32:
+#endif
+#ifdef TARGET_NR_setfsgid
+    case TARGET_NR_setfsgid:
+#endif
+#ifdef TARGET_NR_setfsgid32
+    case TARGET_NR_setfsgid32:
+#endif
+#ifdef TARGET_NR_chroot
+    case TARGET_NR_chroot:
+#endif
+#ifdef TARGET_NR_pivot_root
+    case TARGET_NR_pivot_root:
+#endif
+#ifdef TARGET_NR_capset
+    case TARGET_NR_capset:
+#endif
+#ifdef TARGET_NR_setns
+    case TARGET_NR_setns:
+#endif
+#ifdef TARGET_NR_unshare
+    case TARGET_NR_unshare:
+#endif
+        cache_creds_changed(true);
+        break;
+    }
+}
+
 abi_long do_syscall(CPUArchState *cpu_env, int num, abi_long arg1,
                     abi_long arg2, abi_long arg3, abi_long arg4,
                     abi_long arg5, abi_long arg6, abi_long arg7,
@@ -14809,6 +14889,9 @@ abi_long do_syscall(CPUArchState *cpu_env, int num, abi_long arg1,
                                       arg6, arg7, arg8, &ret)) {
         ret = do_syscall1(cpu_env, num, arg1, arg2, arg3, arg4,
                           arg5, arg6, arg7, arg8);
+    }
+    if (unlikely(cache_images_on()) && !is_error(ret)) {
+        cache_syscall_done(num);
     }
 
     if (unlikely(qemu_loglevel_mask(LOG_STRACE))) {

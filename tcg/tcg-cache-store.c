@@ -304,23 +304,37 @@ int tcg_store_select(const TCGStoreSnap *s, const TCGStoreEnv *key,
                      bool (*use)(const TCGStoreEnv *env, void *opaque),
                      void *opaque, uint64_t *rejects)
 {
-    uint64_t seen[TCG_STORE_GENS * TCG_STORE_CANDS];
+    uint64_t seen[TCG_STORE_GENS * 2 * TCG_STORE_CANDS];
     uint64_t kh = tcg_store_key_hash(key);
     int passed = 0;
 
     for (int i = 0; i < s->n; i++) {
         const TCGStoreGen *g = &s->g[i];
         int limit = passed + TCG_STORE_CANDS;
-        const uint8_t *map;
-        size_t msize;
-        uint64_t off, n;
 
-        for (int t = 0; passed < limit
-             && gen_table(g, t, &map, &msize, &off, &n); t++) {
+        /*
+         * The index first: it has most of what is there, and each table
+         * of the tail costs about as much to search.
+         */
+        for (int t = 0; t <= g->n_tail; t++) {
             TCGStoreIdx e[FIND_MAX];
-            int found = table_find(s->ops, map, msize, off, n, kh, e,
-                                   FIND_MAX);
+            const uint8_t *map;
+            size_t msize;
+            uint64_t off, n;
+            int found;
 
+            if (t == 1) {
+                /* The tail's own, however many the index had. */
+                limit = passed + TCG_STORE_CANDS;
+            }
+            if (passed == limit) {
+                break;
+            }
+            if (!gen_table(g, t ? t - 1 : g->n_tail, &map, &msize, &off,
+                           &n)) {
+                continue;
+            }
+            found = table_find(s->ops, map, msize, off, n, kh, e, FIND_MAX);
             while (found-- && passed < limit) {
                 const TCGStoreEnv *env = buf;
                 int r = env_get(s->ops, g, &e[found], key, buf, size);
