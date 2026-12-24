@@ -3355,6 +3355,9 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
             mat_cfinv(u, mask, kind);
             break;
         case 4:
+            if (nsh && !(imm >> (31 - nsh)) && !dt_off("testlow")) {
+                nsh = 0;        /* SF is 0: the bits where they are */
+            }
             if ((mask & F_P) && !tst_logic()) {
                 /* a & imm into PF's source, its flags from that */
                 a64_limm(imm, sf, &enc);
