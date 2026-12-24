@@ -5,8 +5,8 @@
  * In order: a byte of flags; the counts, each an LEB128 number; the code,
  * its words as they are; the instructions, a length in 4 bits each, then
  * where one doesn't follow the one before and by how much; the other
- * lists, each element the difference from the one before; the
- * instructions' bytes.
+ * lists, each element the difference from the one before; which of the
+ * pool's literals move, a bit each; the instructions' bytes.
  */
 
 #include "qemu/osdep.h"
@@ -34,7 +34,6 @@
     X(rec_stub, (v)->nrec, (v)->words)              \
     X(land_word, (v)->nland, (v)->words)            \
     X(join_word, (v)->njoin, (v)->words)            \
-    X(mov_at, (v)->nmov, (v)->words)                \
     X(host_at, (v)->nhost, (v)->words)              \
     X(field_at, (v)->nfield, (v)->nbytes)           \
     X(half_at, (v)->nhalf, (v)->words)              \
@@ -52,11 +51,17 @@
     X(nflt) X(nmov) X(nhost) X(nstop_unit) X(nkept) X(nbytes)   \
     X(nfield) X(nhalf)
 
+/* The bytes of the bits for V's pool, a word pair each. */
+static size_t pool_bits(const XtdUnitView *v)
+{
+    return v->moves ? DIV_ROUND_UP((v->words - v->pool_at) / 2, 8) : 0;
+}
+
 size_t unitrec_bound(const XtdUnitView *v)
 {
     /* A 32-bit number takes 5 bytes at most, a 64-bit one 10. */
     size_t n = 1 + 19 * 10 + 4 * (size_t)v->words + 11 * (size_t)v->insns +
-               v->nrec + v->nbytes;
+               v->nrec + pool_bits(v) + v->nbytes;
 
 #define X(list, count, max) n += 5 * (size_t)(count);
     UNITREC_LISTS32(X, v)
@@ -170,6 +175,13 @@ size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out)
 #undef X
     memcpy(p, v->rec_live, v->nrec);
     p += v->nrec;
+    memset(p, 0, pool_bits(v));
+    for (int k = 0; k < v->nmov; k++) {
+        int i = (v->mov_at[k] - v->pool_at) / 2;
+
+        p[i / 8] |= 1 << i % 8;
+    }
+    p += pool_bits(v);
     memcpy(p, v->bytes, v->nbytes);
     for (int k = 0; k < v->nfield; k++) {
         field_add(p + v->field_at[k], -v->pc);
@@ -180,7 +192,7 @@ size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out)
 size_t unitrec_room(const XtdUnitView *v)
 {
     size_t n = 9 * (size_t)v->insns + 4 * (size_t)v->words + v->nrec +
-               (v->nfield ? v->nbytes : 0);
+               4 * (size_t)v->nmov + (v->nfield ? v->nbytes : 0);
 
 #define X(list, count, max) n += 4 * (size_t)(count);
     UNITREC_LISTS32(X, v)
@@ -331,45 +343,31 @@ static bool is_branch(const XtdUnitView *v, int32_t w, bool nop_ok)
            (nop_ok && v->code[w] == A64_NOP);
 }
 
-/*
- * Whether the literals at the N words of LIST are pairs of the code from
- * word FROM on, 8-byte aligned, in order, and none the lookup table's.
- */
-static bool literals_ok(const XtdUnitView *v, const int32_t *list, int n,
-                        int from)
+/* Whether MAP, of V's pool, has the literal at word W. */
+static bool pool_has(const XtdUnitView *v, const uint8_t *map, int32_t w)
 {
-    for (int k = 0; k < n; k++) {
-        if (list[k] < from || list[k] > v->words - 2 || list[k] & 1 ||
-            (k && list[k] < list[k - 1] + 2) || list[k] == v->lut_at) {
-            return false;
-        }
-    }
-    return true;
+    int i = (w - v->pool_at) / 2;
+
+    return v->moves && w >= v->pool_at && map[i / 8] >> i % 8 & 1;
 }
 
 /*
- * Whether V's moving fields are in order, each within one instruction, and
- * the halves in order, each a MOVZ or MOVK of bits 16 to 31 alone (and the
+ * Whether V's moving fields are in order and don't overlap, and the halves
+ * in order, each a MOVZ or MOVK of bits 16 to 31 alone (and the
  * MOVK after a MOVZ of the lower half) of its field.
  */
 static bool fields_ok(const XtdUnitView *v)
 {
-    int f = 0, at = 0;
+    int end = 0;
 
     if (!v->moves || !v->c32) {
         return !v->nfield && !v->nhalf;
     }
-    for (int k = 0; k < v->insns; k++) {
-        int end = at + v->insn_len[k];
-
-        while (f < v->nfield && v->field_at[f] >= at &&
-               v->field_at[f] + 4 <= end) {
-            at = v->field_at[f++] + 4;
+    for (int k = 0; k < v->nfield; k++) {
+        if (v->field_at[k] < end || v->field_at[k] + 4 > v->nbytes) {
+            return false;
         }
-        at = end;
-    }
-    if (f != v->nfield) {
-        return false;
+        end = v->field_at[k] + 4;
     }
     for (int k = 0; k < v->nhalf; k++) {
         int32_t word = v->half_at[k];
@@ -395,21 +393,34 @@ static bool rip_ok(const XtdUnitView *v, uint64_t rip)
 
 /*
  * V, its lists checked, moved to its PC: false if it can't be there, as an
- * address of 32-bit code is not one.  BYTES, room for its guest bytes if it
- * has moving fields.
+ * address of 32-bit code is not one.  MAP, the literals of its pool that
+ * move, listed in MOV_AT; BYTES, room for its guest bytes if it has moving
+ * fields.
  */
-static bool view_move(XtdUnitView *v, uint32_t *code, uint8_t *bytes)
+static bool view_move(XtdUnitView *v, uint32_t *code, const uint8_t *map,
+                      int32_t *mov_at, uint8_t *bytes)
 {
-    for (int k = 0; k < v->nmov; k++) {
-        uint32_t *w = code + v->mov_at[k];
+    int n = 0, pairs = v->moves ? (v->words - v->pool_at) / 2 : 0;
+    uint64_t rips = 0;
 
-        unitrec_lit_add(w, v->pc);
-        if (!rip_ok(v, (uint64_t)w[1] << 32 | w[0])) {
-            return false;
+    if (!v->moves) {
+        return !v->nmov;
+    }
+    for (int i = 0; i < pairs; i += 8) {
+        for (uint32_t b = map[i / 8]; b; b &= b - 1) {
+            int k = i + ctz32(b);
+            uint32_t *w = code + v->pool_at + 2 * k;
+
+            if (k >= pairs || n == v->nmov) {
+                return false;
+            }
+            mov_at[n++] = v->pool_at + 2 * k;
+            unitrec_lit_add(w, v->pc);
+            rips |= w[1];
         }
     }
-    if (!v->moves) {
-        return true;
+    if (n != v->nmov || !rip_ok(v, rips << 32)) {
+        return false;
     }
     for (int k = 0; k < v->nlink; k++) {
         if (!rip_ok(v, v->link_rip[k])) {
@@ -445,7 +456,8 @@ static bool view_move(XtdUnitView *v, uint32_t *code, uint8_t *bytes)
  * its words), is consistent: what publishing it patches and enters are
  * words of the right kind, and its RIPs its own instructions'.
  */
-static bool view_ok(const XtdUnitView *v, uint64_t host_size)
+static bool view_ok(const XtdUnitView *v, const uint8_t *map,
+                    uint64_t host_size)
 {
     int end = 0;
 
@@ -508,27 +520,23 @@ static bool view_ok(const XtdUnitView *v, uint64_t host_size)
     if (v->moves) {
         /* The pool: word pairs from pool_at to the end. */
         if (v->pool_at < end || (v->pool_at | v->words) & 1 ||
-            (v->lut_at >= 0 && v->lut_at < v->pool_at) ||
-            !literals_ok(v, v->mov_at, v->nmov, v->pool_at)) {
+            (v->lut_at >= 0 &&
+             (v->lut_at < v->pool_at || pool_has(v, map, v->lut_at)))) {
             return false;
         }
-    } else if (v->nmov) {
-        return false;
     }
-    if (!literals_ok(v, v->host_at, v->nhost, end)) {
-        return false;
-    }
+    /*
+     * The host's literals: pairs after the code, 8-byte aligned, in order,
+     * none the lookup table's or one that moves.
+     */
     for (int k = 0; k < v->nhost; k++) {
-        uint32_t off = v->code[v->host_at[k]];
+        int32_t at = v->host_at[k];
 
-        /* No literal both moves and is the host's: one would go twice. */
-        if (v->code[v->host_at[k] + 1] || !off || off >= host_size) {
+        if (at < end || at > v->words - 2 || at & 1 ||
+            (k && at < v->host_at[k - 1] + 2) || at == v->lut_at ||
+            pool_has(v, map, at) || v->code[at + 1] || !v->code[at] ||
+            v->code[at] >= host_size) {
             return false;
-        }
-        for (int i = 0; i < v->nmov; i++) {
-            if (v->mov_at[i] == v->host_at[k]) {
-                return false;
-            }
         }
     }
     return true;
@@ -539,7 +547,8 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
                     void *room, size_t room_size, XtdUnitView *v)
 {
     Reader r = { rec, rec + len, false };
-    const uint8_t *flags = get_bytes(&r, 1), *p;
+    const uint8_t *flags = get_bytes(&r, 1), *p, *map;
+    int32_t *mov_at;
     uint8_t *w8;
     uint32_t *code;
     uint64_t *w64 = room, *insn;
@@ -562,6 +571,7 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
     entry = get_max(&r, UNITREC_SPAN_MAX);
     /* Each count is at most 2^20, so the sum can't wrap. */
     if (r.bad || !v->words || !v->insns || v->insns > UNITREC_INSNS_MAX ||
+        (v->moves && (v->pool_at < 0 || v->pool_at > v->words)) ||
         unitrec_room(v) > room_size) {
         return false;
     }
@@ -576,6 +586,8 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
 #define X(list, count, max) v->list = take32(&w32, count);
     UNITREC_LISTS32(X, v)
 #undef X
+    mov_at = take32(&w32, v->nmov);
+    v->mov_at = mov_at;
     code = (uint32_t *)w32;
     v->code = code;
     w8 = (uint8_t *)(code + v->words);
@@ -644,9 +656,10 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
     }
     memcpy(w8, p, v->nrec);
     v->rec_live = w8;
+    map = get_bytes(&r, pool_bits(v));
     v->bytes = get_bytes(&r, nbytes);
-    if (r.bad || r.p != r.end || !view_ok(v, host_size)) {
+    if (r.bad || r.p != r.end || !view_ok(v, map, host_size)) {
         return false;
     }
-    return view_move(v, code, w8 + v->nrec);
+    return view_move(v, code, map, mov_at, w8 + v->nrec);
 }
