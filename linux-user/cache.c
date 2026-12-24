@@ -8,7 +8,8 @@
  * keep the caller's.  It is made once there is something to write, so that a
  * guest that removes its home isn't at odds with it.  There are no files if
  * XTCG_CACHE_DIR is empty or the program is privileged (AT_SECURE): it would
- * run code from a directory its caller chose.
+ * run code from a directory its caller chose.  Nor are there any where each
+ * translation counts (cache_usable).
  *
  * The directory is dir/<version>/<target>-<fingerprint>
  * (tcg-cache-upkeep.h): a hash of everything that changes the code a
@@ -366,14 +367,32 @@ static char *dir_parent, *dir_mid, *dir_last, *dir_version, *dir_name;
 static uid_t start_uid[3];
 static gid_t start_gid[3];
 
-void cache_init(void)
+/*
+ * With a debugger blocks aren't linked across pages, where a breakpoint may
+ * come; kept ones are.  A log of code shows what is translated, which kept
+ * code isn't.  And the marks that say which of a block's constants depend on
+ * the process are made for x86 guests alone.
+ */
+static bool cache_usable(bool debugger)
+{
+#ifdef TARGET_I386
+    return !debugger
+           && !qemu_loglevel_mask(CPU_LOG_TB_OUT_ASM | CPU_LOG_TB_IN_ASM
+                                  | CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT
+                                  | CPU_LOG_TB_OP_IND);
+#else
+    return false;
+#endif
+}
+
+void cache_init(bool debugger)
 {
     const char *dir = getenv("XTCG_CACHE_DIR");
     const char *xdg = getenv("XDG_CACHE_HOME");
     const char *home = getenv("HOME");
     struct stat st;
 
-    if (getauxval(AT_SECURE) || (dir && !*dir)) {
+    if (getauxval(AT_SECURE) || (dir && !*dir) || !cache_usable(debugger)) {
         tcg_cache_files = false;
         if (tcg_cache_mode == TCG_CACHE_ON) {
             tcg_cache_mode = TCG_CACHE_OFF;
@@ -439,7 +458,7 @@ static int cache_own_fds(void)
 {
     int fd;
 
-    if (!close_fds(3, ~0u, CLOSE_RANGE_UNSHARE)
+    if (!dir_parent || !close_fds(3, ~0u, CLOSE_RANGE_UNSHARE)
         || !close_fds(0, tcg_cache_debug ? 1 : 2, 0)) {
         return -1;
     }

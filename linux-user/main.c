@@ -897,6 +897,7 @@ int main(int argc, char **argv, char **envp)
             exit(EXIT_FAILURE);
         }
         tcg_pin_user = tcg_pin && host_signal_lazysync_ok() && !have_plugins;
+        cache_init(gdbstub);
         if (xtcg_show) {
             xtcg_show_accel_props(OBJECT(accel));
         }
@@ -1041,7 +1042,6 @@ int main(int argc, char **argv, char **envp)
     task_settid(ts);
 
     fd_trans_init();
-    cache_init();
 
     ret = loader_exec(execfd, exec_path, target_argv, target_environ,
                       info, &bprm);

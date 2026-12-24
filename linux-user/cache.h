@@ -7,8 +7,11 @@
 #ifndef LINUX_USER_CACHE_H
 #define LINUX_USER_CACHE_H
 
-/* Before the guest's program is loaded: whether there will be files. */
-void cache_init(void);
+/*
+ * Before the guest's program is loaded: whether there will be files.
+ * @debugger: one may connect.
+ */
+void cache_init(bool debugger);
 /* After tcg_prologue_init: the files' directory, and their writer. */
 void tcg_cache_dir_init(const char *cpu_model);
 
