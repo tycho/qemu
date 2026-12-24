@@ -5,8 +5,8 @@
  * In order: a byte of flags; the counts, each an LEB128 number; the code,
  * its words as they are; the instructions, a length in 4 bits each, then
  * where one doesn't follow the one before and by how much; the other
- * lists, each element the difference from the one before; the guest's
- * bytes.
+ * lists, each element the difference from the one before; the
+ * instructions' bytes.
  */
 
 #include "qemu/osdep.h"
@@ -41,13 +41,13 @@
 /* The counts, and the other numbers of the header. */
 #define UNITREC_COUNTS(X)           \
     X(words) X(insns) X(nrec) X(nland) X(njoin) X(nlink) X(ndisp)   \
-    X(nflt) X(nmov) X(nhost) X(nstop_unit) X(nkept)
+    X(nflt) X(nmov) X(nhost) X(nstop_unit) X(nkept) X(nbytes)
 
 size_t unitrec_bound(const XtdUnitView *v)
 {
     /* A 32-bit number takes 5 bytes at most, a 64-bit one 10. */
-    size_t n = 1 + 16 * 10 + 4 * (size_t)v->words + 11 * (size_t)v->insns +
-               v->nrec + (v->hi - v->lo);
+    size_t n = 1 + 17 * 10 + 4 * (size_t)v->words + 11 * (size_t)v->insns +
+               v->nrec + v->nbytes;
 
 #define X(list, count) n += 5 * (size_t)(count);
     UNITREC_LISTS32(X, v)
@@ -95,8 +95,7 @@ static uint8_t *put_list64(uint8_t *p, const uint64_t *list, int n,
     return p;
 }
 
-size_t unitrec_pack(const XtdUnitView *v, const uint8_t *bytes,
-                    uint64_t host_base, uint8_t *out)
+size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out)
 {
     uint8_t *p = out;
     uint32_t *code;
@@ -150,8 +149,8 @@ size_t unitrec_pack(const XtdUnitView *v, const uint8_t *bytes,
 #undef X
     memcpy(p, v->rec_live, v->nrec);
     p += v->nrec;
-    memcpy(p, bytes, v->hi - v->lo);
-    return p + (v->hi - v->lo) - out;
+    memcpy(p, v->bytes, v->nbytes);
+    return p + v->nbytes - out;
 }
 
 size_t unitrec_room(const XtdUnitView *v)
@@ -165,6 +164,22 @@ size_t unitrec_room(const XtdUnitView *v)
     UNITREC_LISTS64(X, v)
 #undef X
     return n;
+}
+
+size_t unitrec_run(const XtdUnitView *v, int *k, uint64_t *pc)
+{
+    int i = *k;
+    uint64_t end;
+
+    if (i >= v->insns) {
+        return 0;
+    }
+    end = *pc = v->insn[i];
+    for (; i < v->insns && v->insn[i] == end; i++) {
+        end += v->insn_len[i];
+    }
+    *k = i;
+    return end - *pc;
 }
 
 bool unitrec_moves(const uint8_t *rec, size_t len)
@@ -399,8 +414,7 @@ static bool view_ok(const XtdUnitView *v, uint64_t host_size)
 
 bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
                     uint32_t hflags, uint64_t host_base, uint64_t host_size,
-                    void *room, size_t room_size, XtdUnitView *v,
-                    const uint8_t **bytes)
+                    void *room, size_t room_size, XtdUnitView *v)
 {
     Reader r = { rec, rec + len, false };
     const uint8_t *flags = get_bytes(&r, 1), *p;
@@ -409,7 +423,7 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
     uint64_t *w64 = room, *insn;
     int32_t *w32;
     uint32_t off = 0, entry;
-    int gaps, at = 0;
+    int gaps, at = 0, nbytes = 0;
 
     if (!flags || *flags & ~UNITREC_MOVES) {
         return false;
@@ -482,12 +496,13 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
         off += insn[k];
         insn[k] = v->lo + off;
         off += w8[k];
+        nbytes += w8[k];
         if (off > UNITREC_SPAN_MAX) {
             return false;
         }
     }
     v->hi = v->lo + off;
-    if (v->hi < v->lo) {
+    if (v->hi < v->lo || nbytes != v->nbytes) {
         return false;
     }
     w8 += v->insns;
@@ -507,7 +522,7 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
     }
     memcpy(w8, p, v->nrec);
     v->rec_live = w8;
-    *bytes = get_bytes(&r, off);
+    v->bytes = get_bytes(&r, nbytes);
     if (r.bad || r.p != r.end || !view_ok(v, host_size)) {
         return false;
     }

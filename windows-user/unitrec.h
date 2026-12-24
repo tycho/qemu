@@ -17,7 +17,7 @@ typedef struct XtdUnitView {
     uint64_t pc, lo, hi;
     uint32_t hflags;
     int words, insns, nrec, nland, njoin, nlink, ndisp, nflt, lut_at;
-    int nstop_unit, nkept, nmov, nhost, pool_at;
+    int nstop_unit, nkept, nmov, nhost, pool_at, nbytes;
     bool moves;             /* built with xtd_build_reloc */
     /*
      * What the literals that are host code's addresses (at host_at) are
@@ -29,41 +29,45 @@ typedef struct XtdUnitView {
     const int32_t *land_word, *join_word, *mov_at, *host_at;
     const uint64_t *link_rip, *insn, *land_rip, *join_rip;
     const uint8_t *insn_len, *rec_live;
+    /* The guest's: the instructions' bytes one after another, nbytes. */
+    const uint8_t *bytes;
 } XtdUnitView;
 
 /*
- * A record is the view's counts, code and lists, then the guest's bytes
- * lo .. hi.  It holds no address: RIPs are differences from the unit's
- * first, the moving literals from its entry, those of host code from the
- * module's base, and the lookup table's literal is zero.  So one unit's
- * records are the same bytes in every process, and those of a unit that
- * moves wherever its page is.  Its entry's RIP and hflags are its key's,
- * for the reader to give; so is a checksum, for the record's keeper.
+ * A record is the view's counts, code and lists, then the bytes of its
+ * instructions.  What lies between them the unit doesn't depend on, as
+ * every way there is an exit.  It holds no address: RIPs are differences
+ * from the unit's first, the moving literals from its entry, those of host
+ * code from the module's base, and the lookup table's literal is zero.  So
+ * one unit's records are the same bytes in every process, and those of a
+ * unit that moves wherever its page is.  Its entry's RIP and hflags are its
+ * key's, for the reader to give; so is a checksum, for the record's keeper.
  */
 
 /* At most this many bytes for V's record. */
 size_t unitrec_bound(const XtdUnitView *v);
-/*
- * V's record at OUT, BYTES the guest's, HOST_BASE the module's base: its
- * length.
- */
-size_t unitrec_pack(const XtdUnitView *v, const uint8_t *bytes,
-                    uint64_t host_base, uint8_t *out);
+/* V's record at OUT, HOST_BASE the module's base: its length. */
+size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out);
 /* The room the lists of V take unpacked. */
 size_t unitrec_room(const XtdUnitView *v);
 /* Whether the record REC, not checked otherwise, says its unit moves. */
 bool unitrec_moves(const uint8_t *rec, size_t len);
 /*
  * The record REC, LEN bytes on, of a unit entered at PC under HFLAGS: *V
- * viewing it in ROOM (ROOM_SIZE bytes, 8-byte aligned), *BYTES its guest
- * bytes (in REC).  False if it isn't the record of a consistent unit,
- * whatever its bytes: nothing past REC + LEN is read, nor past
+ * viewing it in ROOM (ROOM_SIZE bytes, 8-byte aligned), its guest bytes in
+ * REC.  False if it isn't the record of a consistent unit, whatever its
+ * bytes: nothing past REC + LEN is read, nor past
  * ROOM + ROOM_SIZE written.  HOST_BASE and HOST_SIZE are the module's.
  */
 bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
                     uint32_t hflags, uint64_t host_base, uint64_t host_size,
-                    void *room, size_t room_size, XtdUnitView *v,
-                    const uint8_t **bytes);
+                    void *room, size_t room_size, XtdUnitView *v);
+/*
+ * V's next run of instructions that follow each other, the first of them
+ * *K (0 at first): its first RIP into *PC, and its length, or 0 after the
+ * last.  Their bytes are the next so many of V->bytes.
+ */
+size_t unitrec_run(const XtdUnitView *v, int *k, uint64_t *pc);
 
 /* The 64-bit literal, a pair of words, at W, D added to it. */
 static inline void unitrec_lit_add(uint32_t *w, uint64_t d)

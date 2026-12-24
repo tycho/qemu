@@ -1862,9 +1862,12 @@ static void unlink_unit(XtdUnitInfo *ui, XtdSync *y)
     }
 }
 
-/* A view of the unit just built for PC under HFLAGS (B). */
+/*
+ * A view of the unit just built for PC under HFLAGS (B), from GUEST, the
+ * bytes at B->lo.
+ */
 static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
-                       uint32_t hflags)
+                       uint32_t hflags, const uint8_t *guest)
 {
     static int32_t *i32;
     static uint64_t *u64;
@@ -1876,7 +1879,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     size_t need32 = b->nlink + 2 * b->nrec + b->nland + b->njoin + nmov +
                     nhost;
     size_t need64 = b->nlink + b->insns + b->nland + b->njoin;
-    size_t need8 = b->insns + b->nrec;
+    size_t need8 = 16 * (size_t)b->insns + b->nrec;
     int32_t *w32;
     uint64_t *w64;
     uint8_t *w8;
@@ -1927,6 +1930,12 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
         *w64++ = xtd_build_insn(k);
         *w8++ = xtd_build_insn_len(k);
     }
+    v->bytes = w8;
+    for (int k = 0; k < b->insns; k++) {
+        memcpy(w8, guest + (v->insn[k] - b->lo), v->insn_len[k]);
+        w8 += v->insn_len[k];
+    }
+    v->nbytes = w8 - v->bytes;
     v->rec_at = w32;
     v->rec_stub = w32 + b->nrec;
     v->rec_live = w8;
@@ -2214,11 +2223,10 @@ static uint64_t own_size(void)
 #define XTD_UREC_ROOM (256 * KiB)
 
 /*
- * The record of V (unitrec.h), built from BYTES (guest V->lo .. V->hi),
- * into *BUF (grown as needed, *CAP its size): its size.
+ * The record of V (unitrec.h) into *BUF (grown as needed, *CAP its size):
+ * its size.
  */
-static size_t urec_pack(const XtdUnitView *v, const uint8_t *bytes,
-                        uint8_t **buf, size_t *cap)
+static size_t urec_pack(const XtdUnitView *v, uint8_t **buf, size_t *cap)
 {
     size_t n = unitrec_bound(v);
 
@@ -2226,16 +2234,15 @@ static size_t urec_pack(const XtdUnitView *v, const uint8_t *bytes,
         *cap = MAX(n, 2 * *cap);
         *buf = g_realloc(*buf, *cap);
     }
-    return unitrec_pack(v, bytes, own_base(), *buf);
+    return unitrec_pack(v, own_base(), *buf);
 }
 
 /* unitrec_unpack in this module, ROOM of XTD_UREC_ROOM bytes. */
 static bool urec_unpack(const uint8_t *rec, size_t len, vaddr pc,
-                        uint32_t hflags, void *room, XtdUnitView *v,
-                        const uint8_t **bytes)
+                        uint32_t hflags, void *room, XtdUnitView *v)
 {
     return unitrec_unpack(rec, len, pc, hflags, own_base(), own_size(), room,
-                          XTD_UREC_ROOM, v, bytes);
+                          XTD_UREC_ROOM, v);
 }
 
 /*
@@ -2245,16 +2252,14 @@ static bool urec_unpack(const uint8_t *rec, size_t len, vaddr pc,
  * off, so that it must be refused (the unit then published from the
  * builder).
  */
-static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v,
-                           const uint8_t *bytes)
+static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v)
 {
     static uint8_t *a, *z;
     static size_t ca, cz;
     static void *room;
     XtdUnitView w;
-    const uint8_t *wb;
     uintptr_t host;
-    size_t n = urec_pack(v, bytes, &a, &ca);
+    size_t n = urec_pack(v, &a, &ca);
 
     if (!room) {
         room = g_malloc(XTD_UREC_ROOM);
@@ -2262,12 +2267,12 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v,
     if (xtd_test_rt == 2) {
         a[n - 1] ^= 1;
     }
-    if (!urec_unpack(a, n - (xtd_test_rt == 3), v->pc, v->hflags, room, &w,
-                     &wb)) {
+    if (!urec_unpack(a, n - (xtd_test_rt == 3), v->pc, v->hflags, room,
+                     &w)) {
         xtd_stats.rt_refused++;
         return 0;
     }
-    if (urec_pack(&w, wb, &z, &cz) != n || memcmp(a, z, n)) {
+    if (urec_pack(&w, &z, &cz) != n || memcmp(a, z, n)) {
         xtd_stats.rt_differ++;
     }
     for (vaddr p = w.lo & TARGET_PAGE_MASK; p < w.hi; p += TARGET_PAGE_SIZE) {
@@ -2276,7 +2281,7 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v,
             return 0;
         }
     }
-    if (memcmp(wb, bytes, w.hi - w.lo)) {
+    if (w.nbytes != v->nbytes || memcmp(w.bytes, v->bytes, w.nbytes)) {
         xtd_stats.rt_stale++;
         return 0;
     }
@@ -2328,7 +2333,6 @@ static struct {
     vaddr pc;
     void *room;
     XtdUnitView v;
-    const uint8_t *bytes;
 } xtd_uc_hit;
 
 /* Environment variables that don't change what the builder emits. */
@@ -2435,7 +2439,7 @@ static int ucache_valid(const void *e)
     }
     t0 = ticks_now();
     ok = urec_unpack(rec, len, xtd_uc_hit.pc, env->flags, xtd_uc_hit.room,
-                     &xtd_uc_hit.v, &xtd_uc_hit.bytes);
+                     &xtd_uc_hit.v);
     xtd_stats.uc_unpack_ticks += ticks_now() - t0;
     if (!ok) {
         qatomic_inc(&xtd_uc_invalid);
@@ -2468,11 +2472,13 @@ static bool ucache_use(const TCGStoreEnv *env, void *opaque)
 {
     XtdUcUse *u = opaque;
     const XtdUnitView *v = &xtd_uc_hit.v;
-    const uint8_t *bytes = xtd_uc_hit.bytes;
+    const uint8_t *bytes = v->bytes;
     vaddr base = v->pc & TARGET_PAGE_MASK;
     uint64_t t0 = ticks_now();
     bool stale = v->lo < base || v->hi > base + 2 * TARGET_PAGE_SIZE;
-    int64_t d;
+    int64_t d = 0;
+    vaddr pc;
+    size_t n;
 
     if (xtd_test_uc == 1) {
         *(uint8_t *)bytes ^= 1;
@@ -2492,7 +2498,9 @@ static bool ucache_use(const TCGStoreEnv *env, void *opaque)
             return false;
         }
     }
-    d = tcg_cache_gcmp(bytes, (const void *)(uintptr_t)v->lo, v->hi - v->lo);
+    for (int k = 0; !d && (n = unitrec_run(v, &k, &pc)); bytes += n) {
+        d = tcg_cache_gcmp(bytes, (const void *)(uintptr_t)pc, n);
+    }
     if (d) {
         if (d & TCG_CACHE_GFAULT) {
             tcg_cache_host->fault(d);
@@ -2582,11 +2590,10 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
 }
 
 /*
- * A unit just built (V, from guest BYTES, the bytes of its entry's page
- * at PAGE) kept in the files, if it can be.
+ * A unit just built (V, the bytes of its entry's page at PAGE) kept in the
+ * files, if it can be.
  */
-static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
-                       const uint8_t *page)
+static void ucache_put(const XtdUnitView *v, const uint8_t *page)
 {
     uint64_t t0 = ticks_now();
     TCGCacheImage img;
@@ -2619,7 +2626,7 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *bytes,
     } else {
         return;
     }
-    n = urec_pack(v, bytes, &xtd_uc_wbuf, &xtd_uc_wcap);
+    n = urec_pack(v, &xtd_uc_wbuf, &xtd_uc_wcap);
     if (n > TCG_CACHE_ART_MAX || unitrec_room(v) > XTD_UREC_ROOM) {
         xtd_stats.uc_put_big++;
         return;
@@ -2689,16 +2696,15 @@ static void reloc_build(CPUX86State *env, uint32_t hflags, vaddr pc,
                    join_query_shifted, &b)) {
         return;
     }
-    view_built(&v, &b, pc + d, hflags);
-    xtd_reloc_n = urec_pack(&v, bytes + (b.lo - (base + d)), &xtd_reloc_buf,
-                            &xtd_reloc_cap);
+    view_built(&v, &b, pc + d, hflags, bytes + (b.lo - (base + d)));
+    xtd_reloc_n = urec_pack(&v, &xtd_reloc_buf, &xtd_reloc_cap);
 }
 
 /*
  * Compare unit V's record (BYTES its guest bytes; V NULL: not built) with
  * the shifted build's; and unpacked there, it is the same unit's still.
  */
-static void reloc_check(vaddr pc, const XtdUnitView *v, const uint8_t *bytes)
+static void reloc_check(vaddr pc, const XtdUnitView *v)
 {
     static int printed;
     static uint8_t *a, *z;
@@ -2706,11 +2712,10 @@ static void reloc_check(vaddr pc, const XtdUnitView *v, const uint8_t *bytes)
     static void *room;
     size_t n = 0, at = 0;
     XtdUnitView w;
-    const uint8_t *wb;
 
     xtd_stats.reloc_tested++;
     if (v) {
-        n = urec_pack(v, bytes, &a, &ca);
+        n = urec_pack(v, &a, &ca);
     }
     if (!n || !xtd_reloc_n) {
         if (!n && !xtd_reloc_n) {
@@ -2725,8 +2730,8 @@ static void reloc_check(vaddr pc, const XtdUnitView *v, const uint8_t *bytes)
         if (!room) {
             room = g_malloc(XTD_UREC_ROOM);
         }
-        if (urec_unpack(a, n, pc + xtd_reloc_d, v->hflags, room, &w, &wb) &&
-            urec_pack(&w, wb, &z, &cz) == n && !memcmp(a, z, n)) {
+        if (urec_unpack(a, n, pc + xtd_reloc_d, v->hflags, room, &w) &&
+            urec_pack(&w, &z, &cz) == n && !memcmp(a, z, n)) {
             return;
         }
         xtd_stats.reloc_differ++;
@@ -2837,7 +2842,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     if (!xtd_build(env, hflags, pc, bytes, base, size, excl, nexcl,
                    join_query, &b)) {
         if (xtd_build_reloc && xtd_test_reloc == 1) {
-            reloc_check(pc, NULL, NULL);
+            reloc_check(pc, NULL);
         }
         decline_note(bytes + (pc - base), base + size - pc);
         xtd_stats.declined_build++;
@@ -2847,12 +2852,12 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
                   !strcmp(b.why, "size") ? XTD_END_SIZE : XTD_END_OTHER);
         return XTD_TCG;
     }
-    view_built(&v, &b, pc, hflags);
+    view_built(&v, &b, pc, hflags, bytes + (b.lo - base));
     if (xtd_build_reloc && xtd_test_reloc == 1) {
-        reloc_check(pc, &v, bytes + (b.lo - base));
+        reloc_check(pc, &v);
     }
     if (xtd_test_rt) {
-        host = roundtrip(r, &v, bytes + (b.lo - base));
+        host = roundtrip(r, &v);
         if (host) {
             return host;
         }
@@ -2863,7 +2868,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     }
     host = publish(r, &v, &b);
     if (files && host != XTD_TCG && !nexcl) {
-        ucache_put(&v, bytes + (b.lo - base), bytes);
+        ucache_put(&v, bytes);
     }
     return host;
 }

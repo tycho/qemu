@@ -94,8 +94,11 @@ static void unit_make(Unit *u, uint64_t page, bool moves)
     v->lo = page + start;
     v->hi = page + off;
     v->pc = v->insn[rnd(0, v->insns - 1)];
-    u->bytes = g_malloc(off - start);
-    for (int i = 0; i < off - start; i++) {
+    for (int k = 0; k < v->insns; k++) {
+        v->nbytes += u->len[k];
+    }
+    v->bytes = u->bytes = g_malloc(v->nbytes);
+    for (int i = 0; i < v->nbytes; i++) {
         u->bytes[i] = g_test_rand_int();
     }
 
@@ -169,9 +172,28 @@ static void unit_make(Unit *u, uint64_t page, bool moves)
     v->nkept = rnd(0, 300);
 }
 
+/* The runs of V are its instructions, and no two meet. */
+static void runs(const XtdUnitView *v)
+{
+    uint64_t pc, end = 0;
+    size_t n, sum = 0;
+    int k = 0, from = 0;
+
+    while ((n = unitrec_run(v, &k, &pc))) {
+        g_assert_cmpint(k, >, from);
+        g_assert_cmphex(pc, ==, v->insn[from]);
+        g_assert_cmphex(pc, !=, end);
+        end = pc + n;
+        g_assert_cmphex(end, ==, v->insn[k - 1] + v->insn_len[k - 1]);
+        sum += n;
+        from = k;
+    }
+    g_assert_cmpint(k, ==, v->insns);
+    g_assert_cmpuint(sum, ==, v->nbytes);
+}
+
 /* W is U moved D bytes on. */
-static void same(const Unit *u, const XtdUnitView *w, const uint8_t *bytes,
-                 uint64_t d)
+static void same(const Unit *u, const XtdUnitView *w, uint64_t d)
 {
     const XtdUnitView *v = &u->v;
     g_autofree uint32_t *code = g_memdup2(v->code, 4 * v->words);
@@ -196,6 +218,7 @@ static void same(const Unit *u, const XtdUnitView *w, const uint8_t *bytes,
     SAME(nmov);
     SAME(nhost);
     SAME(pool_at);
+    SAME(nbytes);
 #undef SAME
 #define SAME(x, n) g_assert_cmpmem(w->x, (n) * sizeof(*w->x), \
                                    v->x, (n) * sizeof(*v->x))
@@ -210,6 +233,7 @@ static void same(const Unit *u, const XtdUnitView *w, const uint8_t *bytes,
     SAME(host_at, v->nhost);
     SAME(insn_len, v->insns);
     SAME(rec_live, v->nrec);
+    SAME(bytes, v->nbytes);
 #undef SAME
     for (int k = 0; k < v->insns; k++) {
         g_assert_cmphex(w->insn[k], ==, v->insn[k] + d);
@@ -227,18 +251,18 @@ static void same(const Unit *u, const XtdUnitView *w, const uint8_t *bytes,
         unitrec_lit_add(code + v->mov_at[k], d);
     }
     g_assert_cmpmem(w->code, 4 * w->words, code, 4 * v->words);
-    g_assert_cmpmem(bytes, w->hi - w->lo, u->bytes, v->hi - v->lo);
+    runs(w);
 }
 
 /* REC unpacked from and into buffers of just its size. */
 static bool unpack(const uint8_t *rec, size_t len, uint64_t pc,
                    uint32_t hflags, size_t room_size, void **room,
-                   uint8_t **own, XtdUnitView *v, const uint8_t **bytes)
+                   uint8_t **own, XtdUnitView *v)
 {
     *own = g_memdup2(rec, len);
     *room = g_malloc(room_size);
     return unitrec_unpack(*own, len, pc, hflags, HOST_BASE, HOST_SIZE, *room,
-                          room_size, v, bytes);
+                          room_size, v);
 }
 
 static void test_roundtrip(void)
@@ -249,7 +273,6 @@ static void test_roundtrip(void)
         uint64_t d = moves ? (rnd64() & 0xfffffff000ull) : 0;
         g_autofree uint8_t *rec = NULL, *rec2 = NULL, *own = NULL;
         g_autofree void *room = NULL;
-        const uint8_t *bytes;
         XtdUnitView w;
         size_t n;
         Unit u;
@@ -257,17 +280,16 @@ static void test_roundtrip(void)
         unit_make(&u, page, moves);
         n = unitrec_bound(&u.v);
         rec = g_malloc(n);
-        n = unitrec_pack(&u.v, u.bytes, HOST_BASE, rec);
+        n = unitrec_pack(&u.v, HOST_BASE, rec);
         g_assert_cmpuint(n, <=, unitrec_bound(&u.v));
         g_assert_cmpint(unitrec_moves(rec, n), ==, moves);
         g_assert_true(unpack(rec, n, u.v.pc + d, u.v.hflags,
-                             unitrec_room(&u.v), &room, &own, &w, &bytes));
-        same(&u, &w, bytes, d);
+                             unitrec_room(&u.v), &room, &own, &w));
+        same(&u, &w, d);
 
         /* The record of the unit where it is now is the same. */
         rec2 = g_malloc(unitrec_bound(&w));
-        g_assert_cmpmem(rec, n, rec2,
-                        unitrec_pack(&w, bytes, HOST_BASE, rec2));
+        g_assert_cmpmem(rec, n, rec2, unitrec_pack(&w, HOST_BASE, rec2));
         unit_free(&u);
     }
 }
@@ -283,13 +305,12 @@ static void test_damage(void)
 
         unit_make(&u, 0x7ff600000000ull, i & 1);
         rec = g_malloc(unitrec_bound(&u.v));
-        n = unitrec_pack(&u.v, u.bytes, HOST_BASE, rec);
+        n = unitrec_pack(&u.v, HOST_BASE, rec);
         for (int k = 0; k < 400; k++) {
             g_autofree uint8_t *bad = g_memdup2(rec, n), *own = NULL;
             g_autofree void *room = NULL;
             size_t room_size = unitrec_room(&u.v) + rnd(0, 1) * 65536;
             size_t len = k < 200 ? n - 1 - (k < 100 ? k : rnd(0, n - 1)) : n;
-            const uint8_t *bytes;
             XtdUnitView w;
 
             if (k >= 200) {
@@ -299,14 +320,13 @@ static void test_damage(void)
                         g_test_rand_int();
                 }
             }
-            if (unpack(bad, len, u.v.pc, 0, room_size, &room, &own, &w,
-                       &bytes)) {
+            if (unpack(bad, len, u.v.pc, 0, room_size, &room, &own, &w)) {
                 g_autofree uint8_t *again = g_malloc(unitrec_bound(&w));
 
                 /* Consistent all the same: whole, and it packs. */
                 g_assert_cmpuint(len, ==, n);
                 g_assert_cmpuint(unitrec_room(&w), <=, room_size);
-                unitrec_pack(&w, bytes, HOST_BASE, again);
+                unitrec_pack(&w, HOST_BASE, again);
                 accepted++;
             }
         }
