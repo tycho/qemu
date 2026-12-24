@@ -54,6 +54,16 @@ tests = {
   'test-envlist': [],
 }
 
+if host_os != 'windows'
+  tests += {
+    'test-tcg-cache-store': ['../../tcg/tcg-cache-store.c',
+                             '../../tcg/tcg-cache-store-posix.c'],
+    'test-tcg-cache-upkeep': ['../../tcg/tcg-cache-upkeep.c',
+                              '../../tcg/tcg-cache-store.c',
+                              '../../tcg/tcg-cache-store-posix.c'],
+  }
+endif
+
 if have_system or have_tools
   tests += {
     'test-qmp-event': [testqapi],

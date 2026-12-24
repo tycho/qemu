@@ -41,35 +41,6 @@ static void cache_dump(void *opaque, uint64_t id, uint64_t rva, uint64_t base,
     }
 }
 
-/* XTCG_CACHE_SAVE=f, XTCG_CACHE_SAVEPACK=f: the store as a file (testing). */
-static void cache_save(const char *var, bool pack)
-{
-    const char *path = getenv(var);
-    size_t len, dlen;
-    void *f, *data;
-    FILE *out;
-
-    if (!path || tcg_cache_mode != TCG_CACHE_ON) {
-        return;
-    }
-    /* An owned copy under the lock other threads' captures take. */
-    mmap_lock();
-    data = tcg_cache_store_envelopes(time(NULL) / 86400, &dlen);
-    mmap_unlock();
-    f = tcg_cache_write_file(pack, pack ? 1 : time(NULL), data, dlen, NULL, 0,
-                             &len);
-    g_free(data);
-    if (!f) {
-        fprintf(stderr, "xtcg-cache: %s: too large\n", path);
-        return;
-    }
-    out = fopen(path, "wb");
-    if (!out || fwrite(f, 1, len, out) != len || fclose(out)) {
-        fprintf(stderr, "xtcg-cache: %s: %s\n", path, strerror(errno));
-    }
-    g_free(f);
-}
-
 void preexit_cleanup(CPUArchState *env, int code)
 {
 #ifdef CONFIG_GCOV
@@ -89,7 +60,10 @@ void preexit_cleanup(CPUArchState *env, int code)
             tcg_cache_store_foreach(cache_dump, NULL);
             mmap_unlock();
         }
+        if (tcg_cache_mode == TCG_CACHE_ON && getenv("XTCG_CACHE_FUZZ")) {
+            mmap_lock();
+            tcg_cache_fuzz(atoi(getenv("XTCG_CACHE_FUZZ")), 1000000);
+            mmap_unlock();
+        }
         tcg_cache_dir_exit();
-        cache_save("XTCG_CACHE_SAVE", false);
-        cache_save("XTCG_CACHE_SAVEPACK", true);
 }

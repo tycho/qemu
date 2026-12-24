@@ -24,7 +24,6 @@ unsigned tcg_cache_test_pt_cap;
 bool tcg_cache_timing;
 bool tcg_cache_no_write;
 unsigned tcg_cache_test_reject;
-bool tcg_cache_test_reget_fail;
 
 /*
  * With XTCG_CACHE_COSTS, the time since *@t added to *@acc, and *@t moved
@@ -68,10 +67,8 @@ TCGCacheStats *tcg_cache_stats_here(void)
 void tcg_cache_stats_sum(TCGCacheStats *sum)
 {
     static const size_t peaks[] = {
-        offsetof(TCGCacheStats, find_slots_max),
         offsetof(TCGCacheStats, pt_pending_peak),
         offsetof(TCGCacheStats, pt_pages_peak),
-        offsetof(TCGCacheStats, scan_mem_max),
     };
     unsigned n_ctxs = qatomic_read(&tcg_cur_ctxs);
 
@@ -271,7 +268,6 @@ static void tcg_cache_init(void)
     qemu_icache_test_fallback = getenv("XTCG_CACHE_TEST_ICFALLBACK");
 #endif
     tcg_cache_costs = getenv("XTCG_CACHE_COSTS");
-    tcg_cache_pages = getenv("XTCG_CACHE_PAGES");
     if (getenv("XTCG_CACHE_TEST_IMG_SHIFT")) {
         const char *v = getenv("XTCG_CACHE_TEST_IMG_SHIFT");
 
@@ -288,7 +284,6 @@ static void tcg_cache_init(void)
     if (getenv("XTCG_CACHE_TEST_REJECT")) {
         tcg_cache_test_reject = atoi(getenv("XTCG_CACHE_TEST_REJECT"));
     }
-    tcg_cache_test_reget_fail = getenv("XTCG_CACHE_TEST_REGETFAIL");
     k = getenv("XTCG_CACHE_FLUSH");
     if (k) {
         tcg_cache_flush_every = atoi(k);
@@ -1740,54 +1735,15 @@ void tcg_cache_print_stats(void)
     fprintf(stderr, "xtcg-cache: on: guard not restored %" PRIu64 "\n",
             t->guard_lost);
     if (t->snaps || t->sink_put) {
-        fprintf(stderr, "xtcg-cache: dir: refused %" PRIu64 " scans "
-                "truncated %" PRIu64 " over budget: mapping %" PRIu64
-                " disk %" PRIu64 "; unpublished after a partial scan %"
-                PRIu64 "\n", t->snap_refused, t->scan_trunc,
-                t->map_budget, t->publish_budget, t->publish_blind);
-        fprintf(stderr, "xtcg-cache: dir: compactions %" PRIu64 " (failed %"
-                PRIu64 ", at exit %" PRIu64 ", busy %" PRIu64 ") %.3f ms: %"
-                PRIu64 " files, %" PRIu64 " artifacts read, %" PRIu64
-                " kept, %" PRIu64 " aged out, %" PRIu64 " damaged, %" PRIu64
-                " copies; %" PRIu64 " bytes; skipped %" PRIu64
-                ", tables regrown %" PRIu64 ", collisions %" PRIu64
-                "; removed %" PRIu64 " (failed %" PRIu64 "); evicted %"
-                PRIu64 " (%" PRIu64 " bytes)\n",
-                t->compactions, t->compact_fail, t->compact_exit,
-                t->compact_busy, t->compact_ns / 1e6, t->compact_in,
-                t->compact_arts, t->compact_kept, t->compact_aged,
-                t->compact_damaged, t->compact_dups, t->compact_bytes,
-                t->compact_skip, t->compact_regrow, t->compact_collide,
-                t->removed, t->remove_fail, t->evicted, t->evict_bytes);
-        fprintf(stderr, "xtcg-cache: dir: merges");
-        for (int k = 0; k < 4; k++) {
-            static const char *const kn[4] = {
-                "minor", "parts", "major", "first",
-            };
-
-            fprintf(stderr, " %s %" PRIu64 "/%" PRIu64 "/%" PRIu64
-                    " (est %.1f act %.1f age %.1f ms, %" PRIu64 " KiB in, %"
-                    PRIu64 " entries)",
-                    kn[k], t->merge_done[k], t->merge_fail[k],
-                    t->merge_exit[k], t->merge_est_ns[k] / 1e6,
-                    t->merge_act_ns[k] / 1e6, t->merge_age_ns[k] / 1e6,
-                    t->merge_in_bytes[k] >> 10, t->merge_entries[k]);
-        }
-        fprintf(stderr, "; deferred %" PRIu64 "; index refused: images %"
-                PRIu64 " slots %" PRIu64 " probes %" PRIu64 " cancelled %"
-                PRIu64, t->merge_deferred,
-                t->merge_refused_index[TCG_CACHE_PLAN_IMG],
-                t->merge_refused_index[TCG_CACHE_PLAN_SLOTS],
-                t->merge_refused_index[TCG_CACHE_PLAN_PROBES],
-                t->merge_refused_index[TCG_CACHE_PLAN_CANCEL]);
-        fprintf(stderr, "; emergency %" PRIu64 ", saturated %" PRIu64
-                ", written %" PRIu64 " KiB; parts %" PRIu64 " live %" PRIu64
-                " unresolved %" PRIu64 " covered, overflows %" PRIu64
-                "; loose %" PRIu64 "; scan retained %" PRIu64 " KiB\n",
-                t->merge_emergency, t->merge_saturated,
-                t->merge_tmp_bytes >> 10, t->parts_live,
-                t->parts_unresolved, t->parts_covered, t->parts_overflow,
-                t->scan_loose, t->scan_mem_max >> 10);
+        fprintf(stderr, "xtcg-cache: dir: images opened %" PRIu64
+                " (%.3f ms), lookups of images without room %" PRIu64
+                "; tries that found another's lock %" PRIu64
+                "; faults contained %" PRIu64 "\n",
+                t->opens, t->open_ns / 1e6, t->img_full,
+                t->publish_busy, t->map_faults);
+#ifdef CONFIG_USER_ONLY
+        tcg_cache_dir_stats();
+#endif
         fprintf(stderr, "xtcg-cache: dir: snapshots %" PRIu64 " (%" PRIu64
                 " files, %" PRIu64 " skipped) start-up %.3f ms, snapshots"
                 " %.3f ms; captured %" PRIu64 " (dropped %" PRIu64
@@ -1807,14 +1763,7 @@ void tcg_cache_print_stats(void)
                         t->file_reject[i]);
             }
         }
-        fprintf(stderr, "; copies skipped %" PRIu64 "; finds examined %"
-                PRIu64 " slots (largest %" PRIu64 "); opens %" PRIu64
-                " (%.3f ms, image records %" PRIu64 " bytes)\n", t->sel_dups,
-                t->find_slots, t->find_slots_max, t->opens, t->open_ns / 1e6,
-                t->open_img_bytes);
-    }
-    if (tcg_cache_pages) {
-        tcg_cache_pages_print();
+        fprintf(stderr, "\n");
     }
     if (t->file_fail) {
         fprintf(stderr, "xtcg-cache: file: failed installs %" PRIu64
@@ -1863,14 +1812,9 @@ void tcg_cache_print_stats(void)
         }
         fprintf(stderr, "xtcg-cache: clock %.1f ns a reading\n",
                 (get_clock() - c0) / 10000.0);
-        fprintf(stderr, "xtcg-cache: cost: select %" PRIu64 " finds %.3f ms, %"
-                PRIu64 " gets %.3f ms (%" PRIu64 " bytes), copies %.3f ms, %"
-                PRIu64 " validations %.3f ms; install prep %.3f check %.3f"
+        fprintf(stderr, "xtcg-cache: cost: install prep %.3f check %.3f"
                 " reserve %.3f place %.3f flush %.3f link %.3f ms\n",
-                t->sel_finds, t->sel_find_ns / 1e6, t->sel_gets,
-                t->sel_get_ns / 1e6, t->sel_get_bytes, t->sel_dup_ns / 1e6,
-                t->sel_vals, t->sel_val_ns / 1e6, t->inst_prep_ns / 1e6,
-                t->check_ns / 1e6, t->inst_res_ns / 1e6,
+                t->inst_prep_ns / 1e6, t->check_ns / 1e6, t->inst_res_ns / 1e6,
                 t->inst_place_ns / 1e6, t->inst_flush_ns / 1e6,
                 t->inst_link_ns / 1e6);
     }
