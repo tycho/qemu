@@ -64,6 +64,7 @@ tests += {
   'fxsave.c': {},
   'maskmov-page.c': {},
   'noexec.c': {},
+  'pcmpestr-len.c': {},
   'segment-prefixes.c': {},
   'smc-crossing.c': {
     'cflags': ['-pthread', '-Wl,--no-warn-rwx-segments']
