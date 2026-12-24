@@ -43,6 +43,9 @@
 # ifndef HWCAP2_FRINT
 #  define HWCAP2_FRINT 0
 # endif
+# ifndef HWCAP2_FLAGM2
+#  define HWCAP2_FLAGM2 0
+# endif
 # ifndef HWCAP_CPUID
 #  define HWCAP_CPUID 0
 # endif
@@ -209,6 +212,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
     info |= (hwcap2 & HWCAP2_RPRES ? CPUINFO_RPRES : 0);
     info |= (hwcap2 & HWCAP2_FRINT ? CPUINFO_FRINTTS : 0);
     info |= (hwcap2 & HWCAP2_I8MM ? CPUINFO_I8MM : 0);
+    info |= (hwcap2 & HWCAP2_FLAGM2 ? CPUINFO_FLAGM2 : 0);
 #endif
 #ifdef CONFIG_DARWIN
     info |= sysctl_for_bool("hw.optional.arm.FEAT_LSE") * CPUINFO_LSE;
@@ -228,6 +232,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
     info |= sysctl_for_bool("hw.optional.arm.FEAT_LRCPC3") * CPUINFO_LRCPC3;
     info |= sysctl_for_bool("hw.optional.arm.FEAT_AFP") * CPUINFO_AFP;
     info |= sysctl_for_bool("hw.optional.arm.FEAT_RPRES") * CPUINFO_RPRES;
+    info |= sysctl_for_bool("hw.optional.arm.FEAT_FlagM2") * CPUINFO_FLAGM2;
     /* macOS runs on Apple's cores alone. */
     info |= CPUINFO_APPLE;
 #endif
@@ -262,6 +267,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
             info |= ID_FIELD(isar0, 12) >= 1 ? CPUINFO_SHA2 : 0;
             info |= ID_FIELD(isar0, 44) >= 1 ? CPUINFO_DOTPROD : 0;
             info |= ID_FIELD(isar1, 52) >= 1 ? CPUINFO_I8MM : 0;
+            info |= ID_FIELD(isar0, 52) >= 2 ? CPUINFO_FLAGM2 : 0;
             info |= MIDR_IMPLEMENTER(midr) == MIDR_IMPL_APPLE ?
                     CPUINFO_APPLE : 0;
         } else {
