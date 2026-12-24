@@ -181,6 +181,7 @@ const char *const tcg_cache_x_names[TCG_CACHE_X_MAX] = {
     [TCG_CACHE_X_REGION] = "region",
     [TCG_CACHE_X_PROMOTED] = "promoted",
     [TCG_CACHE_X_HOSTPTR] = "hostptr",
+    [TCG_CACHE_X_GUARD] = "guard",
     [TCG_CACHE_X_PLUGIN] = "plugin",
     [TCG_CACHE_X_TORN] = "torn",
     [TCG_CACHE_X_SPAN] = "span",
@@ -396,6 +397,22 @@ void tcg_cache_acqrel(TCGContext *s, uint64_t pc)
         s->cap_acq = g_renew(uint64_t, s->cap_acq, s->cap_maxacq);
     }
     s->cap_acq[s->cap_nacq++] = pc;
+}
+
+void tcg_cache_guard(TCGContext *s, uint64_t pc, uint64_t addr, uint64_t val,
+                     unsigned size)
+{
+    if (!s->cap_on) {
+        return;
+    }
+    if (s->cap_nguard == s->cap_maxguard) {
+        s->cap_maxguard = s->cap_maxguard ? s->cap_maxguard * 2 : 4;
+        s->cap_guard = g_renew(TCGCacheArtGuard, s->cap_guard,
+                               s->cap_maxguard);
+    }
+    s->cap_guard[s->cap_nguard++] = (TCGCacheArtGuard){
+        .pc = pc, .addr = addr, .val = val, .size = size,
+    };
 }
 
 /* Kinds that resolve to code or data outside the TB. */
@@ -926,6 +943,7 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
     h.n_rel = nrel;
     h.n_con = ncon;
     h.n_acq = s->cap_nacq;
+    h.n_guard = s->cap_nguard;
     h.n_ext = s->cap_next;
     h.size = tb->size;
     h.icount = tb->icount;
@@ -961,7 +979,10 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         }
         slots[i].cond += cond ? 1 : 0;
         slots[i].dead = tb->jmp[i].dead;
-        slots[i].key = tb->jmp[i].key;
+        /* The front end's key stays on a slot whose code was optimized out. */
+        if (slots[i].insn != TB_JMP_OFFSET_INVALID) {
+            slots[i].key = tb->jmp[i].key;
+        }
     }
 
     cap_buf_size(a, 0);
@@ -970,6 +991,7 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
     cap_buf_add(a, (void *)rels, sizeof(*rels) * nrel);
     cap_buf_add(a, (void *)cons, sizeof(*cons) * ncon);
     cap_buf_add(a, (void *)s->cap_acq, 8 * h.n_acq);
+    cap_buf_add(a, (void *)s->cap_guard, sizeof(*s->cap_guard) * h.n_guard);
     cap_buf_add(a, (void *)s->cap_ext, sizeof(*s->cap_ext) * h.n_ext);
     for (i = 0; i < s->cap_next; i++) {
         cap_buf_add(a, s->cap_bytes + s->cap_ext[i].off,
@@ -1003,7 +1025,7 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
     ((TCGCacheArt *)a->data)->len = a->len;
     /* What a reader would refuse isn't kept. */
     if (a->len > TCG_CACHE_ART_MAX || nrel > TCG_CACHE_MAX_REL
-        || h.n_acq > TCG_CACHE_MAX_ACQ) {
+        || h.n_acq > TCG_CACHE_MAX_ACQ || h.n_guard > TCG_CACHE_MAX_GUARD) {
         g_free(a->data);
         cap_reject(s, TCG_CACHE_X_TOO_MANY);
         return NULL;
@@ -1099,6 +1121,7 @@ bool tcg_cache_art_view(const void *art, size_t len, TCGCacheArtView *v)
     TAKE(rel, TCGCacheArtRel, h->n_rel);
     TAKE(con, TCGCacheArtCon, h->n_con);
     TAKE(acq, uint64_t, h->n_acq);
+    TAKE(guard, TCGCacheArtGuard, h->n_guard);
     TAKE(ext, TCGCacheArtExt, h->n_ext);
     TAKE(ext_bytes, uint8_t, h->ext_bytes);
     o = ROUND_UP(o, 8);
@@ -1713,10 +1736,11 @@ void tcg_cache_print_stats(void)
     fprintf(stderr, "\nxtcg-cache: installs %" PRIu64 " (%.3f ms) fail:"
             " reserve=%" PRIu64 " reloc=%" PRIu64 " bytes=%" PRIu64
             " con=%" PRIu64 " promoted=%" PRIu64 " key=%" PRIu64
-            " dup=%" PRIu64 "\n",
+            " dup=%" PRIu64 " guard=%" PRIu64 "\n",
             t->installs, t->install_ns / 1e6, t->inst_fail_reserve,
             t->inst_fail_reloc, t->inst_fail_bytes, t->inst_fail_con,
-            t->inst_fail_promoted, t->inst_fail_key, t->inst_dup);
+            t->inst_fail_promoted, t->inst_fail_key, t->inst_dup,
+            t->inst_fail_guard);
     if (tcg_cache_mode != TCG_CACHE_ON) {
         return;
     }

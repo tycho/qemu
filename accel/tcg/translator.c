@@ -853,7 +853,18 @@ bool translator_ptr_guard(DisasContextBase *db, vaddr pc, vaddr addr,
         return false;
     }
     *val = size == 4 ? ldl_le_p(buf) : ldq_le_p(buf);
-    return translator_use_goto_tb(db, *val);
+    if (!translator_use_goto_tb(db, *val)) {
+        return false;
+    }
+    if (tcg_ctx->cap_on) {
+        /* A pointer to elsewhere may have a new value in each process. */
+        if (tcg_cache_code_kept(*val)) {
+            tcg_cache_guard(tcg_ctx, pc, addr, *val, size);
+        } else {
+            tcg_cache_exclude(tcg_ctx, TCG_CACHE_X_GUARD);
+        }
+    }
+    return true;
 #else
     return false;
 #endif
@@ -861,9 +872,7 @@ bool translator_ptr_guard(DisasContextBase *db, vaddr pc, vaddr addr,
 
 void translator_gen_ptr_respec(DisasContextBase *db, vaddr pc)
 {
-    tcg_cache_exclude(tcg_ctx, TCG_CACHE_X_HOSTPTR);
-    gen_helper_ptr_respec(tcg_env, tcg_constant_ptr(db->tb),
-                          tcg_constant_i64(pc));
+    gen_helper_ptr_respec(tcg_env, tcg_constant_i64(pc));
 }
 
 bool translator_use_inline_lookup(DisasContextBase *db)
