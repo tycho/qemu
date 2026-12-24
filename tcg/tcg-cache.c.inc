@@ -1777,11 +1777,13 @@ void tcg_cache_print_stats(void)
 #endif
         fprintf(stderr, "xtcg-cache: dir: snapshots %" PRIu64 " (%" PRIu64
                 " files, %" PRIu64 " skipped) start-up %.3f ms, snapshots"
-                " %.3f ms; captured %" PRIu64 " (dropped %" PRIu64
+                " %.3f ms; captured %" PRIu64 " (not compact %" PRIu64
+                ", dropped %" PRIu64
                 "), published %" PRIu64 " (failed %" PRIu64 ") %.3f ms, %"
                 PRIu64 " bytes\n",
                 t->snaps, t->snap_files, t->snap_skipped, t->startup_ns / 1e6,
-                t->refresh_ns / 1e6, t->sink_put, t->sink_dropped,
+                t->refresh_ns / 1e6, t->sink_put, t->sink_raw,
+                t->sink_dropped,
                 t->published, t->publish_fail, t->publish_ns / 1e6,
                 t->publish_bytes);
     }

@@ -369,6 +369,51 @@ static void test_index_share(void)
     tmp_free(&d, path);
 }
 
+static bool packed_use(const TCGStoreEnv *env, void *opaque)
+{
+    int *seen = opaque;
+
+    g_assert_cmpint(env->method, ==, TCG_STORE_PACKED);
+    g_assert_cmpint(env->full, ==, 100);
+    g_assert_cmpint(env->len, ==, sizeof(*env) + 12);
+    g_assert_true(tcg_store_stored(env) == (uint8_t *)(env + 1) + 100 - 12);
+    g_assert_cmpmem(tcg_store_stored(env), 12, "compact form", 12);
+    ++*seen;
+    return true;
+}
+
+/* A compact form is given back as it is stored, once an artifact. */
+static void test_packed(void)
+{
+    TCGStoreDir d;
+    char *path = tmp_new(&d);
+    TCGStoreWriter *w = tcg_store_writer_new();
+    g_autofree TCGStoreSnap *s = g_new0(TCGStoreSnap, 1);
+    TCGStoreStats st = { 0 };
+    TCGStoreEnv k = key_of(ID, 7);
+    uint64_t buf[64], got[64], r[TCG_STORE_R_MAX] = { 0 };
+    uint8_t art[100];
+    int seen = 0;
+    size_t len;
+
+    memset(art, 0x33, sizeof(art));
+    memcpy((TCGStoreEnv *)buf + 1, "compact form", 12);
+    len = tcg_store_envelope_packed(buf, &k, 12, art, sizeof(art));
+    g_assert_cmpint(len, ==, TCG_STORE_ENV_ROOM(12));
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmpint(tcg_store_publish(w, &d, buf, len, &st), ==,
+                        i ? TCG_STORE_NOTHING : TCG_STORE_OK);
+    }
+    tcg_store_snap_open(s, &d);
+    g_assert_cmpint(s->g[0].n_tail, ==, 1);
+    g_assert_cmpint(tcg_store_select(s, &k, got, sizeof(got), packed_use,
+                                     &seen, r), ==, 1);
+    g_assert_cmpint(seen, ==, 1);
+    tcg_store_snap_close(s);
+    tcg_store_writer_free(w);
+    tmp_free(&d, path);
+}
+
 /* A buffer of several images' envelopes, taken apart. */
 static void test_images(void)
 {
@@ -1471,6 +1516,7 @@ int main(int argc, char **argv)
     g_test_add_func("/cache-store/variants", test_variants);
     g_test_add_func("/cache-store/order", test_order);
     g_test_add_func("/cache-store/index-share", test_index_share);
+    g_test_add_func("/cache-store/packed", test_packed);
     g_test_add_func("/cache-store/images", test_images);
     g_test_add_func("/cache-store/generations", test_generations);
     g_test_add_func("/cache-store/truncated", test_truncated);
