@@ -171,6 +171,8 @@ typedef struct TCGStoreOps {
 
 /* The first directory is opened before other threads use these. */
 extern const TCGStoreOps tcg_store_host_ops;
+/* POSIX hosts: its dir_open, below a directory's descriptor @at. */
+void *tcg_store_dir_open_at(int at, const char *name, bool create);
 
 /* An image's store. */
 typedef struct TCGStoreDir {

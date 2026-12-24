@@ -584,6 +584,25 @@ void tcg_cache_dir_stats(void);
  */
 void tcg_cache_dir_start(void *root, void *top, int64_t t0);
 /*
+ * The same with a writer that alone opens, reads and writes the cache's
+ * files, so that they can be in a descriptor table of its own: @setup, run
+ * by it, opens @root and @top.  First without @create, before this returns,
+ * leaving them NULL if they aren't there; if so again, with it, once there
+ * is something to write.  False from it, or if @spawn can't make the
+ * writer's thread: the files are off.
+ * The writer opens an image once it is met: a lookup before that waits a
+ * little for it.
+ */
+typedef bool TCGCacheDirSetup(void **root, void **top, bool create);
+bool tcg_cache_dir_start_apart(TCGCacheDirSetup *setup,
+                               bool (*spawn)(void *(*fn)(void *)), int64_t t0);
+/* With it: @id's code is about to run; its files opened ahead of that. */
+void tcg_cache_files_meet(uint64_t id);
+/* With it: what was captured is published now, before an exec. */
+void tcg_cache_dir_flush(void);
+/* With it: nothing is captured or written from here on. */
+void tcg_cache_dir_stop(void);
+/*
  * The process is ending and only this thread will run guest code: the
  * writer is stopped after its round, and what the sink holds published.
  */
@@ -669,6 +688,7 @@ typedef struct TCGCacheStats {
     uint64_t file_lookups, file_hits, file_reject[TCG_CACHE_V_MAX];
     uint64_t sink_put, sink_dropped, published, publish_fail, publish_ns;
     uint64_t snaps, snap_skipped, snap_files, startup_ns, refresh_ns;
+    uint64_t open_waits, open_wait_ns, asks, ask_late, ask_ns;
     uint64_t opens, open_ns, publish_busy, publish_bytes, img_full;
     uint64_t publish_no_room;
     uint64_t map_faults;

@@ -1741,6 +1741,13 @@ void tcg_cache_print_stats(void)
                 "; faults contained %" PRIu64 "\n",
                 t->opens, t->open_ns / 1e6, t->img_full,
                 t->publish_busy, t->map_faults);
+        if (t->open_waits || t->asks) {
+            fprintf(stderr, "xtcg-cache: dir: lookups that waited for an "
+                    "image %" PRIu64 " (%.3f ms); publications waited for %"
+                    PRIu64 " (%.3f ms), too long %" PRIu64 "\n",
+                    t->open_waits, t->open_wait_ns / 1e6, t->asks,
+                    t->ask_ns / 1e6, t->ask_late);
+        }
 #ifdef CONFIG_USER_ONLY
         tcg_cache_dir_stats();
 #endif
