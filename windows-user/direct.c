@@ -4557,6 +4557,9 @@ void xt_direct_wow64_init(void)
 
 void xt_direct_init(void)
 {
+#ifdef TARGET_X86_64
+    xtd_call_stub = xtd_call64;
+#endif
     corpus_open();
     xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
     tcg_direct_ok = xtd_ok;
