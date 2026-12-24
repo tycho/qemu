@@ -592,6 +592,12 @@ static bool vcache_present(XtdUnit *u, const XtdVCache *k)
     return false;
 }
 
+/* Whether H's register must be stored for join state T, which has it clean. */
+static bool ystale(const XtdYh *h, const XtdYh *t)
+{
+    return h->st == YH_DIRTY && t->st == YH_CLEAN;
+}
+
 /* Whether the current state is join state T (extra caches allowed). */
 static bool vstate_is(XtdUnit *u, const XtdVState *t)
 {
@@ -611,7 +617,8 @@ static bool vstate_is(XtdUnit *u, const XtdVState *t)
     for (int n = 0; n < 16; n++) {
         const XtdYh *h = &u->vs.y[n];
 
-        if (yheld(&t->y[n]) ? !yheld(h) || h->reg != t->y[n].reg
+        if (yheld(&t->y[n]) ? !yheld(h) || h->reg != t->y[n].reg ||
+                              ystale(h, &t->y[n])
                             : h->st != YH_HOME && h->st != YH_CLEAN) {
             return false;
         }
@@ -663,7 +670,8 @@ static bool vjoin_eq(const XtdVState *a, const XtdVState *b)
     }
     for (int n = 0; n < 16; n++) {
         if (yheld(&a->y[n]) != yheld(&b->y[n]) ||
-            (yheld(&a->y[n]) && a->y[n].reg != b->y[n].reg)) {
+            (yheld(&a->y[n]) && (a->y[n].reg != b->y[n].reg ||
+                                 a->y[n].st != b->y[n].st))) {
             return false;
         }
     }
@@ -690,12 +698,13 @@ static void vjoin_of(XtdUnit *u, XtdVState *t)
         }
     }
     /*
-     * Held upper halves stay held, dirty: another edge may bring env stale.
+     * Held upper halves stay held, clean ones clean: an edge that brings
+     * env stale stores it, so that a loop that only reads one never does.
      * A zero one goes home (an edge holding it elsewhere can't be zero).
      */
     for (int n = 0; n < 16; n++) {
         if (yheld(&u->vs.y[n])) {
-            t->y[n] = (XtdYh) { .st = YH_DIRTY, .reg = u->vs.y[n].reg };
+            t->y[n] = (XtdYh) { .st = u->vs.y[n].st, .reg = u->vs.y[n].reg };
         }
     }
 }
@@ -725,14 +734,62 @@ static bool vreg_used(XtdUnit *u, int r, int except)
 }
 
 static uint32_t ymmh_off(int n);
+static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
+                     uint16_t *usee);
+static bool is_vec(const XtdInsn *in);
+static bool dt_off(const char *name);
+
+#define XTD_YFAR 256        /* ynext: not read before it is written */
 
 /*
- * A free v-register of v18-v31, dropping the least recently used cache or
- * held upper half (stored first if dirty) that the current instruction
- * hasn't used.
+ * Each DIST[N]: how many instructions from the current one until XMM N's
+ * upper half is read, following jumps, back edges and otherwise the
+ * fall-through; XTD_YFAR if it is written first, or not within that many.
+ * Only a guide to what vreg_alloc drops.
+ */
+static void ynext(XtdUnit *u, int dist[16])
+{
+    int i = u->cur - u->insn;
+    uint16_t todo = 0xffff;
+
+    for (int n = 0; n < 16; n++) {
+        dist[n] = XTD_YFAR;
+    }
+    for (int k = 1; k < XTD_YFAR && todo; k++) {
+        const XtdInsn *in = &u->insn[i];
+        uint16_t use, def, usee;
+
+        i = in->target >= 0 && (in->op == XTD_JMP || in->target <= i)
+            ? in->target : in->ft;
+        if (i < 0) {
+            break;
+        }
+        in = &u->insn[i];
+        if (!is_vec(in) || !(in->ds.prefix & PREFIX_VEX)) {
+            continue;
+        }
+        if (in->op == XTD_VZEROUPPER) {
+            break;
+        }
+        vec_uses(in, &use, &def, &usee);
+        for (int n = 0; n < 16 && in->ds.vex_l; n++) {
+            if (use & todo & (1u << n)) {
+                dist[n] = k;
+            }
+        }
+        todo &= ~(def | (in->ds.vex_l ? use : 0));
+    }
+}
+
+/*
+ * A free v-register of v18-v31, dropping a cache or a held upper half
+ * (stored first if dirty) that the current instruction hasn't used: the
+ * upper half read the farthest from here, in a loop too, unless a cache has
+ * been left unused for longer than that.
  */
 static int vreg_alloc(XtdUnit *u)
 {
+    bool next = u->cur && !dt_off("ynext");
     int victim = -1, yv = -1;
     uint32_t best = UINT32_MAX;
 
@@ -749,7 +806,27 @@ static int vreg_alloc(XtdUnit *u)
             best = h->used;
         }
     }
-    for (int n = 0; n < 16; n++) {
+    if (next) {
+        /* Twice the distance; a clean one before a dirty one as far. */
+        int most = victim >= 0 ? 2 * MIN(u->vstamp - best, XTD_YFAR) : -1;
+        int dist[16];
+
+        ynext(u, dist);
+        for (int n = 0; n < 16; n++) {
+            const XtdYh *h = &u->vs.y[n];
+
+            if (yheld(h) && h->used != u->vstamp &&
+                !(u->vres & (1u << h->reg))) {
+                int d = 2 * dist[n] + (h->st == YH_CLEAN);
+
+                if (d > most) {
+                    yv = n;
+                    most = d;
+                }
+            }
+        }
+    }
+    for (int n = 0; n < 16 && !next; n++) {
         const XtdYh *h = &u->vs.y[n];
 
         if (yheld(h) && h->used != u->vstamp &&
@@ -956,11 +1033,59 @@ static int vcache_mask(XtdUnit *u, int m, int sin, int sout)
 }
 
 /*
- * Into join state T: the upper halves T doesn't hold where they are now
- * sent home (stored if dirty or zero); every XMM computed and moved to its
- * place in T's form (a parallel move); T's caches made in their registers;
- * the upper halves T holds loaded into its registers where they aren't
- * held there already.
+ * The upper halves held both now and in join state T, into T's registers: a
+ * parallel move.  A cache in one of those isn't T's, and is dropped.
+ */
+static void vnorm_ymove(XtdUnit *u, const XtdVState *t)
+{
+    int pending[16], np = 0;
+
+    for (int n = 0; n < 16; n++) {
+        const XtdYh *h = &u->vs.y[n];
+
+        if (yheld(h) && yheld(&t->y[n]) && h->reg != t->y[n].reg) {
+            pending[np++] = n;
+        }
+    }
+    while (np > 0) {
+        int from, i;
+
+        for (i = 0; i < np; i++) {
+            int to = t->y[pending[i]].reg;
+            bool blocked = false;
+
+            for (int j = 0; j < np; j++) {
+                blocked |= u->vs.y[pending[j]].reg == to;
+            }
+            if (!blocked) {
+                break;
+            }
+        }
+        if (i == np) {
+            /* A cycle: one source out of the way. */
+            from = u->vs.y[pending[0]].reg;
+            emit(u, a64_vmov(XTD_VT0, from));
+            u->vs.y[pending[0]].reg = XTD_VT0;
+            continue;
+        }
+        from = u->vs.y[pending[i]].reg;
+        emit(u, a64_vmov(t->y[pending[i]].reg, from));
+        u->vs.y[pending[i]].reg = t->y[pending[i]].reg;
+        for (int c = 0; c < XTD_VCACHE; c++) {
+            if (u->vs.c[c].reg == u->vs.y[pending[i]].reg) {
+                u->vs.c[c].what = VC_NONE;
+            }
+        }
+        pending[i] = pending[--np];
+    }
+}
+
+/*
+ * Into join state T: the upper halves T doesn't hold sent home (stored if
+ * dirty or zero); every XMM computed and moved to its place in T's form (a
+ * parallel move); the upper halves held in other registers than T's moved
+ * there; T's caches made in their registers; the upper halves T holds that
+ * aren't held now loaded.
  */
 static void vnorm(XtdUnit *u, const XtdVState *t)
 {
@@ -970,8 +1095,12 @@ static void vnorm(XtdUnit *u, const XtdVState *t)
     for (int n = 0; n < 16; n++) {
         XtdYh *h = &u->vs.y[n];
 
-        if (yheld(h) && yheld(&t->y[n]) && h->reg == t->y[n].reg) {
-            continue;
+        if (yheld(h) && yheld(&t->y[n])) {
+            if (ystale(h, &t->y[n])) {
+                emit(u, a64_vldst_u(4, false, h->reg, XTD_ENV, ymmh_off(n)));
+                h->st = YH_CLEAN;
+            }
+            continue;           /* moved below, if held elsewhere */
         }
         if (h->st == YH_ZERO && !zero) {
             emit(u, a64_movi16b(XTD_VT0, 0));
@@ -1027,6 +1156,7 @@ static void vnorm(XtdUnit *u, const XtdVState *t)
             }
         }
     }
+    vnorm_ymove(u, t);
     for (int c = 0; c < XTD_VCACHE; c++) {
         const XtdVCache *k = &t->c[c];
 
@@ -1067,6 +1197,7 @@ static void vjoin_enter(XtdUnit *u, const XtdVState *t)
 {
     u->vs = *t;
     for (int c = 0; c < XTD_VCACHE; c++) {
+        u->vs.c[c].used = u->vstamp;
         if (t->c[c].what == VC_MASK) {
             u->vs.c[c].ver = u->xver[t->c[c].src];
         }
@@ -1278,7 +1409,6 @@ enum {
  */
 static bool (*xtd_unit_join)(vaddr pc, vaddr entry, bool *holds);
 
-static bool dt_off(const char *name);
 
 /*
  * The operations as lowered: UNPCKLPx and UNPCKHPx as the integer unpacks
