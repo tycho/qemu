@@ -1125,6 +1125,7 @@ static void flag_effects(XtdInsn *in)
     case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR: case XTD_ANDN:
     case XTD_BLSR: case XTD_BLSMSK: case XTD_BLSI:
     case XTD_UCOMI: case XTD_COMI: case XTD_PTEST: case XTD_VTESTP:
+    case XTD_PCMPESTRI: case XTD_PCMPISTRI:
         in->fdef = F_ALL;
         break;
     case XTD_ROL: case XTD_ROR:
@@ -1915,6 +1916,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return 1u << R_EBP | 1u << R_ESP;
     case XTD_X87:
         return in->d.b == 0xdf && in->ds.modrm == 0xe0 ? 1u << R_EAX : 0;
+    case XTD_PCMPESTRI: case XTD_PCMPISTRI:
+        return 1u << R_ECX;
     case XTD_LAHF:
         return 1u << R_EAX;
     case XTD_MOVS:
@@ -2203,7 +2206,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
     case XTD_EXTRACTPS:
         *use = xbit(xreg(&o[1]));
         break;
-    case XTD_PTEST:
+    case XTD_PTEST: case XTD_PCMPESTRI: case XTD_PCMPISTRI:
         *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
         break;
     case XTD_ROUND:
@@ -9427,6 +9430,7 @@ static bool vself_idiom(XtdUnit *u, int op, int rd, int rn, int rm)
  */
 static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex);
+static bool lower_pcmpstri(XtdUnit *u, XtdInsn *in);
 static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_pinsrw(XtdUnit *u, XtdInsn *in, bool vex);
 
@@ -10069,6 +10073,8 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         return avx_pinsrw(u, in, false);
     case XTD_PTEST:
         return avx_ptest(u, in, false);
+    case XTD_PCMPESTRI: case XTD_PCMPISTRI:
+        return lower_pcmpstri(u, in);
     case XTD_INSERTPS:
         return sse_insertps(u, in);
     default:
@@ -11414,6 +11420,233 @@ static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex)
     return !u->vfail;
 }
 
+/* The lanes of a compare's result V as a 64-bit mask in RD (V changed). */
+static void lane_mask(XtdUnit *u, int sz, int rd, int v)
+{
+    emit(u, sz ? a64_xtn(0, v, v) : a64_shrn4(v, v));
+    emit(u, a64_fmov_gv(false, true, rd, v));
+}
+
+/* RD = a mask of the first COUNT lanes (0 to all of them); T a scratch. */
+static void lane_first(XtdUnit *u, int sz, int rd, int count, int t)
+{
+    /* Two shifts by half as much: one by 64 would do nothing. */
+    emit(u, a64_lsl_i(false, t, count, 1 + sz));
+    emit(u, a64_movw(0, true, rd, 0, 0));
+    emit(u, a64_shiftv(0, true, rd, rd, t));
+    emit(u, a64_shiftv(0, true, rd, rd, t));
+    emit(u, a64_orn(true, rd, A64_ZR, rd));
+}
+
+/*
+ * The valid elements of one of PCMPxSTRI's strings, their count in COUNT and
+ * their mask in MASK (-1: not wanted): those before the first zero of V, or
+ * for PCMPESTRI as many as the magnitude of guest register G says (all 64
+ * bits of it with REX.W or VEX.W, which 32-bit code's VEX.W doesn't mean).
+ */
+static void string_length(XtdUnit *u, const XtdInsn *in, int sz, int v, int g,
+                          int count, int mask, int t)
+{
+    int n = 16 >> sz;
+
+    if (in->op == XTD_PCMPISTRI) {
+        emit(u, a64_cmeq0(sz, XTD_VT1, v));
+        lane_mask(u, sz, t, XTD_VT1);
+        if (mask >= 0) {
+            emit(u, a64_addsub_i(2, true, mask, t, 1, false));
+            emit(u, a64_bic(true, mask, mask, t));
+        }
+        if (count >= 0) {
+            emit(u, a64_dp1(0, true, count, t));
+            emit(u, a64_dp1(4, true, count, count));
+            emit(u, a64_lsr_i(true, count, count, 2 + sz));
+        }
+    } else {
+        bool sf = in->ds.vex_w && !u->c32;
+        int c = count >= 0 ? count : mask;
+
+        emit(u, a64_addsub_i(3, sf, A64_ZR, xtd_gpr[g], 0, false));
+        emit(u, a64_csneg(sf, c, xtd_gpr[g], xtd_gpr[g], A64_GE));
+        emit(u, a64_movw(2, false, t, n, 0));
+        emit(u, a64_addsub_r(3, sf, A64_ZR, c, t, A64_LSL, 0));
+        emit(u, a64_csel(false, c, c, t, A64_LS));
+        if (mask >= 0) {
+            lane_first(u, sz, mask, c, t);
+        }
+    }
+}
+
+/*
+ * PCMPESTRI/PCMPISTRI (VEX: the same): A the first operand, B the second,
+ * R each element of B's result, as masks of 4 (bytes) or 8 bits (words) an
+ * element.  The aggregations that look at A's elements one by one do so up
+ * to its length, which hardly ever changes from one to the next, leaving by
+ * a branch.  B is loaded before anything is written; all six flags are.
+ */
+static bool lower_pcmpstri(XtdUnit *u, XtdInsn *in)
+{
+    enum { LA = XTD_T0, LB = XTD_T1, R = XTD_T2, VB = XTD_T3,
+           X = 6, Y = 7, Z = XTD_K };
+    const X86DecodedOp *o = in->d.op;
+    unsigned imm = in->d.immediate & 0x7f, pol = (imm >> 4) & 3;
+    int sz = imm & 1, n = 16 >> sz, agg = (imm >> 2) & 3, ls = 2 + sz;
+    int a = xreg(&o[1]), al, bl, r, k, t = XTD_VT1, nout = 0, out[16];
+    int full = agg == 2 ? 63 : 4 - sz, bfull;
+    bool masks = agg != 3 || pol == 3;
+
+    if (a < 0 || dt_off("pcmpstr")) {
+        return NO(u);
+    }
+    vconv(u, a, VF_X);
+    bl = vsrc(u, in, 2, 4);
+    if (bl < 0) {
+        return NO(u);
+    }
+    al = u->vs.x[a].loc;
+    r = vtemp(u, -1);
+    k = vtemp2(u, r, r);
+    if (u->vfail) {
+        return NO(u);
+    }
+    u->a_valid = u->k_valid = u->l_valid = false;
+    u->zx_reg = -1;
+
+    /* LA: A's length, or for equal each its elements' mask. */
+    string_length(u, in, sz, al, R_EAX, agg == 2 ? -1 : LA,
+                  agg == 2 ? LA : -1, X);
+    string_length(u, in, sz, bl, R_EDX, agg == 3 ? LB : -1,
+                  masks ? VB : -1, X);
+    bfull = agg == 3 ? 4 - sz : 63;
+
+    switch (agg) {
+    case 0:
+        /* Equal any: B's elements equal to one of A's. */
+        emit(u, a64_movi16b(r, 0));
+        for (int i = 0; i < n; i++) {
+            emit(u, a64_addsub_i(3, false, A64_ZR, LA, i, false));
+            out[nout++] = u->nc;
+            emit(u, a64_bcond(A64_EQ, 0));
+            emit(u, a64_dupv(sz, t, al, i));
+            emit(u, a64_cmeq(sz, t, t, bl));
+            emit(u, a64_v3(1, r, r, t));
+        }
+        break;
+    case 1:
+        /* Ranges: B's elements between the two of one of A's pairs. */
+        emit(u, a64_movi16b(r, 0));
+        for (int i = 0; i < n; i += 2) {
+            emit(u, a64_addsub_i(3, false, A64_ZR, LA, i + 2, false));
+            out[nout++] = u->nc;
+            emit(u, a64_bcond(A64_LO, 0));
+            emit(u, a64_dupv(sz, k, al, i));
+            emit(u, a64_dupv(sz, t, al, i + 1));
+            emit(u, a64_cmge(!(imm & 2), sz, k, bl, k));
+            emit(u, a64_cmge(!(imm & 2), sz, t, t, bl));
+            emit(u, a64_v3(0, k, k, t));
+            emit(u, a64_v3(1, r, r, k));
+        }
+        break;
+    case 2:
+        emit(u, a64_cmeq(sz, r, al, bl));
+        break;
+    case 3:
+        /*
+         * Equal ordered: where A, as far as the vector goes, begins in B.
+         * B moved down by I elements, A's element I coming in at the top.
+         */
+        emit(u, a64_movi16b(r, 0xff));
+        for (int i = 0; i < n; i++) {
+            emit(u, a64_addsub_i(3, false, A64_ZR, LA, i, false));
+            out[nout++] = u->nc;
+            emit(u, a64_bcond(A64_EQ, 0));
+            emit(u, a64_dupv(sz, k, al, i));
+            if (i) {
+                emit(u, a64_ext(t, bl, k, i << sz));
+            }
+            emit(u, a64_cmeq(sz, t, i ? t : bl, k));
+            emit(u, a64_v3(0, r, r, t));
+        }
+        break;
+    }
+    for (int i = 0; i < nout && !u->overflow; i++) {
+        u->code[out[i]] |= a64_bcond(0, (u->nc - out[i]) * 4) & 0x00ffffe0;
+    }
+    lane_mask(u, sz, R, r);
+
+    switch (agg) {
+    case 0: case 1:
+        emit(u, a64_logic_r(0, true, R, R, VB));
+        break;
+    case 2:
+        /* Both valid and equal, or neither valid. */
+        emit(u, a64_logic_r(1, true, X, LA, VB));
+        emit(u, a64_logic_r(0, true, R, R, LA));
+        emit(u, a64_logic_r(0, true, R, R, VB));
+        emit(u, a64_orn(true, R, R, X));
+        break;
+    case 3:
+        /*
+         * An element of A past B's end doesn't match unless it is past the
+         * vector's too: with B not full and A not empty, the places up to
+         * LB - LA only.
+         */
+        emit(u, a64_addsub_r(2, false, Z, LB, LA, A64_LSL, 0));
+        emit(u, a64_addsub_i(0, false, Z, Z, 1, false));
+        lane_first(u, sz, Y, Z, X);
+        emit(u, a64_logic_r(0, true, Y, Y, R));
+        emit(u, a64_addsub_r(3, false, A64_ZR, LB, LA, A64_LSL, 0));
+        emit(u, a64_csel(true, Y, Y, A64_ZR, A64_HS));
+        emit(u, a64_addsub_i(3, false, A64_ZR, LB, n, false));
+        emit(u, a64_ccmp_i(false, LA, 0, 4, A64_NE));
+        emit(u, a64_csel(true, R, R, Y, A64_EQ));
+        break;
+    }
+    if (pol == 1) {
+        emit(u, a64_orn(true, R, A64_ZR, R));
+    } else if (pol == 3) {
+        emit(u, a64_logic_r(2, true, R, R, VB));
+    }
+
+    /* ECX: the first (or last) element of the result, or N if none is. */
+    if (imm & 0x40) {
+        emit(u, a64_dp1(4, true, X, R));
+        emit(u, a64_movw(2, false, Y, 63, 0));
+        emit(u, a64_addsub_r(2, false, X, Y, X, A64_LSL, 0));
+        emit(u, a64_lsr_i(false, X, X, ls));
+        emit(u, a64_movw(2, false, Y, n, 0));
+        emit(u, a64_addsub_i(3, true, A64_ZR, R, 0, false));
+        emit(u, a64_csel(false, xtd_gpr[R_ECX], X, Y, A64_NE));
+    } else {
+        emit(u, a64_dp1(0, true, X, R));
+        emit(u, a64_dp1(4, true, X, X));
+        emit(u, a64_lsr_i(false, xtd_gpr[R_ECX], X, ls));
+    }
+
+    /* CF: a result; ZF, SF: B, A not full; OF: element 0; AF, PF: 0. */
+    if (in->flive & F_PA) {
+        emit(u, a64_movw(2, false, XTD_PF, 1, 0));
+    }
+    if (in->flive & F_A) {
+        emit(u, a64_mov_r(false, XTD_AF, XTD_PF));
+    }
+    if (in->flive & F_C) {
+        emit(u, a64_addsub_r(3, true, A64_ZR, A64_ZR, R, A64_LSL, 0));
+    }
+    if (in->flive & F_Z) {
+        emit(u, a64_orn(true, X, A64_ZR, bfull == 63 ? VB : LB));
+        emit(u, a64_rmif(X, bfull - 2, 4));
+    }
+    if (in->flive & F_S) {
+        emit(u, a64_orn(true, X, A64_ZR, LA));
+        emit(u, a64_rmif(X, (full - 3) & 63, 8));
+    }
+    if (in->flive & F_O) {
+        emit(u, a64_rmif(R, 0, 1));
+    }
+    u->c_normal = false;
+    return !u->vfail;
+}
+
 /*
  * VPDPBUSD/VPDPBUSDS: each dword of d plus the four products of a's
  * unsigned bytes and b's signed ones, as TCG's native form: USDOT into
@@ -12149,6 +12382,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         return avx_vnni(u, in);
     case XTD_PTEST: case XTD_VTESTP:
         return avx_ptest(u, in, true);
+    case XTD_PCMPESTRI: case XTD_PCMPISTRI:
+        return lower_pcmpstri(u, in);
     case XTD_PERMILPS:
         return avx_permilps(u, in);
     case XTD_VPGATHERD: case XTD_VPGATHERQ:
@@ -12754,7 +12989,9 @@ static void compile(XtdUnit *u, vaddr entry)
             u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
                          in->op == XTD_SAHF || in->op == XTD_X87 ||
                          in->op == XTD_POPCNT ||
-                         in->op == XTD_PTEST || in->op == XTD_VTESTP;
+                         in->op == XTD_PTEST || in->op == XTD_VTESTP ||
+                         in->op == XTD_PCMPESTRI ||
+                         in->op == XTD_PCMPISTRI;
         }
         address_after(u, in);
         u->a_nown = 0;
