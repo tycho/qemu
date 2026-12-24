@@ -39,6 +39,7 @@ NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG);
 typedef struct XtImage {
     uintptr_t base;
     uint64_t id;
+    uint32_t size;          /* SizeOfImage */
     unsigned gen;
 } XtImage;
 
@@ -72,8 +73,8 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n)
     return h;
 }
 
-/* The identity of the image at BASE, false if it can't be read. */
-static bool image_identity(uintptr_t base, uint64_t *id)
+/* The identity of the image at BASE and its size; false: unreadable. */
+static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
 {
     union {
         UNICODE_STRING us;
@@ -121,6 +122,7 @@ static bool image_identity(uintptr_t base, uint64_t *id)
     h = fnv(h, &stamp, 4);
     h = fnv(h, &size, 4);
     *id = fnv(h, &sum, 4);
+    *psize = size;
     return true;
 }
 
@@ -144,6 +146,7 @@ static unsigned image_at(uintptr_t base)
     XtImage *img;
     unsigned gen;
     uint64_t id;
+    uint32_t size;
     int64_t t0;
 
     qemu_spin_lock(&cat_lock);
@@ -155,7 +158,7 @@ static unsigned image_at(uintptr_t base)
     }
     t0 = get_clock();
     qatomic_inc(&xt_cache_stats.identities);
-    if (!image_identity(base, &id)) {
+    if (!image_identity(base, &id, &size)) {
         qatomic_inc(&xt_cache_stats.identity_fail);
         qatomic_add(&xt_cache_stats.query_ns, get_clock() - t0);
         return 0;
@@ -164,7 +167,9 @@ static unsigned image_at(uintptr_t base)
     img = image_find(base);
     if (!img) {
         img = g_new(XtImage, 1);
-        *img = (XtImage){ .base = base, .id = id, .gen = ++image_gen };
+        *img = (XtImage){
+            .base = base, .id = id, .size = size, .gen = ++image_gen,
+        };
         if (n_images == max_images) {
             max_images = max_images ? max_images * 2 : 64;
             images = g_renew(XtImage *, images, max_images);
@@ -300,6 +305,7 @@ static bool page_image(vaddr page, TCGCacheImage *out)
     if (img) {
         out->id = img->id;
         out->base = img->base;
+        out->size = img->size;
     }
     qemu_spin_unlock(&cat_lock);
     return img != NULL;

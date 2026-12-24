@@ -298,11 +298,13 @@ void tcg_cache_commit(TCGContext *s, const TCGCacheRes *r);
 /*
  * What the OS layer provides for TCG_CACHE_ON.  An image is a mapped
  * executable: an identity (a hash of what names its contents) and the base
- * it is mapped at now.
+ * it is mapped at now; and how many bytes it takes there, or 0 where the
+ * OS layer doesn't say.
  */
 typedef struct TCGCacheImage {
     uint64_t id;
     uint64_t base;
+    uint64_t size;
 } TCGCacheImage;
 
 /* A guarded routine's fault: this bit, the guard bit, and the address. */
