@@ -7,6 +7,7 @@ windows_user_ss = ss.source_set()
 windows_user_ss.add(files(
   'cache.c',
   'cache-files.c',
+  'cache-store.c',
   'engine.c',
   'env.c',
   'exec.c',

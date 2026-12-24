@@ -59,6 +59,8 @@
 #include "tcg/tcg-temp-internal.h"
 #include "tcg-internal.h"
 #include "tcg-cache-rec.h"
+#include "tcg/tcg-cache-store.h"
+#include "tcg/tcg-cache-upkeep.h"
 #include "qemu/xxhash.h"
 
 static void tcg_cache_init(void);
@@ -2035,7 +2037,7 @@ static TCGContext *ctx_clone(void)
     s->cache_stats = g_new0(TCGCacheStats, 1);
     memset(s->cache_buf, 0, sizeof(s->cache_buf));
     memset(s->cache_buf_size, 0, sizeof(s->cache_buf_size));
-    s->cache_sbuf = s->cache_fbuf = NULL;
+    s->cache_sbuf = NULL;
     return s;
 }
 
@@ -13972,4 +13974,6 @@ void tcg_expand_vec_op(TCGOpcode o, TCGType t, unsigned e, TCGArg a0, ...)
 
 #include "tcg-cache.c.inc"
 #include "tcg-cache-file.c.inc"
-#include "tcg-cache-dir.c.inc"
+#ifdef CONFIG_USER_ONLY
+#include "tcg-cache-images.c.inc"
+#endif
