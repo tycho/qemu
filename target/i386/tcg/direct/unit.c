@@ -5723,17 +5723,23 @@ static bool lower_bls(XtdUnit *u, XtdInsn *in)
         emit(u, a64_addsub_i(2, sf, XTD_T2, s, 1, false));
     }
     if (live & F_C) {
-        emit(u, a64_addsub_i(3, sf, A64_ZR, s, 0, false));
-        emit(u, a64_csinc(false, XTD_T3, A64_ZR, A64_ZR,
-                          blsi ? A64_EQ : A64_NE));
+        /* CF in the top bit: ~S & (S - 1), S being zero; S | -S, not. */
+        emit(u, blsi ? a64_logic_r(1, sf, XTD_T3, XTD_T2, s)
+                     : a64_bic(sf, XTD_T3, XTD_T2, s));
     }
-    emit(u, a64_logic_r(in->op == XTD_BLSMSK ? 2 : 0, sf, r, s, XTD_T2));
+    if (in->op == XTD_BLSMSK) {
+        emit(u, a64_logic_r(2, sf, r, s, XTD_T2));
+        if (live & F_NZCV) {
+            emit(u, a64_logic_r(3, sf, A64_ZR, r, r));
+        }
+    } else {
+        emit(u, a64_logic_r(live & F_NZCV ? 3 : 0, sf, r, s, XTD_T2));
+    }
     if (live & F_NZCV) {
-        emit(u, a64_logic_r(3, sf, A64_ZR, r, r));
         u->c_normal = true;
     }
     if (live & F_C) {
-        emit(u, a64_rmif(XTD_T3, 63, 2));
+        emit(u, a64_rmif(XTD_T3, sf ? 62 : 30, 2));
     }
     if (live & F_P) {
         emit(u, a64_mov_r(false, XTD_PF, r));
