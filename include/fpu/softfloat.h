@@ -976,6 +976,12 @@ floatx80 floatx80_add(floatx80, floatx80, float_status *status);
 floatx80 floatx80_sub(floatx80, floatx80, float_status *status);
 floatx80 floatx80_mul(floatx80, floatx80, float_status *status);
 floatx80 floatx80_div(floatx80, floatx80, float_status *status);
+/*
+ * The polynomial in X with the N coefficients C, the constant one first:
+ * floatx80_mul() and floatx80_add() by Horner's rule, each rounded.
+ */
+floatx80 floatx80_poly(const floatx80 *c, int n, floatx80 x,
+                       float_status *status);
 floatx80 floatx80_modrem(floatx80, floatx80, bool, uint64_t *,
                          float_status *status);
 floatx80 floatx80_mod(floatx80, floatx80, float_status *status);
