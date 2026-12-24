@@ -1,0 +1,77 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * A direct unit (x-direct) as compiled, and its record: the same in few
+ * bytes, for keeping it outside the process.
+ */
+
+#ifndef WINDOWS_USER_UNITREC_H
+#define WINDOWS_USER_UNITREC_H
+
+/*
+ * A unit to publish, as compiled: its code before placement, the words
+ * placing it patches (its branches to the dispatcher and the fault exit,
+ * the lookup table's literal), its links, instructions, records, landings
+ * and joins.  From the builder or a record.
+ */
+typedef struct XtdUnitView {
+    uint64_t pc, lo, hi;
+    uint32_t hflags;
+    int words, insns, nrec, nland, njoin, nlink, ndisp, nflt, lut_at;
+    int nstop_unit, nkept, nmov, nhost, pool_at;
+    bool moves;             /* built with xtd_build_reloc */
+    /*
+     * What the literals that are host code's addresses (at host_at) are
+     * less than: 0 in a unit just built, the module's base in a record.
+     */
+    uint64_t host_base;
+    const uint32_t *code;
+    const int32_t *disp_at, *flt_at, *link_word, *rec_at, *rec_stub;
+    const int32_t *land_word, *join_word, *mov_at, *host_at;
+    const uint64_t *link_rip, *insn, *land_rip, *join_rip;
+    const uint8_t *insn_len, *rec_live;
+} XtdUnitView;
+
+/*
+ * A record is the view's counts, code and lists, then the guest's bytes
+ * lo .. hi.  It holds no address: RIPs are differences from the unit's
+ * first, the moving literals from its entry, those of host code from the
+ * module's base, and the lookup table's literal is zero.  So one unit's
+ * records are the same bytes in every process, and those of a unit that
+ * moves wherever its page is.  Its entry's RIP and hflags are its key's,
+ * for the reader to give; so is a checksum, for the record's keeper.
+ */
+
+/* At most this many bytes for V's record. */
+size_t unitrec_bound(const XtdUnitView *v);
+/*
+ * V's record at OUT, BYTES the guest's, HOST_BASE the module's base: its
+ * length.
+ */
+size_t unitrec_pack(const XtdUnitView *v, const uint8_t *bytes,
+                    uint64_t host_base, uint8_t *out);
+/* The room the lists of V take unpacked. */
+size_t unitrec_room(const XtdUnitView *v);
+/* Whether the record REC, not checked otherwise, says its unit moves. */
+bool unitrec_moves(const uint8_t *rec, size_t len);
+/*
+ * The record REC, LEN bytes on, of a unit entered at PC under HFLAGS: *V
+ * viewing it in ROOM (ROOM_SIZE bytes, 8-byte aligned), *BYTES its guest
+ * bytes (in REC).  False if it isn't the record of a consistent unit,
+ * whatever its bytes: nothing past REC + LEN is read, nor past
+ * ROOM + ROOM_SIZE written.  HOST_BASE and HOST_SIZE are the module's.
+ */
+bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
+                    uint32_t hflags, uint64_t host_base, uint64_t host_size,
+                    void *room, size_t room_size, XtdUnitView *v,
+                    const uint8_t **bytes);
+
+/* The 64-bit literal, a pair of words, at W, D added to it. */
+static inline void unitrec_lit_add(uint32_t *w, uint64_t d)
+{
+    uint64_t x = ((uint64_t)w[1] << 32 | w[0]) + d;
+
+    w[0] = x;
+    w[1] = x >> 32;
+}
+
+#endif
