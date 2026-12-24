@@ -87,3 +87,51 @@ xtd_mod_exit:
     ldp x27, x28, [sp, #80]
     ldp x29, x30, [sp], #272
     ret
+
+/*
+ * xtd_call64: units' calls of TCG's x87 helpers (xtd_call_stub), the
+ * helper in x10 called with env (x28), x12 and x13, its result into x12.
+ * It keeps what an ARM64EC callee may change and units hold: RAX, RCX,
+ * RDX and R8-R11 (x8, x0-x5), PF's source (x9), the ring's top (x17),
+ * NZCV and the whole of XMM0-15; x18, the TEB, is never touched.  A plain
+ * label, as xtd_mod_exit: only units branch here.
+ */
+    .p2align 4
+    .globl xtd_call64
+xtd_call64:
+    stp x29, x30, [sp, #-352]!
+    stp x0, x1, [sp, #16]
+    stp x8, x9, [sp, #32]
+    mrs x8, nzcv
+    stp x17, x8, [sp, #48]
+    stp x2, x3, [sp, #64]
+    stp x4, x5, [sp, #80]
+    stp q0, q1, [sp, #96]
+    stp q2, q3, [sp, #128]
+    stp q4, q5, [sp, #160]
+    stp q6, q7, [sp, #192]
+    stp q8, q9, [sp, #224]
+    stp q10, q11, [sp, #256]
+    stp q12, q13, [sp, #288]
+    stp q14, q15, [sp, #320]
+    mov x0, x28
+    mov x1, x12
+    mov x2, x13
+    blr x10
+    mov x12, x0
+    ldp q0, q1, [sp, #96]
+    ldp q2, q3, [sp, #128]
+    ldp q4, q5, [sp, #160]
+    ldp q6, q7, [sp, #192]
+    ldp q8, q9, [sp, #224]
+    ldp q10, q11, [sp, #256]
+    ldp q12, q13, [sp, #288]
+    ldp q14, q15, [sp, #320]
+    ldp x4, x5, [sp, #80]
+    ldp x2, x3, [sp, #64]
+    ldp x17, x8, [sp, #48]
+    msr nzcv, x8
+    ldp x8, x9, [sp, #32]
+    ldp x0, x1, [sp, #16]
+    ldp x29, x30, [sp], #352
+    ret

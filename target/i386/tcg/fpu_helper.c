@@ -120,15 +120,30 @@ static inline double floatx80_to_double(CPUX86State *env, floatx80 a)
     return u.d;
 }
 
+/*
+ * The precision control applies to FADD, FSUB, FMUL, FDIV and FSQRT alone
+ * (and their variants): what else rounds or converts keeps all 64 bits.
+ */
+static FloatX80RoundPrec tmp_maximise_precision(float_status *st)
+{
+    FloatX80RoundPrec old = get_floatx80_rounding_precision(st);
+    set_floatx80_rounding_precision(floatx80_precision_x, st);
+    return old;
+}
+
 static inline floatx80 double_to_floatx80(CPUX86State *env, double a)
 {
     union {
         float64 f64;
         double d;
     } u;
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+    floatx80 r;
 
     u.d = a;
-    return float64_to_floatx80(u.f64, &env->fp_status);
+    r = float64_to_floatx80(u.f64, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
+    return r;
 }
 
 static void fpu_set_exception(CPUX86State *env, int mask)
@@ -258,6 +273,7 @@ void HELPER(flds_FT0)(CPUX86State *env, uint32_t val)
 void HELPER(fldl_FT0)(CPUX86State *env, uint64_t val)
 {
     int old_flags = save_exception_flags(env);
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
     union {
         float64 f;
         uint64_t i;
@@ -265,12 +281,16 @@ void HELPER(fldl_FT0)(CPUX86State *env, uint64_t val)
 
     u.i = val;
     FT0 = float64_to_floatx80(u.f, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 
 void HELPER(fildl_FT0)(CPUX86State *env, int32_t val)
 {
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+
     FT0 = int32_to_floatx80(val, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
 }
 
 void HELPER(flds_ST0)(CPUX86State *env, uint32_t val)
@@ -293,6 +313,7 @@ void HELPER(flds_ST0)(CPUX86State *env, uint32_t val)
 void HELPER(fldl_ST0)(CPUX86State *env, uint64_t val)
 {
     int old_flags = save_exception_flags(env);
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
     int new_fpstt;
     union {
         float64 f;
@@ -302,16 +323,10 @@ void HELPER(fldl_ST0)(CPUX86State *env, uint64_t val)
     new_fpstt = (env->fpstt - 1) & 7;
     u.i = val;
     env->fpregs[new_fpstt].d = float64_to_floatx80(u.f, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
     env->fpstt = new_fpstt;
     env->fptags[new_fpstt] = 0; /* validate stack entry */
     merge_exception_flags(env, old_flags);
-}
-
-static FloatX80RoundPrec tmp_maximise_precision(float_status *st)
-{
-    FloatX80RoundPrec old = get_floatx80_rounding_precision(st);
-    set_floatx80_rounding_precision(floatx80_precision_x, st);
-    return old;
 }
 
 void HELPER(fildl_ST0)(CPUX86State *env, int32_t val)
@@ -849,6 +864,7 @@ void HELPER(fninit)(CPUX86State *env)
 
 void HELPER(fbld_ST0)(CPUX86State *env, target_ulong ptr)
 {
+    FloatX80RoundPrec old;
     X86Access ac;
     floatx80 tmp;
     uint64_t val;
@@ -862,7 +878,9 @@ void HELPER(fbld_ST0)(CPUX86State *env, target_ulong ptr)
         v = access_ldb(&ac, ptr + i);
         val = (val * 100) + ((v >> 4) * 10) + (v & 0xf);
     }
+    old = tmp_maximise_precision(&env->fp_status);
     tmp = int64_to_floatx80(val, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
     if (access_ldb(&ac, ptr + 9) & 0x80) {
         tmp = floatx80_chs(tmp);
     }
@@ -926,14 +944,18 @@ void HELPER(fbst_ST0)(CPUX86State *env, target_ulong ptr)
  * the interval [-1/64, 1/64].
  */
 #define f2xm1_coeff_0 make_floatx80(0x3ffe, 0xb17217f7d1cf79acULL)
-#define f2xm1_coeff_0_low make_floatx80(0xbfbc, 0xd87edabf495b3762ULL)
-#define f2xm1_coeff_1 make_floatx80(0x3ffc, 0xf5fdeffc162c7543ULL)
-#define f2xm1_coeff_2 make_floatx80(0x3ffa, 0xe35846b82505fcc7ULL)
-#define f2xm1_coeff_3 make_floatx80(0x3ff8, 0x9d955b7dd273b899ULL)
-#define f2xm1_coeff_4 make_floatx80(0x3ff5, 0xaec3ff3c4ef4ac0cULL)
-#define f2xm1_coeff_5 make_floatx80(0x3ff2, 0xa184897c3a7f0de9ULL)
-#define f2xm1_coeff_6 make_floatx80(0x3fee, 0xffe634d0ec30d504ULL)
-#define f2xm1_coeff_7 make_floatx80(0x3feb, 0xb160111d2db515e4ULL)
+
+/* The low part of coefficient 0, then the other coefficients. */
+static const floatx80 f2xm1_poly[] = {
+    make_floatx80_init(0xbfbc, 0xd87edabf495b3762ULL),
+    make_floatx80_init(0x3ffc, 0xf5fdeffc162c7543ULL),
+    make_floatx80_init(0x3ffa, 0xe35846b82505fcc7ULL),
+    make_floatx80_init(0x3ff8, 0x9d955b7dd273b899ULL),
+    make_floatx80_init(0x3ff5, 0xaec3ff3c4ef4ac0cULL),
+    make_floatx80_init(0x3ff2, 0xa184897c3a7f0de9ULL),
+    make_floatx80_init(0x3fee, 0xffe634d0ec30d504ULL),
+    make_floatx80_init(0x3feb, 0xb160111d2db515e4ULL),
+};
 
 struct f2xm1_data {
     /*
@@ -1219,20 +1241,8 @@ void HELPER(f2xm1)(CPUX86State *env)
              * Compute the lower parts of a polynomial expansion for
              * (2^y - 1) / y.
              */
-            accum = floatx80_mul(f2xm1_coeff_7, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_6, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_5, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_4, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_3, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_2, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_1, accum, &env->fp_status);
-            accum = floatx80_mul(accum, y, &env->fp_status);
-            accum = floatx80_add(f2xm1_coeff_0_low, accum, &env->fp_status);
+            accum = floatx80_poly(f2xm1_poly, ARRAY_SIZE(f2xm1_poly), y,
+                                  &env->fp_status);
 
             /*
              * The full polynomial expansion is f2xm1_coeff_0 + accum
@@ -1347,12 +1357,16 @@ void HELPER(fptan)(CPUX86State *env)
  * exactly 1.)
  */
 #define fpatan_coeff_0 make_floatx80(0x3fff, 0x8000000000000000ULL)
-#define fpatan_coeff_1 make_floatx80(0xbffd, 0xaaaaaaaaaaaaaa43ULL)
-#define fpatan_coeff_2 make_floatx80(0x3ffc, 0xccccccccccbfe4f8ULL)
-#define fpatan_coeff_3 make_floatx80(0xbffc, 0x92492491fbab2e66ULL)
-#define fpatan_coeff_4 make_floatx80(0x3ffb, 0xe38e372881ea1e0bULL)
-#define fpatan_coeff_5 make_floatx80(0xbffb, 0xba2c0104bbdd0615ULL)
-#define fpatan_coeff_6 make_floatx80(0x3ffb, 0x9baf7ebf898b42efULL)
+
+/* The coefficients after coefficient 0. */
+static const floatx80 fpatan_poly[] = {
+    make_floatx80_init(0xbffd, 0xaaaaaaaaaaaaaa43ULL),
+    make_floatx80_init(0x3ffc, 0xccccccccccbfe4f8ULL),
+    make_floatx80_init(0xbffc, 0x92492491fbab2e66ULL),
+    make_floatx80_init(0x3ffb, 0xe38e372881ea1e0bULL),
+    make_floatx80_init(0xbffb, 0xba2c0104bbdd0615ULL),
+    make_floatx80_init(0x3ffb, 0x9baf7ebf898b42efULL),
+};
 
 struct fpatan_data {
     /* High and low parts of atan(x).  */
@@ -1698,16 +1712,8 @@ void HELPER(fpatan)(CPUX86State *env)
                                                    &env->fp_status);
 
                 /* Compute the lower parts of the polynomial expansion.  */
-                accum = floatx80_mul(fpatan_coeff_6, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_5, accum, &env->fp_status);
-                accum = floatx80_mul(accum, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_4, accum, &env->fp_status);
-                accum = floatx80_mul(accum, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_3, accum, &env->fp_status);
-                accum = floatx80_mul(accum, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_2, accum, &env->fp_status);
-                accum = floatx80_mul(accum, z2, &env->fp_status);
-                accum = floatx80_add(fpatan_coeff_1, accum, &env->fp_status);
+                accum = floatx80_poly(fpatan_poly, ARRAY_SIZE(fpatan_poly),
+                                      z2, &env->fp_status);
                 accum = floatx80_mul(accum, z2, &env->fp_status);
 
                 /*
@@ -1879,6 +1885,7 @@ void HELPER(fxtract)(CPUX86State *env)
 static void helper_fprem_common(CPUX86State *env, bool mod)
 {
     int old_flags = save_exception_flags(env);
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
     uint64_t quotient;
     CPU_LDoubleU temp0, temp1;
     int exp0, exp1, expdiff;
@@ -1924,6 +1931,7 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
             env->fpus |= 0x400;  /* C2 <-- 1 */
         }
     }
+    set_floatx80_rounding_precision(old, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 
@@ -1948,16 +1956,20 @@ void HELPER(fprem)(CPUX86State *env)
  * interval [sqrt(2)/2, sqrt(2)].
  */
 #define fyl2x_coeff_0 make_floatx80(0x4000, 0xb8aa3b295c17f0bcULL)
-#define fyl2x_coeff_0_low make_floatx80(0xbfbf, 0x834972fe2d7bab1bULL)
-#define fyl2x_coeff_1 make_floatx80(0x3ffe, 0xf6384ee1d01febb8ULL)
-#define fyl2x_coeff_2 make_floatx80(0x3ffe, 0x93bb62877cdfa2e3ULL)
-#define fyl2x_coeff_3 make_floatx80(0x3ffd, 0xd30bb153d808f269ULL)
-#define fyl2x_coeff_4 make_floatx80(0x3ffd, 0xa42589eaf451499eULL)
-#define fyl2x_coeff_5 make_floatx80(0x3ffd, 0x864d42c0f8f17517ULL)
-#define fyl2x_coeff_6 make_floatx80(0x3ffc, 0xe3476578adf26272ULL)
-#define fyl2x_coeff_7 make_floatx80(0x3ffc, 0xc506c5f874e6d80fULL)
-#define fyl2x_coeff_8 make_floatx80(0x3ffc, 0xac5cf50cc57d6372ULL)
-#define fyl2x_coeff_9 make_floatx80(0x3ffc, 0xb1ed0066d971a103ULL)
+
+/* The low part of coefficient 0, then the other coefficients. */
+static const floatx80 fyl2x_poly[] = {
+    make_floatx80_init(0xbfbf, 0x834972fe2d7bab1bULL),
+    make_floatx80_init(0x3ffe, 0xf6384ee1d01febb8ULL),
+    make_floatx80_init(0x3ffe, 0x93bb62877cdfa2e3ULL),
+    make_floatx80_init(0x3ffd, 0xd30bb153d808f269ULL),
+    make_floatx80_init(0x3ffd, 0xa42589eaf451499eULL),
+    make_floatx80_init(0x3ffd, 0x864d42c0f8f17517ULL),
+    make_floatx80_init(0x3ffc, 0xe3476578adf26272ULL),
+    make_floatx80_init(0x3ffc, 0xc506c5f874e6d80fULL),
+    make_floatx80_init(0x3ffc, 0xac5cf50cc57d6372ULL),
+    make_floatx80_init(0x3ffc, 0xb1ed0066d971a103ULL),
+};
 
 /*
  * Compute an approximation of log2(1+arg), where 1+arg is in the
@@ -2026,24 +2038,8 @@ static void helper_fyl2x_common(CPUX86State *env, floatx80 arg, int32_t *exp,
                                        t2sig0, t2sig1, &env->fp_status);
 
     /* Compute the lower parts of the polynomial expansion.  */
-    accum = floatx80_mul(fyl2x_coeff_9, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_8, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_7, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_6, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_5, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_4, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_3, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_2, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_1, accum, &env->fp_status);
-    accum = floatx80_mul(accum, t2, &env->fp_status);
-    accum = floatx80_add(fyl2x_coeff_0_low, accum, &env->fp_status);
+    accum = floatx80_poly(fyl2x_poly, ARRAY_SIZE(fyl2x_poly), t2,
+                          &env->fp_status);
 
     /*
      * The full polynomial expansion is fyl2x_coeff_0 + accum (where
@@ -2348,7 +2344,10 @@ void HELPER(fsincos)(CPUX86State *env)
 void HELPER(frndint)(CPUX86State *env)
 {
     int old_flags = save_exception_flags(env);
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+
     ST0 = floatx80_round_to_int(ST0, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 

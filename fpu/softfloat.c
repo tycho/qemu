@@ -929,7 +929,7 @@ static int frac256_normalize(FloatParts256 *a)
 }
 
 static void frac64_modrem(FloatParts64 *a, const FloatParts64 *b,
-                          uint64_t *mod_quot)
+                          bool mod, uint64_t *quot_out)
 {
     uint64_t a0, a1, b0, t0, t1, q, quot;
     int exp_diff = a->exp - b->exp;
@@ -939,8 +939,8 @@ static void frac64_modrem(FloatParts64 *a, const FloatParts64 *b,
     a1 = 0;
 
     if (exp_diff < -1) {
-        if (mod_quot) {
-            *mod_quot = 0;
+        if (quot_out) {
+            *quot_out = 0;
         }
         return;
     }
@@ -983,16 +983,18 @@ static void frac64_modrem(FloatParts64 *a, const FloatParts64 *b,
         t1 = 0;
     }
 
-    if (mod_quot) {
-        *mod_quot = quot;
-    } else {
+    if (!mod) {
         sub128(t0, t1, a0, a1, &t0, &t1);
         if (lt128(t0, t1, a0, a1) ||
             (eq128(t0, t1, a0, a1) && (q & 1))) {
             a0 = t0;
             a1 = t1;
             a->sign = !a->sign;
+            quot++;
         }
+    }
+    if (quot_out) {
+        *quot_out = quot;
     }
 
     if (likely(a0)) {
@@ -1013,7 +1015,7 @@ static void frac64_modrem(FloatParts64 *a, const FloatParts64 *b,
 }
 
 static void frac128_modrem(FloatParts128 *a, const FloatParts128 *b,
-                           uint64_t *mod_quot)
+                           bool mod, uint64_t *quot_out)
 {
     uint64_t a0, a1, a2, b0, b1, t0, t1, t2, q, quot;
     int exp_diff = a->exp - b->exp;
@@ -1024,8 +1026,8 @@ static void frac128_modrem(FloatParts128 *a, const FloatParts128 *b,
     a2 = 0;
 
     if (exp_diff < -1) {
-        if (mod_quot) {
-            *mod_quot = 0;
+        if (quot_out) {
+            *quot_out = 0;
         }
         return;
     }
@@ -1071,9 +1073,7 @@ static void frac128_modrem(FloatParts128 *a, const FloatParts128 *b,
         t2 = 0;
     }
 
-    if (mod_quot) {
-        *mod_quot = quot;
-    } else {
+    if (!mod) {
         sub192(t0, t1, t2, a0, a1, a2, &t0, &t1, &t2);
         if (lt192(t0, t1, t2, a0, a1, a2) ||
             (eq192(t0, t1, t2, a0, a1, a2) && (q & 1))) {
@@ -1081,7 +1081,11 @@ static void frac128_modrem(FloatParts128 *a, const FloatParts128 *b,
             a1 = t1;
             a2 = t2;
             a->sign = !a->sign;
+            quot++;
         }
+    }
+    if (quot_out) {
+        *quot_out = quot;
     }
 
     if (likely(a0)) {
@@ -1625,6 +1629,358 @@ floatx80 floatx80_round_pack_canonical(FloatParts128 *p, float_status *s)
 }
 
 /*
+ * Fast paths for the 80-bit format.
+ *
+ * Nearly every operation has normal operands, rounds to nearest even and
+ * has a normal result.  These compute exactly that, with the significand
+ * in one 64-bit word and what lies below it in a second, and return false
+ * for anything else, having changed nothing: the general code follows.
+ * Results and flags are the same either way.
+ */
+static inline bool floatx80_is_norm(floatx80 a)
+{
+    return (uint32_t)(a.high & 0x7fff) - 1 < 0x7ffe && (int64_t)a.low < 0;
+}
+
+static inline bool floatx80_is_norm_or_zero(floatx80 a)
+{
+    return floatx80_is_norm(a) || floatx80_is_zero(a);
+}
+
+/*
+ * Round HI:LO, normalized (HI's top bit set, LO's low bit sticky), to the
+ * rounding precision, and pack.
+ */
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_pack(floatx80 *r, bool sign, int exp, uint64_t hi,
+                        uint64_t lo, float_status *s)
+{
+    const uint64_t half = 1ull << 63;
+    uint64_t lsb, rest;
+    bool up, inexact;
+
+    if (unlikely(s->float_rounding_mode != float_round_nearest_even ||
+                 exp < 1)) {
+        return false;
+    }
+
+    if (likely(s->floatx80_rounding_precision == floatx80_precision_x)) {
+        lsb = 1;
+        inexact = lo != 0;
+        up = lo > half || (lo == half && (hi & 1));
+    } else {
+        switch (s->floatx80_rounding_precision) {
+        case floatx80_precision_d:
+            lsb = 1ull << 11;
+            break;
+        case floatx80_precision_s:
+            lsb = 1ull << 40;
+            break;
+        default:
+            return false;
+        }
+        rest = hi & (lsb - 1);
+        hi -= rest;
+        inexact = rest | lo;
+        up = rest > lsb / 2 || (rest == lsb / 2 && (lo || (hi & lsb)));
+    }
+    if (up) {
+        hi += lsb;
+        if (unlikely(!hi)) {
+            hi = half;
+            exp++;
+        }
+    }
+    if (unlikely(exp >= 0x7fff)) {
+        return false;
+    }
+    if (inexact) {
+        float_raise(float_flag_inexact, s);
+    }
+    *r = packFloatx80(sign, exp, hi);
+    return true;
+}
+
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_addsub(floatx80 *r, floatx80 a, floatx80 b,
+                          float_status *s, bool subtract)
+{
+    uint64_t ahi, bhi, blo;
+    bool sign, minus;
+    int exp, diff;
+
+    if (unlikely(!floatx80_is_norm(a) || !floatx80_is_norm(b))) {
+        return false;
+    }
+
+    b.high ^= subtract << 15;
+    minus = (a.high ^ b.high) >> 15;
+    diff = (a.high & 0x7fff) - (b.high & 0x7fff);
+    if (diff < 0 || (diff == 0 && a.low < b.low)) {
+        floatx80 t = a;
+
+        a = b;
+        b = t;
+        diff = -diff;
+    }
+    sign = a.high >> 15;
+    exp = a.high & 0x7fff;
+    ahi = a.low;
+
+    if (diff == 0) {
+        bhi = b.low;
+        blo = 0;
+    } else if (diff < 64) {
+        bhi = b.low >> diff;
+        blo = b.low << (64 - diff);
+    } else {
+        bhi = 0;
+        blo = diff == 64 ? b.low
+              : diff < 128 ? b.low >> (diff - 64) |
+                             ((b.low << (128 - diff)) != 0)
+              : 1;
+    }
+
+    if (minus) {
+        int n;
+
+        ahi = ahi - bhi - (blo != 0);
+        blo = -blo;
+        if (unlikely(!ahi)) {
+            if (!blo) {
+                if (s->float_rounding_mode != float_round_nearest_even) {
+                    return false;
+                }
+                *r = packFloatx80(0, 0, 0);
+                return true;
+            }
+            ahi = blo;
+            blo = 0;
+            exp -= 64;
+        }
+        n = clz64(ahi);
+        if (n) {
+            ahi = ahi << n | blo >> (64 - n);
+            blo <<= n;
+            exp -= n;
+        }
+    } else {
+        ahi += bhi;
+        if (ahi < bhi) {
+            blo = ahi << 63 | blo >> 1 | (blo & 1);
+            ahi = ahi >> 1 | 1ull << 63;
+            exp++;
+        }
+    }
+    return floatx80_fast_pack(r, sign, exp, ahi, blo, s);
+}
+
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_mul(floatx80 *r, floatx80 a, floatx80 b, float_status *s)
+{
+    uint64_t hi, lo;
+    int exp;
+
+    if (unlikely(!floatx80_is_norm(a) || !floatx80_is_norm(b))) {
+        return false;
+    }
+
+    mulu64(&lo, &hi, a.low, b.low);
+    exp = (a.high & 0x7fff) + (b.high & 0x7fff) - 0x3ffe;
+    if ((int64_t)hi >= 0) {
+        hi = hi << 1 | lo >> 63;
+        lo <<= 1;
+        exp--;
+    }
+    return floatx80_fast_pack(r, (a.high ^ b.high) >> 15, exp, hi, lo, s);
+}
+
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_div(floatx80 *r, floatx80 a, floatx80 b, float_status *s)
+{
+    uint64_t hi, lo, n1, n0, rem;
+    int exp;
+
+    if (unlikely(!floatx80_is_norm(a) || !floatx80_is_norm(b))) {
+        return false;
+    }
+
+    exp = (a.high & 0x7fff) - (b.high & 0x7fff) + 0x3fff;
+    if (a.low < b.low) {
+        n1 = a.low;
+        n0 = 0;
+        exp--;
+    } else {
+        n1 = a.low >> 1;
+        n0 = a.low << 63;
+    }
+    hi = udiv_qrnnd(&rem, n1, n0, b.low);
+    /*
+     * Below or above half: exactly half of a 64-bit divisor would need a
+     * dividend with a bit below its last.
+     */
+    lo = rem > b.low - rem ? 3ull << 62 : rem != 0;
+    return floatx80_fast_pack(r, (a.high ^ b.high) >> 15, exp, hi, lo, s);
+}
+
+/* The value as an integer's magnitude, at most MAX, rounded by RMODE. */
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_to_uint(uint64_t *r, bool *inexact, floatx80 a,
+                           FloatRoundMode rmode, uint64_t max)
+{
+    int exp = (a.high & 0x7fff) - 0x3fff;
+    bool sign = a.high >> 15, up;
+    uint64_t n, rest;
+
+    if (unlikely(!floatx80_is_norm(a) || exp > 62)) {
+        return false;
+    }
+    if (exp >= 0) {
+        n = a.low >> (63 - exp);
+        rest = a.low << 1 << exp;
+    } else {
+        n = 0;
+        rest = exp == -1 ? a.low : 1;
+    }
+
+    switch (rmode) {
+    case float_round_nearest_even:
+        up = rest > 1ull << 63 || (rest == 1ull << 63 && (n & 1));
+        break;
+    case float_round_to_zero:
+        up = false;
+        break;
+    case float_round_up:
+        up = !sign && rest;
+        break;
+    case float_round_down:
+        up = sign && rest;
+        break;
+    default:
+        return false;
+    }
+    n += up;
+    if (unlikely(n > max)) {
+        return false;
+    }
+    *inexact = rest;
+    *r = n;
+    return true;
+}
+
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_to_sint(int64_t *r, floatx80 a, FloatRoundMode rmode,
+                           int64_t max, float_status *s)
+{
+    uint64_t n;
+    bool inexact;
+
+    if (!floatx80_fast_to_uint(&n, &inexact, a, rmode, max)) {
+        return false;
+    }
+    if (inexact) {
+        float_raise(float_flag_inexact, s);
+    }
+    *r = a.high >> 15 ? -n : n;
+    return true;
+}
+
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_round_to_int(floatx80 *r, floatx80 a, float_status *s)
+{
+    uint64_t n;
+    bool inexact;
+    int max_exp, shift;
+
+    /* The integer fits the rounding precision: it isn't rounded again. */
+    switch (s->floatx80_rounding_precision) {
+    case floatx80_precision_x:
+        max_exp = 62;
+        break;
+    case floatx80_precision_d:
+        max_exp = 51;
+        break;
+    case floatx80_precision_s:
+        max_exp = 22;
+        break;
+    default:
+        return false;
+    }
+    if ((a.high & 0x7fff) - 0x3fff > max_exp ||
+        !floatx80_fast_to_uint(&n, &inexact, a, s->float_rounding_mode,
+                               UINT64_MAX)) {
+        return false;
+    }
+    if (inexact) {
+        float_raise(float_flag_inexact, s);
+    }
+    if (n) {
+        shift = clz64(n);
+        *r = packFloatx80(a.high >> 15, 0x403e - shift, n << shift);
+    } else {
+        *r = packFloatx80(a.high >> 15, 0, 0);
+    }
+    return true;
+}
+
+/* To a format of FMT's sizes in 64 bits: its raw value. */
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_to_float(uint64_t *r, floatx80 a, const FloatFmt *fmt,
+                            float_status *s)
+{
+    int drop = 63 - fmt->frac_size;
+    uint64_t lsb = 1ull << drop, rest = a.low & (lsb - 1), n;
+    int exp = (a.high & 0x7fff) - 0x3fff + fmt->exp_bias;
+
+    if (unlikely(!floatx80_is_norm(a))) {
+        if (!floatx80_is_zero(a)) {
+            return false;
+        }
+        *r = (uint64_t)(a.high >> 15) << (fmt->frac_size + fmt->exp_size);
+        return true;
+    }
+    if (unlikely(s->float_rounding_mode != float_round_nearest_even ||
+                 exp < 1 || exp >= fmt->exp_max)) {
+        return false;
+    }
+    /* The integer bit adds one to the exponent, as a carry out does. */
+    n = (a.low >> drop) + ((uint64_t)(exp - 1) << fmt->frac_size);
+    n += rest > lsb / 2 || (rest == lsb / 2 && (n & 1));
+    if (unlikely(n >> fmt->frac_size >= fmt->exp_max)) {
+        return false;
+    }
+    if (rest) {
+        float_raise(float_flag_inexact, s);
+    }
+    *r = n | (uint64_t)(a.high >> 15) << (fmt->frac_size + fmt->exp_size);
+    return true;
+}
+
+/* From a format of FMT's sizes: exact but at the rounding precision S. */
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_from_float(floatx80 *r, uint64_t a, const FloatFmt *fmt,
+                              float_status *s)
+{
+    bool sign = a >> (fmt->frac_size + fmt->exp_size);
+    int exp = extract64(a, fmt->frac_size, fmt->exp_size);
+    uint64_t frac = a << (63 - fmt->frac_size);
+
+    if (unlikely(s->floatx80_rounding_precision != floatx80_precision_x &&
+                 s->floatx80_rounding_precision != floatx80_precision_d)) {
+        return false;
+    }
+    if (unlikely(exp == 0 || exp == fmt->exp_max)) {
+        if (exp || frac << 1) {
+            return false;
+        }
+        *r = packFloatx80(sign, 0, 0);
+        return true;
+    }
+    *r = packFloatx80(sign, exp - fmt->exp_bias + 0x3fff, frac | 1ull << 63);
+    return true;
+}
+
+/*
  * Addition and subtraction
  */
 
@@ -1827,6 +2183,11 @@ static floatx80 QEMU_FLATTEN
 floatx80_addsub(floatx80 a, floatx80 b, float_status *status, bool subtract)
 {
     FloatParts128 pa, pb;
+    floatx80 r;
+
+    if (likely(floatx80_fast_addsub(&r, a, b, status, subtract))) {
+        return r;
+    }
 
     if (!floatx80_unpack_canonical(&pa, a, status) ||
         !floatx80_unpack_canonical(&pb, b, status)) {
@@ -1937,6 +2298,11 @@ floatx80 QEMU_FLATTEN
 floatx80_mul(floatx80 a, floatx80 b, float_status *status)
 {
     FloatParts128 pa, pb;
+    floatx80 r;
+
+    if (likely(floatx80_fast_mul(&r, a, b, status))) {
+        return r;
+    }
 
     if (!floatx80_unpack_canonical(&pa, a, status) ||
         !floatx80_unpack_canonical(&pb, b, status)) {
@@ -1945,6 +2311,22 @@ floatx80_mul(floatx80 a, floatx80 b, float_status *status)
 
     pa = parts128_mul(&pa, &pb, status);
     return floatx80_round_pack_canonical(&pa, status);
+}
+
+floatx80 floatx80_poly(const floatx80 *c, int n, floatx80 x,
+                       float_status *status)
+{
+    floatx80 r = c[--n];
+
+    while (n--) {
+        if (unlikely(!floatx80_fast_mul(&r, r, x, status))) {
+            r = floatx80_mul(r, x, status);
+        }
+        if (unlikely(!floatx80_fast_addsub(&r, c[n], r, status, false))) {
+            r = floatx80_add(c[n], r, status);
+        }
+    }
+    return r;
 }
 
 /*
@@ -2331,6 +2713,11 @@ float128_div(float128 a, float128 b, float_status *status)
 floatx80 floatx80_div(floatx80 a, floatx80 b, float_status *status)
 {
     FloatParts128 pa, pb;
+    floatx80 r;
+
+    if (likely(floatx80_fast_div(&r, a, b, status))) {
+        return r;
+    }
 
     if (!floatx80_unpack_canonical(&pa, a, status) ||
         !floatx80_unpack_canonical(&pb, b, status)) {
@@ -2349,7 +2736,7 @@ float32 float32_rem(float32 a, float32 b, float_status *status)
 {
     FloatParts64 pa = float32_unpack_canonical(a, status);
     FloatParts64 pb = float32_unpack_canonical(b, status);
-    FloatParts64 *pr = parts64_modrem(&pa, &pb, NULL, status);
+    FloatParts64 *pr = parts64_modrem(&pa, &pb, false, NULL, status);
 
     return float32_round_pack_canonical(pr, status);
 }
@@ -2358,7 +2745,7 @@ float64 float64_rem(float64 a, float64 b, float_status *status)
 {
     FloatParts64 pa = float64_unpack_canonical(a, status);
     FloatParts64 pb = float64_unpack_canonical(b, status);
-    FloatParts64 *pr = parts64_modrem(&pa, &pb, NULL, status);
+    FloatParts64 *pr = parts64_modrem(&pa, &pb, false, NULL, status);
 
     return float64_round_pack_canonical(pr, status);
 }
@@ -2367,7 +2754,7 @@ float128 float128_rem(float128 a, float128 b, float_status *status)
 {
     FloatParts128 pa = float128_unpack_canonical(a, status);
     FloatParts128 pb = float128_unpack_canonical(b, status);
-    FloatParts128 *pr = parts128_modrem(&pa, &pb, NULL, status);
+    FloatParts128 *pr = parts128_modrem(&pa, &pb, false, NULL, status);
 
     return float128_round_pack_canonical(pr, status);
 }
@@ -2377,9 +2764,9 @@ float128 float128_rem(float128 a, float128 b, float_status *status)
  * `a' with respect to the corresponding value `b'.
  * If 'mod' is false, the operation is performed according to the IEC/IEEE
  * Standard for Binary Floating-Point Arithmetic.  If 'mod' is true, return
- * the remainder based on truncating the quotient toward zero instead and
+ * the remainder based on truncating the quotient toward zero instead.
  * *quotient is set to the low 64 bits of the absolute value of the integer
- * quotient.
+ * quotient, rounded as the operation rounds it.
  */
 floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod,
                          uint64_t *quotient, float_status *status)
@@ -2391,7 +2778,7 @@ floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod,
         !floatx80_unpack_canonical(&pb, b, status)) {
         return floatx80_default_nan(status);
     }
-    pr = parts128_modrem(&pa, &pb, mod ? quotient : NULL, status);
+    pr = parts128_modrem(&pa, &pb, mod, quotient, status);
 
     return floatx80_round_pack_canonical(pr, status);
 }
@@ -2759,6 +3146,11 @@ float32 floatx80_to_float32(floatx80 a, float_status *s)
 {
     FloatParts64 p64;
     FloatParts128 p128;
+    uint64_t r;
+
+    if (likely(floatx80_fast_to_float(&r, a, &float32_params, s))) {
+        return make_float32(r);
+    }
 
     if (floatx80_unpack_canonical(&p128, a, s)) {
         p64 = parts128_to_parts64(&p128, s);
@@ -2772,6 +3164,11 @@ float64 floatx80_to_float64(floatx80 a, float_status *s)
 {
     FloatParts64 p64;
     FloatParts128 p128;
+    uint64_t r;
+
+    if (likely(floatx80_fast_to_float(&r, a, &float64_params, s))) {
+        return make_float64(r);
+    }
 
     if (floatx80_unpack_canonical(&p128, a, s)) {
         p64 = parts128_to_parts64(&p128, s);
@@ -2795,17 +3192,33 @@ float128 floatx80_to_float128(floatx80 a, float_status *s)
 
 floatx80 float32_to_floatx80(float32 a, float_status *s)
 {
-    FloatParts64 p64 = float32_unpack_canonical(a, s);
-    FloatParts128 p128 = parts64_to_parts128(&p64, s);
+    FloatParts64 p64;
+    FloatParts128 p128;
+    floatx80 r;
 
+    if (likely(floatx80_fast_from_float(&r, float32_val(a),
+                                        &float32_params, s))) {
+        return r;
+    }
+
+    p64 = float32_unpack_canonical(a, s);
+    p128 = parts64_to_parts128(&p64, s);
     return floatx80_round_pack_canonical(&p128, s);
 }
 
 floatx80 float64_to_floatx80(float64 a, float_status *s)
 {
-    FloatParts64 p64 = float64_unpack_canonical(a, s);
-    FloatParts128 p128 = parts64_to_parts128(&p64, s);
+    FloatParts64 p64;
+    FloatParts128 p128;
+    floatx80 r;
 
+    if (likely(floatx80_fast_from_float(&r, float64_val(a),
+                                        &float64_params, s))) {
+        return r;
+    }
+
+    p64 = float64_unpack_canonical(a, s);
+    p128 = parts64_to_parts128(&p64, s);
     return floatx80_round_pack_canonical(&p128, s);
 }
 
@@ -2869,6 +3282,11 @@ float128 float128_round_to_int(float128 a, float_status *s)
 floatx80 floatx80_round_to_int(floatx80 a, float_status *status)
 {
     FloatParts128 p;
+    floatx80 r;
+
+    if (likely(floatx80_fast_round_to_int(&r, a, status))) {
+        return r;
+    }
 
     if (!floatx80_unpack_canonical(&p, a, status)) {
         return floatx80_default_nan(status);
@@ -3052,6 +3470,12 @@ static int32_t floatx80_to_int32_scalbn(floatx80 a, FloatRoundMode rmode,
                                         int scale, float_status *s)
 {
     FloatParts128 p;
+    int64_t r;
+
+    if (likely(scale == 0 &&
+               floatx80_fast_to_sint(&r, a, rmode, INT32_MAX, s))) {
+        return r;
+    }
 
     if (!floatx80_unpack_canonical(&p, a, s)) {
         p = parts128_default_nan(s);
@@ -3063,6 +3487,12 @@ static int64_t floatx80_to_int64_scalbn(floatx80 a, FloatRoundMode rmode,
                                         int scale, float_status *s)
 {
     FloatParts128 p;
+    int64_t r;
+
+    if (likely(scale == 0 &&
+               floatx80_fast_to_sint(&r, a, rmode, INT64_MAX, s))) {
+        return r;
+    }
 
     if (!floatx80_unpack_canonical(&p, a, s)) {
         p = parts128_default_nan(s);
@@ -3884,6 +4314,17 @@ float128 int32_to_float128(int32_t a, float_status *status)
 floatx80 int64_to_floatx80(int64_t a, float_status *status)
 {
     FloatParts128 p;
+    floatx80 r;
+
+    if (likely(a)) {
+        uint64_t n = a < 0 ? -(uint64_t)a : a;
+        int shift = clz64(n);
+
+        if (floatx80_fast_pack(&r, a < 0, 0x403e - shift, n << shift, 0,
+                               status)) {
+            return r;
+        }
+    }
 
     parts128_sint_to_float(&p, a, 0, status);
     return floatx80_round_pack_canonical(&p, status);
@@ -4313,6 +4754,22 @@ floatx80_do_compare(floatx80 a, floatx80 b, float_status *s, bool is_quiet)
 {
     FloatParts128 pa, pb;
 
+    if (likely(floatx80_is_norm_or_zero(a) && floatx80_is_norm_or_zero(b))) {
+        bool sign = a.high >> 15;
+
+        if (a.high != b.high) {
+            if ((a.high ^ b.high) & 0x8000) {
+                return !a.low && !b.low ? float_relation_equal
+                       : sign ? float_relation_less : float_relation_greater;
+            }
+            return (a.high < b.high) ^ sign ? float_relation_less
+                                            : float_relation_greater;
+        }
+        return a.low == b.low ? float_relation_equal
+               : (a.low < b.low) ^ sign ? float_relation_less
+                                        : float_relation_greater;
+    }
+
     if (!floatx80_unpack_canonical(&pa, a, s) ||
         !floatx80_unpack_canonical(&pb, b, s)) {
         return float_relation_unordered;
@@ -4377,6 +4834,13 @@ float128 float128_scalbn(float128 a, int n, float_status *status)
 floatx80 floatx80_scalbn(floatx80 a, int n, float_status *status)
 {
     FloatParts128 p;
+    floatx80 r;
+
+    if (likely(floatx80_is_norm(a) && n > -0x8000 && n < 0x8000 &&
+               floatx80_fast_pack(&r, a.high >> 15, (a.high & 0x7fff) + n,
+                                  a.low, 0, status))) {
+        return r;
+    }
 
     if (!floatx80_unpack_canonical(&p, a, status)) {
         return floatx80_default_nan(status);

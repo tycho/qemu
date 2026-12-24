@@ -854,21 +854,23 @@ FloatPartsN partsN(div)(const FloatPartsN *a, const FloatPartsN *b,
 }
 
 /*
- * Floating point remainder, per IEC/IEEE, or modulus.
+ * Floating point remainder, per IEC/IEEE, or modulus (MOD); the low bits
+ * of the quotient's magnitude into *QUOT_OUT, unless it is NULL.
  */
 static FloatPartsN *partsN(modrem)(FloatPartsN *a, FloatPartsN *b,
-                                   uint64_t *mod_quot, float_status *s)
+                                   bool mod, uint64_t *quot_out,
+                                   float_status *s)
 {
     int ab_mask = float_cmask(a->cls) | float_cmask(b->cls);
 
     if (likely(cmask_is_only_normals(ab_mask))) {
         record_denormals_used(ab_mask, s);
-        fracN(modrem)(a, b, mod_quot);
+        fracN(modrem)(a, b, mod, quot_out);
         return a;
     }
 
-    if (mod_quot) {
-        *mod_quot = 0;
+    if (quot_out) {
+        *quot_out = 0;
     }
 
     /* All the NaN cases */

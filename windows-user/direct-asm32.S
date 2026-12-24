@@ -84,7 +84,7 @@ xtd_mod_exit:
 /*
  * xtd_call32: 32-bit units' calls of TCG's x87 helpers (xtd_call_stub),
  * the helper in x10 called with env (x28), x12 and x13, its result into
- * x20.  It keeps what the AAPCS64 lets the helper change and units hold:
+ * x12.  It keeps what the AAPCS64 lets the helper change and units hold:
  * ECX, EDX and EAX (x0, x1, x8), PF's source (x9), the ring's top (x17),
  * NZCV and XMM0-7; x18, the TEB, is never touched.  SP stays 16-aligned,
  * with unwind codes for the frame.
@@ -109,7 +109,7 @@ xtd_call32:
     mov x1, x12
     mov x2, x13
     blr x10
-    mov x20, x0
+    mov x12, x0
     ldp q0, q1, [sp, #64]
     ldp q2, q3, [sp, #96]
     ldp q4, q5, [sp, #128]
