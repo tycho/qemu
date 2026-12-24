@@ -1,7 +1,7 @@
 /*
- * linux-user: the translation cache's files (tcg-cache.h), which
- * x-cache=files turns on, or XTCG_CACHE_DIR=dir: the programs a guest runs
- * inherit that, however they are started.
+ * linux-user: the translation cache's files (tcg-cache.h), x-cache=files,
+ * the default.  XTCG_CACHE_DIR= (empty) turns them off for the programs a
+ * guest runs too, which inherit that, however they are started.
  *
  * The cache is in XTCG_CACHE_DIR, or $XDG_CACHE_HOME/xtcg, or
  * $HOME/.cache/xtcg, those two if they are the user's own: su and sudo may
@@ -398,10 +398,6 @@ void cache_init(bool debugger)
             tcg_cache_mode = TCG_CACHE_OFF;
         }
         return;
-    }
-    if (dir && tcg_cache_mode == TCG_CACHE_OFF && tcg_can_cache()) {
-        tcg_cache_mode = TCG_CACHE_ON;
-        tcg_cache_files = true;
     }
     if (tcg_cache_mode != TCG_CACHE_ON || !tcg_cache_files) {
         return;

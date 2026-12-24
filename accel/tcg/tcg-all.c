@@ -172,6 +172,12 @@ static void xtcg_fork_defaults(Object *obj)
     if (tcg_atomic_supported()) {
         object_property_parse(obj, "x-atomic", "on", &error_abort);
     }
+#if defined(CONFIG_USER_ONLY) && defined(CONFIG_LINUX)
+    /* linux-user/cache.c turns it off where it has no place for the files. */
+    if (tcg_can_cache()) {
+        object_property_parse(obj, "x-cache", "files", &error_abort);
+    }
+#endif
 #endif
 }
 
