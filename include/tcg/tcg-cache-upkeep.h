@@ -60,8 +60,12 @@ bool tcg_upkeep_room(const TCGUpkeep *u);
  */
 bool tcg_upkeep_wrote(TCGUpkeep *u, uint64_t bytes);
 
-/* What the stores take, found anew, and the oldest removed if too much. */
-void tcg_upkeep_look(TCGUpkeep *u);
+/*
+ * What the stores take, found anew, and the oldest removed if too much.
+ * False if it didn't get to the end: another process is at it, or it was
+ * stopped.
+ */
+bool tcg_upkeep_look(TCGUpkeep *u);
 
 /* @dir, an image's or the fingerprint's, is in use: its time renewed. */
 void tcg_upkeep_used(const TCGUpkeep *u, void *dir);

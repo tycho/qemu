@@ -137,6 +137,7 @@ static TCGStoreWriter *dir_store_writer;
 static TCGUpkeep dir_upkeep;        /* the writer's, or the exit's */
 #define DIR_USED_NS         (3600 * NANOSECONDS_PER_SECOND)
 static bool dir_first = true;       /* the writer's first round */
+static bool dir_look_cut;           /* the upkeep's look is to be finished */
 static int dir_wanted;              /* a fork waits for dir_wwork */
 static uint8_t *dir_last;           /* the exit's buffers, put together */
 
@@ -814,12 +815,15 @@ static bool dir_upkeep_stop(void)
            || qatomic_read(&dir_asked) != qatomic_read(&dir_answered);
 }
 
-/* @bytes published: added to what the cache takes, too much removed. */
+/*
+ * @bytes published: added to what the cache takes, too much removed.  What
+ * is cut short by more pressing work is taken up again when there is none:
+ * a program that has nothing to write would not come here again.
+ */
 static void dir_account(uint64_t bytes, bool exit)
 {
-    if (tcg_upkeep_wrote(&dir_upkeep, bytes) && !exit) {
-        tcg_upkeep_look(&dir_upkeep);
-    }
+    dir_look_cut = tcg_upkeep_wrote(&dir_upkeep, bytes) && !exit
+                   && !tcg_upkeep_look(&dir_upkeep);
 }
 
 /*
@@ -1191,9 +1195,11 @@ static void *dir_writer_main(void *arg)
     }
     qemu_mutex_lock(&dir_wlock);
     while (qatomic_read(&dir_writer_on)) {
+        bool idle = false;
+
         if (!(dir_open_wanted && !qatomic_read(&dir_shutdown))
             && dir_asked == dir_answered) {
-            qemu_cond_timedwait(&dir_wcond, &dir_wlock, 100);
+            idle = !qemu_cond_timedwait(&dir_wcond, &dir_wlock, 100);
         }
         if (!qatomic_read(&dir_writer_on)) {
             break;
@@ -1222,7 +1228,7 @@ static void *dir_writer_main(void *arg)
             dir_refresh();
         }
         if (!tcg_cache_no_write && !qatomic_read(&dir_shutdown) && dir_top) {
-            if (dir_first) {
+            if (dir_first || (dir_look_cut && idle)) {
                 dir_first = false;
                 dir_account(0, false);
             }

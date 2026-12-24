@@ -401,7 +401,7 @@ static uint64_t unit_remove(TCGUpkeep *u, const Unit *m)
     return size;
 }
 
-void tcg_upkeep_look(TCGUpkeep *u)
+bool tcg_upkeep_look(TCGUpkeep *u)
 {
     const char *at[3] = { NULL };
     Look k = { .u = u };
@@ -410,7 +410,7 @@ void tcg_upkeep_look(TCGUpkeep *u)
     void *lock = u->ops->trylock(u->root);
 
     if (!lock) {
-        return;
+        return false;
     }
     look_in(&k, u->root, at, 0);
     look_flat(&k);
@@ -431,8 +431,8 @@ void tcg_upkeep_look(TCGUpkeep *u)
             k.total -= unit_remove(u, &k.v[i]);
         }
         /* If it was cut short, whoever comes next goes on at once. */
-        u->looked = u->now();
-        tally_write(u, k.total, k.stopped ? 0 : u->looked);
+        u->looked = k.stopped ? 0 : u->now();
+        tally_write(u, k.total, u->looked);
         u->total = k.total;
         u->owed = 0;
         u->looks++;
@@ -440,6 +440,7 @@ void tcg_upkeep_look(TCGUpkeep *u)
     g_free(k.v);
     u->ops->unlock(lock);
     u->look_ns += get_clock() - t0;
+    return !k.stopped;
 }
 
 void tcg_upkeep_used(const TCGUpkeep *u, void *dir)

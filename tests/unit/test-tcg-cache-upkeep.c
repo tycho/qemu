@@ -633,7 +633,11 @@ static void test_ended(void)
                 ops.write = step_write;
                 ops.create = step_create;
             }
-            tcg_upkeep_look(&u);
+            if (!tcg_upkeep_look(&u)) {
+                /* Not left at that by the process that stopped. */
+                g_assert_true(stop);
+                g_assert_true(tcg_upkeep_wrote(&u, 0));
+            }
             done = steps_left > 0;
             /* Whatever is left can be written to, and read. */
             ops = tcg_store_host_ops;
