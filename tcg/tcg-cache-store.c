@@ -15,6 +15,9 @@
 #define FOUND_GENS      16
 #define FOUND_IDX       32
 #define INDEX_ROUNDS    16              /* a publication */
+#define INDEX_TAIL      16              /* batches, whatever they hold */
+#define INDEX_SMALL     8192            /* entries: an index soon written */
+#define INDEX_SHARE     8               /* 1/this of a larger one's */
 
 QEMU_BUILD_BUG_ON(sizeof(TCGStoreEnv) != 64);
 QEMU_BUILD_BUG_ON(sizeof(TCGStoreIdx) != 16);
@@ -71,22 +74,35 @@ static bool same_key(const TCGStoreEnv *a, const TCGStoreEnv *b)
            && a->cflags == b->cflags;
 }
 
-size_t tcg_store_envelope(void *out, const TCGStoreEnv *key,
-                          const void *art, size_t len)
+/* The header at @out, and what follows the @n bytes stored after it. */
+static size_t env_finish(void *out, const TCGStoreEnv *key, uint8_t method,
+                         size_t n, const void *art, size_t len)
 {
     TCGStoreEnv *e = out;
-    size_t room = TCG_STORE_ENV_ROOM(len);
+    size_t room = TCG_STORE_ENV_ROOM(n);
 
     *e = (TCGStoreEnv) {
-        .magic = TCG_STORE_ENV_MAGIC, .len = sizeof(*e) + len, .full = len,
-        .kind = key->kind, .method = TCG_STORE_RAW, .id = key->id,
+        .magic = TCG_STORE_ENV_MAGIC, .len = sizeof(*e) + n, .full = len,
+        .kind = key->kind, .method = method, .id = key->id,
         .rva = key->rva, .cs_base = key->cs_base, .flags = key->flags,
         .cflags = key->cflags, .content = qemu_xxh3_64(art, len),
     };
-    memcpy(e + 1, art, len);
-    memset((uint8_t *)(e + 1) + len, 0, room - sizeof(*e) - len);
-    e->check = env_check(e, art);
+    memset((uint8_t *)(e + 1) + n, 0, room - sizeof(*e) - n);
+    e->check = env_check(e, e + 1);
     return room;
+}
+
+size_t tcg_store_envelope(void *out, const TCGStoreEnv *key,
+                          const void *art, size_t len)
+{
+    memcpy((TCGStoreEnv *)out + 1, art, len);
+    return env_finish(out, key, TCG_STORE_RAW, len, art, len);
+}
+
+size_t tcg_store_envelope_packed(void *out, const TCGStoreEnv *key,
+                                 size_t packed, const void *art, size_t len)
+{
+    return env_finish(out, key, TCG_STORE_PACKED, packed, art, len);
 }
 
 /* The header at @buf, of @left bytes of envelopes; its room, 0 if bad. */
@@ -274,6 +290,7 @@ static int env_get(const TCGStoreOps *ops, const TCGStoreGen *g,
 {
     uint32_t len = idx_len(e);
     TCGStoreEnv *env = buf;
+    void *stored;
 
     if (len < sizeof(*env) || len > size) {
         return TCG_STORE_R_LIMIT;
@@ -287,16 +304,20 @@ static int env_get(const TCGStoreOps *ops, const TCGStoreGen *g,
     if (key && !same_key(env, key)) {
         return TCG_STORE_R_KEY;
     }
-    if (env->method != TCG_STORE_RAW || env->dict
-        || env->full != env->len - sizeof(*env)) {
+    if (env->dict || env->method > TCG_STORE_PACKED
+        || env->full > size - sizeof(*env)
+        || (env->method == TCG_STORE_PACKED
+            ? env->full < env->len - sizeof(*env)
+            : env->full != env->len - sizeof(*env))) {
         return TCG_STORE_R_LIMIT;
     }
-    if (!map_read(ops, g->map, g->end, idx_off(e) + sizeof(*env), env + 1,
-                  len - sizeof(*env))) {
+    stored = tcg_store_stored(env);
+    if (!map_read(ops, g->map, g->end, idx_off(e) + sizeof(*env), stored,
+                  env->len - sizeof(*env))) {
         return TCG_STORE_R_FAULT;
     }
-    return env_check(env, env + 1) == env->check ? TCG_STORE_R_OK
-                                                 : TCG_STORE_R_CHECK;
+    return env_check(env, stored) == env->check ? TCG_STORE_R_OK
+                                                : TCG_STORE_R_CHECK;
 }
 
 int tcg_store_select(const TCGStoreSnap *s, const TCGStoreEnv *key,
@@ -763,7 +784,7 @@ TCGStoreWriter *tcg_store_writer_new(void)
 {
     TCGStoreWriter *w = g_new0(TCGStoreWriter, 1);
 
-    tcg_store_writer_limits(w, TCG_STORE_FILE_MAX, 16, 8);
+    tcg_store_writer_limits(w, TCG_STORE_FILE_MAX, 4, 8);
     return w;
 }
 
@@ -778,6 +799,29 @@ void tcg_store_writer_limits(TCGStoreWriter *w, uint64_t file_max,
     w->file_max = MIN(file_max, TCG_STORE_FILE_MAX);
     w->tail_min = MIN(tail_min, TCG_STORE_TAIL_MAX);
     w->tail_div = tail_div;
+}
+
+/*
+ * Whether @g's next batch waits for an index of those there are.  Each
+ * batch past the newest index is a table more for every lookup to search,
+ * while an index costs what there is to write.  So a few batches are
+ * enough where that is little, or where they hold a good share of it, as
+ * all the indexes together then cost a few times the last; and many are
+ * whatever they hold.
+ */
+static bool index_due(const TCGStoreWriter *w, const TCGStoreGen *g)
+{
+    int most = MAX(MAX(g->count / w->tail_div, INDEX_TAIL), w->tail_min);
+    uint64_t n = 0;
+
+    if (g->more || g->n_tail >= MIN(most, TCG_STORE_TAIL_MAX)) {
+        return true;
+    }
+    for (int i = 0; i < g->n_tail; i++) {
+        n += g->tail[i].n;
+    }
+    return g->n_tail >= w->tail_min
+           && (g->idx_n <= INDEX_SMALL || n >= g->idx_n / INDEX_SHARE);
 }
 
 /* A file written front to back through the writer's buffer. */
@@ -1333,9 +1377,7 @@ TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
                 break;
             }
             closed = false;
-        } else if (g->more || g->n_tail >= MIN(MAX(g->count / w->tail_div,
-                                                   w->tail_min),
-                                               TCG_STORE_TAIL_MAX)) {
+        } else if (index_due(w, g)) {
             uint64_t gen = g->gen;
             uint32_t count = g->idx_count;
             char name[NAME_LEN];

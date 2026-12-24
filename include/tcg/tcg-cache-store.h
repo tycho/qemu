@@ -38,6 +38,7 @@
 /* How an artifact is stored. */
 enum {
     TCG_STORE_RAW,              /* as it is */
+    TCG_STORE_PACKED,           /* in its kind's compact form */
 };
 
 /* An envelope: this header, then the stored artifact, padded to 8 bytes. */
@@ -53,6 +54,18 @@ typedef struct TCGStoreEnv {
     uint64_t content;       /* XXH3_64 of the artifact */
     uint64_t check;         /* of the header up to here and what is stored */
 } TCGStoreEnv;
+
+/*
+ * What is stored for @env, in the buffer it was read to: right after it,
+ * or, in a compact form, where it ends as the artifact unpacked will.
+ */
+static inline void *tcg_store_stored(const TCGStoreEnv *env)
+{
+    size_t lead = env->method == TCG_STORE_PACKED
+                  ? env->full - (env->len - sizeof(*env)) : 0;
+
+    return (uint8_t *)(env + 1) + lead;
+}
 
 /* A table's or an index's entry, sorted by khash, then by where it is. */
 typedef struct TCGStoreIdx {
@@ -227,6 +240,12 @@ uint64_t tcg_store_key_hash(const TCGStoreEnv *key);
  */
 size_t tcg_store_envelope(void *out, const TCGStoreEnv *key,
                           const void *art, size_t len);
+/*
+ * The same, but stored in the kind's compact form: its @packed bytes are
+ * already at @out + sizeof(TCGStoreEnv).
+ */
+size_t tcg_store_envelope_packed(void *out, const TCGStoreEnv *key,
+                                 size_t packed, const void *art, size_t len);
 #define TCG_STORE_ENV_ROOM(len) ROUND_UP(sizeof(TCGStoreEnv) + (len), 8)
 
 /* Why an entry was refused: tcg_store_select's and _each's @rejects. */
@@ -245,8 +264,9 @@ enum {
  * passed to @use until that returns true: the newest generation's first,
  * and of each those in its index, then those after it, either newest
  * first and at most TCG_STORE_CANDS; each artifact once.  @use returns
- * false for one it can't use.  The number passed; the others counted in
- * @rejects, by TCG_STORE_R_*.
+ * false for one it can't use.  A compact form is passed as it is stored,
+ * at tcg_store_stored(), with room to unpack it in @buf.  The number
+ * passed; the others counted in @rejects, by TCG_STORE_R_*.
  */
 int tcg_store_select(const TCGStoreSnap *s, const TCGStoreEnv *key,
                      void *buf, size_t size,
@@ -273,8 +293,9 @@ TCGStoreWriter *tcg_store_writer_new(void);
 void tcg_store_writer_free(TCGStoreWriter *w);
 /*
  * The bytes at which a generation is closed, and the batches allowed
- * past the newest index: at least @tail_min, else 1/@tail_div of the
- * batches there are, at most TCG_STORE_TAIL_MAX.
+ * past the newest index: @tail_min where an index costs little for what
+ * they hold, else 16 or 1/@tail_div of the batches there are; at most
+ * TCG_STORE_TAIL_MAX.
  */
 void tcg_store_writer_limits(TCGStoreWriter *w, uint64_t file_max,
                              int tail_min, int tail_div);
