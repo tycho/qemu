@@ -110,7 +110,7 @@ typedef struct TCGStoreIdxHdr {
 #define TCG_STORE_ART_MAX       (256u << 10)
 #define TCG_STORE_GENS          4       /* read by a snapshot */
 #define TCG_STORE_TAIL_MAX      32      /* batches past an index */
-#define TCG_STORE_CANDS         4       /* passed, of each generation */
+#define TCG_STORE_CANDS         4       /* passed, of an index or a tail */
 
 /* The OS's side, over directories, each a handle. */
 typedef void TCGStoreEntryFn(void *opaque, const char *name, uint64_t size);
@@ -242,8 +242,9 @@ enum {
 
 /*
  * The candidates for @key, each copied to @buf, its checksum checked, and
- * passed to @use until that returns true: the newest first, each
- * artifact once, at most TCG_STORE_CANDS of a generation.  @use returns
+ * passed to @use until that returns true: the newest generation's first,
+ * and of each those in its index, then those after it, either newest
+ * first and at most TCG_STORE_CANDS; each artifact once.  @use returns
  * false for one it can't use.  The number passed; the others counted in
  * @rejects, by TCG_STORE_R_*.
  */
