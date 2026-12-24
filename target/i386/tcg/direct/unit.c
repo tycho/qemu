@@ -235,7 +235,7 @@ typedef struct XtdUnit {
      * a source is about to change, or by an exit's or a poll's slow path.
      */
     uint8_t dfr;            /* the deferred flags (0: none) */
-    int dfr_kind;           /* 0 sub/cmp, 1 add, 2 logic, 3 shift */
+    int dfr_kind;           /* materialize_from's */
     bool dfr_sf;
     int dfr_a, dfr_b, dfr_res;      /* host registers (-1 none) */
     bool dfr_bimm;
@@ -283,8 +283,12 @@ typedef struct XtdUnit {
     /* A host register known to hold a zero-extended ZX_W-bit value. */
     int zx_reg, zx_w;
     bool zx_set;            /* set by the instruction just lowered */
-    /* A TEST fused into the next Jcc: 1 TBZ/TBNZ on TF_BIT, 2 CBZ/CBNZ. */
+    /*
+     * Fused into the next Jcc: a TEST, 1 by TBZ/TBNZ on TF_BIT, 2 by
+     * CBZ/CBNZ; 3 a scalar FP compare, by FCMP's flags.
+     */
     int tf_kind, tf_reg, tf_bit;
+    bool tf_ordered;        /* kind 3: the compare's operands are */
     bool tf_nz, tf_sf;
     bool skip_next;         /* the next instruction is folded into this one */
     int body_end;           /* words of main-line code, before the stubs */
@@ -2453,6 +2457,7 @@ static void movi(XtdUnit *u, int t, uint64_t v);
 static void movi_field(XtdUnit *u, const XtdInsn *in, bool imm, int t,
                        uint32_t v);
 static bool a64_cond(XtdUnit *u, int cc, int *out);
+static bool fcmp_branch(XtdUnit *u, int i, bool ordered);
 
 /*
  * A decline: the lowering doesn't take this form.  The first (innermost)
@@ -3225,11 +3230,29 @@ static bool logic_flags(XtdUnit *u, bool sf, int r)
 }
 
 /*
+ * UCOMISD's and COMISD's flags MASK from FCMP's NZCV, by AXFLAG: PF is
+ * unordered (x9 its complement), AF 0.
+ */
+static void fcmp_flags(XtdUnit *u, uint8_t mask)
+{
+    if (mask & F_PA) {
+        emit(u, a64_csinc(false, XTD_PF, A64_ZR, A64_ZR, A64_VS));
+    }
+    if (mask & F_A) {
+        emit(u, a64_mov_r(false, XTD_AF, XTD_PF));
+    }
+    if (mask & F_NZCV) {
+        emit(u, a64_axflag());
+    }
+}
+
+/*
  * Compute deferred flags MASK into NZCV, x9 and x24 from a recipe: KIND 0
  * sub/cmp, 1 add, 2 logic (RES the result), 3 shift (RES the result, B the
  * carry-out bit), 4 test with the immediate IMM, 5 add and 6 sub whose
  * destination was their first source (A holds the result; PF and AF only,
- * AF's source recovered as res -/+ b); NSH nonzero for 8/16-bit
+ * AF's source recovered as res -/+ b), 7 a scalar FP compare whose flags
+ * NZCV still holds as FCMP left them; NSH nonzero for 8/16-bit
  * operands, shifted up by NSH (through x13) so that NZCV comes out exact.
  */
 static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
@@ -3240,6 +3263,10 @@ static void materialize_from(XtdUnit *u, uint8_t mask, int kind, bool sf,
     bool pf_done = false;
 
     u->mat_cn = false;
+    if (kind == 7) {
+        fcmp_flags(u, mask);
+        return;
+    }
     if (mask & F_NZCV) {
         switch (kind) {
         case 0:
@@ -7571,6 +7598,44 @@ static bool a64_cond(XtdUnit *u, int cc, int *out)
 }
 
 /*
+ * The AArch64 condition that FCMP's flags give each x86 condition after
+ * UCOMISD or COMISD: unordered takes B, BE and P (LT, LE and VS).  E and NE
+ * are right only of operands known to be ordered.
+ */
+static const int8_t fcmp_cond[16] = {
+    -1, -1, A64_LT, A64_GE, A64_EQ, A64_NE, A64_LE, A64_GT,
+    -1, -1, A64_VS, A64_VC, -1, -1, -1, -1,
+};
+
+/*
+ * Whether the instruction after I, a UCOMISD, COMISD or a Jcc on its
+ * flags, is a Jcc that can branch on FCMP's own flags; ORDERED: the
+ * operands are known to be.  Not one to a join that needs flags, whose
+ * other edges bring x86's.  Sets tf_ordered for that Jcc.
+ */
+static bool fcmp_branch(XtdUnit *u, int i, bool ordered)
+{
+    const XtdInsn *in = &u->insn[i], *nx;
+    int cc;
+
+    if (i + 1 >= u->n || in->ft != i + 1 || !(cpuinfo & CPUINFO_FLAGM2) ||
+        dt_off("fcmpbr")) {
+        return false;
+    }
+    nx = &u->insn[i + 1];
+    cc = nx->d.b & 0xf;
+    /* Past a JP not taken there is no NaN. */
+    ordered |= in->op == XTD_JCC && (in->d.b & 0xf) == 10;
+    if (nx->op != XTD_JCC || nx->join || nx->landing || fcmp_cond[cc] < 0 ||
+        ((cc == 4 || cc == 5) && !ordered) ||
+        (nx->target > i + 1 && u->insn[nx->target].lin)) {
+        return false;
+    }
+    u->tf_ordered = ordered;
+    return true;
+}
+
+/*
  * Before an edge into join T: the flags T needs in the convention, nothing
  * deferred (a join's state is the same on every edge).
  */
@@ -7751,7 +7816,7 @@ static void poll_back(XtdUnit *u, int t)
  * (the fall-through costs the same one branch; the taken path saves the
  * branch to an out-of-line poll).
  */
-static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
+static bool lower_jcc_flags(XtdUnit *u, XtdInsn *in, int i)
 {
     int cond = 0, cc = in->d.b & 0xf, t = in->target, fk;
     int tf = u->tf_kind;
@@ -7766,7 +7831,12 @@ static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
         cfinv(u, CF_JCC);
         u->c_normal = false;
     }
-    if (cc == 10 || cc == 11) {
+    if (tf == 3) {
+        cond = fcmp_cond[cc];
+        w_taken = a64_bcond(cond, 0);
+        w_inv = a64_bcond(cond ^ 1, 0);
+        fk = 1;
+    } else if (cc == 10 || cc == 11) {
         /* JP, JNP: a test of the parity's bit, NZCV left as it is. */
         int p = pf_odd(u, XTD_T3);
 
@@ -7845,6 +7915,34 @@ static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
 
         add_fix(u, fk, -1, st, -1);
         emit(u, w_taken);
+    }
+    return true;
+}
+
+/*
+ * A Jcc whose flags are a scalar FP compare's just before it: branched on
+ * as FCMP left them, made x86's only on the edges where something reads
+ * them, by the exits' stubs or after the branch.
+ */
+static bool lower_jcc(XtdUnit *u, XtdInsn *in, int i)
+{
+    bool raw = u->tf_kind == 3, ordered = u->tf_ordered;
+
+    if (raw) {
+        /* An edge into a join after it needs none (fcmp_branch). */
+        defer(u, in->target > i ? 0 : F_ALL, 7, false, -1, -1, -1, false, 0,
+              0);
+    }
+    if (!lower_jcc_flags(u, in, i)) {
+        return false;
+    }
+    if (raw) {
+        u->dfr = 0;
+        if (!in->ft_done && fcmp_branch(u, i, ordered)) {
+            u->tf_kind = 3;
+        } else if (!in->ft_done) {
+            fcmp_flags(u, in->ft >= 0 ? u->insn[in->ft].lin : F_ALL);
+        }
     }
     return true;
 }
@@ -9338,6 +9436,16 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         }
         dl = u->vs.x[a].loc;
         emit(u, a64_fcmp(dbl, e, dl, l));
+        if (in->flive && fcmp_branch(u, in - u->insn, false)) {
+            u->tf_kind = 3;     /* the Jcc after it branches on these flags */
+            u->c_normal = false;
+            return true;
+        }
+        if (cpuinfo & CPUINFO_FLAGM2) {
+            fcmp_flags(u, in->flive);
+            u->c_normal = false;
+            return true;
+        }
         if (in->flive & F_PA) {
             emit(u, a64_csinc(false, XTD_PF, A64_ZR, A64_ZR, A64_VS));
         }

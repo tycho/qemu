@@ -194,6 +194,15 @@ static inline uint32_t a64_rmif(int rn, unsigned rot, unsigned mask)
     return 0xba000400 | (rot << 15) | (rn << 5) | mask;
 }
 
+/*
+ * AXFLAG (FEAT_FlagM2): an FP compare's flags into x86's, C as !CF: less
+ * 0000, equal 0110, greater 0010, unordered 0100
+ */
+static inline uint32_t a64_axflag(void)
+{
+    return 0xd500405f;
+}
+
 /* SETF8/SETF16 wn (FEAT_FlagM): N, Z, V of an 8- or 16-bit result; C kept */
 static inline uint32_t a64_setf(bool sixteen, int rn)
 {
