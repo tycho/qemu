@@ -24,6 +24,7 @@ typedef struct Img {
     uint64_t id;
     ImgSnap *snap;
     bool opening;               /* its first snapshot is being made */
+    bool late;                  /* a lookup has waited for that in vain */
     bool missed;                /* a lookup found nothing: refresh it */
     bool retiring;              /* an old snapshot waits for its readers */
     void *dir;                  /* the store's, NULL until it is opened */
@@ -54,7 +55,26 @@ static bool dir_refresh_always, dir_exit_nolock, dir_test_lose;
 static TCGStoreOps dir_ops;         /* the host's, with a guarded copy */
 bool tcg_cache_have_files;
 static void *dir_top;               /* the fingerprint's directory */
+static bool dir_started;            /* the back end's start is done */
 static bool dir_child;              /* a fork's child: read only */
+/*
+ * With tcg_cache_dir_start_apart, the writer alone opens, reads and writes
+ * files, in a descriptor table of its own: @dir_setup gives it the
+ * directories, at first those there are, then for the first publication
+ * any missing, made.  @dir_open_wanted asks it to open the images met, and
+ * @dir_asked (a count, up to which @dir_answered has come) to publish what
+ * the sink holds.  Who waits for it does so on dir_ocond.  All under
+ * dir_wlock but @dir_answered and an image's @opening (dir_olock).
+ */
+static TCGCacheDirSetup *dir_setup;
+static bool dir_open_wanted, dir_asked_last;
+static unsigned dir_asked, dir_answered;
+static bool dir_dead;               /* there will be no files */
+/* The writer's setup: over before the guest starts, or given up. */
+enum { DIR_SETUP_BEGUN, DIR_SETUP_DONE, DIR_SETUP_LATE };
+static int dir_setup_state;
+static QemuMutex dir_olock;
+static QemuCond dir_ocond;
 static bool dir_missed;             /* some image's @missed is set */
 /*
  * Who ends the back end: one terminating thread takes it, by
@@ -106,6 +126,12 @@ static QemuMutex dir_wwork;
 #define DIR_BUSY_TRIES      4
 #define DIR_BUSY_US         3000
 #define DIR_BUSY_MAX        256
+/* The longest wait for the writer: an image's opening, a publication. */
+#define DIR_OPEN_MS         50
+#define DIR_ASK_MS          250
+/* And for the setup and, by a fork, for the end of the writer's round. */
+#define DIR_SETUP_MS        250
+#define DIR_FORK_MS         250
 
 static TCGStoreWriter *dir_store_writer;
 static TCGUpkeep dir_upkeep;        /* the writer's, or the exit's */
@@ -181,6 +207,9 @@ static bool img_store(Img *m, bool create, TCGStoreDir *d)
     if (!dir) {
         void *had;
 
+        if (!dir_top) {
+            return false;
+        }
         snprintf(name, sizeof(name), "%016" PRIx64, m->id);
         dir = dir_ops.dir_open(dir_top, name, create);
         if (!dir) {
@@ -212,6 +241,51 @@ static bool img_lost(Img *m)
     dir_ops.dir_close(m->dir);
     qatomic_set(&m->dir, NULL);
     return true;
+}
+
+/* For the writer (dir_setup): @opening over, whoever waits for it woken. */
+static void img_opened(Img *m)
+{
+    qemu_mutex_lock(&dir_olock);
+    qatomic_store_release(&m->opening, false);
+    qemu_cond_broadcast(&dir_ocond);
+    qemu_mutex_unlock(&dir_olock);
+}
+
+/* Wait on dir_ocond until @done of @opaque, not longer than @ms. */
+static bool dir_wait(bool (*done)(void *opaque), void *opaque, int ms)
+{
+    int64_t end = get_clock() + ms * SCALE_MS;
+    bool ok;
+
+    qemu_mutex_lock(&dir_olock);
+    while (!(ok = done(opaque) || qatomic_read(&dir_dead))) {
+        int64_t left = end - get_clock();
+
+        if (left <= 0) {
+            break;
+        }
+        qemu_cond_timedwait(&dir_ocond, &dir_olock,
+                            DIV_ROUND_UP(left, SCALE_MS));
+    }
+    qemu_mutex_unlock(&dir_olock);
+    return ok;
+}
+
+static bool img_is_open(void *opaque)
+{
+    Img *m = opaque;
+
+    return !qatomic_load_acquire(&m->opening);
+}
+
+/* The writer asked to open the images met. */
+static void dir_ask_open(void)
+{
+    qemu_mutex_lock(&dir_wlock);
+    dir_open_wanted = true;
+    qemu_cond_signal(&dir_wcond);
+    qemu_mutex_unlock(&dir_wlock);
 }
 
 /* Snapshots. */
@@ -273,6 +347,19 @@ static Img *img_met(uint64_t id)
     bool new;
     Img *m = img_get(id, true, &new);
 
+    if (dir_setup) {
+        if (new && !dir_child) {
+            dir_ask_open();
+        }
+        if (m && !img_is_open(m) && !m->late && !dir_child) {
+            int64_t t0 = get_clock();
+
+            m->late = !dir_wait(img_is_open, m, DIR_OPEN_MS);
+            tcg_cache_stats.open_waits++;
+            tcg_cache_stats.open_wait_ns += get_clock() - t0;
+        }
+        return m;
+    }
     if (new && dir_top) {
         int64_t t0 = get_clock();
 
@@ -288,6 +375,16 @@ static Img *img_met(uint64_t id)
         qatomic_store_release(&m->opening, false);
     }
     return m;
+}
+
+void tcg_cache_files_meet(uint64_t id)
+{
+    bool new;
+
+    if (dir_setup && !dir_child && !qatomic_read(&dir_dead)
+        && img_get(id, true, &new) && new) {
+        dir_ask_open();
+    }
 }
 
 /*
@@ -519,6 +616,19 @@ void tcg_cache_sink_put(const TCGStoreEnv *key, const void *art, size_t len,
     }
 }
 
+/* Whether the sink holds anything not taken yet. */
+static bool sink_any(void)
+{
+    bool any = false;
+
+    qemu_mutex_lock(&sink_lock);
+    for (int i = 0; i < TCG_CACHE_BUFS; i++) {
+        any |= sink[i].len;
+    }
+    qemu_mutex_unlock(&sink_lock);
+    return any;
+}
+
 /*
  * For the writer: a queued buffer, or the filling one if it is older
  * than @age_ns or @force; NULL if none.  It is the caller's until
@@ -664,7 +774,8 @@ static void sink_fork_end(bool child)
 static bool dir_upkeep_stop(void)
 {
     return qatomic_read(&dir_shutdown) || qatomic_read(&dir_wanted)
-           || qatomic_read(&dir_abandoned);
+           || qatomic_read(&dir_abandoned) || qatomic_read(&dir_open_wanted)
+           || qatomic_read(&dir_asked) != qatomic_read(&dir_answered);
 }
 
 /* @bytes published: added to what the cache takes, too much removed. */
@@ -698,6 +809,46 @@ static void dir_used(void)
     }
 }
 
+/* The upkeep's limits, if given (read at start). */
+static uint64_t dir_budget = UINT64_MAX, dir_free_min = UINT64_MAX;
+static int dir_look_s = -1;
+
+static void dir_upkeep_start(void *root)
+{
+    tcg_upkeep_init(&dir_upkeep, &dir_ops, root);
+    dir_upkeep.stop = dir_upkeep_stop;
+    if (dir_budget != UINT64_MAX) {
+        dir_upkeep.min = dir_upkeep.max = dir_budget;
+    }
+    if (dir_free_min != UINT64_MAX) {
+        dir_upkeep.free_min = dir_free_min;
+    }
+    if (dir_look_s >= 0) {
+        dir_upkeep.again = dir_look_s;
+    }
+}
+
+/*
+ * The writer's (dir_setup): the directories opened, with @create any that is
+ * missing made.  False if they aren't there; @dir_dead if they can't be.
+ */
+static bool dir_open_top(bool create)
+{
+    void *root = NULL, *top = NULL;
+
+    if (!dir_setup(&root, &top, create)) {
+        qatomic_set(&tcg_cache_have_files, false);
+        qatomic_set(&tcg_cache_sink_on, false);
+        qatomic_set(&dir_dead, true);
+        return false;
+    }
+    if (top) {
+        dir_upkeep_start(root);
+        dir_top = top;
+    }
+    return top;
+}
+
 /*
  * The envelopes at @buf, image by image: what couldn't be published now,
  * as another process holds the lock, tried again a few times.  The exit's
@@ -720,6 +871,11 @@ static bool dir_publish(const void *buf, size_t len, bool exit,
     }
     if (pause_ms) {
         g_usleep(pause_ms * 1000);
+    }
+    if (!dir_top && !(dir_setup && !qatomic_read(&dir_dead)
+                      && dir_open_top(true))) {
+        tcg_cache_stats.publish_fail++;
+        return true;
     }
     if (!tcg_upkeep_room(&dir_upkeep)) {
         tcg_cache_stats.publish_no_room++;
@@ -802,12 +958,25 @@ static void dir_publish_last(void **data, const size_t *lens, int n)
     }
 }
 
-/* At most one round of the buffers, so that refresh isn't put off. */
+/*
+ * At most one round of the buffers, so that refresh isn't put off.  The
+ * cache's directory isn't made for a program's first buffers: a short one
+ * that removes the directory it would be in must not find it there.
+ */
 static void dir_drain(void)
 {
+    static int64_t start;
     size_t len;
     void *d;
 
+    if (!dir_top) {
+        if (!start) {
+            start = get_clock();
+        }
+        if (get_clock() - start < DIR_AGE_NS) {
+            return;
+        }
+    }
     for (int i = 0; i < TCG_CACHE_BUFS; i++) {
         d = sink_take(get_clock(), DIR_AGE_NS, false, &len);
         if (!d) {
@@ -858,6 +1027,113 @@ static void dir_refresh(void)
     }
 }
 
+/* The images met, opened (dir_setup). */
+static void dir_open_images(void)
+{
+    qatomic_set(&dir_open_wanted, false);
+    smp_mb(); /* pairs with dir_ask_open's lock: an image met is seen */
+    for (int i = 0; i < IMGS && !qatomic_read(&dir_shutdown); i++) {
+        Img *m = qatomic_load_acquire(&imgs[i]);
+        int64_t t0;
+
+        if (!m || !m->opening) {
+            continue;
+        }
+        t0 = get_clock();
+        img_refresh(m);
+        m->refreshed = t0;
+        img_opened(m);
+        tcg_cache_stats.opens++;
+        tcg_cache_stats.open_ns += get_clock() - t0;
+        if (m->dir && !tcg_cache_no_write) {
+            tcg_upkeep_used(&dir_upkeep, m->dir);
+        }
+    }
+    /* A fork waits for none to be left, whether or not there were any. */
+    qemu_mutex_lock(&dir_olock);
+    qemu_cond_broadcast(&dir_ocond);
+    qemu_mutex_unlock(&dir_olock);
+}
+
+/* What the sink holds, published for a thread that waits for it. */
+static void dir_answer(void)
+{
+    void *data[TCG_CACHE_BUFS];
+    size_t lens[TCG_CACHE_BUFS];
+    unsigned asked;
+    bool last;
+    int n = 0;
+
+    qemu_mutex_lock(&dir_wlock);
+    asked = dir_asked;
+    last = dir_asked_last;
+    qemu_mutex_unlock(&dir_wlock);
+    if (last) {
+        n = sink_close(data, lens);
+    } else {
+        while (n < TCG_CACHE_BUFS
+               && (data[n] = sink_take(get_clock(), 0, true, &lens[n]))) {
+            n++;
+        }
+    }
+    dir_publish_last(data, lens, n);
+    while (n && !last) {
+        sink_give(data[--n], true);
+    }
+    qemu_mutex_lock(&dir_olock);
+    qatomic_set(&dir_answered, asked);
+    qemu_cond_broadcast(&dir_ocond);
+    qemu_mutex_unlock(&dir_olock);
+}
+
+static bool dir_is_answered(void *opaque)
+{
+    return (int)(qatomic_read(&dir_answered) - *(unsigned *)opaque) >= 0;
+}
+
+/* Have the writer publish what the sink holds; @last: and take no more. */
+static void dir_ask(bool last)
+{
+    unsigned asked;
+    int64_t t0 = get_clock();
+
+    qemu_mutex_lock(&dir_wlock);
+    asked = qatomic_inc_fetch(&dir_asked);
+    dir_asked_last |= last;
+    qemu_cond_signal(&dir_wcond);
+    qemu_mutex_unlock(&dir_wlock);
+    if (!dir_wait(dir_is_answered, &asked, DIR_ASK_MS)) {
+        tcg_cache_stats.ask_late++;
+    }
+    tcg_cache_stats.asks++;
+    tcg_cache_stats.ask_ns += get_clock() - t0;
+}
+
+static bool dir_is_set_up(void *opaque)
+{
+    return qatomic_read(&dir_setup_state) != DIR_SETUP_BEGUN;
+}
+
+/*
+ * The writer's own start (dir_setup): false if there will be no files.  Not
+ * if nobody waits for it any more: the guest may have changed what the
+ * directories' names mean (chroot).
+ */
+static bool dir_writer_setup(void)
+{
+    qemu_mutex_lock(&dir_wwork);
+    dir_open_top(false);
+    if (qatomic_cmpxchg(&dir_setup_state, DIR_SETUP_BEGUN, DIR_SETUP_DONE)
+        != DIR_SETUP_BEGUN) {
+        qatomic_set(&dir_dead, true);
+    }
+    qemu_mutex_lock(&dir_olock);
+    qemu_cond_broadcast(&dir_ocond);
+    qemu_mutex_unlock(&dir_olock);
+    qemu_mutex_unlock(&dir_wwork);
+    return !dir_dead;
+}
+
 static void *dir_writer_main(void *arg)
 {
 #ifndef _WIN32
@@ -873,9 +1149,15 @@ static void *dir_writer_main(void *arg)
 #endif
     qatomic_set(&dir_writer_id, qemu_get_thread_id());
     qatomic_store_release(&dir_writer_state, DIR_WRITER_ACTIVE);
+    if (dir_setup && !dir_writer_setup()) {
+        return NULL;
+    }
     qemu_mutex_lock(&dir_wlock);
     while (qatomic_read(&dir_writer_on)) {
-        qemu_cond_timedwait(&dir_wcond, &dir_wlock, 100);
+        if (!(dir_open_wanted && !qatomic_read(&dir_shutdown))
+            && dir_asked == dir_answered) {
+            qemu_cond_timedwait(&dir_wcond, &dir_wlock, 100);
+        }
         if (!qatomic_read(&dir_writer_on)) {
             break;
         }
@@ -883,6 +1165,13 @@ static void *dir_writer_main(void *arg)
         qatomic_store_release(&dir_writer_state, DIR_WRITER_BLOCKED);
         qemu_mutex_lock(&dir_wwork);
         qatomic_set(&dir_writer_state, DIR_WRITER_ACTIVE);
+        if (qatomic_read(&dir_open_wanted)
+            && !qatomic_read(&dir_shutdown)) {
+            dir_open_images();
+        }
+        if (qatomic_read(&dir_asked) != dir_answered) {
+            dir_answer();
+        }
         dir_drain();
         sink_resize();
         if (dir_hold_ms) {
@@ -895,7 +1184,7 @@ static void *dir_writer_main(void *arg)
             && !qatomic_read(&dir_shutdown)) {
             dir_refresh();
         }
-        if (!tcg_cache_no_write && !qatomic_read(&dir_shutdown)) {
+        if (!tcg_cache_no_write && !qatomic_read(&dir_shutdown) && dir_top) {
             if (dir_first) {
                 dir_first = false;
                 dir_account(0, false);
@@ -926,16 +1215,14 @@ static unsigned dir_env_ms(const char *name)
     return v ? atoi(v) : 0;
 }
 
-static bool dir_env_mb(const char *name, uint64_t *bytes)
+static void dir_env_mb(const char *name, uint64_t *bytes)
 {
     const char *v = getenv(name);
     uint64_t mb;
 
-    if (!v || qemu_strtou64(v, NULL, 10, &mb)) {
-        return false;
+    if (v && !qemu_strtou64(v, NULL, 10, &mb)) {
+        *bytes = mb << 20;
     }
-    *bytes = mb << 20;
-    return true;
 }
 
 void tcg_cache_dir_stats(void)
@@ -950,24 +1237,17 @@ void tcg_cache_dir_stats(void)
             tcg_cache_stats.publish_no_room);
 }
 
-void tcg_cache_dir_start(void *root, void *top, int64_t t0)
+/* Everything of the start but the directories and the writer. */
+static void dir_start(int64_t t0)
 {
-    const char *v;
+    const char *v = getenv("XTCG_CACHE_LOOK_S");
 
     dir_ops = tcg_store_host_ops;
     dir_ops.copy = tcg_cache_gcopy;
     dir_ops.fault = dir_fault;
-    dir_top = top;
-    tcg_upkeep_init(&dir_upkeep, &dir_ops, root);
-    dir_upkeep.stop = dir_upkeep_stop;
-    if (dir_env_mb("XTCG_CACHE_BUDGET_MB", &dir_upkeep.min)) {
-        dir_upkeep.max = dir_upkeep.min;
-    }
-    dir_env_mb("XTCG_CACHE_FREE_MB", &dir_upkeep.free_min);
-    v = getenv("XTCG_CACHE_LOOK_S");
-    if (v) {
-        dir_upkeep.again = atoi(v);
-    }
+    dir_env_mb("XTCG_CACHE_BUDGET_MB", &dir_budget);
+    dir_env_mb("XTCG_CACHE_FREE_MB", &dir_free_min);
+    dir_look_s = v ? atoi(v) : -1;
     dir_store_writer = tcg_store_writer_new();
     dir_last = g_malloc(TCG_CACHE_BUF_MAX);
     dir_hold_ms = dir_env_ms("XTCG_CACHE_HOLD_MS");
@@ -983,9 +1263,49 @@ void tcg_cache_dir_start(void *root, void *top, int64_t t0)
     qemu_mutex_init(&dir_wlock);
     qemu_mutex_init(&dir_wwork);
     qemu_cond_init(&dir_wcond);
+    qemu_mutex_init(&dir_olock);
+    qemu_cond_init(&dir_ocond);
     tcg_cache_stats.startup_ns = get_clock() - t0;
     sink_init();
     dir_writer_on = true;
+    dir_started = true;
+}
+
+bool tcg_cache_dir_start_apart(TCGCacheDirSetup *setup,
+                               bool (*spawn)(void *(*fn)(void *)), int64_t t0)
+{
+    dir_setup = setup;
+    dir_start(t0);
+    dir_open_wanted = true;
+    qatomic_set(&tcg_cache_have_files, true);
+    qatomic_set(&dir_writer_state, DIR_WRITER_STARTING);
+    if (!spawn(dir_writer_main)) {
+        dir_writer_state = DIR_WRITER_NONE;
+        dir_started = false;
+        dir_dead = true;
+    } else if (!dir_wait(dir_is_set_up, NULL, DIR_SETUP_MS)
+               && qatomic_cmpxchg(&dir_setup_state, DIR_SETUP_BEGUN,
+                                  DIR_SETUP_LATE) == DIR_SETUP_BEGUN) {
+        qatomic_set(&dir_dead, true);
+    }
+    if (dir_dead) {
+        qatomic_set(&tcg_cache_have_files, false);
+        qatomic_set(&tcg_cache_sink_on, false);
+        return false;
+    }
+    if (!dir_top) {
+        /* Room for what dir_drain holds back. */
+        sink_want = sink_max / TCG_CACHE_BUFS;
+        sink_resize();
+    }
+    return true;
+}
+
+void tcg_cache_dir_start(void *root, void *top, int64_t t0)
+{
+    dir_start(t0);
+    dir_top = top;
+    dir_upkeep_start(root);
     qatomic_set(&tcg_cache_have_files, true);
     /*
      * Against an abandonment meanwhile (tcg_cache_dir_abandon): either it
@@ -1026,7 +1346,7 @@ void tcg_cache_dir_quiesce(void)
     int was;
 
     if (qatomic_load_acquire(&dir_writer_state) == DIR_WRITER_NONE ||
-        !dir_top || dir_child) {
+        !dir_started || dir_child) {
         return;
     }
     if (qatomic_read(&dir_quiet)) {
@@ -1139,7 +1459,7 @@ void tcg_cache_dir_exit(void)
      * sink (the writer's state past DIR_WRITER_NONE).
      */
     if (qatomic_load_acquire(&dir_writer_state) == DIR_WRITER_NONE ||
-        !dir_top || dir_child) {
+        !dir_started || dir_child) {
         return;
     }
     if (qatomic_read(&dir_abandoned)) {
@@ -1158,6 +1478,10 @@ void tcg_cache_dir_exit(void)
     }
     if (dir_pause_claim_ms) {
         g_usleep(dir_pause_claim_ms * 1000);
+    }
+    if (dir_setup) {
+        dir_ask(true);
+        return;
     }
     /*
      * The writer, in a round, gives back what it hasn't published, so this
@@ -1189,6 +1513,28 @@ void tcg_cache_dir_exit(void)
     }
 }
 
+/* Whether the writer is there to be asked (dir_setup). */
+static bool dir_can_ask(void)
+{
+    return dir_setup && dir_started && !dir_child
+           && !qatomic_read(&dir_dead) && !qatomic_read(&dir_shutdown);
+}
+
+void tcg_cache_dir_flush(void)
+{
+    if (dir_can_ask() && sink_any()) {
+        dir_ask(false);
+    }
+}
+
+void tcg_cache_dir_stop(void)
+{
+    if (dir_can_ask() && !tcg_cache_no_write) {
+        qatomic_set(&tcg_cache_sink_on, false);
+        tcg_cache_no_write = true;
+    }
+}
+
 /*
  * A fork's child: a snapshot being retired belongs to the parent's RCU
  * thread, which the child doesn't have; its callback may run in the
@@ -1205,6 +1551,46 @@ static void img_fork_child(void)
 }
 
 /*
+ * dir_wwork for a fork, which every other thread waits for.  With dir_setup,
+ * the directory may be on a file system that hangs, or that this very guest
+ * serves: then without it, and the child has no files.
+ */
+static bool dir_fork_locked;
+
+static bool dir_lock_work(void)
+{
+    int64_t end = get_clock() + DIR_FORK_MS * SCALE_MS;
+
+    if (!dir_setup) {
+        qemu_mutex_lock(&dir_wwork);
+        return true;
+    }
+    while (qemu_mutex_trylock(&dir_wwork)) {
+        if (get_clock() > end) {
+            return false;
+        }
+        g_usleep(50);
+    }
+    return true;
+}
+
+/* No image met waits to be opened. */
+static bool dir_none_wanted(void *opaque)
+{
+    if (qatomic_read(&dir_open_wanted)) {
+        return false;
+    }
+    for (int i = 0; i < IMGS; i++) {
+        Img *m = qatomic_load_acquire(&imgs[i]);
+
+        if (m && qatomic_read(&m->opening)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
  * fork: the writer's work, its lock and the sink's held across it.  The
  * child has no writer; it keeps its snapshot's mappings for lookups,
  * publishes nothing, and its locks are made afresh, so that it may fork
@@ -1212,11 +1598,15 @@ static void img_fork_child(void)
  */
 void tcg_cache_dir_fork_start(void)
 {
-    if (!dir_top || qatomic_read(&dir_shutdown) == DIR_QUIESCED) {
+    if (!dir_started || qatomic_read(&dir_shutdown) == DIR_QUIESCED) {
         return;
     }
+    /* The child can't have an image opened: those met are, first. */
+    if (dir_can_ask()) {
+        dir_wait(dir_none_wanted, NULL, DIR_OPEN_MS);
+    }
     qatomic_inc(&dir_wanted);
-    qemu_mutex_lock(&dir_wwork);
+    dir_fork_locked = dir_lock_work();
     qatomic_dec(&dir_wanted);
     qemu_mutex_lock(&dir_wlock);
     sink_fork_start();
@@ -1224,20 +1614,27 @@ void tcg_cache_dir_fork_start(void)
 
 void tcg_cache_dir_fork_end(bool child)
 {
-    if (!dir_top || qatomic_read(&dir_shutdown) == DIR_QUIESCED) {
+    if (!dir_started || qatomic_read(&dir_shutdown) == DIR_QUIESCED) {
         return;
     }
     sink_fork_end(child);
     if (child) {
         img_fork_child();
+        if (!dir_fork_locked) {
+            tcg_cache_have_files = false;
+        }
         qemu_mutex_init(&dir_wlock);
         qemu_mutex_init(&dir_wwork);
         qemu_cond_init(&dir_wcond);
+        qemu_mutex_init(&dir_olock);
+        qemu_cond_init(&dir_ocond);
         dir_writer_on = false;
         dir_writer_state = DIR_WRITER_NONE;
         dir_child = true;
     } else {
         qemu_mutex_unlock(&dir_wlock);
-        qemu_mutex_unlock(&dir_wwork);
+        if (dir_fork_locked) {
+            qemu_mutex_unlock(&dir_wwork);
+        }
     }
 }
