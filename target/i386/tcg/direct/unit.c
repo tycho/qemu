@@ -151,6 +151,13 @@ typedef struct XtdInsn {
     int8_t vpref[16];       /* the form each XMM's next reader wants, or -1 */
     bool vfused;            /* a PXOR folded into the SHA1MSG1 before it */
     int enter_at;           /* a join: the word an entry at it starts at */
+    /*
+     * Where in its bytes its displacement and its immediate are, if they
+     * are addresses in the unit's image that move with it (mark_fields);
+     * else 0.
+     */
+    uint8_t disp_mv, imm_mv;
+    int disp_field, imm_field;      /* their indices, once built */
 } XtdInsn;
 
 typedef struct XtdFix {
@@ -161,6 +168,15 @@ typedef struct XtdFix {
     int to_lit;             /* or a literal's index */
     int to_word;            /* or a word of the unit's code (-1: none) */
 } XtdFix;
+
+/* A word that loads the upper half of instruction INSN's moving field. */
+typedef struct XtdHalf {
+    int at;
+    uint16_t insn;
+    bool imm;               /* its immediate, not its displacement */
+} XtdHalf;
+
+#define XTD_MAX_HALF 1024
 
 typedef struct XtdUnit {
     CPUX86State *env;
@@ -174,6 +190,8 @@ typedef struct XtdUnit {
     /* By byte of the window: 1 + the index of the instruction there, or 0 */
     uint16_t at[XTD_WIN];
     int n;
+    vaddr imm32_at[2];      /* the decoder's first and last 4-byte fetch */
+    int nimm32;
     vaddr entry;
     int entry_idx;
     vaddr win_lo, win_hi;   /* the discovery window */
@@ -191,8 +209,9 @@ typedef struct XtdUnit {
     uint64_t lit[XTD_MAX_LIT];
     /*
      * With xtd_build_reloc, whether literal K moves with the unit: the
-     * address of the unit's code, an instruction or a branch's target,
-     * rather than a constant of the guest's bytes.
+     * address of the unit's code, an instruction or a branch's target, or
+     * a moving displacement, rather than another constant of the guest's
+     * bytes.
      */
     bool lit_mv[XTD_MAX_LIT];
     int mov_at[XTD_MAX_LIT];    /* after emission: each moving one's word */
@@ -202,7 +221,8 @@ typedef struct XtdUnit {
      */
     bool lit_host[XTD_MAX_LIT];
     int host_at[XTD_MAX_LIT];   /* after emission: each one's word */
-    int nlit, nmov, nhost;
+    XtdHalf half[XTD_MAX_HALF];
+    int nlit, nmov, nhost, nhalf;
     int pool_at;            /* after emission: the pool's first word */
     int records;
 
@@ -249,6 +269,7 @@ typedef struct XtdUnit {
      * this instruction (from A_FROM) that wrote T0 as the cache's.
      */
     int64_t a_disp;
+    bool a_mv;              /* a_disp is a moving field's */
     bool a_fs;
     int a_from;
     int a_own[8], a_nown;
@@ -437,6 +458,8 @@ int xtd_build_policy;
  */
 bool xtd_build_fault_flags;
 bool xtd_build_reloc;
+vaddr xtd_build_image;
+uint64_t xtd_build_image_size;
 bool xtd_build_check;
 
 /*
@@ -1059,6 +1082,9 @@ static bool xtd_load(void *opaque, CPUX86State *env, vaddr pc, int len,
     for (int i = 0; i < len; i++) {
         v |= (uint64_t)u->bytes[pc - u->base + i] << (8 * i);
     }
+    if (len == 4) {
+        u->imm32_at[u->nimm32++ != 0] = pc;
+    }
     *val = v;
     return true;
 }
@@ -1419,6 +1445,52 @@ static bool check_ends(const XtdInsn *in)
     }
 }
 
+/* Whether V is an address in the unit's image. */
+static bool in_image(uint32_t v)
+{
+    return v - (uint32_t)xtd_build_image < xtd_build_image_size;
+}
+
+/*
+ * Where in IN's bytes the 4-byte field V is, that of the decoder's fetch
+ * AT, if V is an address in the unit's image; else 0.
+ */
+static uint8_t moving_at(const XtdUnit *u, const XtdInsn *in, uint32_t v,
+                         vaddr at)
+{
+    return u->nimm32 && in_image(v) &&
+           ldl_le_p(u->bytes + (at - u->base)) == v ? at - in->pc : 0;
+}
+
+/*
+ * In 32-bit code built to move (xtd_build_reloc): which of IN's fields are
+ * addresses that move with its image, by their value.  The decoder fetches
+ * a displacement first and an immediate last.  An immediate only of the
+ * instructions whose lowering takes one that moves (const_reg_of).
+ */
+static void mark_fields(const XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o;
+
+    if (!u->c32 || !xtd_build_reloc) {
+        return;
+    }
+    in->disp_mv = moving_at(u, in, in->d.mem.disp, u->imm32_at[0]);
+    switch (in->op) {
+    case XTD_MOV: case XTD_PUSH:
+        o = &in->d.op[1];
+        break;
+    case XTD_ADD: case XTD_SUB: case XTD_CMP:
+        o = &in->d.op[2];
+        break;
+    default:
+        return;
+    }
+    if (o->unit == X86_OP_IMM && o->ot == MO_32) {
+        in->imm_mv = moving_at(u, in, o->imm, u->imm32_at[u->nimm32 > 1]);
+    }
+}
+
 /*
  * Follow the paths from WORK[0 .. NW), WORK holding XTD_WORK, decoding
  * into U; each ends at a branch out, an instruction already decoded or a
@@ -1477,6 +1549,7 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
             }
             memset(in, 0, sizeof(*in));
             in->pc = pc;
+            u->nimm32 = 0;
             r = x86_decode_insn(u->env, pc, u->hflags, &xtd_fetch, u, &in->ds,
                                 &in->d, &in->len);
             if (r != X86_DECODE_OK || pc + in->len > u->win_hi ||
@@ -1496,6 +1569,7 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
                 in->d.op[0].unit = X86_OP_SKIP;
             }
             in->target = -1;
+            mark_fields(u, in);
             flag_effects(in);
             map_insn(u, u->n++);
             pc = xtd_pc(u, pc + in->len);
@@ -2315,6 +2389,8 @@ static int greg(XtdUnit *u, const XtdInsn *in, int n, MemOp ot)
 }
 
 static void movi(XtdUnit *u, int t, uint64_t v);
+static void movi_field(XtdUnit *u, const XtdInsn *in, bool imm, int t,
+                       uint32_t v);
 static bool a64_cond(XtdUnit *u, int cc, int *out);
 
 /*
@@ -2389,6 +2465,7 @@ static void a_own(XtdUnit *u, const AddressParts *m, int64_t disp, bool fs)
     u->a_reg = XTD_T0;
     u->a_dst = -1;
     u->a_disp = disp;
+    u->a_mv = false;
     u->a_fs = fs;
     if (u->a_nown < ARRAY_SIZE(u->a_own)) {
         u->a_own[u->a_nown++] = u->nc - 1;
@@ -2398,13 +2475,13 @@ static void a_own(XtdUnit *u, const AddressParts *m, int64_t disp, bool fs)
 }
 
 /*
- * V, a zero-extended 32-bit value (M's base, scaled index and FS base),
+ * V, a zero-extended 32-bit value (IN's base, scaled index and FS base),
  * plus DISP: folded into the access if FOLD and the access takes it as
  * an offset, an X-form ADD if FOLD (exact as the fold is), else W form.
  */
 static bool address32_disp(XtdUnit *u, int v, int64_t disp, bool fold,
                            int *base_out, int *off_out, bool *ordered,
-                           int scale, bool plain, const AddressParts *m,
+                           int scale, bool plain, const XtdInsn *in,
                            bool fs)
 {
     *base_out = v;
@@ -2422,15 +2499,20 @@ static bool address32_disp(XtdUnit *u, int v, int64_t disp, bool fold,
                              disp < 0 ? -disp : disp, false));
     } else {
         if (!u->k_valid || u->k_val != (uint32_t)disp ||
-            (u->k_mv && xtd_build_reloc)) {
-            movi(u, XTD_K, (uint32_t)disp);
+            u->k_mv != !!in->disp_mv) {
+            if (in->disp_mv) {
+                movi_field(u, in, false, XTD_K, disp);
+            } else {
+                movi(u, XTD_K, (uint32_t)disp);
+            }
             u->k_valid = true;
-            u->k_mv = false;
+            u->k_mv = in->disp_mv;
             u->k_val = (uint32_t)disp;
         }
         emit(u, a64_addsub_r(0, fold, XTD_T0, v, XTD_K, A64_LSL, 0));
     }
-    a_own(u, m, disp, fs);
+    a_own(u, &in->d.mem, disp, fs);
+    u->a_mv = in->disp_mv;
     return true;
 }
 
@@ -2474,14 +2556,14 @@ static bool address32(XtdUnit *u, const XtdInsn *in, int *base_out,
         u->a_scale == m->scale && u->a_fs == fs &&
         (m->base >= 0 || m->index >= 0)) {
         /* Computed by an earlier access: all of it, or all but DISP. */
-        if (u->a_disp == disp) {
+        if (u->a_disp == disp && u->a_mv == !!in->disp_mv) {
             *base_out = XTD_T0;
             *off_out = 0;
             return true;
         }
         if (u->a_disp == 0) {
             return address32_disp(u, XTD_T0, disp, fold, base_out, off_out,
-                                  ordered, scale, plain, m, fs);
+                                  ordered, scale, plain, in, fs);
         }
     }
     if (m->index >= 0 && !fs && u->l_valid &&
@@ -2517,24 +2599,24 @@ static bool address32(XtdUnit *u, const XtdInsn *in, int *base_out,
         int k;
 
         *ordered = true;
-        if (u->k_valid && !(u->k_mv && xtd_build_reloc) &&
+        if (u->k_valid && u->k_mv == !!in->disp_mv &&
             plain_off(plain ? scale : -1, a - u->k_val)) {
             *base_out = XTD_K;
             *off_out = a - u->k_val;
             return true;
         }
-        k = add_lit(u, a);
+        k = add_lit_mv(u, a, in->disp_mv);
         add_fix(u, 3, -1, -1, k);
         emit(u, a64_ldr_lit(XTD_K, 0));
         u->k_valid = true;
-        u->k_mv = false;
+        u->k_mv = in->disp_mv;
         u->k_val = a;
         *base_out = XTD_K;
         *off_out = 0;
         return true;
     }
     return address32_disp(u, v, disp, fold, base_out, off_out, ordered,
-                          scale, plain, m, fs);
+                          scale, plain, in, fs);
 }
 
 /*
@@ -2986,6 +3068,29 @@ static void movi(XtdUnit *u, int t, uint64_t v)
     movi_n(u, t, v);
 }
 
+/*
+ * V, the moving field of IN (its immediate if IMM, else its displacement),
+ * into T: the lower half, which a move leaves as it is, then the upper one,
+ * whose word the module may patch.  Never another form, whatever V.
+ */
+static void movi_field(XtdUnit *u, const XtdInsn *in, bool imm, int t,
+                       uint32_t v)
+{
+    uint16_t lo = v;
+
+    if (lo) {
+        emit(u, a64_movw(2, true, t, lo, 0));
+    }
+    if (u->nhalf == XTD_MAX_HALF) {
+        u->overflow = true;
+        return;
+    }
+    u->half[u->nhalf++] = (XtdHalf){
+        .at = u->nc, .insn = in - u->insn, .imm = imm,
+    };
+    emit(u, a64_movw(lo ? 3 : 2, true, t, v >> 16, 1));
+}
+
 /* Why a CFINV is emitted (the development map's). */
 enum {
     CF_ADC = 1,         /* ADC/SBB: the carry's polarity for the operation */
@@ -3379,6 +3484,25 @@ static int const_reg(XtdUnit *u, int t, uint64_t v)
         movi(u, XTD_K, v);
         u->k_valid = true;
         u->k_mv = false;
+        u->k_val = v;
+    }
+    return XTD_K;
+}
+
+/* const_reg of V, IN's immediate, which may move. */
+static int const_reg_of(XtdUnit *u, const XtdInsn *in, int t, uint64_t v)
+{
+    if (!in->imm_mv) {
+        return const_reg(u, t, v);
+    }
+    if (!(uint16_t)v) {
+        movi_field(u, in, true, t, v);
+        return t;
+    }
+    if (!u->k_valid || u->k_val != v || !u->k_mv) {
+        movi_field(u, in, true, XTD_K, v);
+        u->k_valid = true;
+        u->k_mv = true;
         u->k_val = v;
     }
     return XTD_K;
@@ -3778,7 +3902,7 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
             return false;
         }
         bval &= mask;
-        src = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
+        src = bimm ? (bval ? const_reg_of(u, in, XTD_T3, bval) : A64_ZR) : b;
         /*
          * Into x6 (which the address doesn't use) from x14, which it may:
          * RIP-relative, or a wide offset.
@@ -3809,7 +3933,8 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
     } else if (!arith && bimm && a64_limm(bval, sf, &enc)) {
         emit(u, a64_logic_i(lo, sf, res, a, enc));
     } else {
-        int bb = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
+        int bb = bimm ? (bval ? const_reg_of(u, in, XTD_T3, bval) : A64_ZR)
+                      : b;
 
         emit(u, arith ? a64_addsub_r(as, sf, res, a, bb, A64_LSL, 0)
                       : a64_logic_r(lo, sf, res, a, bb));
@@ -3821,7 +3946,8 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
         bool cn = false;
 
         if (arith && (narrow || !bimm || bval >= 4096)) {
-            int bb = bimm ? (bval ? const_reg(u, XTD_T3, bval) : A64_ZR) : b;
+            int bb = bimm ? (bval ? const_reg_of(u, in, XTD_T3, bval)
+                                  : A64_ZR) : b;
 
             if (narrow) {
                 u->a_valid = false;
@@ -4173,7 +4299,7 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
              */
             emit(u, a64_addsub_i(o ^ 2, sf, rd, a, neg, false));
         } else if (bimm) {
-            b = const_reg(u, XTD_T3, bval);
+            b = const_reg_of(u, in, XTD_T3, bval);
             emit(u, a64_addsub_r(o, sf, rd, a, b, A64_LSL, 0));
             bimm = false;
         } else {
@@ -4275,6 +4401,9 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
         if (isimm) {
             if (imm == 0) {
                 src = A64_ZR;
+            } else if (in->imm_mv) {
+                movi_field(u, in, true, XTD_T1, imm);
+                src = XTD_T1;
             } else {
                 movi(u, XTD_T1, imm);
                 src = XTD_T1;
@@ -4295,6 +4424,10 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
         return write_reg(u, in, d->n, d->ot, src);
     }
     if (s->unit == X86_OP_IMM) {
+        if (in->imm_mv) {
+            movi_field(u, in, true, r, s->imm);
+            return true;
+        }
         if (d->ot == MO_64 || d->ot == MO_32) {
             movi(u, r, d->ot == MO_32 ? (uint32_t)s->imm : s->imm);
             return true;
@@ -7654,7 +7787,10 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
         if (o->unit == X86_OP_IMM) {
             imm = u->c32 ? (uint32_t)o->imm : (int64_t)(int32_t)o->imm;
             r = A64_ZR;
-            if (imm) {
+            if (in->imm_mv) {
+                movi_field(u, in, true, XTD_T1, imm);
+                r = XTD_T1;
+            } else if (imm) {
                 movi(u, XTD_T1, imm);
                 r = XTD_T1;
             }
@@ -12164,7 +12300,8 @@ static void compile(XtdUnit *u, vaddr entry)
     xtd_nstub = 0;
     xtd_cur = u;
     u->fuse_reg = u->fuse_src = -1;
-    u->nc = u->nfix = u->nlit = u->nmov = u->nhost = u->records = 0;
+    u->nc = u->nfix = u->nlit = u->nmov = u->nhost = u->nhalf = 0;
+    u->records = 0;
     u->ndisp = u->nback = u->nflt = u->nlink = 0;
     u->lut_lit = u->lut_at = -1;
     u->cur = NULL;
@@ -12540,6 +12677,16 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
         b->nland += u->insn[i].landing;
         b->njoin += u->insn[i].join;
     }
+    for (int i = 0; i < u->n; i++) {
+        XtdInsn *in = &u->insn[i];
+
+        /* Of the two, the displacement comes first. */
+        in->disp_field = b->nfield;
+        b->nfield += in->disp_mv != 0;
+        in->imm_field = b->nfield;
+        b->nfield += in->imm_mv != 0;
+    }
+    b->nhalf = u->nhalf;
     b->nlink = u->nlink;
     b->nstop_unit = count_stops(u, XTD_STOP_UNIT);
     b->nkept = u->nkept;
@@ -12600,6 +12747,29 @@ const int *xtd_build_host(int *n)
 {
     *n = xtd_built.nhost;
     return xtd_built.host_at;
+}
+
+int xtd_build_fields(int insn, int *at)
+{
+    const XtdInsn *in = &xtd_built.insn[insn];
+    int n = 0;
+
+    if (in->disp_mv) {
+        at[n++] = in->disp_mv;
+    }
+    if (in->imm_mv) {
+        at[n++] = in->imm_mv;
+    }
+    return n;
+}
+
+void xtd_build_half(int k, int *word, int *field)
+{
+    const XtdHalf *h = &xtd_built.half[k];
+    const XtdInsn *in = &xtd_built.insn[h->insn];
+
+    *word = h->at;
+    *field = h->imm ? in->imm_field : in->disp_field;
 }
 
 /* Record K of the unit just built. */

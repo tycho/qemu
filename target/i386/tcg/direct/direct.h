@@ -418,6 +418,8 @@ typedef struct XtdBuild {
     int nstop_unit;         /* paths ended at another unit's join */
     int nkept;              /* paths kept past one, leading back into it */
     int nlink;              /* exits that may link (xtd_build_link) */
+    int nfield;             /* moving fields (xtd_build_fields) */
+    int nhalf;              /* words that load one (xtd_build_half) */
     vaddr lo, hi;           /* the guest bytes its instructions span */
 } XtdBuild;
 
@@ -511,8 +513,22 @@ extern int xtd_build_policy;
  * table's literal (xtd_lut_base, the process's) isn't one of them: it is
  * the same in both.  Without the flag, the code is as it always was (no
  * moving literals).
+ *
+ * 32-bit code holds addresses, which the loader rewrites where it puts the
+ * image elsewhere.  There the unit is one of the image at xtd_build_image
+ * (xtd_build_image_size bytes, all in 64 KiB .. 4 GiB), and moves only by
+ * multiples of 64 KiB.  Its moving fields are
+ * the 4-byte displacements, and the immediates of some instructions, whose
+ * value lies in the image: taken for addresses in it, whether they are or
+ * not.  A build D bytes on of the same bytes but for D added to each of
+ * those fields is then the same code, with D added to each moving literal
+ * and D >> 16 to the immediate of each moving half, a MOVZ or MOVK of a
+ * field's bits 16 to 31; unless another field's value lies in the image
+ * there, or an address the unit names wraps in one place only.
  */
 extern bool xtd_build_reloc;
+extern vaddr xtd_build_image;
+extern uint64_t xtd_build_image_size;
 /*
  * The stub 32-bit units call TCG's x87 helpers through (unit.c), set by
  * the platform; NULL: they call none, and decline x87.
@@ -527,6 +543,14 @@ const int *xtd_build_moving(int *n, int *pool);
  * image.
  */
 const int *xtd_build_host(int *n);
+/*
+ * Where in the bytes of the unit's instruction INSN its moving fields are,
+ * in order, at AT (two at most): their number.  Fields are numbered in this
+ * order, over the instructions in theirs.
+ */
+int xtd_build_fields(int insn, int *at);
+/* Moving half K, in order of its word: the word, and its field. */
+void xtd_build_half(int k, int *word, int *field);
 void xtd_build_link(int k, int *word, vaddr *rip);
 void xtd_build_join(int k, vaddr *rip, int *word);
 /* The RIP of the unit's instruction K, of B->insns, in address order. */
