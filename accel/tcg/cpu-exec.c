@@ -915,10 +915,13 @@ const void *HELPER(lookup_tb_ptr_jc)(CPUArchState *env, uint64_t pc,
     return ptr ? ptr : HELPER(lookup_tb_ptr)(env);
 }
 
-/* The miss path of a guard from translator_ptr_guard() in @tb. */
-void HELPER(ptr_respec)(CPUArchState *env, void *tb, uint64_t pc)
+/* The miss path of a guard from translator_ptr_guard() in the calling TB. */
+void HELPER(ptr_respec)(CPUArchState *env, uint64_t pc)
 {
 #ifdef CONFIG_USER_ONLY
+    TranslationBlock *tb = tcg_tb_lookup(GETPC());
+
+    g_assert(tb);
     /* The site table is a GHashTable, which uses host floating point. */
     TCG_HOST_FP_SUSPEND_GUARD(env_cpu(env));
     ptr_guard_respec(tb, pc);
