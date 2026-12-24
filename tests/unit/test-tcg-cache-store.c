@@ -333,6 +333,42 @@ static void test_order(void)
     tmp_free(&d, path);
 }
 
+/* No more than a few batches follow a small index, or a share a large one. */
+static void test_index_share(void)
+{
+    enum { N = 500 };
+    TCGStoreDir d;
+    char *path = tmp_new(&d);
+    TCGStoreWriter *w = tcg_store_writer_new();
+    g_autofree TCGStoreSnap *s = g_new0(TCGStoreSnap, 1);
+    TCGStoreStats st = { 0 };
+    uint32_t n = 0;
+
+    for (int i = 0; i < 80; i++) {
+        Buf b = buf_of(n, n + N);
+        uint32_t in_tail = 0;
+
+        n += N;
+        g_assert_cmpint(tcg_store_publish(w, &d, b.b, b.len, &st), ==,
+                        TCG_STORE_OK);
+        g_free(b.b);
+        tcg_store_snap_open(s, &d);
+        for (int t = 0; t < s->g[0].n_tail; t++) {
+            in_tail += s->g[0].tail[t].n;
+        }
+        g_assert_cmpint(s->g[0].idx_n + in_tail, ==, n);
+        g_assert_cmpint(in_tail, <=, MAX(4 * N, s->g[0].idx_n / 8 + N));
+        if (s->g[0].idx_n <= 8192) {
+            g_assert_cmpint(s->g[0].n_tail, <=, 4);
+        }
+        g_assert_cmpint(get(s, n - 1).n, ==, 1);
+        g_assert_cmpint(get(s, i).n, ==, 1);
+        tcg_store_snap_close(s);
+    }
+    tcg_store_writer_free(w);
+    tmp_free(&d, path);
+}
+
 /* A buffer of several images' envelopes, taken apart. */
 static void test_images(void)
 {
@@ -1434,6 +1470,7 @@ int main(int argc, char **argv)
     g_test_add_func("/cache-store/large", test_large);
     g_test_add_func("/cache-store/variants", test_variants);
     g_test_add_func("/cache-store/order", test_order);
+    g_test_add_func("/cache-store/index-share", test_index_share);
     g_test_add_func("/cache-store/images", test_images);
     g_test_add_func("/cache-store/generations", test_generations);
     g_test_add_func("/cache-store/truncated", test_truncated);

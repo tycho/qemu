@@ -15,6 +15,9 @@
 #define FOUND_GENS      16
 #define FOUND_IDX       32
 #define INDEX_ROUNDS    16              /* a publication */
+#define INDEX_TAIL      16              /* batches, whatever they hold */
+#define INDEX_SMALL     8192            /* entries: an index soon written */
+#define INDEX_SHARE     8               /* 1/this of a larger one's */
 
 QEMU_BUILD_BUG_ON(sizeof(TCGStoreEnv) != 64);
 QEMU_BUILD_BUG_ON(sizeof(TCGStoreIdx) != 16);
@@ -763,7 +766,7 @@ TCGStoreWriter *tcg_store_writer_new(void)
 {
     TCGStoreWriter *w = g_new0(TCGStoreWriter, 1);
 
-    tcg_store_writer_limits(w, TCG_STORE_FILE_MAX, 16, 8);
+    tcg_store_writer_limits(w, TCG_STORE_FILE_MAX, 4, 8);
     return w;
 }
 
@@ -778,6 +781,29 @@ void tcg_store_writer_limits(TCGStoreWriter *w, uint64_t file_max,
     w->file_max = MIN(file_max, TCG_STORE_FILE_MAX);
     w->tail_min = MIN(tail_min, TCG_STORE_TAIL_MAX);
     w->tail_div = tail_div;
+}
+
+/*
+ * Whether @g's next batch waits for an index of those there are.  Each
+ * batch past the newest index is a table more for every lookup to search,
+ * while an index costs what there is to write.  So a few batches are
+ * enough where that is little, or where they hold a good share of it, as
+ * all the indexes together then cost a few times the last; and many are
+ * whatever they hold.
+ */
+static bool index_due(const TCGStoreWriter *w, const TCGStoreGen *g)
+{
+    int most = MAX(MAX(g->count / w->tail_div, INDEX_TAIL), w->tail_min);
+    uint64_t n = 0;
+
+    if (g->more || g->n_tail >= MIN(most, TCG_STORE_TAIL_MAX)) {
+        return true;
+    }
+    for (int i = 0; i < g->n_tail; i++) {
+        n += g->tail[i].n;
+    }
+    return g->n_tail >= w->tail_min
+           && (g->idx_n <= INDEX_SMALL || n >= g->idx_n / INDEX_SHARE);
 }
 
 /* A file written front to back through the writer's buffer. */
@@ -1333,9 +1359,7 @@ TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
                 break;
             }
             closed = false;
-        } else if (g->more || g->n_tail >= MIN(MAX(g->count / w->tail_div,
-                                                   w->tail_min),
-                                               TCG_STORE_TAIL_MAX)) {
+        } else if (index_due(w, g)) {
             uint64_t gen = g->gen;
             uint32_t count = g->idx_count;
             char name[NAME_LEN];

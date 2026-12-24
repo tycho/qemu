@@ -273,8 +273,9 @@ TCGStoreWriter *tcg_store_writer_new(void);
 void tcg_store_writer_free(TCGStoreWriter *w);
 /*
  * The bytes at which a generation is closed, and the batches allowed
- * past the newest index: at least @tail_min, else 1/@tail_div of the
- * batches there are, at most TCG_STORE_TAIL_MAX.
+ * past the newest index: @tail_min where an index costs little for what
+ * they hold, else 16 or 1/@tail_div of the batches there are; at most
+ * TCG_STORE_TAIL_MAX.
  */
 void tcg_store_writer_limits(TCGStoreWriter *w, uint64_t file_max,
                              int tail_min, int tail_div);
