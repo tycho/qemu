@@ -57,6 +57,7 @@
 #include "signal-common.h"
 #include "loader.h"
 #include "user-mmap.h"
+#include "cache.h"
 #include "tcg/perf.h"
 #include "exec/page-vary.h"
 
@@ -1040,6 +1041,7 @@ int main(int argc, char **argv, char **envp)
     task_settid(ts);
 
     fd_trans_init();
+    cache_init();
 
     ret = loader_exec(execfd, exec_path, target_argv, target_environ,
                       info, &bprm);

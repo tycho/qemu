@@ -27,6 +27,7 @@
 #include "user/mmap-min-addr.h"
 #include "user-internals.h"
 #include "user-mmap.h"
+#include "cache.h"
 #include "target_mman.h"
 #include "qemu/interval-tree.h"
 
@@ -1021,10 +1022,47 @@ static abi_long target_mmap__locked(abi_ulong start, abi_ulong len,
     }
 }
 
+/*
+ * With the translation cache's files, a private mapping of an ELF file from
+ * its start that asks for no address gets one the file's identity picks, so
+ * that what is cached of it serves every program (linux-user/cache.c).
+ */
+static abi_long target_mmap_image(abi_ulong start, abi_ulong len,
+                                  int target_prot, int flags, int page_flags,
+                                  int fd, off_t offset, uint64_t id,
+                                  bool too_new)
+{
+    abi_long ret = -1;
+
+    if (id && !start && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))) {
+        abi_ulong at;
+
+        for (int i = 0; ret == -1 && (at = cache_image_addr(id, len, i));
+             i++) {
+            ret = target_mmap__locked(at, len, target_prot,
+                                      flags | MAP_FIXED_NOREPLACE,
+                                      page_flags, fd, offset);
+        }
+    }
+    if (ret == -1) {
+        ret = target_mmap__locked(start, len, target_prot, flags,
+                                  page_flags, fd, offset);
+    }
+    if (ret != -1 && cache_images_on()) {
+        cache_image_add(ret, len, id, !too_new);
+        if ((target_prot & PROT_EXEC) && !(flags & MAP_ANONYMOUS)) {
+            cache_image_exec(ret);
+        }
+    }
+    return ret;
+}
+
 /* NOTE: all the constants are the HOST ones */
 abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
                      int flags, int fd, off_t offset)
 {
+    bool too_new = false;
+    uint64_t id = 0;
     abi_long ret;
     int page_flags;
 
@@ -1063,10 +1101,16 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
         }
     }
 
+    /* Reads the file, so not with the lock. */
+    if (cache_images_on() && !offset && !(flags & MAP_ANONYMOUS)
+        && (flags & MAP_TYPE) == MAP_PRIVATE) {
+        id = cache_image_id(fd, &too_new);
+    }
+
     mmap_lock();
 
-    ret = target_mmap__locked(start, len, target_prot, flags,
-                              page_flags, fd, offset);
+    ret = target_mmap_image(start, len, target_prot, flags,
+                            page_flags, fd, offset, id, too_new);
 
     mmap_unlock();
 
@@ -1163,6 +1207,7 @@ int target_munmap(abi_ulong start, abi_ulong len)
     if (likely(ret == 0)) {
         page_set_flags(start, start + len - 1, 0, PAGE_VALID);
         shm_region_rm_complete(start, start + len - 1);
+        cache_image_unmap(start, len);
     }
     mmap_unlock();
 
