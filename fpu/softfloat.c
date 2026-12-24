@@ -894,7 +894,7 @@ static int frac256_normalize(FloatParts256 *a)
 }
 
 static void frac64_modrem(FloatParts64 *a, const FloatParts64 *b,
-                          uint64_t *mod_quot)
+                          bool mod, uint64_t *quot_out)
 {
     uint64_t a0, a1, b0, t0, t1, q, quot;
     int exp_diff = a->exp - b->exp;
@@ -904,8 +904,8 @@ static void frac64_modrem(FloatParts64 *a, const FloatParts64 *b,
     a1 = 0;
 
     if (exp_diff < -1) {
-        if (mod_quot) {
-            *mod_quot = 0;
+        if (quot_out) {
+            *quot_out = 0;
         }
         return;
     }
@@ -948,16 +948,18 @@ static void frac64_modrem(FloatParts64 *a, const FloatParts64 *b,
         t1 = 0;
     }
 
-    if (mod_quot) {
-        *mod_quot = quot;
-    } else {
+    if (!mod) {
         sub128(t0, t1, a0, a1, &t0, &t1);
         if (lt128(t0, t1, a0, a1) ||
             (eq128(t0, t1, a0, a1) && (q & 1))) {
             a0 = t0;
             a1 = t1;
             a->sign = !a->sign;
+            quot++;
         }
+    }
+    if (quot_out) {
+        *quot_out = quot;
     }
 
     if (likely(a0)) {
@@ -978,7 +980,7 @@ static void frac64_modrem(FloatParts64 *a, const FloatParts64 *b,
 }
 
 static void frac128_modrem(FloatParts128 *a, const FloatParts128 *b,
-                           uint64_t *mod_quot)
+                           bool mod, uint64_t *quot_out)
 {
     uint64_t a0, a1, a2, b0, b1, t0, t1, t2, q, quot;
     int exp_diff = a->exp - b->exp;
@@ -989,8 +991,8 @@ static void frac128_modrem(FloatParts128 *a, const FloatParts128 *b,
     a2 = 0;
 
     if (exp_diff < -1) {
-        if (mod_quot) {
-            *mod_quot = 0;
+        if (quot_out) {
+            *quot_out = 0;
         }
         return;
     }
@@ -1036,9 +1038,7 @@ static void frac128_modrem(FloatParts128 *a, const FloatParts128 *b,
         t2 = 0;
     }
 
-    if (mod_quot) {
-        *mod_quot = quot;
-    } else {
+    if (!mod) {
         sub192(t0, t1, t2, a0, a1, a2, &t0, &t1, &t2);
         if (lt192(t0, t1, t2, a0, a1, a2) ||
             (eq192(t0, t1, t2, a0, a1, a2) && (q & 1))) {
@@ -1046,7 +1046,11 @@ static void frac128_modrem(FloatParts128 *a, const FloatParts128 *b,
             a1 = t1;
             a2 = t2;
             a->sign = !a->sign;
+            quot++;
         }
+    }
+    if (quot_out) {
+        *quot_out = quot;
     }
 
     if (likely(a0)) {
@@ -2314,7 +2318,7 @@ float32 float32_rem(float32 a, float32 b, float_status *status)
 {
     FloatParts64 pa = float32_unpack_canonical(a, status);
     FloatParts64 pb = float32_unpack_canonical(b, status);
-    FloatParts64 *pr = parts64_modrem(&pa, &pb, NULL, status);
+    FloatParts64 *pr = parts64_modrem(&pa, &pb, false, NULL, status);
 
     return float32_round_pack_canonical(pr, status);
 }
@@ -2323,7 +2327,7 @@ float64 float64_rem(float64 a, float64 b, float_status *status)
 {
     FloatParts64 pa = float64_unpack_canonical(a, status);
     FloatParts64 pb = float64_unpack_canonical(b, status);
-    FloatParts64 *pr = parts64_modrem(&pa, &pb, NULL, status);
+    FloatParts64 *pr = parts64_modrem(&pa, &pb, false, NULL, status);
 
     return float64_round_pack_canonical(pr, status);
 }
@@ -2332,7 +2336,7 @@ float128 float128_rem(float128 a, float128 b, float_status *status)
 {
     FloatParts128 pa = float128_unpack_canonical(a, status);
     FloatParts128 pb = float128_unpack_canonical(b, status);
-    FloatParts128 *pr = parts128_modrem(&pa, &pb, NULL, status);
+    FloatParts128 *pr = parts128_modrem(&pa, &pb, false, NULL, status);
 
     return float128_round_pack_canonical(pr, status);
 }
@@ -2342,9 +2346,9 @@ float128 float128_rem(float128 a, float128 b, float_status *status)
  * `a' with respect to the corresponding value `b'.
  * If 'mod' is false, the operation is performed according to the IEC/IEEE
  * Standard for Binary Floating-Point Arithmetic.  If 'mod' is true, return
- * the remainder based on truncating the quotient toward zero instead and
+ * the remainder based on truncating the quotient toward zero instead.
  * *quotient is set to the low 64 bits of the absolute value of the integer
- * quotient.
+ * quotient, rounded as the operation rounds it.
  */
 floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod,
                          uint64_t *quotient, float_status *status)
@@ -2356,7 +2360,7 @@ floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod,
         !floatx80_unpack_canonical(&pb, b, status)) {
         return floatx80_default_nan(status);
     }
-    pr = parts128_modrem(&pa, &pb, mod ? quotient : NULL, status);
+    pr = parts128_modrem(&pa, &pb, mod, quotient, status);
 
     return floatx80_round_pack_canonical(pr, status);
 }
