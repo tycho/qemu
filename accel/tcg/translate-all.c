@@ -919,7 +919,7 @@ static void tb_cache_test_dup(CPUState *cpu, TCGTBCPUState s,
     tcg_cache_stats.test_dups++;
 }
 
-/* A file's candidate, installed if it applies (tcg_cache_file_select). */
+/* A file's candidate, installed if it applies (tcg_cache_files_select). */
 typedef struct TBCacheUse {
     CPUState *cpu;
     TCGTBCPUState s;
@@ -929,7 +929,7 @@ typedef struct TBCacheUse {
     int tried;
 } TBCacheUse;
 
-static bool tb_cache_use(const TCGCacheEnv *env, void *opaque)
+static bool tb_cache_use(const TCGStoreEnv *env, void *opaque)
 {
     TBCacheUse *u = opaque;
     int64_t t0 = TCG_CACHE_CLOCK();
@@ -968,56 +968,19 @@ static TranslationBlock *tb_cache_lookup(CPUState *cpu, TCGTBCPUState s,
     QEMU_BUILD_BUG_ON(TCG_CACHE_CANDS != ARRAY_SIZE(tcg_ctx->cache_buf));
     st->lookups++;
     tb_cache_why = TCG_CACHE_W_NONE;
-    /* The directory's files (the back end's snapshot). */
-    {
-        TCGCacheSnap *snap;
-
-        RCU_READ_LOCK_GUARD();
-        snap = qatomic_rcu_read(&tcg_cache_snap);
-        if (qatomic_read(&tcg_cache_sink_on) && (!snap || !snap->n)) {
-            /* Nothing mapped yet: others may have published since. */
-            qatomic_set(&tcg_cache_file_missed, true);
-        }
-        if (snap && snap->n) {
-            TBCacheUse u = { cpu, s, phys_pc, img, NULL };
-            void *sbuf = tcg_ctx->cache_sbuf;
-
-            if (!sbuf) {
-                sbuf = g_malloc(sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX);
-                tcg_ctx->cache_sbuf = sbuf;
-            }
-            st->file_lookups++;
-            tcg_cache_snap_select(snap, TCG_CACHE_KIND_TB, img->id,
-                                  s.pc - img->base, s.flags,
-                                  s.cs_base, s.cflags, sbuf,
-                                  sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
-                                  tb_cache_use, &u,
-                                  st->file_reject);
-            if (u.tb) {
-                st->file_hits++;
-                st->hits++;
-                st->hit_ns += TCG_CACHE_CLOCK() - t0;
-                st->look_ns += TCG_CACHE_CLOCK() - t0;
-                return u.tb;
-            }
-            qatomic_set(&tcg_cache_file_missed, true);
-        }
-    }
-    /* Testing (XTCG_CACHE_LOAD): a file's artifacts first. */
-    if (tcg_cache_have_loaded) {
+    /* The directory's files. */
+    if (tcg_cache_have_files) {
         TBCacheUse u = { cpu, s, phys_pc, img, NULL };
-        void *fbuf = tcg_ctx->cache_fbuf;
+        void *sbuf = tcg_ctx->cache_sbuf;
 
-        if (!fbuf) {
-            fbuf = g_malloc(sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX);
-            tcg_ctx->cache_fbuf = fbuf;
+        if (!sbuf) {
+            sbuf = g_malloc(sizeof(TCGStoreEnv) + TCG_CACHE_ART_MAX);
+            tcg_ctx->cache_sbuf = sbuf;
         }
-        st->file_lookups++;
-        tcg_cache_file_select(&tcg_cache_loaded, TCG_CACHE_KIND_TB, img->id,
-                              s.pc - img->base,
-                              s.flags, s.cs_base, s.cflags, fbuf,
-                              sizeof(TCGCacheEnv) + TCG_CACHE_ART_MAX,
-                              tb_cache_use, &u, st->file_reject);
+        st->file_lookups += tcg_cache_files_select(
+            TCG_CACHE_KIND_TB, img->id, s.pc - img->base, s.flags, s.cs_base,
+            s.cflags, sbuf, sizeof(TCGStoreEnv) + TCG_CACHE_ART_MAX,
+            tb_cache_use, &u, st->file_reject);
         if (u.tb) {
             st->file_hits++;
             st->hits++;
@@ -1025,6 +988,7 @@ static TranslationBlock *tb_cache_lookup(CPUState *cpu, TCGTBCPUState s,
             st->look_ns += TCG_CACHE_CLOCK() - t0;
             return u.tb;
         }
+        tcg_cache_files_missed(img->id);
     }
     /*
      * The candidates are copied out under the store's lock, so that none
@@ -1541,9 +1505,13 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
                 /* A new artifact, still the store's: to the files too. */
                 if (qatomic_read(&tcg_cache_sink_on)
                     && !strcmp(cache_outcome, "stored")) {
-                    tcg_cache_sink_put(cache_img.id, s.pc - cache_img.base,
-                                       tcg_cache_born, art, art_len,
-                                       get_clock());
+                    TCGStoreEnv key = {
+                        .kind = TCG_CACHE_KIND_TB, .id = cache_img.id,
+                        .rva = s.pc - cache_img.base, .cs_base = s.cs_base,
+                        .flags = s.flags, .cflags = s.cflags,
+                    };
+
+                    tcg_cache_sink_put(&key, art, art_len, get_clock());
                 }
             } else {
                 tcg_cache_stats.inel_capture++;

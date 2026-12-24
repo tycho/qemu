@@ -1137,11 +1137,39 @@ static void zext32_trap(CPUState *cpu, host_sigcontext *uc)
 }
 #endif
 
+/*
+ * A thread of ours that runs no guest code, but doesn't block @host_sig
+ * (the translation cache's writer, SIGBUS): one sent to the process is a
+ * guest thread's to take, and one of its own a bug.
+ */
+static void host_signal_elsewhere(int host_sig, siginfo_t *info)
+{
+    siginfo_t to = *info;
+    CPUState *cpu;
+
+    if (info->si_code > 0) {
+        die_from_signal(info);
+    }
+    /* The kernel takes kill's own code from the main thread alone. */
+    if (to.si_code == SI_USER || to.si_code == SI_TKILL) {
+        to.si_code = SI_QUEUE;
+    }
+    RCU_READ_LOCK_GUARD();
+    CPU_FOREACH(cpu) {
+        TaskState *ts = get_task_state(cpu);
+
+        if (ts && !syscall(__NR_rt_tgsigqueueinfo, getpid(), ts->ts_tid,
+                           host_sig, &to)) {
+            return;
+        }
+    }
+}
+
 static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
 {
     CPUState *cpu = thread_cpu;
     CPUArchState *env = cpu_env(cpu);
-    TaskState *ts = get_task_state(cpu);
+    TaskState *ts;
     target_siginfo_t tinfo;
     host_sigcontext *uc = puc;
     struct emulated_sigtable *k;
@@ -1150,6 +1178,26 @@ static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
     bool sync_sig = false;
     void *sigmask;
 
+#if defined(__aarch64__)
+    /*
+     * A guarded routine's source load (tcg-cache.h): back to its caller
+     * with a fault code.  First, as a thread with no CPU may be the one.
+     */
+    if (info->si_code > 0 && (host_sig == SIGSEGV || host_sig == SIGBUS) &&
+        tcg_cache_guard_pc(host_signal_pc(uc))) {
+        host_signal_set_xreg(uc, 0, TCG_CACHE_GFAULT |
+                             ((uintptr_t)info->si_addr &
+                              (TCG_CACHE_GFAULT_GUARD - 1)));
+        host_signal_set_pc(uc, uc->uc_mcontext.regs[30]);
+        return;
+    }
+#endif
+
+    if (!cpu) {
+        host_signal_elsewhere(host_sig, info);
+        return;
+    }
+    ts = get_task_state(cpu);
     if (host_sig == host_interrupt_signal) {
         ts->signal_pending = 1;
         cpu_exit(thread_cpu);
@@ -1166,20 +1214,6 @@ static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
             host_signal_smc_inline(info, uc)) {
             return;
         }
-#if defined(__aarch64__)
-        /*
-         * A guarded routine's source load (tcg-cache.h): back to its
-         * caller with a fault code.
-         */
-        if ((host_sig == SIGSEGV || host_sig == SIGBUS) &&
-            tcg_cache_guard_pc(host_signal_pc(uc))) {
-            host_signal_set_xreg(uc, 0, TCG_CACHE_GFAULT |
-                                 ((uintptr_t)info->si_addr &
-                                  (TCG_CACHE_GFAULT_GUARD - 1)));
-            host_signal_set_pc(uc, uc->uc_mcontext.regs[30]);
-            return;
-        }
-#endif
         switch (host_sig) {
         case SIGSEGV:
 #ifdef HOST_SIGNAL_SET_XREG

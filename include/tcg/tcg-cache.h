@@ -18,6 +18,7 @@
 
 #include "exec/vaddr.h"
 #include "qemu/rcu.h"
+#include "tcg/tcg-cache-store.h"
 
 typedef struct TCGContext TCGContext;
 typedef struct TranslationBlock TranslationBlock;
@@ -46,11 +47,9 @@ extern bool tcg_cache_debug;
 extern bool tcg_cache_costs;
 /*
  * Testing: XTCG_CACHE_TEST_REJECT=n, each lookup's first n candidates
- * rejected; XTCG_CACHE_TEST_REGETFAIL, the duplicate test's second gets
- * fail (so no candidate is known to be a copy).
+ * rejected.
  */
 extern unsigned tcg_cache_test_reject;
-extern bool tcg_cache_test_reget_fail;
 void tcg_cache_part(uint64_t *acc, int64_t *t);
 /*
  * The statistics' times are read only when they are printed
@@ -391,19 +390,9 @@ int tcg_cache_dump_line(char *buf, size_t size, uint64_t id, uint64_t rva,
                         uint64_t base, const void *art, size_t len);
 
 /*
- * Files (tcg-cache-file.c.inc).  An artifact is stored in an envelope: its
- * full key, the day it was first captured, a content identity (its key
- * and bytes, not the day) and a checksum of everything.  A segment holds
- * envelopes and an index sorted by key hash.  A pack holds envelopes, the
- * list of segments it covers, and an index in one open-addressed table per
- * image, found through the pack's image records (sorted by id), so that a
- * process reads the index of the images it runs.  All offsets are from the
- * file's start, all fields host-order.
+ * Files: tcg-cache-store.h's, one store an image; what they hold and its
+ * checks are in tcg-cache-file.c.inc, their users in tcg-cache-images.c.inc.
  */
-#define TCG_CACHE_ENV_MAGIC     0x45435458      /* "XTCE" */
-#define TCG_CACHE_SEG_MAGIC     0x53435458      /* "XTCS" */
-#define TCG_CACHE_PACK_MAGIC    0x50435458      /* "XTCP" */
-#define TCG_CACHE_FILE_VERSION  5
 
 /*
  * What an envelope holds.  Keys, content identities and lookups are each
@@ -420,106 +409,27 @@ enum {
 
 /*
  * A kind's validation of an envelope's artifact (env + 1, env->len less
- * the envelope's header), against the envelope's key: TCG_CACHE_V_*.  @hit:
+ * the envelope's header), against the envelope's key: TCG_CACHE_V_*.  It is
  * a lookup's candidate, which its @use gets next if it is valid.  Set by
  * the kind's owner before any lookup.
  */
-extern int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env,
-                                                       bool hit);
+extern int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env);
 
 /* The readers' hard limits. */
 #define TCG_CACHE_ART_MAX           (64 * 1024)
 #define TCG_CACHE_MAX_EXT           64
 #define TCG_CACHE_MAX_REL           1024
 #define TCG_CACHE_MAX_ACQ           4096
-#define TCG_CACHE_FILE_MAX          (512u << 20)
-#define TCG_CACHE_SEG_ENTRIES_MAX   (1u << 20)
-#define TCG_CACHE_SLOTS_MAX         (1u << 22)
-#define TCG_CACHE_IMG_MAX           4096
-#define TCG_CACHE_COVER_MAX         4096
-#define TCG_CACHE_PROBES            64
 
 /* The lazy-sync map's register byte for a constant. */
 #define TCG_CACHE_LAZY_WB_CONST     0xff
 
-typedef struct TCGCacheEnv {
-    uint32_t magic;
-    uint32_t len;           /* this envelope and its artifact */
-    uint32_t born;          /* days since the epoch, at first capture */
-    uint32_t kind;          /* TCG_CACHE_KIND_* */
-    uint64_t id, rva, cs_base;
-    uint32_t flags, cflags;
-    /* XXH3_64 of the key and the artifact's XXH3_64, not born */
-    uint64_t content;
-    /* XXH3_64 of the header up to here and the artifact's XXH3_64 */
-    uint64_t check;
-} TCGCacheEnv;
-
-typedef struct TCGCacheIdx {
-    uint64_t khash;         /* the key's hash; 0: an empty pack slot */
-    uint32_t off, len;      /* the envelope */
-} TCGCacheIdx;
-
-/* A pack's image: its table is slots [slot, slot + n_slots) of the index. */
-typedef struct TCGCacheImg {
-    uint64_t id;
-    uint32_t slot, n_slots;
-    uint32_t n;             /* its entries */
-    uint32_t pad;
-} TCGCacheImg;
-
-typedef struct TCGCacheCover {
-    char name[64];
-    uint64_t hdr_check;     /* the segment's header checksum */
-    uint64_t pad;
-} TCGCacheCover;
-
-typedef struct TCGCacheFileHdr {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t hdr_len;
-    uint8_t fp[16];         /* tcg_cache_fingerprint */
-    uint64_t tick;          /* a segment's publication; a pack's generation */
-    uint32_t n_index;       /* entries */
-    uint32_t index_off;
-    uint32_t n_slots;       /* a pack's index slots; a segment's n_index */
-    uint32_t n_cover;
-    uint32_t cover_off, cover_len;
-    uint32_t data_off, data_len;
-    uint32_t n_img;         /* a pack's image records; 0 in a segment */
-    uint32_t img_off;
-    uint64_t cover_check;
-    uint64_t img_check;     /* the image records' XXH64; 0 if none */
-    uint64_t check;         /* this header, this field zero */
-} TCGCacheFileHdr;
-
-typedef struct TCGCacheFile {
-    TCGCacheFileHdr hdr;    /* copied out, checked */
-    const void *map;
-    size_t size;
-    uint64_t index_bytes;
-    TCGCacheCover *cover;   /* copied out, checked */
-    TCGCacheImg *img;       /* a pack's image records, copied out, checked */
-    int level;              /* in a snapshot: TCG_CACHE_LEVEL_* */
-    int64_t (*copy)(void *dst, const void *src, size_t len);
-    void (*fault)(int64_t code);
-    struct TCGCachePages *pages;    /* testing: tcg_cache_pages */
-} TCGCacheFile;
-
-/*
- * Testing (XTCG_CACHE_PAGES): the 4 KiB pages reads touch in each mapped
- * file of a snapshot, by region, and the envelopes read whole, printed
- * with the statistics.
- */
-extern bool tcg_cache_pages;
 /*
  * Testing (XTCG_CACHE_TEST_IMG_SHIFT): qemu-user's keys in an image a
- * 2^shift-byte region of the address space, not one image, so that its
- * packs hold several.
+ * 2^shift-byte region of the address space, not one image, so that there
+ * are several.
  */
 extern unsigned tcg_cache_test_img_shift;
-void tcg_cache_pages_track(TCGCacheFile *f);
-void tcg_cache_pages_print(void);
 
 /* What a check found (tcg_cache_validate and the readers). */
 enum {
@@ -541,7 +451,6 @@ enum {
     TCG_CACHE_V_CHECK,
     TCG_CACHE_V_FAULT,
     TCG_CACHE_V_INSN,
-    TCG_CACHE_V_INDEX,      /* the whole-file check: entries and envelopes */
     TCG_CACHE_V_MAX
 };
 
@@ -652,179 +561,22 @@ enum {
     TCG_CACHE_SLOT_PLAIN, TCG_CACHE_SLOT_COLD, TCG_CACHE_SLOT_NOP,
     TCG_CACHE_SLOT_CALL, TCG_CACHE_SLOT_COND,
 };
-/* Write @art's envelope at @out (room for ROUND_UP(64 + len, 8)). */
-size_t tcg_cache_envelope(void *out, uint64_t id, uint64_t rva,
-                          uint32_t born, const void *art, size_t len);
-/*
- * The same for an artifact of any kind: @key's kind, key fields and born
- * (its other fields ignored).
- */
-size_t tcg_cache_envelope_key(void *out, const TCGCacheEnv *key,
-                              const void *art, size_t len);
-/*
- * A file of the envelopes in @data (a pack if @pack), g_malloc'd; NULL if
- * the envelopes aren't back to back and bounded, or a reader would refuse
- * the file.
- */
-void *tcg_cache_write_file(bool pack, uint64_t tick, const void *data,
-                           size_t data_len, const TCGCacheCover *cover,
-                           uint32_t n_cover, size_t *lenp);
-/*
- * A segment of @data's envelopes written into @out, allocating nothing;
- * its length, or 0 (as tcg_cache_write_file's NULL, or more than @cap).
- * At most tcg_cache_segment_bound(@data_len) bytes.
- */
-size_t tcg_cache_write_segment_to(void *out, size_t cap, uint64_t tick,
-                                  const void *data, size_t data_len);
-size_t tcg_cache_segment_bound(size_t data_len);
-int tcg_cache_file_open(TCGCacheFile *f, const void *map, size_t size,
-                        int64_t (*copy)(void *, const void *, size_t),
-                        void (*fault)(int64_t));
-void tcg_cache_file_close(TCGCacheFile *f);
-/* The hash a key's index entries carry (tcg_cache_file_find's @kh). */
-uint64_t tcg_cache_key_hash(uint32_t kind, uint64_t id, uint64_t rva,
-                            uint32_t flags, uint64_t cs_base, uint32_t cflags);
-/*
- * Up to @max index entries with key hash @kh in image @id, or -1 if the
- * index is damaged.
- */
-int tcg_cache_file_find(const TCGCacheFile *f, uint64_t id, uint64_t kh,
-                        TCGCacheIdx *out, int max);
-/*
- * Touching a file's pages ahead of lookups, one bit of a bitmap of
- * TCG_CACHE_FILE_PAGES per 4 KiB page.  Image @id's index slots in pack
- * @f: the first in *@first, and their count (0 without the image, or in a
- * segment).
- */
-#define TCG_CACHE_FILE_PAGES    (TCG_CACHE_FILE_MAX / 4096)
-uint32_t tcg_cache_file_img_slots(const TCGCacheFile *f, uint64_t id,
-                                  uint32_t *first);
-/*
- * Index slot @slot of @f read, guarded and not counted in tcg_cache_pages,
- * and the pages of its envelope set in @bits: false at a fault or a
- * damaged entry (an empty slot is true).
- */
-bool tcg_cache_file_mark(const TCGCacheFile *f, uint32_t slot,
-                         unsigned long *bits);
-/* The byte at @off of @f read, guarded: false at a fault or past its end. */
-bool tcg_cache_file_touch(const TCGCacheFile *f, uint64_t off);
-/* An entry's envelope copied into @buf and checked against the key. */
-int tcg_cache_file_get(const TCGCacheFile *f, const TCGCacheIdx *e,
-                       uint32_t kind, uint64_t id, uint64_t rva,
-                       uint32_t flags,
-                       uint64_t cs_base, uint32_t cflags, void *buf,
-                       size_t buf_size, const TCGCacheEnv **envp);
-void tcg_cache_nofault(int64_t code);
-bool tcg_cache_segment_name_ok(const char name[64]);
-bool tcg_cache_part_name_gen(const char name[64], uint64_t *genp);
-/*
- * The files a process reads: the pack first, then parts newest first,
- * then loose segments newest first, the order lookups take them in, each
- * file's level recorded.  Immutable once published; @release unmaps them,
- * after a grace period.
- */
-#define TCG_CACHE_SNAP_FILES 25
-enum { TCG_CACHE_LEVEL_PACK, TCG_CACHE_LEVEL_PART, TCG_CACHE_LEVEL_SEG };
-
-typedef struct TCGCacheSnap {
-    struct rcu_head rcu;
-    uint64_t gen;           /* set at publication, increasing: its identity */
-    int n;
-    TCGCacheFile f[TCG_CACHE_SNAP_FILES];
-    void *os[TCG_CACHE_SNAP_FILES];     /* the back end's, per file */
-    void (*release)(struct TCGCacheSnap *s);
-} TCGCacheSnap;
-
-/* Read with qatomic_rcu_read, under rcu_read_lock. */
-extern TCGCacheSnap *tcg_cache_snap;
-/* Replace the snapshot; false (and nothing done) while one waits. */
-bool tcg_cache_snap_publish(TCGCacheSnap *s);
-bool tcg_cache_snap_waiting(void);
-void tcg_cache_snap_fork_child(void);
-/* Testing: pauses in retiring a snapshot, and before a capture's lock. */
-extern unsigned tcg_cache_retire_pause_ms, tcg_cache_sink_pause_ms;
-/* A lookup in the snapshot found nothing: the back end may refresh it. */
-extern bool tcg_cache_file_missed;
-/* The day captures are born, set by the back end. */
-extern uint32_t tcg_cache_born;
-
-/*
- * Capture buffers for the back end's writer (see tcg-cache-file.c.inc),
- * each between the two sizes.
- */
-#define TCG_CACHE_BUF_MIN   (256 * 1024)
-#define TCG_CACHE_BUF_MAX   (4 * 1024 * 1024)
-#define TCG_CACHE_BUFS      4
-
+/* Set once the files' directory is there. */
+extern bool tcg_cache_have_files;
+/* Whether captures are taken for them. */
 extern bool tcg_cache_sink_on;
-/* Called (outside the sink's lock) when a buffer is queued. */
-extern void (*tcg_cache_sink_wake)(void);
-void tcg_cache_sink_init(void);
-void tcg_cache_sink_put(uint64_t id, uint64_t rva, uint32_t born,
-                        const void *art, size_t len, int64_t now);
-/* The same for an artifact of any kind (tcg_cache_envelope_key's @key). */
-void tcg_cache_sink_put_key(const TCGCacheEnv *key, const void *art,
-                            size_t len, int64_t now);
-void *tcg_cache_sink_take(int64_t now, int64_t age_ns, bool force,
-                          bool trylock, size_t *lenp);
-void tcg_cache_sink_give(void *data);
-size_t tcg_cache_sink_want(void);
-size_t tcg_cache_sink_resize(size_t limit);
-void tcg_cache_sink_hold(unsigned ms);
-int tcg_cache_sink_close(void **data, size_t *lens);
-void tcg_cache_sink_fork_start(void);
-void tcg_cache_sink_fork_end(bool child);
+/* An artifact, by @key's kind and key fields (its others ignored). */
+void tcg_cache_sink_put(const TCGStoreEnv *key, const void *art, size_t len,
+                        int64_t now);
 
+/* Their upkeep's statistics, printed. */
+void tcg_cache_dir_stats(void);
 /*
- * The directory back end (tcg-cache-dir.c.inc): the writer thread, the
- * snapshots, the exit's publication and fork, over the OS's files.  The
- * OS checks the directory before start, and each file as it opens it.
+ * Start the writer over the stores in @top, in the cache's directory
+ * @root (tcg-cache-upkeep.h), both of tcg_store_host_ops's; @t0 when
+ * start-up began.
  */
-typedef void TCGCacheDirEntryFn(void *opaque, const char *name,
-                                uint64_t size, int64_t mtime);
-
-typedef struct TCGCacheDirOps {
-    /*
-     * Each of the first @max entries whose name fits 64 bytes with its
-     * NUL, to @fn with its size and modification time (seconds since the
-     * epoch); the number of entries seen (@max: perhaps not all), or -1
-     * if the listing failed part way.
-     */
-    int (*list)(TCGCacheDirEntryFn *fn, void *opaque, int max);
-    /* @name opened to read: ours and checked, else NULL; its size. */
-    void *(*open)(const char *name, size_t *sizep);
-    /* A checked read at @off: 0, or TCG_CACHE_GFAULT if short. */
-    int64_t (*read)(void *fh, void *dst, uint64_t off, size_t len);
-    /* An open file mapped read-only, or NULL. */
-    const void *(*map)(void *fh, size_t size);
-    void (*close)(void *fh);
-    void (*unmap)(const void *map, size_t size);
-    /*
-     * @len bytes published as @name, never replacing a file: written to
-     * a temporary, then renamed.  It allocates nothing and takes no lock
-     * (the exit's publication calls it).  Testing: @pause_ms with the
-     * temporary open.
-     */
-    bool (*publish)(const void *data, size_t len, const char *name,
-                    unsigned pause_ms);
-    /*
-     * The same in parts: a temporary created, written at offsets, then
-     * published as @name (never replacing) or dropped; either closes it.
-     */
-    void *(*create)(void);
-    bool (*write)(void *wh, const void *data, size_t len, uint64_t off);
-    bool (*commit)(void *wh, const char *name);
-    void (*drop)(void *wh);
-    /* @name deleted, POSIX semantics where there is a choice. */
-    bool (*remove)(const char *name);
-    /* The directory's compaction lock, if free at once; released. */
-    void *(*trylock)(void);
-    void (*unlock)(void *lh);
-    unsigned pid;
-} TCGCacheDirOps;
-
-/* Map the first snapshot and start the writer; @t0 when start-up began. */
-void tcg_cache_dir_start(const TCGCacheDirOps *ops, int64_t t0);
+void tcg_cache_dir_start(void *root, void *top, int64_t t0);
 /*
  * The process is ending and only this thread will run guest code: the
  * writer is stopped after its round, and what the sink holds published.
@@ -843,91 +595,29 @@ void tcg_cache_dir_fork_start(void);
 void tcg_cache_dir_fork_end(bool child);
 
 /*
- * The distinct, validated candidates for a key, each passed to @use until
- * it returns true; why others were refused counted in @rejects.
+ * The candidates for a key in the files, each to @use until it returns
+ * true, validated, with @buf holding it.  False if there are no files for
+ * @id yet.
  */
-int tcg_cache_file_select(const TCGCacheFile *f, uint32_t kind, uint64_t id,
-                          uint64_t rva, uint32_t flags, uint64_t cs_base,
-                          uint32_t cflags,
-                          void *buf, size_t bufsz,
-                          bool (*use)(const TCGCacheEnv *env, void *opaque),
-                          void *opaque, uint64_t *rejects);
-int tcg_cache_snap_select(const TCGCacheSnap *snap, uint32_t kind,
-                          uint64_t id, uint64_t rva, uint32_t flags,
-                          uint64_t cs_base, uint32_t cflags,
-                          void *buf, size_t bufsz,
-                          bool (*use)(const TCGCacheEnv *env, void *opaque),
-                          void *opaque, uint64_t *rejects);
-/* Testing (XTCG_CACHE_LOAD): a file lookups read before the store. */
-extern TCGCacheFile tcg_cache_loaded;
-extern bool tcg_cache_have_loaded;
+bool tcg_cache_files_select(uint32_t kind, uint64_t id, uint64_t rva,
+                            uint32_t flags, uint64_t cs_base, uint32_t cflags,
+                            void *buf, size_t bufsz,
+                            bool (*use)(const TCGStoreEnv *env, void *opaque),
+                            void *opaque, uint64_t *rejects);
+/* A lookup for @id found nothing it could use: its files may have more. */
+void tcg_cache_files_missed(uint64_t id);
 /*
- * Testing (XTCG_CACHE_SAVE): the store's envelopes, an owned copy for
- * tcg_cache_write_file; @born the day.  Called with mmap_lock held.
+ * Page @page of @id's files read, in the snapshot *@gen, or whichever
+ * there is if that is 0, which it is then set to: 1; 0 past the last, or if
+ * there are none or it can't be read; -1 if that snapshot is gone.
  */
-void *tcg_cache_store_envelopes(uint32_t born, size_t *lenp);
-/* Testing: validate every artifact of a file; damage it every way. */
-/* @e's index entry for envelope @e at @off. */
-TCGCacheIdx tcg_cache_env_idx(const TCGCacheEnv *e, uint32_t off);
+int tcg_cache_files_touch(uint64_t id, uint64_t *gen, uint64_t page);
 /*
- * An envelope copied out (@len bytes) checked as tcg_cache_file_get
- * checks one, and its artifact validated: 0, or why not.
+ * Testing (XTCG_CACHE_FUZZ=seed): the stored artifacts, at most @arts,
+ * damaged in every way their check must catch: the number it didn't.
+ * Under mmap_lock.
  */
-int tcg_cache_env_verify(const TCGCacheEnv *env, size_t len);
-/*
- * A pack's index planned: its image records, and each slot's entry.  For
- * @n entries of image ids @id and key hashes @kh (nonzero): positions
- * grouped by image, each image's table max(4, 2n) slots, each entry within
- * @probes slots of its home, a table doubled (to 64 slots an entry) until
- * they are.  @checkpoint, if set, is called between images and every few
- * thousand entries; false from it gives up.  0, or why not
- * (TCG_CACHE_PLAN_*); *@p zeroed first, owning nothing after a refusal.
- */
-enum {
-    TCG_CACHE_PLAN_OK,
-    TCG_CACHE_PLAN_IMG,         /* past the image records' limit */
-    TCG_CACHE_PLAN_SLOTS,       /* past the slots' limit */
-    TCG_CACHE_PLAN_PROBES,      /* an image's entries can't fit their probes */
-    TCG_CACHE_PLAN_CANCEL,
-    TCG_CACHE_PLAN_MAX
-};
-
-typedef struct TCGCacheIdxPlan {
-    TCGCacheImg *img;
-    uint32_t n_img, n_slots;
-    uint32_t *slot_entry;       /* n_slots: an entry's position + 1, or 0 */
-    uint64_t growths;           /* tables doubled */
-} TCGCacheIdxPlan;
-
-int tcg_cache_index_plan(const uint64_t *id, const uint64_t *kh, size_t n,
-                         unsigned probes, uint32_t img_max, uint32_t slots_max,
-                         bool (*checkpoint)(void), TCGCacheIdxPlan *p);
-void tcg_cache_index_plan_free(TCGCacheIdxPlan *p);
-G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(TCGCacheIdxPlan, tcg_cache_index_plan_free)
-/*
- * @p's index into @out (p->n_slots entries): each occupied slot the entry
- * whose envelope is at @data_off + @rel[e], @len[e] bytes; empty slots
- * zero.  @checkpoint as for the plan; false if it gave up.
- */
-bool tcg_cache_index_fill(const TCGCacheIdxPlan *p, const uint64_t *kh,
-                          uint64_t data_off, const uint32_t *rel,
-                          const uint32_t *len, bool (*checkpoint)(void),
-                          TCGCacheIdx *out);
-/*
- * A pack written in parts: @h laid out for @n envelopes of @data_len
- * bytes, @p's index and @n_cover covered segments (its length, or 0 past
- * a reader's limits); the index filled and written, the image records at
- * img_off; then the header sealed over the records and the cover list.
- */
-size_t tcg_cache_pack_layout(TCGCacheFileHdr *h, uint64_t generation,
-                             uint32_t n, const TCGCacheIdxPlan *p,
-                             uint32_t n_cover, size_t data_len);
-void tcg_cache_pack_seal(TCGCacheFileHdr *h, const TCGCacheImg *img,
-                         const TCGCacheCover *cover);
-int tcg_cache_check_file(const void *map, size_t size, bool quiet,
-                         uint64_t *counts);
-int tcg_cache_fuzz_file(const void *map, size_t size, uint64_t seed,
-                        unsigned arts);
+int tcg_cache_fuzz(uint64_t seed, unsigned arts);
 
 /*
  * Why an eligible lookup translated: no file candidate, or the last one
@@ -969,34 +659,17 @@ typedef struct TCGCacheStats {
     uint64_t store_bytes, lookups, look_inel, look_none, hits;
     uint64_t miss_base, miss_struct, miss_region, miss_inel, miss_fault;
     uint64_t flushes, inj_promote, copies, checks, guard_lost;
-    /* XTCG_CACHE_LOAD */
+    /* Files */
     uint64_t file_lookups, file_hits, file_reject[TCG_CACHE_V_MAX];
     uint64_t sink_put, sink_dropped, published, publish_fail, publish_ns;
     uint64_t snaps, snap_skipped, snap_files, startup_ns, refresh_ns;
-    uint64_t snap_refused, scan_trunc, map_budget, publish_budget;
-    uint64_t publish_blind;
-    uint64_t compactions, compact_fail, compact_busy, compact_ns;
-    uint64_t compact_in, compact_arts, compact_kept, compact_aged;
-    uint64_t compact_damaged, compact_bytes, removed, remove_fail;
-    uint64_t compact_dups, compact_skip, compact_regrow;
-    uint64_t merge_refused_index[TCG_CACHE_PLAN_MAX];
-    uint64_t compact_exit, compact_collide;
-    /* Files deleted over the disk budget, and their bytes. */
-    uint64_t evicted, evict_bytes;
-    /* Merges by kind: minor, parts, major, first (tcg-cache-dir.c.inc). */
-    uint64_t merge_done[4], merge_fail[4], merge_exit[4];
-    uint64_t merge_est_ns[4], merge_act_ns[4], merge_age_ns[4];
-    uint64_t merge_in_bytes[4], merge_emergency, merge_saturated;
-    uint64_t merge_tmp_bytes, parts_overflow;
-    uint64_t parts_live, parts_unresolved, parts_covered, scan_loose;
-    uint64_t merge_entries[4], scan_mem_max, merge_deferred;
+    uint64_t opens, open_ns, publish_busy, publish_bytes, img_full;
+    uint64_t publish_no_room;
+    uint64_t map_faults;
     uint64_t look_ns, copy_ns, check_ns, hit_ns;
-    /* A file lookup's parts, and an install's (XTCG_CACHE_COSTS). */
-    uint64_t sel_finds, sel_find_ns, sel_gets, sel_get_bytes, sel_get_ns;
-    uint64_t sel_dup_ns, sel_vals, sel_val_ns;
+    /* An install's parts (XTCG_CACHE_COSTS). */
     uint64_t inst_prep_ns, inst_res_ns, inst_place_ns, inst_flush_ns;
-    uint64_t inst_link_ns, publish_bytes, sel_dups;
-    uint64_t find_slots, find_slots_max, opens, open_ns, open_img_bytes;
+    uint64_t inst_link_ns;
     /* Files' candidates that didn't install: why, and what it cost. */
     uint64_t inst_fail_rk[TCG_CAP_UNSUPPORTED + 1];
     uint64_t inst_fail_rf[TCG_CAPF_MAX], inst_fail_kpc;

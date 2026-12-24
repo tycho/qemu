@@ -28,4 +28,9 @@ if host_os == 'linux'
 endif
 
 user_ss.add_all(tcg_ss)
+# The translation cache's files; the Windows modules have their own part.
+user_ss.add(files('tcg-cache-store.c', 'tcg-cache-upkeep.c'))
+if host_os != 'windows'
+  user_ss.add(files('tcg-cache-store-posix.c'))
+endif
 system_ss.add_all(tcg_ss)
