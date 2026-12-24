@@ -342,6 +342,7 @@ static bool cache_page_image(vaddr page, TCGCacheImage *img)
     }
     img->id = m->id;
     img->base = 0;
+    img->size = 0;
     return true;
 }
 
