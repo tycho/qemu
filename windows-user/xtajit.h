@@ -887,6 +887,7 @@ void xt_cache_selftest(void);
 extern IMAGE_DOS_HEADER __ImageBase;
 extern bool xt_cache_fresh;
 void xt_cache_files_init(CPUState *first);
+void *xt_store_path(const WCHAR *path, size_t len, bool plain);
 
 /*
  * direct.c: the direct engine (x-direct, the x64 module).  Routing:
