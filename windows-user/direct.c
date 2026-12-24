@@ -3578,51 +3578,22 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
 
 #ifdef TARGET_X86_64
 /*
- * Whether the instruction at PC is one a unit leaves for TCG to run
- * (XTD_RIP_TCG): DIV or IDIV r/m (F6 or F7 /6, /7), LDMXCSR m32 (0F AE /2,
- * or VEX's), a gather (VEX 0F38 90-93), or STOS (AA, AB), with any legacy
- * prefixes (operand size included: DIV r/m16, STOSW).  Not so, the RIP is
- * the guest's own, non-canonical.
+ * Whether the instruction at PC is one a unit may leave for TCG to run
+ * (XTD_RIP_TCG).  Not so, the RIP is the guest's own, non-canonical.
  */
-static bool once_exit(vaddr pc)
+static bool once_exit(CPUX86State *env, vaddr pc)
 {
-    /* An instruction's 15 bytes at most, and zeros the tests may read. */
-    uint8_t b[20] = { 0 };
-    int i = 0;
+    uint8_t b[15];          /* the longest instruction */
+    size_t n = sizeof(b);
 
     /* The instruction's bytes, or those up to the page's end. */
-    if (!xt_code_read(b, pc, 15) &&
-        !xt_code_read(b, pc, MIN(15, 4096 - (pc & 4095)))) {
-        return false;
+    if (!xt_code_read(b, pc, n)) {
+        n = MIN(n, TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK));
+        if (!xt_code_read(b, pc, n)) {
+            return false;
+        }
     }
-    while (i < 14 && (b[i] == 0x26 || b[i] == 0x2e || b[i] == 0x36 ||
-                      b[i] == 0x3e || b[i] == 0x64 || b[i] == 0x65 ||
-                      b[i] == 0x66 || b[i] == 0x67 || b[i] == 0xf2 ||
-                      b[i] == 0xf3)) {
-        i++;
-    }
-    if (b[i] == 0xc5) {
-        /* VEX, two bytes: map 0F */
-        return b[i + 2] == 0xae && ((b[i + 3] >> 3) & 7) == 2;
-    }
-    if (b[i] == 0xc4) {
-        /* VEX, three bytes: the map in the second's low five bits */
-        int map = b[i + 1] & 0x1f, op = b[i + 3];
-
-        return (map == 1 && op == 0xae && ((b[i + 4] >> 3) & 7) == 2) ||
-               (map == 2 && op >= 0x90 && op <= 0x93);
-    }
-    if ((b[i] & 0xf0) == 0x40) {
-        i++;
-    }
-    if (b[i] == 0x0f) {
-        return b[i + 1] == 0xae && ((b[i + 2] >> 3) & 7) == 2 &&
-               (b[i + 2] >> 6) != 3;
-    }
-    if (b[i] == 0xaa || b[i] == 0xab) {
-        return true;
-    }
-    return (b[i] == 0xf6 || b[i] == 0xf7) && ((b[i + 1] >> 3) & 7) >= 6;
+    return xtd_may_leave_at(env, env->hflags, pc, b, n);
 }
 #endif
 
@@ -3699,7 +3670,7 @@ static bool exit_tcg(const XtDirectState *st, CPUX86State *env)
 {
 #ifdef TARGET_X86_64
     return (env->eip & XTD_RIP_TCG) &&
-           (once_exit(env->eip & ~XTD_RIP_TCG) ||
+           (once_exit(env, env->eip & ~XTD_RIP_TCG) ||
             checked_ever(env->eip & ~XTD_RIP_TCG));
 #else
     return st->rip & XTD_RIP_TCG;

@@ -452,6 +452,12 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
                const vaddr *excl, int nexcl,
                bool (*is_join)(vaddr pc, vaddr entry, bool *holds),
                XtdBuild *b);
+/*
+ * Whether the instruction at PC, the first of the SIZE bytes at BYTES, is
+ * one a unit may leave, with XTD_RIP_TCG, for TCG to run.  From any thread.
+ */
+bool xtd_may_leave_at(CPUX86State *env, uint32_t hflags, vaddr pc,
+                      const uint8_t *bytes, size_t size);
 bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault);
 const uint32_t *xtd_build_code(const int **disp, int *ndisp,
                                const int **flt, int *nflt, int *lut_at);

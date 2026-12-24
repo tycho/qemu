@@ -1828,6 +1828,44 @@ static bool may_leave(const XtdInsn *in)
            in->op == XTD_MOVS;
 }
 
+/* The code xtd_may_leave_at decodes. */
+typedef struct XtdPeek {
+    const uint8_t *bytes;
+    vaddr pc;
+    size_t size;
+} XtdPeek;
+
+static bool peek_load(void *opaque, CPUX86State *env, vaddr pc, int len,
+                      uint64_t *val)
+{
+    const XtdPeek *p = opaque;
+    uint64_t v = 0;
+
+    if (pc < p->pc || pc + len > p->pc + p->size) {
+        return false;
+    }
+    for (int i = 0; i < len; i++) {
+        v |= (uint64_t)p->bytes[pc - p->pc + i] << (8 * i);
+    }
+    *val = v;
+    return true;
+}
+
+bool xtd_may_leave_at(CPUX86State *env, uint32_t hflags, vaddr pc,
+                      const uint8_t *bytes, size_t size)
+{
+    static const X86FetchOps ops = { .load = peek_load };
+    XtdPeek p = { .bytes = bytes, .pc = pc, .size = size };
+    XtdInsn in = { .pc = pc };
+
+    if (x86_decode_insn(env, pc, hflags, &ops, &p, &in.ds, &in.d, &in.len) !=
+        X86_DECODE_OK) {
+        return false;
+    }
+    in.op = x86_direct_op(&in.d, &in.ext);
+    return may_leave(&in);
+}
+
 /*
  * Whether IN is a REP string instruction (REP and REPNZ alike for STOS and
  * MOVS).
