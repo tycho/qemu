@@ -420,10 +420,12 @@ enum {
 
 /*
  * A kind's validation of an envelope's artifact (env + 1, env->len less
- * the envelope's header), against the envelope's key: TCG_CACHE_V_*.  Set
- * by the kind's owner before any lookup.
+ * the envelope's header), against the envelope's key: TCG_CACHE_V_*.  @hit:
+ * a lookup's candidate, which its @use gets next if it is valid.  Set by
+ * the kind's owner before any lookup.
  */
-extern int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env);
+extern int (*tcg_cache_kind_validate[TCG_CACHE_KINDS])(const void *env,
+                                                       bool hit);
 
 /* The readers' hard limits. */
 #define TCG_CACHE_ART_MAX           (64 * 1024)

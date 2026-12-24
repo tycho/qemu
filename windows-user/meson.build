@@ -31,7 +31,7 @@ windows_user_ss.add(when: 'TARGET_X86_64',
                     if_false: files('context-wow64.c', 'direct-asm32.S', 'test.c',
                                     'wow64.c'))
 # The direct engine (x-direct), in both modules.
-windows_user_ss.add(files('direct.c'))
+windows_user_ss.add(files('direct.c', 'unitrec.c'))
 
 # rpmalloc, with its own configuration and its own code's warnings.
 rpmalloc = static_library('rpmalloc', files('runtime/rpmalloc/rpmalloc.c'),
