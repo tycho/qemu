@@ -16,6 +16,7 @@
 #include "signal-common.h"
 #include "loader.h"
 #include "user-mmap.h"
+#include "cache.h"
 #include "disas/disas.h"
 #include "qemu/bitops.h"
 #include "qemu/path.h"
@@ -918,6 +919,27 @@ static bool parse_elf_properties(const ImageSource *src,
     }
 }
 
+/* Address space for an image, where @cache_id says if it can be there. */
+static abi_ulong image_reserve(abi_ulong addr, abi_ulong size, bool fixed,
+                               uint64_t cache_id)
+{
+    int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
+    abi_ulong at, ret = -1;
+
+    if (cache_id && !addr) {
+        for (int i = 0; ret == -1 && (at = cache_image_addr(cache_id, size, i));
+             i++) {
+            ret = target_mmap(at, size, PROT_NONE, flags | MAP_FIXED_NOREPLACE,
+                              -1, 0);
+        }
+    }
+    if (ret == -1) {
+        ret = target_mmap(addr, size, PROT_NONE,
+                          flags | (fixed ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    }
+    return ret;
+}
+
 /**
  * load_elf_image: Load an ELF image into the address space.
  * @image_name: the filename of the image, to use in error messages.
@@ -937,6 +959,8 @@ static void load_elf_image(const char *image_name, const ImageSource *src,
     PGBRange range = { -1, 0 };
     abi_ulong load_addr, load_bias, error, align;
     size_t reserve_size, align_size;
+    uint64_t cache_id = 0;
+    bool cache_too_new = false;
     int i, prot_exec;
     Error *err = NULL;
 
@@ -1074,10 +1098,13 @@ static void load_elf_image(const char *image_name, const ImageSource *src,
         align_size += align - 1;
     }
 
-    load_addr = target_mmap(load_addr, align_size, PROT_NONE,
-                            MAP_PRIVATE | MAP_ANON | MAP_NORESERVE |
-                            (ehdr->e_type == ET_EXEC ? MAP_FIXED_NOREPLACE : 0),
-                            -1, 0);
+    /* The interpreter and the vdso: as for a library, target_mmap. */
+    if (cache_images_on()) {
+        cache_id = src->fd >= 0 ? cache_image_id(src->fd, &cache_too_new)
+                   : cache_image_id_mem(src->cache, src->cache_size);
+    }
+    load_addr = image_reserve(load_addr, align_size, ehdr->e_type == ET_EXEC,
+                              pinterp_name ? 0 : cache_id);
     if (load_addr == -1) {
         goto exit_mmap;
     }
@@ -1256,6 +1283,9 @@ static void load_elf_image(const char *image_name, const ImageSource *src,
 
     debuginfo_report_elf(image_name, src->fd, load_bias);
 
+    cache_image_add(load_addr, TARGET_PAGE_ALIGN(reserve_size), cache_id,
+                    !cache_too_new);
+    cache_image_exec(load_addr);
     mmap_unlock();
 
     close(src->fd);

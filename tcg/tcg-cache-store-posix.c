@@ -56,9 +56,9 @@ static bool owned(int fd, bool dir, struct stat *stp)
     return true;
 }
 
-static void *posix_dir_open(void *parent, const char *name, bool create)
+void *tcg_store_dir_open_at(int at, const char *name, bool create)
 {
-    int at = parent ? dir_fd(parent) : AT_FDCWD, fd;
+    int fd;
     struct stat st;
     Dir *d;
 
@@ -76,6 +76,12 @@ static void *posix_dir_open(void *parent, const char *name, bool create)
     d = g_new(Dir, 1);
     *d = (Dir) { .fd = fd, .dev = st.st_dev, .ino = st.st_ino };
     return d;
+}
+
+static void *posix_dir_open(void *parent, const char *name, bool create)
+{
+    return tcg_store_dir_open_at(parent ? dir_fd(parent) : AT_FDCWD, name,
+                                 create);
 }
 
 static void posix_dir_close(void *h)
