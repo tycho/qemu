@@ -231,6 +231,14 @@ rpmalloc_thread_heap(void);
 RPMALLOC_EXPORT void
 rpmalloc_thread_heap_release(void* heap);
 
+//! Make the calling thread the owner of a first class heap that several
+//  threads allocate from in turn, under a lock, or (own 0) leave it without
+//  one.  Without an owner, blocks freed by any thread are deferred, as other
+//  threads' are for a thread's heap; a first class heap as acquired takes
+//  each thread that frees a block for its owner.
+RPMALLOC_EXPORT void
+rpmalloc_heap_own(void* heap, int own);
+
 //! Perform deferred deallocations pending for the calling thread heap
 RPMALLOC_EXPORT void
 rpmalloc_thread_collect(void);

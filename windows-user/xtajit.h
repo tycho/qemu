@@ -244,6 +244,7 @@ typedef struct XtThread {
 #endif
     XtEvent *ring;          /* RING_SIZE of them, a power of two */
     unsigned ring_size;
+    void *cpu_image;        /* the CPU as it was built (xt_cpu_get) */
 } XtThread;
 
 extern __thread XtThread *xt_self;
@@ -251,7 +252,6 @@ extern uintptr_t xt_bop;            /* the system-call stub (int 0x2e) */
 extern uint32_t xt_inject_point;    /* XTAJIT_INJECT: see xt_inject */
 
 /* engine.c */
-extern CPUState *xt_spare_cpu;      /* made at init, for the first thread */
 int xt_engine_init(const char *defaults, const char *settings, int *applied,
                    int *rejected);
 
@@ -320,7 +320,9 @@ extern bool xt_cross_inject;
 enum { XT_HEAP_CYCLE_ENV = 1, XT_HEAP_CYCLE_LOCK };
 extern int xt_heap_cycle;
 CPUState *xt_cpu_new(void);
-void xt_cpu_free(CPUState *cs);
+/* A thread's CPU and what xt_cpu_put needs to give it to another one. */
+CPUState *xt_cpu_get(void **image);
+void xt_cpu_put(CPUState *cs, void *image, bool keep);
 extern const char *xt_cpu_model;   /* -cpu syntax; set before init */
 /*
  * The module's variable @name (env.c): the process's environment, else
