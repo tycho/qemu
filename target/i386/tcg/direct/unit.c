@@ -62,12 +62,11 @@ enum {
     F_ALL = F_NZCV | F_PA,
 };
 
-#define XTD_MAX_INSNS   256
 #define XTD_WIN         0x2000  /* discovery's window: two pages */
-#define XTD_MAX_CODE    4096
-#define XTD_MAX_LIT     512
-#define XTD_MAX_STUBS   1024
-#define XTD_MAX_REC     512
+#define XTD_MAX_CODE    8192    /* at most what a TBZ reaches */
+#define XTD_MAX_LIT     1024
+#define XTD_MAX_STUBS   2048
+#define XTD_MAX_REC     1024
 
 /*
  * The vector state (XMM n's place is vn, CH-105-design §1).  Inside a unit
@@ -176,7 +175,7 @@ typedef struct XtdHalf {
     bool imm;               /* its immediate, not its displacement */
 } XtdHalf;
 
-#define XTD_MAX_HALF 1024
+#define XTD_MAX_HALF 2048
 
 typedef struct XtdUnit {
     CPUX86State *env;
