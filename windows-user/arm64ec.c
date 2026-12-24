@@ -1306,6 +1306,7 @@ static bool ec_is_internal(HANDLE h, DWORD tid, XtGate *g)
     const XtInternal *r = xt_internal_threads(&n);
     uint32_t gtid;
     uint64_t create_time;
+    bool done;
 
     for (int i = 0; i < n; i++) {
         if (tid && qatomic_load_acquire(&r[i].state) != XT_INTERNAL_FREE &&
@@ -1317,13 +1318,16 @@ static bool ec_is_internal(HANDLE h, DWORD tid, XtGate *g)
         return false;
     }
     XT_TP(XT_TP_INTERNAL_BY_START, NULL, tid);
-    if (!g) {
-        if (!xt_gate_identity(h, &gtid, &create_time)) {
-            return false;
-        }
-        g = xt_gate_lookup(gtid, create_time);
+    if (g) {
+        return !qatomic_load_acquire(&g->internal_done);
     }
-    return !g || !qatomic_load_acquire(&g->internal_done);
+    if (!xt_gate_identity(h, &gtid, &create_time)) {
+        return false;
+    }
+    g = xt_gate_lookup(gtid, create_time);
+    done = g && qatomic_load_acquire(&g->internal_done);
+    xt_gate_unpin(g);
+    return !done;
 }
 
 static bool ec_is_frozen(GArray *frozen, DWORD tid)
@@ -1410,12 +1414,15 @@ static EcCert ec_certify(XtGate *g, GArray *reads)
         for (int i = 0; i < XT_GATE_ROOTS; i++) {
             XtGateRoot *r = &g->roots[i];
 
+            if (state[i] == XT_ROOT_PENDING && r->kind == XT_MEMOP_READ) {
+                state[i] = qatomic_cmpxchg(&r->state, XT_ROOT_PENDING,
+                                           XT_ROOT_TAKEN);
+            }
+            /* Free by now too if the thread has ended (ec_reap_gates). */
             if (state[i] == XT_ROOT_FREE || state[i] == XT_ROOT_TAKEN) {
                 continue;
             }
-            if (state[i] == XT_ROOT_PENDING && r->kind == XT_MEMOP_READ &&
-                qatomic_cmpxchg(&r->state, XT_ROOT_PENDING,
-                                XT_ROOT_TAKEN) == XT_ROOT_PENDING) {
+            if (state[i] == XT_ROOT_PENDING && r->kind == XT_MEMOP_READ) {
                 XT_TP(XT_TP_ROOT_TAKEN, g, i);
                 if (reads) {
                     EcRead rd = { r->addr, r->len };
@@ -1475,14 +1482,18 @@ static EcCert ec_certify_thread(HANDLE h, GArray *reads)
 {
     NTSTATUS st;
     XtGate *g = xt_gate_for(h, false, &st);
+    EcCert c;
 
-    if (ec_thread_ending(h)) {
-        return st < 0 ? EC_CERT_FAILED : ec_cert_ended(h, g);
-    }
     if (st < 0) {
         return EC_CERT_FAILED;
     }
-    return g ? ec_certify(g, reads) : EC_CERT_NEW;
+    if (ec_thread_ending(h)) {
+        c = ec_cert_ended(h, g);
+    } else {
+        c = g ? ec_certify(g, reads) : EC_CERT_NEW;
+    }
+    xt_gate_unpin(g);
+    return c;
 }
 
 static void ec_freeze(DWORD me, GArray *frozen, GArray *reads)
@@ -1654,7 +1665,7 @@ static bool ec_reap_held;
 /*
  * Gates whose threads have ended, retired (arm64ec-gate.c): the thread's
  * record unlinked and handed to the reaper with its TLS block, its frame
- * and emulator stack likewise, a read taken from it invalidated.  Only
+ * and emulator stack likewise, a read it had under way invalidated.  Only
  * once its handle has signalled: the thread runs nothing more, and a read
  * it was blocked in has completed or been cancelled with it, though one
  * Windows doesn't tie to the thread (overlapped, a completion port's) may
@@ -1705,8 +1716,11 @@ static void ec_reap_gates(void)
         }
         for (int i = 0; i < XT_GATE_ROOTS; i++) {
             XtGateRoot *r = &g->roots[i];
+            uint32_t s = qatomic_load_acquire(&r->state);
 
-            if (qatomic_load_acquire(&r->state) == XT_ROOT_TAKEN) {
+            /* A read taken over, or one its thread ended in. */
+            if (s == XT_ROOT_TAKEN ||
+                (s != XT_ROOT_FREE && r->kind == XT_MEMOP_READ)) {
                 xt_invalidate(r->addr, r->len);
                 XT_TP_NOTE(XT_TPN_INVALIDATE, r->addr, r->len, (uintptr_t)g);
                 XT_TP(XT_TP_RETIRE_INVALIDATED, g, i);
@@ -1794,7 +1808,7 @@ static void ec_unsafe_term_quiet(void)
 }
 
 /*
- * Another thread's end, through OWN (TID): its gate closed, found by its
+ * Another thread's end, through OWN (TID): its gate G closed, found by its
  * identity (one made closed if it has none yet, which it adopts at its
  * first call), every processor's writes flushed, so that from here its
  * entries park.  Then, at the caller's own level (admitted), it is
@@ -1812,23 +1826,13 @@ static void ec_unsafe_term_quiet(void)
  * it all the same.  A thread whose gate can't be found holds the reaper
  * for good.
  */
-static void ec_term_other(HANDLE own, DWORD tid, XtGate *me, uint32_t level,
-                          bool *popped)
+static void ec_term_gate(HANDLE own, DWORD tid, XtGate *g, XtGate *me,
+                         uint32_t level, bool *popped)
 {
     int64_t until;
     bool suspended, released = false;
-    NTSTATUS st;
-    XtGate *g = xt_gate_for(own, true, &st);
     EcCert c;
 
-    if (!g) {
-        if (st < 0 && !ec_thread_dead(own, 0)) {
-            qatomic_store_release(&ec_reap_held, true);
-            XT_TP_NOTE(XT_TPN_REAP_HELD, tid, 0, 0);
-            ec_unsafe_term(tid, st);
-        }
-        return;
-    }
     XT_TP(XT_TP_TERM_CLOSED, g, tid);
     if (qatomic_read(&g->internal) || ec_is_internal(own, g->tid, g)) {
         /* Its creator registers it before it runs: startup included. */
@@ -1874,6 +1878,22 @@ static void ec_term_other(HANDLE own, DWORD tid, XtGate *me, uint32_t level,
         } else {
             ec_unsafe_term(tid, STATUS_UNSUCCESSFUL);
         }
+    }
+}
+
+static void ec_term_other(HANDLE own, DWORD tid, XtGate *me, uint32_t level,
+                          bool *popped)
+{
+    NTSTATUS st;
+    XtGate *g = xt_gate_for(own, true, &st);
+
+    if (g) {
+        ec_term_gate(own, tid, g, me, level, popped);
+        xt_gate_unpin(g);
+    } else if (st < 0 && !ec_thread_dead(own, 0)) {
+        qatomic_store_release(&ec_reap_held, true);
+        XT_TP_NOTE(XT_TPN_REAP_HELD, tid, 0, 0);
+        ec_unsafe_term(tid, st);
     }
 }
 

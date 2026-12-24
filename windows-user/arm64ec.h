@@ -446,7 +446,7 @@ typedef struct XtGate {
     uint32_t closed;
     uint32_t internal;
     uint32_t ret;
-    uint32_t published;         /* registered: readable by a scan */
+    uint32_t pins;              /* other threads using it (xt_gate_for) */
     uint8_t checking[32];       /* [I]: level I + 1's state (XT_ADM_OUT) */
     uint64_t root_gen;
     XtGateRoot roots[XT_GATE_ROOTS];
@@ -455,6 +455,7 @@ typedef struct XtGate {
     uint64_t create_time;
     HANDLE thread;
     void *rec, *frame;
+    uint32_t next_free;         /* arm64ec-gate.c, gate_free */
 } XtGate;
 
 /*
@@ -534,6 +535,7 @@ XtGate *xt_gate_self_slow(void);
 bool xt_gate_identity(HANDLE h, uint32_t *tid, uint64_t *create_time);
 XtGate *xt_gate_lookup(uint32_t tid, uint64_t create_time);
 XtGate *xt_gate_for(HANDLE h, bool create_closed, NTSTATUS *st);
+void xt_gate_unpin(XtGate *g);
 
 /* The calling thread's gate, installed on its first need. */
 static inline XtGate *xt_gate_self(void)
