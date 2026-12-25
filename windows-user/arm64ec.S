@@ -1153,14 +1153,13 @@ xt_ec_fast_resume:
     eor     x6, x6, x23, lsr #32
     cbnz    x6, .Lfr_decline
 .Lfrl_match:
-    cmp     x10, x9
-    ccmp    x12, x14, #0, eq
+    cmp     x12, x14
     b.ne    .Lfr_decline
 .Lfrl:
     /*
-     * Matched (its key and RSP), in simulation: still kept (an entry
-     * before InSimulation's store gives it up), and no single step coming
-     * in; then from the CPU state in x11.
+     * Matched (its RSP; the key is looked at last), in simulation: still
+     * kept (an entry before InSimulation's store gives it up), and no
+     * single step coming in; then from the CPU state in x11.
      */
     ldr     w10, [x16, #F_KIND]
     cmp     w10, #XT_EC_KEPT_DIRECT_LEAN
@@ -1209,7 +1208,21 @@ xt_ec_fast_resume:
     mov     x23, sp
     mov     x28, x11
     ldr     x17, [x16, #F_FR_NEXT]
+    ldr     x10, [x16, #F_FR_KEY]
     ldur    x13, [x17, #-8]
+    cmp     x10, x9
+    b.eq    5f
+    /*
+     * Another return address than the ring's top: code replaced the one
+     * the call pushed, or jumped to native code from within the call (a
+     * wrapper that returns to an epilogue of its own).  The entry on top
+     * belongs to a call still open and stays, and the dispatcher finds the
+     * code.
+     */
+    sub     x17, x17, #16
+    adrp    x13, xtd_code
+    ldr     x13, [x13, :lo12:xtd_code]
+5:
     mov     x10, x9
     msr     nzcv, x24
     mov     x9, #1
