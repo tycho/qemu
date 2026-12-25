@@ -9189,13 +9189,15 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
          */
         int k = in->d.immediate & (in->ds.prefix & PREFIX_VEX ? 31 : 7);
         int c = k & 3, es = dbl ? 3 : 2, t, t1, t2, inf2;
+        bool self;
 
         if ((k >= 8 && dt_off("fcmpx")) || d < 0 || a < 0 ||
             (o[2].has_ea && o[2].ot != (sz ? lg : MO_128))) {
             return NO(u);
         }
         inf2 = -1;
-        if (k < 8 ? c == 3 : fcmp_nan(k)) {
+        self = c == 3 && k < 8 && a == xreg(&o[2]) && !dt_off("unself");
+        if (k < 8 ? c == 3 && !self : fcmp_nan(k)) {
             inf2 = dbl ? vcache_lit(u, 0xffe0000000000000ull,
                                     0xffe0000000000000ull)
                        : vcache_lit(u, 0xff000000ff000000ull,
@@ -9227,13 +9229,18 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
             return true;
         }
         t = XTD_VT1;
-        if (!sz && c != 3 && !dt_off("cmpdst")) {
+        if (!sz && (c != 3 || self) && !dt_off("cmpdst")) {
             t = r = vdest(u, d);
         }
         emit(u, c == 0 || c == 3 ? a64_fcm(0, sz, dbl, t, dl, l)
                                  : a64_fcm(c == 1 ? 2 : 1, sz, dbl, t, l,
                                            dl));
-        if (c == 3) {
+        if (self) {
+            /* A value with itself: unordered where it isn't equal. */
+            if (k == 3) {
+                emit(u, a64_vnot(t, t));
+            }
+        } else if (c == 3) {
             t1 = vtemp(u, -1);
             t2 = vtemp(u, t1);
             if (u->vfail) {
