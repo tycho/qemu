@@ -474,7 +474,7 @@ static void decline_note(const uint8_t *p, size_t avail)
 
 static struct {
     uint64_t builds, insns, words, recs, landings;
-    uint64_t declined_build, declined_page, full;
+    uint64_t declined_build, declined_page, reasked, full;
     uint64_t activations, entries, faults, crosses, pairs, retired, recentred;
     uint64_t tcg_once;
     uint64_t threads, threads_freed, resident, resident_bounce;
@@ -686,12 +686,58 @@ static XtdProfEnt *prof_ent(XtdProfTab *t, vaddr a, vaddr b, uint32_t cls)
     return NULL;
 }
 
-static void route_tcg(XtdRoute *r, int why)
+static XtdRoute *route_find(vaddr pc, bool insert);
+
+/*
+ * The RIPs route_tcg gave to TCG, for tcg_routes_forget.  Beyond this many,
+ * a new one takes an earlier one's place, which is TCG's for good.  Under
+ * the mmap lock.
+ */
+#define XTD_TCG_PCS     4096
+#define XTD_INSN_MAX    15
+static vaddr xtd_tcg_pcs[XTD_TCG_PCS];
+static unsigned xtd_ntcg_pcs, xtd_tcg_pcs_next;
+
+/* R's RIP is TCG's: until its code at PC changes, or for good if PC is 0. */
+static void route_tcg(XtdRoute *r, vaddr pc, int why)
 {
     if (xtd_route_why) {
         xtd_route_why[r - xtd_routes] = why;
     }
+    if (pc && qatomic_read(&r->host) != XTD_TCG) {
+        if (xtd_ntcg_pcs < XTD_TCG_PCS) {
+            xtd_tcg_pcs[xtd_ntcg_pcs++] = pc;
+        } else {
+            xtd_tcg_pcs[xtd_tcg_pcs_next++ % XTD_TCG_PCS] = pc;
+        }
+    }
     qatomic_store_release(&r->host, XTD_TCG);
+}
+
+/*
+ * The code in [START, LAST] changes, or may be read by units again: the
+ * RIPs there that a build declined are asked about anew.  So is one whose
+ * instruction may go on into the range: it is declined too while the page
+ * it ends in can't be tracked.
+ */
+static void tcg_routes_forget(vaddr start, vaddr last)
+{
+    for (unsigned i = 0; i < xtd_ntcg_pcs;) {
+        vaddr pc = xtd_tcg_pcs[i];
+
+        if (pc <= last && (pc >= start ||
+                           start - pc < XTD_INSN_MAX)) {
+            XtdRoute *r = route_find(pc, false);
+
+            if (r && qatomic_read(&r->host) == XTD_TCG) {
+                qatomic_store_release(&r->host, 0);
+                xtd_stats.reasked++;
+            }
+            xtd_tcg_pcs[i] = xtd_tcg_pcs[--xtd_ntcg_pcs];
+        } else {
+            i++;
+        }
+    }
 }
 
 static int xtd_poll_off(void)
@@ -2091,13 +2137,13 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
                  (xtd_npcs + 1 + v->nland + v->njoin) * sizeof(*xtd_pcs),
                  PAGE_READWRITE)) {
         xtd_stats.full++;
-        route_tcg(r, XTD_END_FULL);
+        route_tcg(r, 0, XTD_END_FULL);
         return XTD_TCG;
     }
     dst = (uint32_t *)(xtd_code + at);
     if (!view_emit(dst, v)) {
         xtd_stats.full++;
-        route_tcg(r, XTD_END_FULL);
+        route_tcg(r, 0, XTD_END_FULL);
         return XTD_TCG;
     }
     qatomic_store_release(&xtd_code_used, at + need);
@@ -2959,7 +3005,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
         xtd_stats.declined_build++;
         xtd_stats.why[!strcmp(b.why, "entry") ? 0 : !strcmp(b.why, "size")
                       ? 1 : 2]++;
-        route_tcg(r, !strcmp(b.why, "entry") ? XTD_END_ENTRY :
+        route_tcg(r, pc, !strcmp(b.why, "entry") ? XTD_END_ENTRY :
                   !strcmp(b.why, "size") ? XTD_END_SIZE : XTD_END_OTHER);
         return XTD_TCG;
     }
@@ -3405,6 +3451,7 @@ static void direct_invalidate(vaddr start, vaddr last)
                      (ui->retired && !ui->resident));
         }
     }
+    tcg_routes_forget(start, last);
     /* No core follows a link into the retired units after this. */
     link_sync(&y, false);
     if (any) {
@@ -3445,13 +3492,14 @@ static void make_resident(XtdUnitInfo *ui, bool bounce)
         link_sync(&y, false);
         ui->retired = true;
         for (unsigned k = 0; k < ui->npcs; k++) {
-            XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+            vaddr pc = xtd_pcs[ui->pcs + k];
+            XtdRoute *r = route_find(pc, false);
 
             if (r) {
                 uintptr_t h = qatomic_read(&r->host);
 
                 if (h >= ui->start && h < ui->end) {
-                    route_tcg(r, XTD_END_RESIDENT);
+                    route_tcg(r, pc, XTD_END_RESIDENT);
                 }
             }
         }
@@ -3531,7 +3579,7 @@ static void decline(vaddr pc)
         direct_invalidate(pc, pc);
         r = route_find(pc, true);
         if (r) {
-            route_tcg(r, XTD_END_DECLINED);
+            route_tcg(r, 0, XTD_END_DECLINED);
         }
     }
 }
@@ -4368,8 +4416,9 @@ void xt_direct_print_stats(void)
     fprintf(stderr, "direct: units %" PRIu64 " (guest insns %" PRIu64
             ", words %" PRIu64 ", records %" PRIu64 ", landings %" PRIu64
             "); declined: by the build %" PRIu64 " (entry %" PRIu64
-            ", size %" PRIu64 ", other %" PRIu64 "), by the page %" PRIu64
-            ", full %" PRIu64 "; activations %" PRIu64 " (in cpu_exec %"
+            ", size %" PRIu64 ", other %" PRIu64 "; asked again %" PRIu64
+            "), by the page %" PRIu64 ", full %" PRIu64
+            "; activations %" PRIu64 " (in cpu_exec %"
             PRIu64 "), unit entries %"
             PRIu64 "; faults %" PRIu64 " (crossings %" PRIu64 ", pairs %" PRIu64
             "); to TCG once %"
@@ -4381,6 +4430,7 @@ void xt_direct_print_stats(void)
             xtd_stats.builds, xtd_stats.insns, xtd_stats.words,
             xtd_stats.recs, xtd_stats.landings, xtd_stats.declined_build,
             xtd_stats.why[0], xtd_stats.why[1], xtd_stats.why[2],
+            xtd_stats.reasked,
             xtd_stats.declined_page, xtd_stats.full, xtd_stats.activations,
             xtd_stats.exec_activations,
             xtd_stats.entries, xtd_stats.faults, xtd_stats.crosses,

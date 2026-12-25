@@ -805,8 +805,11 @@ void qemu_plugin_user_exit(void)
             }
         }
     }
-    CPU_FOREACH(cpu) {
-        qemu_plugin_disable_mem_helpers(cpu);
+    /* An exclusive section doesn't keep a thread from exiting. */
+    WITH_RCU_READ_LOCK_GUARD() {
+        CPU_FOREACH(cpu) {
+            qemu_plugin_disable_mem_helpers(cpu);
+        }
     }
     qemu_rec_mutex_unlock(&plugin.lock);
 
