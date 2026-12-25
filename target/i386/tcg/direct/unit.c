@@ -13526,16 +13526,16 @@ static bool fusable(XtdUnit *u, int i)
         if (o->unit == X86_OP_INT && !o->has_ea && o->n == d->n) {
             continue;
         }
+        if (o->has_ea &&
+            (nx->d.mem.base == d->n || nx->d.mem.index == d->n)) {
+            return false;       /* also where an immediate follows it */
+        }
         other = k;
     }
     if (other > 0) {
         const X86DecodedOp *o = &nx->d.op[other];
 
         if (o->unit == X86_OP_INT && !o->has_ea && o->n == d->n) {
-            return false;
-        }
-        if (o->has_ea &&
-            (nx->d.mem.base == d->n || nx->d.mem.index == d->n)) {
             return false;
         }
     }
