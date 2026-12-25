@@ -8555,7 +8555,14 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
             int r2 = stack_pair(u, in, i, r);
 
             if (r2 >= 0) {
-                /* POP r; POP r2: r from the lower address. */
+                /*
+                 * POP r; POP r2: r from the lower address.  What
+                 * deferred_before did for r, for r2.
+                 */
+                if (u->dfr && (r2 == u->dfr_a || r2 == u->dfr_b ||
+                               r2 == u->dfr_res)) {
+                    materialize_why(u, MAT_CLOBBER);
+                }
                 record_replay(u);
                 emit(u, a64_ldp_post(r, r2, XTD_RSP, 16));
                 u->skip_next = true;
