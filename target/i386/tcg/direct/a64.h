@@ -1229,6 +1229,15 @@ static inline uint32_t a64_usdot(int rd, int rn, int rm)
     return 0x4e809c00 | (rm << 16) | (rn << 5) | rd;
 }
 
+/*
+ * UABDL, or UABAL (ACC), Vd.8h, Vn.8b, Vm.8b: the low bytes' absolute
+ * differences, or Vd plus them
+ */
+static inline uint32_t a64_uabdl(bool acc, int rd, int rn, int rm)
+{
+    return (acc ? 0x2e205000 : 0x2e207000) | (rm << 16) | (rn << 5) | rd;
+}
+
 /* UMINV Sd, Vn.4s: the least word, the rest of Vd zeroed */
 static inline uint32_t a64_uminv_4s(int rd, int rn)
 {

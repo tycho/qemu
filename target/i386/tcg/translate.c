@@ -5691,7 +5691,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_PHADDW, XTD_PHADDW }, { gen_PHADDD, XTD_PHADDD },
         { gen_PHSUBW, XTD_PHSUBW }, { gen_PHSUBD, XTD_PHSUBD },
         { gen_PHADDSW, XTD_PHADDSW }, { gen_PHSUBSW, XTD_PHSUBSW },
-        { gen_VPHMINPOSUW, XTD_PHMINPOSUW },
+        { gen_VPHMINPOSUW, XTD_PHMINPOSUW }, { gen_VMPSADBW, XTD_MPSADBW },
         { gen_VPSLLV, XTD_PSLLV }, { gen_VPSRLV, XTD_PSRLV },
         { gen_VPSRAV, XTD_PSRAV },
         { gen_VPBLENDW, XTD_PBLENDW }, { gen_VBLENDPS, XTD_BLENDPS },

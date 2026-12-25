@@ -251,6 +251,7 @@ typedef enum XtdOp {
     XTD_BLENDVPS,       /* by the mask's sign bits: XMM0, or VEX's fourth */
     XTD_BLENDVPD,
     XTD_PBLENDVB,
+    XTD_MPSADBW,
     XTD_PMOVSXBW,       /* PMOVSX BW, BD, BQ, WD, WQ, DQ; then PMOVZX */
     XTD_PMOVSXBD,
     XTD_PMOVSXBQ,

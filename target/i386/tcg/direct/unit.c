@@ -2461,7 +2461,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *def = xbit(d);
         *use = xbit(xreg(&o[1]));
         break;
-    case XTD_PMULLW ... XTD_PBLENDVB:
+    case XTD_PMULLW ... XTD_MPSADBW:
         *def = xbit(d);
         *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2])) |
                (in->op >= XTD_BLENDVPS ? xbit(0) : 0);
@@ -9905,6 +9905,7 @@ static bool vself_idiom(XtdUnit *u, int op, int rd, int rn, int rm)
  * one doesn't raise #GP.
  */
 static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex);
+static bool avx_mpsad(XtdUnit *u, XtdInsn *in, bool vex);
 static bool avx_ptest(XtdUnit *u, XtdInsn *in, bool vex);
 static bool lower_pcmpstri(XtdUnit *u, XtdInsn *in);
 static bool avx_pmovx(XtdUnit *u, XtdInsn *in, bool vex);
@@ -10604,6 +10605,8 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
     }
     case XTD_MOVSS_LD ... XTD_FMA_LAST:
         return lower_fp(u, in) && !u->vfail;
+    case XTD_MPSADBW:
+        return avx_mpsad(u, in, false);
     case XTD_PMULLW ... XTD_PBLENDVB:
         return avx_binop(u, in, false);
     case XTD_PMOVSXBW ... XTD_PMOVZXDQ:
@@ -11343,6 +11346,90 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
         lane_op(u, in, dh, ah, bh, XTD_VT1, k1 >= 0 ? k1 : k, t2, 1);
         ydone(u, d, dh);
     } else if (vex) {
+        yzero(u, d);
+    }
+    return !u->vfail;
+}
+
+/*
+ * A lane of MPSADBW into ACC: each word the sum of the absolute differences
+ * of four adjacent bytes of RN, from the lane's offset on, and RM's selected
+ * dword.  IMM has the lane's three bits; T and T2 scratches.
+ */
+static void mpsad_lane(XtdUnit *u, int acc, int rn, int rm, unsigned imm,
+                       int t, int t2)
+{
+    int off = imm & 4;
+
+    for (int j = 0; j < 4; j++) {
+        int n = rn;
+
+        if (off + j) {
+            emit(u, a64_ext(t, rn, rn, off + j));
+            n = t;
+        }
+        emit(u, a64_dupv(0, t2, rm, (imm & 3) * 4 + j));
+        emit(u, a64_uabdl(j > 0, acc, n, t2));
+    }
+}
+
+static bool avx_mpsad(XtdUnit *u, XtdInsn *in, bool vex)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = vex && in->ds.vex_l;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int base, off, bl, r, t, t2, acc;
+
+    /* The three scratches are kept apart by the reservations of yhold. */
+    if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) || dt_off("mpsad") ||
+        !u->yhold) {
+        return NO(u);
+    }
+    if (!vex) {
+        u->vstamp++;
+        u->vfail = false;
+    }
+    vconv(u, a, VF_X);
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        bl = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, y, &base, &off)) {
+            return NO(u);
+        }
+        yload(u, y, XTD_VT0, XTD_VT1, base, off);
+        bl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    r = vdest(u, d);
+    t = vtemp(u, r);
+    t2 = vtemp(u, r);
+    acc = vtemp(u, r);
+    if (u->vfail) {
+        return NO(u);
+    }
+    mpsad_lane(u, acc, u->vs.x[a].loc, bl, in->d.immediate, t, t2);
+    if (y) {
+        int ah = yr(u, a, XTD_VT0), bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
+        int dh;
+
+        if (u->vfail) {
+            return NO(u);
+        }
+        /* d's lower half only now: a and b may be d, for which yr asks. */
+        emit(u, a64_vmov(r, acc));
+        vwrite(u, d, r, VF_X);
+        mpsad_lane(u, acc, ah, bh, in->d.immediate >> 3, t, t2);
+        dh = yw(u, d, XTD_VT0);
+        emit(u, a64_vmov(dh, acc));
+        ydone(u, d, dh);
+        return !u->vfail;
+    }
+    emit(u, a64_vmov(r, acc));
+    vwrite(u, d, r, VF_X);
+    if (vex) {
         yzero(u, d);
     }
     return !u->vfail;
@@ -13033,6 +13120,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PUNPCKLBW ... XTD_POR:
     case XTD_PMULLW ... XTD_PBLENDVB:
         return avx_binop(u, in, true);
+    case XTD_MPSADBW:
+        return avx_mpsad(u, in, true);
     case XTD_SHUF:
         if (!dt_off("imgml")) {
             return avx_binop(u, in, true);
