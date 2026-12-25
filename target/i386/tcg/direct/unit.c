@@ -12729,7 +12729,9 @@ static bool dt_off(const char *name)
 /*
  * A NOP; PREFETCH (0F 18 /0-/3, and 0F 0D's 3DNow! and PREFETCHW forms)
  * as PRFUM with the same hint: T0, T1, T2 to L1, L2, L3, NTA streaming,
- * PREFETCHW for a store.  A prefetch never faults, so it needs no record;
+ * PREFETCHW, which allocators issue ahead of memory they fill in order,
+ * a NOP: the host's own prefetcher does as much for less.  A prefetch never
+ * faults, so it needs no record;
  * an address the units don't form (32-bit, a segment) stays a NOP.  Among
  * the NOPs the opcode's low byte is enough: 18 and 0D are 0F's alone.
  */
@@ -12746,6 +12748,9 @@ static bool lower_nop(XtdUnit *u, XtdInsn *in)
     if (in->d.b == 0x18 && reg < 4) {                 /* 0F 18 */
         prfop = pld[reg];
     } else if (in->d.b == 0x0d) {                      /* 0F 0D */
+        if ((reg == 1 || reg == 2) && !dt_off("noprfw")) {
+            return true;
+        }
         prfop = reg == 1 || reg == 2 ? 0x10 : 0;     /* PSTL1KEEP, PLDL1KEEP */
     } else {
         return true;
