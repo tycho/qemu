@@ -747,14 +747,22 @@ static CPUState *xt_spare_cpu;
  *     loops it would otherwise use;
  *   - LA57 and what only AMD's CPUs have, 3DNow! and SSE4a among it.
  *
- * What programs are told of the CPU beside its features is one Intel CPU's,
- * with the max model and in WOW64: Alder Lake's P-cores.  Programs choose
- * code by the vendor, family and model as well as by the features, and take
- * a vendor's CPU without what its family has for a broken or a virtual one.
- * The speed is ours, and so is the name.
+ * What programs are told of the CPU beside its features is an Intel CPU's,
+ * with the max model and in WOW64.  Programs choose code by the vendor,
+ * family and model as well as by the features, and take a vendor's CPU
+ * without what its family has for a broken or a virtual one.  The vendor:
+ * compilers and JITs use narrower vectors or older code for some of AMD's
+ * families.  The model, Haswell's: the first Intel one with AVX2, FMA and
+ * BMI2, and so in every table that names models, where a later one may
+ * lead to the oldest code there is (GMP's) or to workarounds for its
+ * E-cores (Java's).  Newer models' routines also use ADCX and ADOX, two
+ * carry chains at once, which cost more than ADC's one here: the host has
+ * a single carry flag.  The caches in leaf 4, Alder Lake's P-cores', are
+ * nearer to the hosts' than Haswell's.  The speed is ours, and so is the
+ * name.
  */
 #define XT_CPU_IDENTITY                                                 \
-    "vendor=GenuineIntel,family=6,model=151,stepping=2,"                \
+    "vendor=GenuineIntel,family=6,model=60,stepping=3,"                 \
     "level=0x20,xlevel=0x80000008,x-force-cpuid-0x1f=on"
 #ifdef TARGET_X86_64
 #define XT_CPU_X64                                                      \
