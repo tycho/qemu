@@ -4866,10 +4866,32 @@ static bool lower_imul(XtdUnit *u, XtdInsn *in, int i)
     uint64_t av, bv;
     XtdInsn *nx = i + 1 < u->n ? &u->insn[i + 1] : NULL;
 
-    if (r < 0 || ot < MO_32 ||
+    if (r < 0 || (ot < MO_32 && dt_off("w16")) ||
         !operand(u, in, 1, XTD_T1, &a, &aimm, &av) || aimm ||
         !operand(u, in, 2, XTD_T2, &b, &bimm, &bv)) {
         return NO(u);
+    }
+    if (ot == MO_16) {
+        /* The words sign-extended: CF = OF = the product isn't one. */
+        bool cf = in->flive & in->fdef & (F_C | F_O);
+
+        if (bimm) {
+            b = const_reg(u, XTD_T2, (uint32_t)(int16_t)bv);
+        } else if (cf) {
+            emit(u, a64_bitfield(0, false, XTD_T2, b, 0, 15));
+            b = XTD_T2;
+        }
+        if (cf) {
+            emit(u, a64_bitfield(0, false, XTD_T1, a, 0, 15));
+            a = XTD_T1;
+        }
+        emit(u, a64_madd(false, XTD_T3, a, b, A64_ZR));
+        if (cf) {
+            emit(u, a64_addsub_x(3, false, A64_ZR, XTD_T3, XTD_T3, 5));
+            emit(u, a64_ccmp_i(true, A64_ZR, 1, 3, A64_EQ));
+            u->c_normal = true;
+        }
+        return write_reg(u, in, in->d.op[0].n, ot, XTD_T3);
     }
     if (bimm) {
         b = const_reg(u, XTD_T2, ot == MO_32 ? (uint32_t)bv : bv);
@@ -5255,7 +5277,7 @@ static bool lower_bt(XtdUnit *u, XtdInsn *in)
     if (o1->has_ea && o2->unit != X86_OP_IMM) {
         return lower_bt_mem(u, in);
     }
-    if (ot < MO_32) {
+    if (ot < MO_32 && dt_off("w16")) {
         return NO(u);
     }
     if (!operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
@@ -5266,10 +5288,14 @@ static bool lower_bt(XtdUnit *u, XtdInsn *in)
         return true;
     }
     if (bimm) {
-        unsigned bit = bval & (sf ? 63 : 31);
+        unsigned bit = bval & ((8 << ot) - 1);
 
         emit(u, a64_bitfield(2, sf, XTD_T3, a, bit, bit));
     } else {
+        if (ot == MO_16) {
+            emit(u, a64_bitfield(2, false, XTD_T2, b, 0, 3));
+            b = XTD_T2;
+        }
         emit(u, a64_shiftv(1, sf, XTD_T3, a, b));
     }
     emit(u, a64_rmif(XTD_T3, 63, 2));
