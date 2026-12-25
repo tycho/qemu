@@ -7754,8 +7754,9 @@ static bool lower_shift(XtdUnit *u, XtdInsn *in)
     r = greg(u, in, in->d.op[0].n, ot);
     src = r == u->fuse_reg ? u->fuse_src : r;   /* a MOV fused into it */
     if (cnt == 0) {
-        if (ot == MO_32) {
-            emit(u, a64_mov_r(false, r, src));
+        /* The zero extension, and the MOV fused into it. */
+        if (ot == MO_32 || src != r) {
+            emit(u, a64_mov_r(sf, r, src));
         }
         return true;
     }
