@@ -2357,7 +2357,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
          * Three operands: operand 0 written, 1 and 2 read (an FMA's and a
          * dot product's 0 too).
          */
-        *def = in->op == XTD_VZEROUPPER ? 0 : xbit(d);
+        *def = in->op != XTD_VZEROUPPER ? xbit(d) : in->ds.vex_l ? 0xffff : 0;
         *use = xbit(xreg(&o[1])) | xbit(xreg(&o[2]));
         if (in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ) {
             /* The mask (operand 1) is cleared; the index is VSIB's. */
@@ -11568,7 +11568,10 @@ static void perm2_src(XtdUnit *u, int t, unsigned sel, int a, int b,
     }
 }
 
-/* The AVX-only forms: VZEROUPPER, the 128-bit lane moves, broadcasts. */
+/*
+ * The AVX-only forms: VZEROUPPER and VZEROALL, the 128-bit lane moves,
+ * broadcasts.
+ */
 static bool avx_only(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = in->d.op;
@@ -11579,10 +11582,15 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
 
     switch (in->op) {
     case XTD_VZEROUPPER:
-        if (y) {
-            return NO(u);       /* VZEROALL */
+        if (y && (u->c32 || dt_off("vzeroall"))) {
+            return NO(u);
         }
         for (int n = 0; n < 16; n++) {
+            if (y) {
+                r = vdest(u, n);        /* VZEROALL */
+                emit(u, a64_movi16b(r, 0));
+                vwrite(u, n, r, VF_X);
+            }
             yzero(u, n);
         }
         return !u->vfail;
