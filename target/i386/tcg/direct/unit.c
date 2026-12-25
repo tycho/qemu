@@ -4274,16 +4274,18 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
 }
 
 /*
- * LOCK XADD [m], r: LOCK ADD's atomic and flags, the old value in T1, then
- * into r.  The other forms (and a byte register) are TCG's.
+ * XADD [m], r: ADD's to memory, with LOCK its atomic, and its flags, the old
+ * value in T1, then into r.  The other forms (and a byte register) are
+ * TCG's.
  */
 static bool lower_xadd(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *r = &in->d.op[2];
     MemOp ot = in->d.op[0].ot;
 
-    if (!(in->ds.prefix & PREFIX_LOCK) || !in->d.op[0].has_ea ||
-        ot == MO_8 || r->unit != X86_OP_INT || r->has_ea) {
+    if ((!(in->ds.prefix & PREFIX_LOCK) && dt_off("xadd")) ||
+        !in->d.op[0].has_ea || ot == MO_8 || r->unit != X86_OP_INT ||
+        r->has_ea) {
         return NO(u);
     }
     if (!lower_alu_rmw(u, in, XTD_ADD, ot, in->flive & in->fdef)) {
