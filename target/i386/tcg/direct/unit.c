@@ -6846,6 +6846,11 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
 {
     MemOp ot = in->d.op[1].ot;
     bool sf = ot == MO_64, sgn = in->op == XTD_IDIV;
+    int i = in - u->insn;
+    /* Right after CQO or CDQ: the high half is the low one's sign. */
+    bool ext = sgn && i && !in->join && !in->landing &&
+               u->insn[i - 1].ft == i && u->insn[i - 1].op == XTD_CWD &&
+               u->insn[i - 1].d.op[0].ot == ot && !dt_off("signdx");
     int ax = xtd_gpr[R_EAX], dx = xtd_gpr[R_EDX], b;
     bool bimm;
     uint64_t bval;
@@ -6909,6 +6914,19 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
         return write_reg(u, in, R_EAX, MO_16, XTD_K) &&
                write_reg(u, in, R_EDX, MO_16, XTD_T2);
     }
+    if (!sf && ext) {
+        self_exit(u, in, 1, a64_cb(false, false, b, 0));
+        /* INT32_MIN / -1: (b + 1) | (EAX ^ INT32_MIN) is zero. */
+        a64_limm(1u << 31, false, &enc);
+        emit(u, a64_addsub_i(0, false, XTD_T2, b, 1, false));
+        emit(u, a64_logic_i(2, false, XTD_T3, ax, enc));
+        emit(u, a64_logic_r(1, false, XTD_T2, XTD_T2, XTD_T3));
+        self_exit(u, in, 1, a64_cb(false, false, XTD_T2, 0));
+        emit(u, a64_div(true, false, XTD_T2, ax, b));
+        emit(u, a64_msub(false, dx, XTD_T2, b, ax));
+        emit(u, a64_mov_r(false, ax, XTD_T2));
+        return true;
+    }
     if (!sf) {
         /* T2 = EDX:EAX; T3 the divisor, zero- or sign-extended. */
         emit(u, sgn ? a64_bitfield(0, true, XTD_T3, b, 0, 31)
@@ -6935,10 +6953,10 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
         emit(u, a64_mov_r(false, dx, XTD_T2));
         return true;
     }
-    if (sgn) {
+    if (sgn && !ext) {
         emit(u, a64_logic_rs(2, true, XTD_T2, dx, ax, A64_ASR, 63));
         self_exit(u, in, 1, a64_cb(true, true, XTD_T2, 0));
-    } else {
+    } else if (!sgn) {
         self_exit(u, in, 1, a64_cb(true, true, dx, 0));
     }
     self_exit(u, in, 1, a64_cb(false, true, b, 0));
