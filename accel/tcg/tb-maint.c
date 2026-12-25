@@ -778,8 +778,11 @@ void tb_flush__exclusive_or_serial(void)
     assert(!runstate_is_running() ||
            (current_cpu && cpu_in_serial_context(current_cpu)));
 
-    CPU_FOREACH(cpu) {
-        tcg_flush_jmp_cache(cpu);
+    /* A thread that is exiting frees its CPU and jump cache meanwhile. */
+    WITH_RCU_READ_LOCK_GUARD() {
+        CPU_FOREACH(cpu) {
+            tcg_flush_jmp_cache(cpu);
+        }
     }
 
     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
