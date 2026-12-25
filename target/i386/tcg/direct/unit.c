@@ -11135,9 +11135,17 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         /*
          * Each element by RM's, unsigned; Z holds the element size in each
          * (VPSRAV's: one less).  Dwords: USHL/SSHL by the count clamped to
-         * it, negated for a right shift.  Quadwords (VPSLLV): USHL by the
-         * count's low byte, zeroed where the count is above 63.
+         * it, negated for a right shift.  Quadwords (VPSLLV, VPSRLV): USHL
+         * by the count's low byte, or its negation's, zeroed where the count
+         * is above 63.
          */
+        if (in->ds.vex_w && op == XTD_PSRLV) {
+            emit(u, a64_neg_2d(t2, rm));
+            emit(u, a64_vshl(true, 3, t2, rn, t2));
+            emit(u, a64_cmgt(true, 3, rd, rm, z));
+            emit(u, a64_vbic(rd, t2, rd));
+            break;
+        }
         if (in->ds.vex_w) {
             emit(u, a64_cmgt(true, 3, t2, rm, z));
             emit(u, a64_vshl(true, 3, rd, rn, rm));
@@ -11262,7 +11270,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
         o[2].ot != (y && !shiftr ? MO_256 : MO_128) ||
         ((aes || in->op == XTD_AESIMC) && !(cpuinfo & CPUINFO_AES)) ||
         (in->op == XTD_PCLMULQDQ && !(cpuinfo & CPUINFO_PMULL)) ||
-        (in->op == XTD_PSRLV && in->ds.vex_w)) {
+        (in->op == XTD_PSRLV && in->ds.vex_w && dt_off("srlvq"))) {
         return NO(u);
     }
     if (!vex) {

@@ -1138,6 +1138,12 @@ static inline uint32_t a64_neg_4s(int rd, int rn)
     return 0x6ea0b800 | (rn << 5) | rd;
 }
 
+/* NEG Vd.2d, Vn.2d */
+static inline uint32_t a64_neg_2d(int rd, int rn)
+{
+    return 0x6ee0b800 | (rn << 5) | rd;
+}
+
 /* URHADD, 128-bit: each element (a + b + 1) >> 1, of 8 << SIZE bits */
 static inline uint32_t a64_urhadd(int size, int rd, int rn, int rm)
 {
