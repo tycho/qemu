@@ -510,7 +510,7 @@ XTEXPORT void WINAPI BTCpuThreadTerm(HANDLE thread, LONG code)
     HANDLE own;
     DWORD tid;
     XtThread *t;
-    bool began;
+    bool began, own_exit;
 
     /* wow64.dll names the calling thread with a null handle. */
     tid = xt_terminated_thread(thread, &teb, &own);
@@ -518,10 +518,11 @@ XTEXPORT void WINAPI BTCpuThreadTerm(HANDLE thread, LONG code)
         return;
     }
     t = xt_tls_ready() ? xt_self : NULL;
+    own_exit = t && tid == t->tid;
     xt_enter();
     began = xt_adapter_begin();
     xt_reap();
-    if (t && tid == t->tid) {
+    if (own_exit) {
         xt_thread_free(t);
     }
     xt_adapter_end(began);
@@ -530,7 +531,7 @@ XTEXPORT void WINAPI BTCpuThreadTerm(HANDLE thread, LONG code)
      * allocations after this one (ntdll's exit may notify) start a new
      * one.
      */
-    if (t && tid == t->tid) {
+    if (own_exit) {
         xt_crt_thread_fini();
     }
     if (tid != GetCurrentThreadId()) {

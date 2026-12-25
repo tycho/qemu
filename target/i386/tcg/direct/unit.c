@@ -322,6 +322,8 @@ typedef struct XtdUnit {
     XtdVState jv[XTD_MAX_INSNS];    /* by insn: a join's state */
     XtdVState bst[XTD_MAX_INSNS];   /* by insn: the state a back edge brings */
     bool bst_set[XTD_MAX_INSNS];
+    /* Per XMM: the round key still to be added to it (aes_defer), or -1. */
+    int8_t aes_key[16];
     /* Loop heads' states, kept across recompilations, by guest PC. */
     vaddr jst_pc[32];
     XtdVState jst[32];
@@ -6846,6 +6848,11 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
 {
     MemOp ot = in->d.op[1].ot;
     bool sf = ot == MO_64, sgn = in->op == XTD_IDIV;
+    int i = in - u->insn;
+    /* Right after CQO or CDQ: the high half is the low one's sign. */
+    bool ext = sgn && i && !in->join && !in->landing &&
+               u->insn[i - 1].ft == i && u->insn[i - 1].op == XTD_CWD &&
+               u->insn[i - 1].d.op[0].ot == ot && !dt_off("signdx");
     int ax = xtd_gpr[R_EAX], dx = xtd_gpr[R_EDX], b;
     bool bimm;
     uint64_t bval;
@@ -6909,6 +6916,19 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
         return write_reg(u, in, R_EAX, MO_16, XTD_K) &&
                write_reg(u, in, R_EDX, MO_16, XTD_T2);
     }
+    if (!sf && ext) {
+        self_exit(u, in, 1, a64_cb(false, false, b, 0));
+        /* INT32_MIN / -1: (b + 1) | (EAX ^ INT32_MIN) is zero. */
+        a64_limm(1u << 31, false, &enc);
+        emit(u, a64_addsub_i(0, false, XTD_T2, b, 1, false));
+        emit(u, a64_logic_i(2, false, XTD_T3, ax, enc));
+        emit(u, a64_logic_r(1, false, XTD_T2, XTD_T2, XTD_T3));
+        self_exit(u, in, 1, a64_cb(false, false, XTD_T2, 0));
+        emit(u, a64_div(true, false, XTD_T2, ax, b));
+        emit(u, a64_msub(false, dx, XTD_T2, b, ax));
+        emit(u, a64_mov_r(false, ax, XTD_T2));
+        return true;
+    }
     if (!sf) {
         /* T2 = EDX:EAX; T3 the divisor, zero- or sign-extended. */
         emit(u, sgn ? a64_bitfield(0, true, XTD_T3, b, 0, 31)
@@ -6935,10 +6955,10 @@ static bool lower_div(XtdUnit *u, XtdInsn *in)
         emit(u, a64_mov_r(false, dx, XTD_T2));
         return true;
     }
-    if (sgn) {
+    if (sgn && !ext) {
         emit(u, a64_logic_rs(2, true, XTD_T2, dx, ax, A64_ASR, 63));
         self_exit(u, in, 1, a64_cb(true, true, XTD_T2, 0));
-    } else {
+    } else if (!sgn) {
         self_exit(u, in, 1, a64_cb(true, true, dx, 0));
     }
     self_exit(u, in, 1, a64_cb(false, true, b, 0));
@@ -9171,13 +9191,15 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
          */
         int k = in->d.immediate & (in->ds.prefix & PREFIX_VEX ? 31 : 7);
         int c = k & 3, es = dbl ? 3 : 2, t, t1, t2, inf2;
+        bool self;
 
         if ((k >= 8 && dt_off("fcmpx")) || d < 0 || a < 0 ||
             (o[2].has_ea && o[2].ot != (sz ? lg : MO_128))) {
             return NO(u);
         }
         inf2 = -1;
-        if (k < 8 ? c == 3 : fcmp_nan(k)) {
+        self = c == 3 && k < 8 && a == xreg(&o[2]) && !dt_off("unself");
+        if (k < 8 ? c == 3 && !self : fcmp_nan(k)) {
             inf2 = dbl ? vcache_lit(u, 0xffe0000000000000ull,
                                     0xffe0000000000000ull)
                        : vcache_lit(u, 0xff000000ff000000ull,
@@ -9209,13 +9231,18 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
             return true;
         }
         t = XTD_VT1;
-        if (!sz && c != 3 && !dt_off("cmpdst")) {
+        if (!sz && (c != 3 || self) && !dt_off("cmpdst")) {
             t = r = vdest(u, d);
         }
         emit(u, c == 0 || c == 3 ? a64_fcm(0, sz, dbl, t, dl, l)
                                  : a64_fcm(c == 1 ? 2 : 1, sz, dbl, t, l,
                                            dl));
-        if (c == 3) {
+        if (self) {
+            /* A value with itself: unordered where it isn't equal. */
+            if (k == 3) {
+                emit(u, a64_vnot(t, t));
+            }
+        } else if (c == 3) {
             t1 = vtemp(u, -1);
             t2 = vtemp(u, t1);
             if (u->vfail) {
@@ -9733,6 +9760,49 @@ static bool sse_insertps(XtdUnit *u, XtdInsn *in)
     return !u->vfail;
 }
 
+/*
+ * Whether the round key XMM K, the last step of instruction IN (an AES
+ * round or a PXOR into XMM D), can be left to the next AES round on D: Arm's
+ * AESE and AESD add a key first, where x86's rounds add it last.  Only over
+ * AES rounds and PXORs of registers, which neither fault nor leave the unit,
+ * so nothing can see D without its key: up to the round, none may name D or
+ * write K.  Of 128 bits, IN too: the round may keep D's upper half.
+ */
+static bool aes_defer(XtdUnit *u, const XtdInsn *in, int d, int k)
+{
+    int i = in - u->insn;
+
+    if (k < 0 || k == d || !(cpuinfo & CPUINFO_AES) ||
+        ((in->ds.prefix & PREFIX_VEX) && in->ds.vex_l) || dt_off("aeschain")) {
+        return false;
+    }
+    for (int j = i + 1; j < u->n && j <= i + 32; j++) {
+        const XtdInsn *nx = &u->insn[j];
+        const X86DecodedOp *o = nx->d.op;
+        bool aes = nx->op >= XTD_AESENC && nx->op <= XTD_AESDECLAST;
+        int nd, na, nb;
+
+        if (u->insn[j - 1].ft != j || nx->join || nx->landing ||
+            (!aes && nx->op != XTD_PXOR) || nx->vfused ||
+            ((nx->ds.prefix & PREFIX_VEX) && nx->ds.vex_l)) {
+            return false;
+        }
+        nd = xreg(&o[0]);
+        na = xreg(&o[1]);
+        nb = xreg(&o[2]);
+        if (nd < 0 || na < 0 || nb < 0) {
+            return false;
+        }
+        if (aes && na == d) {
+            return nd == d && nb != d;
+        }
+        if (nd == d || na == d || nb == d || nd == k) {
+            return false;
+        }
+    }
+    return false;
+}
+
 static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o = in->d.op;
@@ -9931,6 +10001,10 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         }
         vconv(u, d, want);
         vconv(u, s, want);
+        if (in->op == XTD_PXOR && want == VF_X && aes_defer(u, in, d, s)) {
+            u->aes_key[d] = s;
+            break;
+        }
         r = vdest(u, d);
         emit(u, a64_v3(in->op == XTD_PXOR ? 2 : 3, r, u->vs.x[d].loc,
                        u->vs.x[s].loc));
@@ -10648,8 +10722,9 @@ static void lane_op(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
 /*
  * The multiplies, the AES rounds and PALIGNR: RD = RN OP RM, T2 a free
  * register (none of the three), Z the zero constant.  x86's AESENC is
- * MixColumns(SubBytes(ShiftRows(s))) ^ k: Arm's AESE with a zero key, then
- * AESMC, then the key; the decryption likewise by AESD and AESIMC.
+ * MixColumns(SubBytes(ShiftRows(s))) ^ k: Arm's AESE with a zero key (or
+ * the one the round before left: Z then), then AESMC, then the key; the
+ * decryption likewise by AESD and AESIMC.
  */
 static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
                      int z, int t2)
@@ -10698,13 +10773,21 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         break;
     case XTD_AESENC ... XTD_AESDECLAST: {
         bool dec = op >= XTD_AESDEC;
+        int d = xreg(&in->d.op[0]), k = xreg(&in->d.op[2]);
+        int t = rd == rm || dt_off("aeschain") ? t2 : rd;
 
-        emit(u, a64_vmov(t2, rn));
-        emit(u, a64_aes(dec, t2, z));
-        if (op == XTD_AESENC || op == XTD_AESDEC) {
-            emit(u, a64_aes(dec ? 3 : 2, t2, t2));
+        if (t != rn) {
+            emit(u, a64_vmov(t, rn));
         }
-        emit(u, a64_v3(2, rd, t2, rm));
+        emit(u, a64_aes(dec, t, z));
+        if (op == XTD_AESENC || op == XTD_AESDEC) {
+            emit(u, a64_aes(dec ? 3 : 2, t, t));
+        }
+        if (t == rd && aes_defer(u, in, d, k)) {
+            u->aes_key[d] = k;
+        } else {
+            emit(u, a64_v3(2, rd, t, rm));
+        }
         break;
     }
     case XTD_PMAXSB ... XTD_PMINUD: {
@@ -10915,7 +10998,7 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     bool one = in->op >= XTD_PABSB && in->op <= XTD_AESIMC;
     unsigned i8 = in->d.immediate & 0xff;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
-    int k = -1, k1 = -1, t2 = -1, m = -1, base, off, al, bl, r;
+    int k = -1, k1 = -1, t2 = -1, m = -1, key = -1, base, off, al, bl, r;
     static const int8_t bsz[] = { 2, 3, 0 };
     uint64_t lo, hi;
 
@@ -10932,6 +11015,10 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     }
     if (in->op == XTD_PSHUFB) {
         k = vcache_lit(u, 0x8f8f8f8f8f8f8f8full, 0x8f8f8f8f8f8f8f8full);
+    } else if (aes && u->aes_key[a] >= 0) {
+        key = u->aes_key[a];
+        u->aes_key[a] = -1;
+        vconv(u, key, VF_X);
     } else if (aes || in->op == XTD_PALIGNR) {
         k = vcache_lit(u, 0, 0);
     } else if (shiftv) {
@@ -10976,6 +11063,14 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     }
     if (u->vfail) {
         return NO(u);
+    }
+    if (key >= 0) {
+        k = u->vs.x[key].loc;   /* the round before left its key (aes_defer) */
+    }
+    if (vex && !y && in->op == XTD_PXOR && d == a && aes_defer(u, in, d, b)) {
+        u->aes_key[d] = b;
+        yzero(u, d);
+        return !u->vfail;
     }
     al = one ? bl : u->vs.x[a].loc;
     r = vdest(u, d);
@@ -12729,7 +12824,9 @@ static bool dt_off(const char *name)
 /*
  * A NOP; PREFETCH (0F 18 /0-/3, and 0F 0D's 3DNow! and PREFETCHW forms)
  * as PRFUM with the same hint: T0, T1, T2 to L1, L2, L3, NTA streaming,
- * PREFETCHW for a store.  A prefetch never faults, so it needs no record;
+ * PREFETCHW, which allocators issue ahead of memory they fill in order,
+ * a NOP: the host's own prefetcher does as much for less.  A prefetch never
+ * faults, so it needs no record;
  * an address the units don't form (32-bit, a segment) stays a NOP.  Among
  * the NOPs the opcode's low byte is enough: 18 and 0D are 0F's alone.
  */
@@ -12746,6 +12843,9 @@ static bool lower_nop(XtdUnit *u, XtdInsn *in)
     if (in->d.b == 0x18 && reg < 4) {                 /* 0F 18 */
         prfop = pld[reg];
     } else if (in->d.b == 0x0d) {                      /* 0F 0D */
+        if ((reg == 1 || reg == 2) && !dt_off("noprfw")) {
+            return true;
+        }
         prfop = reg == 1 || reg == 2 ? 0x10 : 0;     /* PSTL1KEEP, PLDL1KEEP */
     } else {
         return true;
@@ -13152,6 +13252,7 @@ static void compile(XtdUnit *u, vaddr entry)
     u->zx_set = false;
     u->pf_bool = false;
     u->yz = 0;
+    memset(u->aes_key, -1, sizeof(u->aes_key));
     u->yhold = !dt_off("ymmhold");
     u->vres = 0;
     u->tf_kind = 0;
