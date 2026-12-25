@@ -1519,9 +1519,10 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op == XTD_VTESTP && dt_off("vtestp")) {
         return XTD_NONE;
     }
-    if (((op == XTD_PSHUFD && in->d.b == 0x04) || op == XTD_PERMILPS) &&
+    if (((op == XTD_PSHUFD && in->d.b == 0x04) || op == XTD_PERMILPS ||
+         op == XTD_PERMILPD) &&
         dt_off("permil")) {
-        return XTD_NONE;    /* VPERMILPS: immediate (as VPSHUFD), register */
+        return XTD_NONE;    /* VPERMILPS (as VPSHUFD), VPERMILPD */
     }
     if (op == XTD_UNPCKLP) {
         return pd ? XTD_PUNPCKLQDQ : XTD_PUNPCKLDQ;
@@ -8889,6 +8890,18 @@ static int vsrc(XtdUnit *u, const XtdInsn *in, int k, int size)
     return XTD_VT0;
 }
 
+/* PSHUFD's TBL index: IMM's two bits for each dword. */
+static void pshufd_idx(unsigned imm, uint64_t *lo64, uint64_t *hi64)
+{
+    uint8_t idx[16];
+
+    for (int j = 0; j < 16; j++) {
+        idx[j] = ((imm >> (2 * (j / 4))) & 3) * 4 + (j & 3);
+    }
+    memcpy(lo64, idx, 8);
+    memcpy(hi64, idx + 8, 8);
+}
+
 /* PSHUFLW/PSHUFHW's TBL index: HI the words 4-7 shuffled by IMM. */
 static void pshufw_idx(unsigned imm, bool hi, uint64_t *lo64, uint64_t *hi64)
 {
@@ -10031,6 +10044,19 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         uint64_t lo, hi;
 
         s = xreg(&o[1]);
+        if (d >= 0 && s < 0 && o[1].has_ea && !dt_off("shufm")) {
+            pshufd_idx(imm, &lo, &hi);
+            l = vcache_lit(u, lo, hi);
+            if (!vaddress(u, in, 4, &base, &off)) {
+                return NO(u);
+            }
+            r = vdest(u, d);
+            record(u);
+            emit(u, vldst(4, true, XTD_VT0, base, off));
+            emit(u, a64_tbl(r, XTD_VT0, l));
+            vwrite(u, d, r, VF_X);
+            break;
+        }
         if (d < 0 || s < 0) {
             return NO(u);
         }
@@ -10060,6 +10086,9 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
         int sin, sout;
 
         s = xreg(&o[2]);
+        if (s < 0 && o[2].has_ea && !dt_off("shufm")) {
+            return avx_binop(u, in, false);
+        }
         if (d < 0 || s < 0) {
             return NO(u);
         }
@@ -11430,6 +11459,7 @@ static bool avx_pinsrw(XtdUnit *u, XtdInsn *in, bool vex)
  * One lane of d = f(s): the shifts by an immediate (a count past the
  * element size zeroes, or for PSRA gives the sign), PSLLDQ/PSRLDQ, and
  * PSHUFD/PSHUFLW/PSHUFHW by the TBL index K (Z: the zero constant).
+ * VPERMILPD: K is the lane's two bits of the immediate.
  */
 static void lane_un(XtdUnit *u, XtdInsn *in, int rd, int rn, int k, int z)
 {
@@ -11461,6 +11491,13 @@ static void lane_un(XtdUnit *u, XtdInsn *in, int rd, int rn, int k, int z)
             emit(u, a64_ext(rd, rn, z, n));
         }
         break;
+    case XTD_PERMILPD:
+        if (k == 0 || k == 3) {
+            emit(u, a64_zip(k == 3, 3, rd, rn, rn));    /* one of them twice */
+        } else {
+            emit(u, k == 2 ? a64_vmov(rd, rn) : a64_ext(rd, rn, rn, 8));
+        }
+        break;
     default:
         emit(u, a64_tbl(rd, rn, k));
         break;
@@ -11474,20 +11511,16 @@ static bool avx_unop(XtdUnit *u, XtdInsn *in)
     int d = xreg(&o[0]), s = xreg(&o[1]), k = -1, z = -1;
     int base, off, sl, r;
 
-    if (d < 0 || (s < 0 && (in->op != XTD_PSHUFD || !o[1].has_ea))) {
+    if (d < 0 || (s < 0 && !o[1].has_ea)) {
         return NO(u);
     }
     if (in->op == XTD_PSHUFD) {
-        unsigned imm = in->d.immediate & 0xff;
-        uint8_t idx[16];
         uint64_t lo, hi;
 
-        for (int j = 0; j < 16; j++) {
-            idx[j] = ((imm >> (2 * (j / 4))) & 3) * 4 + (j & 3);
-        }
-        memcpy(&lo, idx, 8);
-        memcpy(&hi, idx + 8, 8);
+        pshufd_idx(in->d.immediate & 0xff, &lo, &hi);
         k = vcache_lit(u, lo, hi);
+    } else if (in->op == XTD_PERMILPD) {
+        k = in->d.immediate & 3;
     } else if (in->op == XTD_PSHUFLW || in->op == XTD_PSHUFHW) {
         uint64_t lo, hi;
 
@@ -11515,6 +11548,9 @@ static bool avx_unop(XtdUnit *u, XtdInsn *in)
     if (y) {
         int sh = s >= 0 ? yr(u, s, XTD_VT1) : XTD_VT1, dh = yw(u, d, XTD_VT0);
 
+        if (in->op == XTD_PERMILPD) {
+            k = (in->d.immediate >> 2) & 3;
+        }
         lane_un(u, in, dh, sh, k, z);
         ydone(u, d, dh);
     } else {
@@ -13048,7 +13084,7 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_PINSRW ... XTD_PINSR:
         return avx_pinsrw(u, in, true);
     case XTD_PSRLW_I ... XTD_PSRLDQ: case XTD_PSLLDQ:
-    case XTD_PSHUFD: case XTD_PSHUFLW: case XTD_PSHUFHW:
+    case XTD_PSHUFD: case XTD_PSHUFLW: case XTD_PSHUFHW: case XTD_PERMILPD:
         return avx_unop(u, in);
     case XTD_MOVDQ:
         return avx_mov(u, in);
