@@ -115,7 +115,8 @@ QEMU_BUILD_BUG_ON(offsetof(XtDirectState, rip) != 32);
 #define XTD_CODE_SIZE   (4 * XTD_SEG_SIZE)  /* reserved; committed as used */
 #define XTD_DISP_SIZE   96
 static size_t xtd_seg_size = XTD_SEG_SIZE;
-static uint8_t *xtd_code;
+/* Its start is the first segment's dispatcher (arm64ec.S's lean resume). */
+uint8_t *xtd_code;
 static size_t xtd_code_used;
 static uintptr_t xtd_out;       /* the first segment's, for tables' misses */
 /* The dispatcher's literal of the units' exit (xt_direct_exit_lean) */

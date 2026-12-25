@@ -1138,6 +1138,12 @@ static inline uint32_t a64_neg_4s(int rd, int rn)
     return 0x6ea0b800 | (rn << 5) | rd;
 }
 
+/* NEG Vd.2d, Vn.2d */
+static inline uint32_t a64_neg_2d(int rd, int rn)
+{
+    return 0x6ee0b800 | (rn << 5) | rd;
+}
+
 /* URHADD, 128-bit: each element (a + b + 1) >> 1, of 8 << SIZE bits */
 static inline uint32_t a64_urhadd(int size, int rd, int rn, int rm)
 {
@@ -1229,6 +1235,27 @@ static inline uint32_t a64_usdot(int rd, int rn, int rm)
     return 0x4e809c00 | (rm << 16) | (rn << 5) | rd;
 }
 
+/*
+ * UABDL, or UABAL (ACC), Vd.8h, Vn.8b, Vm.8b: the low bytes' absolute
+ * differences, or Vd plus them
+ */
+static inline uint32_t a64_uabdl(bool acc, int rd, int rn, int rm)
+{
+    return (acc ? 0x2e205000 : 0x2e207000) | (rm << 16) | (rn << 5) | rd;
+}
+
+/* UMINV Sd, Vn.4s: the least word, the rest of Vd zeroed */
+static inline uint32_t a64_uminv_4s(int rd, int rn)
+{
+    return 0x6eb1a800 | (rn << 5) | rd;
+}
+
+/* REV32 Vd.8h, Vn.8h: each word's halves exchanged */
+static inline uint32_t a64_rev32_8h(int rd, int rn)
+{
+    return 0x6e600800 | (rn << 5) | rd;
+}
+
 /* SQADD Vd, Vn, Vm, 128-bit: SIZE as a64_zip, signed saturation */
 static inline uint32_t a64_sqadd(int size, int rd, int rn, int rm)
 {
@@ -1295,6 +1322,31 @@ static inline uint32_t a64_sha1su1(int rd, int rn)
 static inline uint32_t a64_sha256su0(int rd, int rn)
 {
     return 0x5e282800 | (rn << 5) | rd;
+}
+
+/*
+ * The 64-bit forms of ZIP2, EXT and ADDP (SIZE as a64_zip), the upper half
+ * of Vd zeroed
+ */
+static inline uint32_t a64_zip2_d(int size, int rd, int rn, int rm)
+{
+    return a64_zip(true, size, rd, rn, rm) & ~(1u << 30);
+}
+
+static inline uint32_t a64_ext_d64(int rd, int rn, int rm, int imm)
+{
+    return a64_ext(rd, rn, rm, imm) & ~(1u << 30);
+}
+
+static inline uint32_t a64_addp_d64(int size, int rd, int rn, int rm)
+{
+    return a64_addp(size, rd, rn, rm) & ~(1u << 30);
+}
+
+/* UADDLV Hd, Vn.8b: the sum of the eight bytes, the rest of Vd zeroed */
+static inline uint32_t a64_uaddlv_8b(int rd, int rn)
+{
+    return 0x2e303800 | (rn << 5) | rd;
 }
 
 #endif

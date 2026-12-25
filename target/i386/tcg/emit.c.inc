@@ -366,6 +366,14 @@ static void gen_load(DisasContext *s, X86DecodedInsn *decode, int opn, TCGv v)
 
     case X86_OP_MMX:
         compute_mmx_offset(op);
+        if (op->has_ea && decode->b >= 0x60 && decode->b <= 0x62) {
+            /* PUNPCKLBW, PUNPCKLWD, PUNPCKLDQ: a 32-bit operand */
+            TCGv_i64 t = tcg_temp_new_i64();
+
+            tcg_gen_qemu_ld_i64(t, s->A0, s->mem_index, MO_LEUL);
+            tcg_gen_st_i64(t, tcg_env, op->offset);
+            break;
+        }
         goto load_vector;
 
     case X86_OP_SSE:
@@ -1712,7 +1720,7 @@ static bool gen_vint_blendv(DisasContext *s, X86DecodedInsn *decode,
 #define BLENDV_SSE(uname, uvname, lname, vece)                                \
 static void gen_##uvname(DisasContext *s, X86DecodedInsn *decode)             \
 {                                                                             \
-    int maskreg = (uint8_t)decode->immediate >> 4;                            \
+    int maskreg = extract32(decode->immediate, 4, CODE64(s) ? 4 : 3);         \
                                                                               \
     if (!gen_vint_blendv(s, decode, vece, maskreg)) {                         \
         gen_ternary_sse(s, decode, maskreg,                                   \
@@ -5296,7 +5304,9 @@ static void gen_MOVMSK(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_MOVQ(DisasContext *s, X86DecodedInsn *decode)
 {
-    int vec_len = vector_len(s, decode);
+    /* MOVDQ2Q's destination is 64 bits, though it has a prefix. */
+    int vec_len = decode->op[0].unit == X86_OP_MMX ? 8
+                  : vector_len(s, decode);
     int lo_ofs = vector_elem_offset(&decode->op[0], MO_64, 0);
     TCGv_i64 t = tcg_temp_new_i64();
 

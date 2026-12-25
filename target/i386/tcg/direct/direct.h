@@ -153,6 +153,7 @@ typedef enum XtdOp {
     XTD_MOVMSK,     /* MOVMSKPS, MOVMSKPD */
     XTD_PSHUFLW,
     XTD_PSHUFHW,
+    XTD_PERMILPD,   /* VPERMILPD by an immediate */
     XTD_PEXTRW,     /* PEXTRW r32/m16, xmm, imm */
     XTD_PEXTR,      /* PEXTRB, PEXTRD, PEXTRQ */
     XTD_PSRLW_I,    /* shifts by an immediate: PSRL W, D, Q; PSRA W, D; */
@@ -164,6 +165,10 @@ typedef enum XtdOp {
     XTD_PSLLD_I,
     XTD_PSLLQ_I,
     XTD_PSRLDQ,     /* PSRLDQ by an immediate */
+    /* MMX only (the others above and below take MMX operands too) */
+    XTD_PSHUFW,
+    XTD_MOVQ_DQ,    /* MOVQ2DQ, MOVDQ2Q */
+    XTD_EMMS,
     /* AVX and AVX2 only (VEX encodings) */
     XTD_VZEROUPPER,
     XTD_VBROADCAST128,  /* VBROADCASTI128, VBROADCASTF128 */
@@ -188,6 +193,7 @@ typedef enum XtdOp {
     XTD_PABSB,          /* one source: PABSB, W, D; AESIMC */
     XTD_PABSW,
     XTD_PABSD,
+    XTD_PHMINPOSUW,
     XTD_AESIMC,
     XTD_AESENC,         /* AESENC, AESENCLAST, AESDEC, AESDECLAST */
     XTD_AESENCLAST,
@@ -232,6 +238,10 @@ typedef enum XtdOp {
     XTD_PSADBW,
     XTD_PHADDW,         /* PHADDW, PHADDD */
     XTD_PHADDD,
+    XTD_PHSUBW,         /* PHSUBW, PHSUBD, PHADDSW, PHSUBSW */
+    XTD_PHSUBD,
+    XTD_PHADDSW,
+    XTD_PHSUBSW,
     XTD_PSLLV,          /* VPSLLV, VPSRLV, VPSRAV: D, or Q by VEX.W */
     XTD_PSRLV,
     XTD_PSRAV,
@@ -241,6 +251,7 @@ typedef enum XtdOp {
     XTD_BLENDVPS,       /* by the mask's sign bits: XMM0, or VEX's fourth */
     XTD_BLENDVPD,
     XTD_PBLENDVB,
+    XTD_MPSADBW,
     XTD_PMOVSXBW,       /* PMOVSX BW, BD, BQ, WD, WQ, DQ; then PMOVZX */
     XTD_PMOVSXBD,
     XTD_PMOVSXBQ,
@@ -316,10 +327,13 @@ typedef enum XtdOp {
     XTD_FCMP,       /* CMPPS/PD/SS/SD: SSE's 8 predicates, VEX's 32 */
     XTD_DPPS,       /* DPPS, VDPPS (128 bits) */
     XTD_CVTPD2PS,   /* CVTPD2PS, VCVTPD2PS */
-    XTD_HADDP,      /* HADDPS, HADDPD, VEX's 128 bits */
+    XTD_HADDP,      /* HADDPS, HADDPD */
+    XTD_HSUBP,      /* HSUBPS, HSUBPD */
+    XTD_ADDSUBP,    /* ADDSUBPS, ADDSUBPD */
     /*
      * The FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB), by kind then form: 231,
      * 213, 132; scalar (SS/SD) by an odd opcode, else packed (PS/PD).
+     * Then VFMADDSUB and VFMSUBADD, always packed.
      */
     XTD_FMADD231,
     XTD_FMADD213,
@@ -333,10 +347,16 @@ typedef enum XtdOp {
     XTD_FNMSUB231,
     XTD_FNMSUB213,
     XTD_FNMSUB132,
+    XTD_FMADDSUB231,
+    XTD_FMADDSUB213,
+    XTD_FMADDSUB132,
+    XTD_FMSUBADD231,
+    XTD_FMSUBADD213,
+    XTD_FMSUBADD132,
 } XtdOp;
 
 #define XTD_FMA_FIRST XTD_FMADD231
-#define XTD_FMA_LAST XTD_FNMSUB132
+#define XTD_FMA_LAST XTD_FMSUBADD132
 
 #define XTD_FPMOV_FIRST XTD_MOVSS_LD
 #define XTD_FP_FIRST XTD_FADD

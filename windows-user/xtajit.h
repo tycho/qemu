@@ -926,8 +926,12 @@ void xtd_call32(void);
  */
 extern char xtd_mod_out[];
 extern char xtd_mod_out_lean[];
-/* direct.c's, for xtd_mod_out and the resume: the engine's generation */
+/*
+ * direct.c's, for xtd_mod_out and the resume: the engine's generation, and
+ * the code buffer, a dispatcher at its start
+ */
 extern uint32_t xtd_gen;
+extern uint8_t *xtd_code;
 extern bool xtd_fast;
 extern uint32_t xtd_mx_off;
 extern bool xtd_lean;

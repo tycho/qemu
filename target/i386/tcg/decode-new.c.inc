@@ -3853,10 +3853,6 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         }
     }
 
-    if (is_mmx(s, &decode.e)) {
-        gen_helper_enter_mmx(tcg_env);
-    }
-
     if (decode.op[0].has_ea || decode.op[1].has_ea || decode.op[2].has_ea) {
         /* An RSP-based operand is in this thread's stack (x-tso-stack). */
         tcg_ctx->ldst_private = decode.mem.base == R_ESP;
@@ -3897,6 +3893,11 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         gen_writeback(s, &decode, 0, s->T0);
     }
     s->cc_keep = false;
+
+    if (is_mmx(s, &decode.e)) {
+        /* After the memory access: a fault leaves TOP and the tags alone. */
+        gen_helper_enter_mmx(tcg_env);
+    }
 
     /*
      * Write back flags after last memory access.  Some older ALU instructions, as
