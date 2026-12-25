@@ -1429,6 +1429,12 @@ enum {
 static bool (*xtd_unit_join)(vaddr pc, vaddr entry, bool *holds);
 
 
+/* Whether OP, one of the FMAs, is a scalar form. */
+static bool fma_scalar(XtdOp op, const XtdInsn *in)
+{
+    return op <= XTD_FNMSUB132 && (in->d.b & 1);
+}
+
 /*
  * The operations as lowered: UNPCKLPx and UNPCKHPx as the integer unpacks
  * of their element size; none of the floating point arithmetic without the
@@ -1458,10 +1464,17 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op >= XTD_CVTDQ2PD && op <= XTD_CVTPD2DQ && dt_off("cvtpd")) {
         return XTD_NONE;
     }
+    if (op >= XTD_FMADDSUB231 && op <= XTD_FMSUBADD132 &&
+        dt_off("altsub")) {
+        return XTD_NONE;
+    }
+    if ((op == XTD_HSUBP || op == XTD_ADDSUBP) && dt_off("altsub")) {
+        return XTD_NONE;
+    }
     if (((op >= XTD_PMULHRSW && op <= XTD_BLENDPD) ||
          (op >= XTD_PDPBUSD && op <= XTD_PTEST) || op == XTD_CVTPS2PD ||
          op == XTD_ROUND ||
-         (op >= XTD_FMA_FIRST && op <= XTD_FMA_LAST && !(in->d.b & 1))) &&
+         (op >= XTD_FMA_FIRST && op <= XTD_FMA_LAST && !fma_scalar(op, in))) &&
         dt_off("imgml")) {
         return XTD_NONE;
     }
@@ -2481,6 +2494,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         break;
     case XTD_MOVSS_RR ... XTD_MOVHLPS:
     case XTD_FADD ... XTD_FMAX: case XTD_FCMP: case XTD_DPPS: case XTD_HADDP:
+    case XTD_HSUBP: case XTD_ADDSUBP:
     case XTD_CVTSI2SX: case XTD_CVTSS2SD: case XTD_CVTSD2SS:
         /* d's other elements are kept (packed: d an operand). */
         *def = xbit(d);
@@ -9166,6 +9180,40 @@ static void dup_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn)
     }
 }
 
+/* A register holding ones in the even elements, .4s or .2d (DBL). */
+static int even_mask(XtdUnit *u, bool dbl)
+{
+    return dbl ? vcache_lit(u, ~0ull, 0)
+               : vcache_lit(u, 0xffffffffull, 0xffffffffull);
+}
+
+static int vtemp2(XtdUnit *u, int r, int r2);
+
+/*
+ * One lane of HADDPS/PD, HSUBPS/PD or ADDSUBPS/PD, RD = RN OP RM: FADDP,
+ * which adds RN's adjacent pairs, then RM's, each the even element plus the
+ * odd one as x86 does; the even elements minus the odd; RM's even elements
+ * negated (K ones there), then added (FNEG leaves a NaN alone under
+ * FPCR.AH).  T and T2 scratches.
+ */
+static void altsub_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
+                        int t, int t2, int k)
+{
+    bool dbl = in->ds.prefix & PREFIX_DATA;
+
+    if (in->op == XTD_HADDP) {
+        emit(u, a64_faddp(dbl, rd, rn, rm));
+    } else if (in->op == XTD_HSUBP) {
+        emit(u, a64_uzp(false, dbl ? 3 : 2, t, rn, rm));
+        emit(u, a64_uzp(true, dbl ? 3 : 2, t2, rn, rm));
+        emit(u, a64_vfp3(1, dbl, rd, t, t2));
+    } else {
+        emit(u, a64_vfneg(dbl, t, rm));
+        emit(u, a64_bit(true, t, rm, k));
+        emit(u, a64_vfp3(0, dbl, rd, rn, t));
+    }
+}
+
 static bool lower_fp(XtdUnit *u, XtdInsn *in)
 {
     const X86DecodedOp *o = in->d.op;
@@ -9437,14 +9485,15 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         return true;
     case XTD_DPPS:
         return fp_dpps(u, in);
-    case XTD_HADDP:
-        /*
-         * FADDP: the sums of a's adjacent pairs, then the source's, each
-         * the even element plus the odd one, as x86 adds them.
-         */
+    case XTD_HADDP: case XTD_HSUBP: case XTD_ADDSUBP: {
+        int t = -1, t2 = -1, k = -1;
+
         dbl = in->ds.prefix & PREFIX_DATA;
         if (d < 0 || a < 0 || (o[2].has_ea && o[2].ot != MO_128)) {
             return NO(u);
+        }
+        if (in->op == XTD_ADDSUBP) {
+            k = even_mask(u, dbl);
         }
         vconv(u, a, VF_X);
         l = vsrc(u, in, 2, 4);
@@ -9453,9 +9502,14 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         }
         dl = u->vs.x[a].loc;
         r = vdest(u, d);
-        emit(u, a64_faddp(dbl, r, dl, l));
+        if (in->op != XTD_HADDP) {
+            t = vtemp(u, r);
+            t2 = vtemp2(u, r, t);
+        }
+        altsub_lane(u, in, r, dl, l, t, t2, k);
         vwrite(u, d, r, VF_X);
         return true;
+    }
     case XTD_FMA_FIRST ... XTD_FMA_LAST: {
         /*
          * As TCG's native form (gen_fma_native_s): operands A * B + C in
@@ -9470,7 +9524,7 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         int k = in->op - XTD_FMA_FIRST, f = k % 3, v[3];
         bool w = in->ds.vex_w;
 
-        if (d < 0 || a < 0 || !(in->d.b & 1) ||
+        if (d < 0 || a < 0 || !fma_scalar(in->op, in) ||
             (o[2].has_ea && o[2].ot != (w ? MO_64 : MO_32))) {
             return NO(u);
         }
@@ -12215,8 +12269,27 @@ static bool avx_vnni(XtdUnit *u, XtdInsn *in)
  * The packed FMAs, as TCG's native form (gen_fma_native): A * B + C with
  * the operands as the scalar forms' (lower_fp), into a copy of C: FMLA for
  * VFMADD, FMLS for VFNMADD; VFMSUB and VFNMSUB with C negated (FNEG leaves
- * a NaN alone under FPCR.AH).
+ * a NaN alone under FPCR.AH), VFMADDSUB with C's even elements negated,
+ * VFMSUBADD with its odd ones.
  */
+static void fma_lane(XtdUnit *u, int kind, bool w, int x, const int *v, int f,
+                     int k)
+{
+    static const int8_t fa[] = { 1, 1, 0 }, fb[] = { 2, 0, 2 };
+    static const int8_t fc[] = { 0, 2, 1 };
+    int c = v[fc[f]];
+
+    if (kind >= 2) {
+        emit(u, a64_vfneg(w, x, c));
+        if (kind >= 4) {
+            emit(u, a64_bit(kind == 4, x, c, k));
+        }
+    } else if (x != c) {
+        emit(u, a64_vmov(x, c));
+    }
+    emit(u, a64_vfmla(kind == 1 || kind == 3, w, x, v[fa[f]], v[fb[f]]));
+}
+
 static bool avx_fma(XtdUnit *u, XtdInsn *in)
 {
     static const int8_t fa[] = { 1, 1, 0 }, fb[] = { 2, 0, 2 };
@@ -12224,13 +12297,16 @@ static bool avx_fma(XtdUnit *u, XtdInsn *in)
     const X86DecodedOp *o = in->d.op;
     bool y = in->ds.vex_l, w = in->ds.vex_w;
     int k = in->op - XTD_FMA_FIRST, f = k % 3;
-    bool sub = (k / 3) & 1, neg = k / 3 >= 2;
+    bool alt = k / 3 >= 4;
     int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
-    int v[3], base, off, r, t, x;
+    int v[3], base, off, r, t, t2 = -1, m = -1, x;
 
     if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) ||
         o[2].ot != (y ? MO_256 : MO_128)) {
         return NO(u);
+    }
+    if (alt) {
+        m = even_mask(u, w);
     }
     vconv(u, d, VF_X);
     vconv(u, a, VF_X);
@@ -12251,17 +12327,15 @@ static bool avx_fma(XtdUnit *u, XtdInsn *in)
     v[1] = u->vs.x[a].loc;
     r = vdest(u, d);
     t = vtemp(u, r);
+    if (alt && y) {
+        t2 = vtemp2(u, r, t);
+    }
     if (u->vfail) {
         return NO(u);
     }
-    /* Into d's place, unless it holds a factor: then T. */
-    x = r == v[fa[f]] || r == v[fb[f]] ? t : r;
-    if (neg) {
-        emit(u, a64_vfneg(w, x, v[fc[f]]));
-    } else if (x != v[fc[f]]) {
-        emit(u, a64_vmov(x, v[fc[f]]));
-    }
-    emit(u, a64_vfmla(sub, w, x, v[fa[f]], v[fb[f]]));
+    /* Into d's place, unless it holds a factor (or ALT's C): then T. */
+    x = r == v[fa[f]] || r == v[fb[f]] || (alt && r == v[fc[f]]) ? t : r;
+    fma_lane(u, k / 3, w, x, v, f, m);
     if (x != r) {
         emit(u, a64_vmov(r, x));
     }
@@ -12272,23 +12346,64 @@ static bool avx_fma(XtdUnit *u, XtdInsn *in)
     }
     /*
      * The upper halves (not holding them: d's in T, a's in VT0, b's in
-     * VT1), into d's new one unless that's a factor's register: then VT0.
+     * VT1), into d's new one unless that's a factor's register (or ALT's
+     * C's): then VT0.
      */
     v[0] = yr(u, d, t);
     v[1] = yr(u, a, XTD_VT0);
     v[2] = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
-    r = yw(u, d, v[fc[f]]);
-    x = r == v[fa[f]] || r == v[fb[f]] ? XTD_VT0 : r;
-    if (neg) {
-        emit(u, a64_vfneg(w, x, v[fc[f]]));
-    } else if (x != v[fc[f]]) {
-        emit(u, a64_vmov(x, v[fc[f]]));
-    }
-    emit(u, a64_vfmla(sub, w, x, v[fa[f]], v[fb[f]]));
+    r = yw(u, d, alt ? t2 : v[fc[f]]);
+    x = r == v[fa[f]] || r == v[fb[f]] || (alt && r == v[fc[f]]) ? XTD_VT0
+                                                                 : r;
+    fma_lane(u, k / 3, w, x, v, f, m);
     if (x != r) {
         emit(u, a64_vmov(r, x));
     }
     ydone(u, d, r);
+    return !u->vfail;
+}
+
+/* The 256-bit HADDPS/PD, HSUBPS/PD and ADDSUBPS/PD, by altsub_lane. */
+static bool avx_altsub(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    int d = xreg(&o[0]), a = xreg(&o[1]), b = xreg(&o[2]);
+    int base, off, al, bl, ah, bh, dh, r, t, t2, k = -1;
+
+    if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) || o[2].ot != MO_256) {
+        return NO(u);
+    }
+    if (in->op == XTD_ADDSUBP) {
+        k = even_mask(u, in->ds.prefix & PREFIX_DATA);
+    }
+    vconv(u, a, VF_X);
+    if (b >= 0) {
+        vconv(u, b, VF_X);
+        bl = u->vs.x[b].loc;
+    } else {
+        if (!yaddress(u, in, true, &base, &off)) {
+            return NO(u);
+        }
+        yload(u, true, XTD_VT0, XTD_VT1, base, off);
+        bl = XTD_VT0;
+    }
+    if (u->vfail) {
+        return NO(u);
+    }
+    al = u->vs.x[a].loc;
+    r = vdest(u, d);
+    t = vtemp(u, r);
+    t2 = vtemp2(u, r, t);
+    if (u->vfail) {
+        return NO(u);
+    }
+    altsub_lane(u, in, r, al, bl, t, t2, k);
+    vwrite(u, d, r, VF_X);
+    ah = yr(u, a, XTD_VT0);
+    bh = b >= 0 ? yr(u, b, XTD_VT1) : XTD_VT1;
+    dh = yw(u, d, XTD_VT0);
+    altsub_lane(u, in, dh, ah, bh, t, t2, k);
+    ydone(u, d, dh);
     return !u->vfail;
 }
 
@@ -12867,8 +12982,13 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     case XTD_VPGATHERD: case XTD_VPGATHERQ:
         return avx_gather(u, in);
     case XTD_FMA_FIRST ... XTD_FMA_LAST:
-        if (!(in->d.b & 1)) {
+        if (!fma_scalar(in->op, in)) {
             return avx_fma(u, in);
+        }
+        break;
+    case XTD_HADDP: case XTD_HSUBP: case XTD_ADDSUBP:
+        if (y && !dt_off("altsub")) {
+            return avx_altsub(u, in);
         }
         break;
     case XTD_FADD ... XTD_FSQRT: case XTD_FCMP: case XTD_ROUND:

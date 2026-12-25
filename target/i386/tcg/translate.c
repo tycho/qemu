@@ -5699,6 +5699,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_PCMPESTRI, XTD_PCMPESTRI }, { gen_PCMPISTRI, XTD_PCMPISTRI },
         { gen_VINSERTPS_r, XTD_INSERTPS }, { gen_VINSERTPS_m, XTD_INSERTPS },
         { gen_VDPPS, XTD_DPPS }, { gen_VHADD, XTD_HADDP },
+        { gen_VHSUB, XTD_HSUBP }, { gen_VADDSUB, XTD_ADDSUBP },
         { gen_VTESTPS, XTD_VTESTP }, { gen_VTESTPD, XTD_VTESTP },
         { gen_VPERMILPS_i, XTD_PSHUFD }, { gen_VPERMILPS, XTD_PERMILPS },
         { gen_VPGATHERD, XTD_VPGATHERD }, { gen_VPGATHERQ, XTD_VPGATHERQ },
@@ -5720,6 +5721,12 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VFNMSUB231Px, XTD_FNMSUB231 },
         { gen_VFNMSUB213Px, XTD_FNMSUB213 },
         { gen_VFNMSUB132Px, XTD_FNMSUB132 },
+        { gen_VFMADDSUB231Px, XTD_FMADDSUB231 },
+        { gen_VFMADDSUB213Px, XTD_FMADDSUB213 },
+        { gen_VFMADDSUB132Px, XTD_FMADDSUB132 },
+        { gen_VFMSUBADD231Px, XTD_FMSUBADD231 },
+        { gen_VFMSUBADD213Px, XTD_FMSUBADD213 },
+        { gen_VFMSUBADD132Px, XTD_FMSUBADD132 },
     };
     unsigned check;
 
