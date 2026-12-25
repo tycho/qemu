@@ -5879,7 +5879,8 @@ static bool lower_mulx(XtdUnit *u, XtdInsn *in)
 
 /*
  * ADCX and ADOX: ADC with CF, or OF, as its carry in and out, the other
- * flags kept.  ADCX is ADCS if none of NZCV's others is live.  Otherwise
+ * flags kept.  ADCX is ADCS if none of NZCV's others is live, and if only
+ * OF is, ADCS between saving V and putting it back.  Otherwise
  * the sum leaves the flags, and the carry out of its top bit, the majority
  * of a, b and the sum's complement there, goes into C or V by RMIF.
  */
@@ -5888,7 +5889,7 @@ static bool lower_adcox(XtdUnit *u, XtdInsn *in)
     MemOp ot = in->d.op[0].ot;
     bool sf = ot == MO_64, cx = in->op == XTD_ADCX;
     bool want = in->flive & in->fdef;
-    bool keep = in->flive & F_NZCV & ~in->fdef;
+    uint8_t keep = in->flive & F_NZCV & ~in->fdef;
     int r = greg(u, in, in->d.op[0].n, ot), a, b;
     bool simm;
     uint64_t sval;
@@ -5904,6 +5905,12 @@ static bool lower_adcox(XtdUnit *u, XtdInsn *in)
     }
     if (cx && !(want && keep)) {
         emit(u, a64_adc(want ? 1 : 0, sf, r, a, b));
+        return true;
+    }
+    if (cx && !(keep & (F_Z | F_S)) && !dt_off("adcxof")) {
+        emit(u, a64_csinc(false, XTD_T3, A64_ZR, A64_ZR, A64_VC));
+        emit(u, a64_adc(1, sf, r, a, b));
+        emit(u, a64_rmif(XTD_T3, 0, 1));
         return true;
     }
     if (want) {
