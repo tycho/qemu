@@ -103,7 +103,14 @@ typedef struct XtdVCache {
  * every boundary has it), held in v-register REG of v18-v31, env's copy
  * the same (YH_CLEAN) or stale (YH_DIRTY), or known zero with env not yet
  * written (YH_ZERO).  USED: the instruction that last used it.
+ *
+ * Entries XTD_MM0 on are MM0-7 likewise, 64 bits: at home in env's
+ * fpregs[].mmx, never YH_ZERO; a register holding one may have anything in
+ * its upper half.
  */
+#define XTD_MM0 16
+#define XTD_NYH (XTD_MM0 + 8)
+
 enum { YH_HOME, YH_CLEAN, YH_DIRTY, YH_ZERO };
 
 typedef struct XtdYh {
@@ -114,7 +121,7 @@ typedef struct XtdYh {
 typedef struct XtdVState {
     XtdVec x[16];
     XtdVCache c[XTD_VCACHE];
-    XtdYh y[16];
+    XtdYh y[XTD_NYH];
 } XtdVState;
 
 enum {
@@ -322,6 +329,7 @@ typedef struct XtdUnit {
     XtdVState jv[XTD_MAX_INSNS];    /* by insn: a join's state */
     XtdVState bst[XTD_MAX_INSNS];   /* by insn: the state a back edge brings */
     bool bst_set[XTD_MAX_INSNS];
+    bool mmx_in;            /* env's TOP and tags as an MMX op leaves them */
     /* Per XMM: the round key still to be added to it (aes_defer), or -1. */
     int8_t aes_key[16];
     /* Loop heads' states, kept across recompilations, by guest PC. */
@@ -615,7 +623,7 @@ static bool vstate_is(XtdUnit *u, const XtdVState *t)
         }
     }
     /* T's upper halves held where T holds them; the others in env. */
-    for (int n = 0; n < 16; n++) {
+    for (int n = 0; n < XTD_NYH; n++) {
         const XtdYh *h = &u->vs.y[n];
 
         if (yheld(&t->y[n]) ? !yheld(h) || h->reg != t->y[n].reg ||
@@ -669,7 +677,7 @@ static bool vjoin_eq(const XtdVState *a, const XtdVState *b)
             return false;
         }
     }
-    for (int n = 0; n < 16; n++) {
+    for (int n = 0; n < XTD_NYH; n++) {
         if (yheld(&a->y[n]) != yheld(&b->y[n]) ||
             (yheld(&a->y[n]) && (a->y[n].reg != b->y[n].reg ||
                                  a->y[n].st != b->y[n].st))) {
@@ -703,7 +711,7 @@ static void vjoin_of(XtdUnit *u, XtdVState *t)
      * env stale stores it, so that a loop that only reads one never does.
      * A zero one goes home (an edge holding it elsewhere can't be zero).
      */
-    for (int n = 0; n < 16; n++) {
+    for (int n = 0; n < XTD_NYH; n++) {
         if (yheld(&u->vs.y[n])) {
             t->y[n] = (XtdYh) { .st = u->vs.y[n].st, .reg = u->vs.y[n].reg };
         }
@@ -726,7 +734,7 @@ static bool vreg_used(XtdUnit *u, int r, int except)
             return true;
         }
     }
-    for (int n = 0; n < 16; n++) {
+    for (int n = 0; n < XTD_NYH; n++) {
         if (yheld(&u->vs.y[n]) && u->vs.y[n].reg == r) {
             return true;
         }
@@ -734,7 +742,8 @@ static bool vreg_used(XtdUnit *u, int r, int except)
     return r >= XTD_VFIRST && (u->vres & (1u << r));
 }
 
-static uint32_t ymmh_off(int n);
+static uint32_t yh_ldst(bool load, int vt, int n);
+static void mmx_uses(const XtdInsn *in, uint32_t *use, uint32_t *def);
 static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
                      uint16_t *usee);
 static bool is_vec(const XtdInsn *in);
@@ -744,21 +753,22 @@ static bool dt_off(const char *name);
 
 /*
  * Each DIST[N]: how many instructions from the current one until XMM N's
- * upper half is read, following jumps, back edges and otherwise the
- * fall-through; XTD_YFAR if it is written first, or not within that many.
- * Only a guide to what vreg_alloc drops.
+ * upper half (from XTD_MM0 on, an MMX register) is read, following jumps,
+ * back edges and otherwise the fall-through; XTD_YFAR if it is written
+ * first, or not within that many.  Only a guide to what vreg_alloc drops.
  */
-static void ynext(XtdUnit *u, int dist[16])
+static void ynext(XtdUnit *u, int dist[XTD_NYH])
 {
     int i = u->cur - u->insn;
-    uint16_t todo = 0xffff;
+    uint32_t todo = (1u << XTD_NYH) - 1;
 
-    for (int n = 0; n < 16; n++) {
+    for (int n = 0; n < XTD_NYH; n++) {
         dist[n] = XTD_YFAR;
     }
     for (int k = 1; k < XTD_YFAR && todo; k++) {
         const XtdInsn *in = &u->insn[i];
         uint16_t use, def, usee;
+        uint32_t muse, mdef;
 
         i = in->target >= 0 && (in->op == XTD_JMP || in->target <= i)
             ? in->target : in->ft;
@@ -766,11 +776,19 @@ static void ynext(XtdUnit *u, int dist[16])
             break;
         }
         in = &u->insn[i];
+        mmx_uses(in, &muse, &mdef);
+        for (int n = XTD_MM0; n < XTD_NYH && (muse & todo); n++) {
+            if (muse & todo & (1u << n)) {
+                dist[n] = k;
+            }
+        }
+        todo &= ~(muse | mdef);
         if (!is_vec(in) || !(in->ds.prefix & PREFIX_VEX)) {
             continue;
         }
         if (in->op == XTD_VZEROUPPER) {
-            break;
+            todo &= ~0xffffu;
+            continue;
         }
         vec_uses(in, &use, &def, &usee);
         for (int n = 0; n < 16 && in->ds.vex_l; n++) {
@@ -810,10 +828,10 @@ static int vreg_alloc(XtdUnit *u)
     if (next) {
         /* Twice the distance; a clean one before a dirty one as far. */
         int most = victim >= 0 ? 2 * MIN(u->vstamp - best, XTD_YFAR) : -1;
-        int dist[16];
+        int dist[XTD_NYH];
 
         ynext(u, dist);
-        for (int n = 0; n < 16; n++) {
+        for (int n = 0; n < XTD_NYH; n++) {
             const XtdYh *h = &u->vs.y[n];
 
             if (yheld(h) && h->used != u->vstamp &&
@@ -827,7 +845,7 @@ static int vreg_alloc(XtdUnit *u)
             }
         }
     }
-    for (int n = 0; n < 16 && !next; n++) {
+    for (int n = 0; n < XTD_NYH && !next; n++) {
         const XtdYh *h = &u->vs.y[n];
 
         if (yheld(h) && h->used != u->vstamp &&
@@ -840,7 +858,7 @@ static int vreg_alloc(XtdUnit *u)
         XtdYh *h = &u->vs.y[yv];
 
         if (h->st == YH_DIRTY) {
-            emit(u, a64_vldst_u(4, false, h->reg, XTD_ENV, ymmh_off(yv)));
+            emit(u, yh_ldst(false, h->reg, yv));
         }
         h->st = YH_HOME;
         return h->reg;
@@ -1039,9 +1057,9 @@ static int vcache_mask(XtdUnit *u, int m, int sin, int sout)
  */
 static void vnorm_ymove(XtdUnit *u, const XtdVState *t)
 {
-    int pending[16], np = 0;
+    int pending[XTD_NYH], np = 0;
 
-    for (int n = 0; n < 16; n++) {
+    for (int n = 0; n < XTD_NYH; n++) {
         const XtdYh *h = &u->vs.y[n];
 
         if (yheld(h) && yheld(&t->y[n]) && h->reg != t->y[n].reg) {
@@ -1093,12 +1111,12 @@ static void vnorm(XtdUnit *u, const XtdVState *t)
     int pending[16], np = 0;
     bool zero = false;
 
-    for (int n = 0; n < 16; n++) {
+    for (int n = 0; n < XTD_NYH; n++) {
         XtdYh *h = &u->vs.y[n];
 
         if (yheld(h) && yheld(&t->y[n])) {
             if (ystale(h, &t->y[n])) {
-                emit(u, a64_vldst_u(4, false, h->reg, XTD_ENV, ymmh_off(n)));
+                emit(u, yh_ldst(false, h->reg, n));
                 h->st = YH_CLEAN;
             }
             continue;           /* moved below, if held elsewhere */
@@ -1108,8 +1126,8 @@ static void vnorm(XtdUnit *u, const XtdVState *t)
             zero = true;
         }
         if (h->st == YH_DIRTY || h->st == YH_ZERO) {
-            emit(u, a64_vldst_u(4, false, h->st == YH_ZERO ? XTD_VT0 : h->reg,
-                                XTD_ENV, ymmh_off(n)));
+            emit(u, yh_ldst(false, h->st == YH_ZERO ? XTD_VT0 : h->reg,
+                            n));
         }
         h->st = YH_HOME;
     }
@@ -1182,11 +1200,11 @@ static void vnorm(XtdUnit *u, const XtdVState *t)
         }
         u->vs.c[c].used = u->vstamp;
     }
-    for (int n = 0; n < 16; n++) {
+    for (int n = 0; n < XTD_NYH; n++) {
         XtdYh *h = &u->vs.y[n];
 
         if (yheld(&t->y[n]) && !(yheld(h) && h->reg == t->y[n].reg)) {
-            emit(u, a64_vldst_u(4, true, t->y[n].reg, XTD_ENV, ymmh_off(n)));
+            emit(u, yh_ldst(true, t->y[n].reg, n));
         }
         *h = t->y[n];
         h->used = u->vstamp;
@@ -2281,6 +2299,47 @@ static int fp_scalar(const XtdInsn *in)
                                                                         : 0;
 }
 
+/* Operand O's MMX register as an XtdYh entry's number, or -1. */
+static int mreg(const X86DecodedOp *o)
+{
+    return o->unit == X86_OP_MMX && !o->has_ea ? XTD_MM0 + (o->n & 7) : -1;
+}
+
+/* Whether IN is an MMX instruction (EMMS, MOVQ2DQ and MOVDQ2Q included). */
+static bool is_mm(const XtdInsn *in)
+{
+    if (!is_vec(in)) {
+        return false;
+    }
+    for (int k = 0; k < 3; k++) {
+        if (in->d.op[k].unit == X86_OP_MMX) {
+            return true;
+        }
+    }
+    return in->op == XTD_EMMS;
+}
+
+/*
+ * The MMX registers IN reads and writes, as XtdYh entries' bits.  An x87
+ * instruction and EMMS count as writing all of them: no value is worth
+ * holding across either.
+ */
+static void mmx_uses(const XtdInsn *in, uint32_t *use, uint32_t *def)
+{
+    *use = *def = 0;
+    if (in->op == XTD_X87 || in->op == XTD_EMMS) {
+        *def = 0xffu << XTD_MM0;
+    } else if (is_mm(in)) {
+        for (int k = 0; k < 3; k++) {
+            int r = mreg(&in->d.op[k]);
+
+            if (r >= 0) {
+                *(k ? use : def) |= 1u << r;
+            }
+        }
+    }
+}
+
 /* IN's XMM operands: read fully, written, read for SHA1NEXTE's E only. */
 static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
                      uint16_t *usee)
@@ -2366,7 +2425,7 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *def = xbit(d);
         *use = xbit(xreg(&o[1]));
         break;
-    case XTD_MOVQ:
+    case XTD_MOVQ: case XTD_MOVQ_DQ:
         *def = xbit(d);
         *use = xbit(xreg(&o[2]));
         break;
@@ -6576,6 +6635,7 @@ static bool lower_x87(XtdUnit *u, XtdInsn *in)
         return NO(u);
     }
     call_prep(u);
+    u->mmx_in = false;
     if ((modrm >> 6) != 3) {
         return lower_x87_mem(u, in, op);
     }
@@ -9696,6 +9756,14 @@ static void msk_bits(XtdUnit *u, int sz, int l, int w, int rt)
     emit(u, a64_fmov_gv(false, false, rt, XTD_VT0));
 }
 
+/* PCMPEQ, PSUB and PXOR: of a register with itself, constants. */
+static bool vself_op(int op)
+{
+    return !dt_off("vself") &&
+           ((op >= XTD_PCMPEQB && op <= XTD_PCMPEQQ) ||
+            (op >= XTD_PSUBB && op <= XTD_PSUBQ) || op == XTD_PXOR);
+}
+
 /*
  * An operation on two copies of one register whose result doesn't depend
  * on it: PCMPEQ (all ones), PSUB and PXOR (zero), by MOVI into RD, which
@@ -9704,18 +9772,11 @@ static void msk_bits(XtdUnit *u, int sz, int l, int w, int rt)
  */
 static bool vself_idiom(XtdUnit *u, int op, int rd, int rn, int rm)
 {
-    if (rn != rm || dt_off("vself")) {
+    if (rn != rm || !vself_op(op)) {
         return false;
     }
-    if (op >= XTD_PCMPEQB && op <= XTD_PCMPEQQ) {
-        emit(u, a64_movi16b(rd, 0xff));
-        return true;
-    }
-    if ((op >= XTD_PSUBB && op <= XTD_PSUBQ) || op == XTD_PXOR) {
-        emit(u, a64_movi16b(rd, 0));
-        return true;
-    }
-    return false;
+    emit(u, a64_movi16b(rd, op >= XTD_PCMPEQB && op <= XTD_PCMPEQQ ? 0xff : 0));
+    return true;
 }
 
 /*
@@ -10435,24 +10496,31 @@ static bool lower_sse(XtdUnit *u, XtdInsn *in, int i)
  * before anything is written, so that a record's recovery leaves with the
  * instruction undone.
  */
-static uint32_t ymmh_off(int n)
+/* The load or store of VT from or to entry N's home: XtdYh's. */
+static uint32_t yh_ldst(bool load, int vt, int n)
 {
     QEMU_BUILD_BUG_ON(offsetof(CPUX86State, xmm_regs) % 16 ||
                       offsetof(CPUX86State, xmm_regs) +
                       16 * sizeof(ZMMReg) > 4095 * 16);
-    return offsetof(CPUX86State, xmm_regs) + n * sizeof(ZMMReg) +
-           offsetof(ZMMReg, ZMM_X(1));
+    if (n >= XTD_MM0) {
+        return a64_vldst_u(3, load, vt, XTD_ENV,
+                           offsetof(CPUX86State, fpregs[0].mmx) +
+                           (n - XTD_MM0) * sizeof(FPReg));
+    }
+    return a64_vldst_u(4, load, vt, XTD_ENV,
+                       offsetof(CPUX86State, xmm_regs) + n * sizeof(ZMMReg) +
+                       offsetof(ZMMReg, ZMM_X(1)));
 }
 
 /* VT = XMM N's upper half; and its upper half = VT. */
 static void yld(XtdUnit *u, int vt, int n)
 {
-    emit(u, a64_vldst_u(4, true, vt, XTD_ENV, ymmh_off(n)));
+    emit(u, yh_ldst(true, vt, n));
 }
 
 static void yst(XtdUnit *u, int vt, int n)
 {
-    emit(u, a64_vldst_u(4, false, vt, XTD_ENV, ymmh_off(n)));
+    emit(u, yh_ldst(false, vt, n));
     u->yz &= ~xbit(n);
 }
 
@@ -10469,7 +10537,7 @@ static void yzero(XtdUnit *u, int n)
         return;
     }
     z = vcache_lit(u, 0, 0);
-    emit(u, a64_vldst_u(4, false, z, XTD_ENV, ymmh_off(n)));
+    emit(u, yh_ldst(false, z, n));
     u->yz |= xbit(n);
 }
 
@@ -12804,9 +12872,325 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
     return ok && !u->vfail;
 }
 
-/* The SSE and AVX instructions. */
+/*
+ * The MMX instructions, 64 bits (the counterparts of the legacy SSE forms).
+ * MM0-7 are held in v18-v31 as the YMM upper halves are (XtdYh, from entry
+ * XTD_MM0 on), so spills, joins, exits and faults treat them alike.  What
+ * is above a value's 64 bits in its register is of no meaning.
+ *
+ * Each zeroes TOP and the tags (mmx_enter) after its memory access, so that
+ * a fault leaves both as they were, and as TCG's leaves the registers'
+ * exponents alone.
+ */
+static void mmx_enter(XtdUnit *u)
+{
+    QEMU_BUILD_BUG_ON(ENV_OFF(fptags) % 8 || ENV_OFF(fpstt) % 4);
+    if (!u->mmx_in) {
+        emit(u, a64_ldst_u(2, false, A64_ZR, XTD_ENV, ENV_OFF(fpstt)));
+        emit(u, a64_ldst_u(3, false, A64_ZR, XTD_ENV, ENV_OFF(fptags)));
+        u->mmx_in = true;
+    }
+}
+
+/*
+ * Operand K of IN: an MMX register's, or its memory's 1 << SIZE bytes in
+ * VT0 under its record; -1 if not lowered.
+ */
+static int mmx_src(XtdUnit *u, const XtdInsn *in, int k, int size)
+{
+    const X86DecodedOp *o = &in->d.op[k];
+    int base, off;
+
+    if (mreg(o) >= 0) {
+        return yr(u, mreg(o), XTD_VT0);
+    }
+    if (!o->has_ea || !vaddress(u, in, size, &base, &off)) {
+        return -1;
+    }
+    record(u);
+    emit(u, vldst(size, true, XTD_VT0, base, off));
+    return XTD_VT0;
+}
+
+/*
+ * RD = RN OP RM.  VT1 is free, and VT0 if RM isn't in it; RD may be RN or
+ * RM.  false if not lowered.
+ */
+static bool mmx_op(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm)
+{
+    unsigned n = in->d.immediate & 0xff;
+    int op = in->op, t;
+
+    switch (op) {
+    case XTD_PADDD: case XTD_PXOR:
+    case XTD_PUNPCKLBW: case XTD_PUNPCKLWD: case XTD_PUNPCKLDQ:
+    case XTD_PCMPEQB: case XTD_PCMPEQW: case XTD_PCMPEQD:
+    case XTD_PCMPGTB: case XTD_PCMPGTW: case XTD_PCMPGTD:
+    case XTD_PADDQ ... XTD_POR:
+    case XTD_PMULLW: case XTD_PAVGB: case XTD_PAVGW:
+    case XTD_PABSB: case XTD_PABSW: case XTD_PABSD:
+    case XTD_PADDSB ... XTD_PSUBUSW:
+    case XTD_PMAXSW: case XTD_PMAXUB: case XTD_PMINSW: case XTD_PMINUB:
+        /* Each element by itself, or from the low halves: SSE's. */
+        lane_op(u, in, rd, rn, rm, -1, -1, -1, 0);
+        break;
+    case XTD_PSIGNB: case XTD_PSIGNW: case XTD_PSIGND:
+        lane_op2(u, in, rd, rn, rm, vtemp(u, rd), XTD_VT1);
+        break;
+    case XTD_PSLLW_R ... XTD_PSRAD_R:
+        lane_op2(u, in, rd, rn, rm, -1, vtemp(u, rd));
+        break;
+    case XTD_PUNPCKHBW: case XTD_PUNPCKHWD: case XTD_PUNPCKHDQ:
+        emit(u, a64_zip2_d(op - XTD_PUNPCKHBW, rd, rn, rm));
+        break;
+    case XTD_PACKSSWB: case XTD_PACKSSDW: case XTD_PACKUSWB:
+        emit(u, a64_zip(false, 3, XTD_VT1, rn, rm));
+        emit(u, a64_sqxtn(op == XTD_PACKUSWB, false, op == XTD_PACKSSDW, rd,
+                          XTD_VT1));
+        break;
+    case XTD_PSHUFB:
+        t = vcache_lit(u, 0x8787878787878787ull, 0x8787878787878787ull);
+        emit(u, a64_v3(0, XTD_VT1, rm, t));
+        emit(u, a64_tbl(rd, rn, XTD_VT1));
+        break;
+    case XTD_PHADDW: case XTD_PHADDD:
+        emit(u, a64_addp_d64(op == XTD_PHADDW ? 1 : 2, rd, rn, rm));
+        break;
+    case XTD_PMULHW: case XTD_PMULHUW:
+        emit(u, a64_mull(op == XTD_PMULHUW, false, 1, XTD_VT1, rn, rm));
+        emit(u, a64_uzp(true, 1, rd, XTD_VT1, XTD_VT1));
+        break;
+    case XTD_PMADDWD:
+        emit(u, a64_mull(false, false, 1, XTD_VT1, rn, rm));
+        emit(u, a64_addp(2, rd, XTD_VT1, XTD_VT1));
+        break;
+    case XTD_PMULUDQ:
+        emit(u, a64_mull(true, false, 2, rd, rn, rm));
+        break;
+    case XTD_PMULHRSW:
+        emit(u, a64_mull(false, false, 1, XTD_VT1, rn, rm));
+        emit(u, a64_rshrn_h(false, rd, XTD_VT1, 15));
+        break;
+    case XTD_PMADDUBSW:
+        /* RN's unsigned bytes by RM's signed ones, the pairs' sums. */
+        t = vtemp(u, rd);
+        emit(u, a64_xtl(false, false, 0, XTD_VT1, rn));
+        emit(u, a64_xtl(true, false, 0, t, rm));
+        emit(u, a64_vmul(1, XTD_VT1, XTD_VT1, t));
+        emit(u, a64_uzp(false, 1, t, XTD_VT1, XTD_VT1));
+        emit(u, a64_uzp(true, 1, XTD_VT1, XTD_VT1, XTD_VT1));
+        emit(u, a64_sqadd(1, rd, t, XTD_VT1));
+        break;
+    case XTD_PSADBW:
+        emit(u, a64_uabd16b(XTD_VT1, rn, rm));
+        emit(u, a64_uaddlv_8b(rd, XTD_VT1));
+        break;
+    case XTD_PALIGNR:
+        if (n >= 16) {
+            emit(u, a64_movi16b(rd, 0));
+        } else if (n > 8) {
+            emit(u, a64_vshift_i(1, 3, rd, rn, 8 * (n - 8)));
+        } else if (n == 8) {
+            emit(u, a64_vmov(rd, rn));
+        } else {
+            emit(u, a64_ext_d64(rd, rm, rn, n));
+        }
+        break;
+    default:
+        return NO(u);
+    }
+    return true;
+}
+
+/* PSHUFW: RD's words those of RN that IMM selects. */
+static void mmx_pshufw(XtdUnit *u, int rd, int rn, unsigned imm)
+{
+    uint64_t lo, hi;
+
+    if (imm == (imm & 3) * 0x55) {
+        emit(u, a64_dupv(1, rd, rn, imm & 3));
+        return;
+    }
+    pshufw_idx(imm, false, &lo, &hi);
+    emit(u, a64_tbl(rd, rn, vcache_lit(u, lo, hi)));
+}
+
+static bool lower_mmx(XtdUnit *u, XtdInsn *in)
+{
+    static const int8_t esz[] = { 1, 2, 3, 1, 2, 1, 2, 3 };
+    static const int8_t kind[] = { 1, 1, 1, 2, 2, 0, 0, 0 };
+    const X86DecodedOp *o = in->d.op;
+    int d = mreg(&o[0]), a = mreg(&o[1]), b = mreg(&o[2]);
+    int op = in->op, base, off, r, rn, rm, sz;
+    unsigned n = in->d.immediate & 0xff;
+    bool ordered;
+
+    if (!u->yhold || dt_off("mmx") ||
+        (u->hflags & (HF_EM_MASK | HF_TS_MASK))) {
+        return NO(u);
+    }
+    u->vstamp++;
+    u->vfail = false;
+    if (op == XTD_EMMS) {
+        movi(u, XTD_T1, 0x0101010101010101ull);     /* all empty */
+        emit(u, a64_ldst_u(3, false, XTD_T1, XTD_ENV, ENV_OFF(fptags)));
+        u->mmx_in = false;
+        return true;
+    }
+
+    switch (op) {
+    case XTD_MOVDQ: case XTD_MOVD_TO:           /* MOVQ, MOVD */
+        sz = op == XTD_MOVDQ || o[2].ot == MO_64 ? 3 : 2;
+        if (d < 0) {
+            rm = mmx_src(u, in, 2, 3);
+            if (rm < 0 || !o[0].has_ea || !vaddress(u, in, 3, &base, &off)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, vldst(3, false, rm, base, off));
+            break;
+        }
+        if (o[2].has_ea) {
+            if (!vaddress(u, in, sz, &base, &off)) {
+                return NO(u);
+            }
+            r = yw(u, d, XTD_VT0);
+            record(u);
+            emit(u, vldst(sz, true, r, base, off));
+        } else if (b >= 0) {
+            if (d == b) {
+                break;
+            }
+            rm = yr(u, b, XTD_VT0);
+            r = yw(u, d, XTD_VT0);
+            emit(u, a64_vmov(r, rm));
+        } else if (o[2].unit == X86_OP_INT) {
+            r = yw(u, d, XTD_VT0);
+            emit(u, a64_fmov_gv(true, sz == 3, r, xtd_gpr[o[2].n]));
+        } else {
+            return NO(u);
+        }
+        ydone(u, d, r);
+        break;
+    case XTD_MOVD_FROM:
+        sz = o[0].ot == MO_64 ? 3 : 2;
+        if (b < 0) {
+            return NO(u);
+        }
+        rm = yr(u, b, XTD_VT0);
+        if (o[0].has_ea) {
+            if (!vaddress(u, in, sz, &base, &off)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, vldst(sz, false, rm, base, off));
+        } else {
+            emit(u, a64_fmov_gv(false, sz == 3, xtd_gpr[o[0].n], rm));
+        }
+        break;
+    case XTD_MOVQ_DQ:
+        if (d >= 0) {
+            int s = xreg(&o[2]);                /* MOVDQ2Q */
+
+            vconv(u, s, VF_X);
+            r = yw(u, d, XTD_VT0);
+            emit(u, a64_fmov_d(r, u->vs.x[s].loc));
+            ydone(u, d, r);
+        } else {
+            rm = yr(u, b, XTD_VT0);
+            r = vdest(u, xreg(&o[0]));
+            emit(u, a64_fmov_d(r, rm));
+            vwrite(u, xreg(&o[0]), r, VF_X);
+        }
+        break;
+    case XTD_PMOVMSKB:
+        rm = yr(u, b, XTD_VT0);
+        emit(u, a64_cmlt0(0, XTD_VT0, rm));
+        emit(u, a64_v3(0, XTD_VT0, XTD_VT0, msk_weights(u, 0)));
+        emit(u, a64_addv_8b(XTD_VT0, XTD_VT0));
+        emit(u, a64_fmov_gv(false, false, xtd_gpr[o[0].n], XTD_VT0));
+        break;
+    case XTD_PEXTRW:
+        rn = yr(u, a, XTD_VT0);
+        emit(u, a64_umov(1, xtd_gpr[o[0].n], rn, n & 3));
+        break;
+    case XTD_PINSRW:
+        if (o[2].has_ea) {
+            /* As the vector accesses are: unordered. */
+            if (!address(u, in, &base, &off, &ordered)) {
+                return NO(u);
+            }
+            record(u);
+            emit(u, a64_ldur(1, true, XTD_T1, base, off));
+            rm = XTD_T1;
+        } else {
+            rm = xtd_gpr[o[2].n];
+        }
+        r = yr(u, a, XTD_VT0);
+        emit(u, a64_ins_g(1, r, n & 3, rm));
+        ydone(u, d, r);
+        break;
+    case XTD_PSRLW_I ... XTD_PSLLQ_I: {
+        int k = op - XTD_PSRLW_I;
+        unsigned es = 8u << esz[k];
+
+        /* A count past the element's size: zeros, or PSRA's sign. */
+        n = kind[k] == 2 ? MIN(n, es) : n;
+        if (n > 0 && n < es + (kind[k] == 2)) {
+            rn = yr(u, a, XTD_VT0);
+            r = yw(u, d, XTD_VT0);
+            emit(u, a64_vshift_i(kind[k], esz[k], r, rn, n));
+            ydone(u, d, r);
+        } else if (n > 0) {
+            r = yw(u, d, XTD_VT0);
+            emit(u, a64_movi16b(r, 0));
+            ydone(u, d, r);
+        }
+        break;
+    }
+    case XTD_PSHUFW:
+        rn = mmx_src(u, in, 1, 3);
+        if (rn < 0) {
+            return NO(u);
+        }
+        r = yw(u, d, XTD_VT0);
+        mmx_pshufw(u, r, rn, n);
+        ydone(u, d, r);
+        break;
+    default:
+        if (d < 0) {
+            return NO(u);
+        }
+        if (a == b && vself_op(op)) {
+            r = yw(u, d, XTD_VT0);  /* a constant: nothing is read */
+            vself_idiom(u, op, r, r, r);
+            ydone(u, d, r);
+            break;
+        }
+        rn = a >= 0 ? yr(u, a, XTD_VT1) : -1;
+        /* PUNPCKL's memory operand is 32 bits. */
+        rm = mmx_src(u, in, 2, op >= XTD_PUNPCKLBW && op <= XTD_PUNPCKLDQ
+                               ? 2 : 3);
+        if (rm < 0) {
+            return NO(u);
+        }
+        r = yw(u, d, XTD_VT0);
+        if (u->vfail || !mmx_op(u, in, r, rn, rm)) {
+            return NO(u);
+        }
+        ydone(u, d, r);
+        break;
+    }
+    mmx_enter(u);
+    return !u->vfail;
+}
+
+/* The MMX, SSE and AVX instructions. */
 static bool lower_vec(XtdUnit *u, XtdInsn *in, int i)
 {
+    if (is_mm(in)) {
+        return lower_mmx(u, in);
+    }
     if (in->ds.prefix & PREFIX_VEX) {
         return lower_avx(u, in, i);
     }
@@ -13252,6 +13636,7 @@ static void compile(XtdUnit *u, vaddr entry)
     u->zx_set = false;
     u->pf_bool = false;
     u->yz = 0;
+    u->mmx_in = false;
     memset(u->aes_key, -1, sizeof(u->aes_key));
     u->yhold = !dt_off("ymmhold");
     u->vres = 0;
@@ -13312,6 +13697,7 @@ static void compile(XtdUnit *u, vaddr entry)
             u->zx_reg = -1;
             u->pf_bool = false;
             u->yz = 0;
+            u->mmx_in = false;
             vjoin_enter(u, &u->jv[i]);
         }
         in->code_start = u->nc;
@@ -16232,7 +16618,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
     uint32_t *code = link_unit(u);
     vaddr pg = u->base & TARGET_PAGE_MASK;
     size_t span = TARGET_PAGE_ALIGN(u->base + u->size) - pg;
-    bool fp = false, stos = false, x87 = false;
+    bool fp = false, stos = false, x87 = false, mmx = false;
     XtdX87 xin, xt, xd;
 
     memset(&rs, 0, sizeof(rs));
@@ -16241,7 +16627,9 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
     for (int i = 0; i < u->n; i++) {
         fp |= u->insn[i].op >= XTD_FPMOV_FIRST;
         stos |= u->insn[i].op == XTD_STOS || u->insn[i].op == XTD_MOVS;
-        x87 |= u->insn[i].op == XTD_X87 || u->insn[i].op == XTD_WAIT;
+        mmx |= is_mm(&u->insn[i]);
+        x87 |= u->insn[i].op == XTD_X87 || u->insn[i].op == XTD_WAIT ||
+               is_mm(&u->insn[i]);
     }
     if (target_mmap(pg, span, PROT_READ | PROT_WRITE | PROT_EXEC,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == -1) {
@@ -16312,6 +16700,12 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
         x87_save(cpu_env(cs), &xin);
         if (x87) {
             rnd_x87(cpu_env(cs), &xin);
+            for (int i = 0; i < 8 && mmx; i++) {
+                /* Integers of every size too, as MMX's operands. */
+                if (rnd() % 4) {
+                    xin.st[i].low = rnd() % 4 ? rnd() : rnd_val(ptr, false);
+                }
+            }
         }
         in.rip = u->entry;
         ef = rnd() & XTD_ARITH;

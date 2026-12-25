@@ -164,6 +164,10 @@ typedef enum XtdOp {
     XTD_PSLLD_I,
     XTD_PSLLQ_I,
     XTD_PSRLDQ,     /* PSRLDQ by an immediate */
+    /* MMX only (the others above and below take MMX operands too) */
+    XTD_PSHUFW,
+    XTD_MOVQ_DQ,    /* MOVQ2DQ, MOVDQ2Q */
+    XTD_EMMS,
     /* AVX and AVX2 only (VEX encodings) */
     XTD_VZEROUPPER,
     XTD_VBROADCAST128,  /* VBROADCASTI128, VBROADCASTF128 */

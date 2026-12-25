@@ -5627,6 +5627,8 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_PSRAD_i, XTD_PSRAD_I }, { gen_PSLLW_i, XTD_PSLLW_I },
         { gen_PSLLD_i, XTD_PSLLD_I }, { gen_PSLLQ_i, XTD_PSLLQ_I },
         { gen_PSRLDQ_i, XTD_PSRLDQ },
+        { gen_PSHUFW, XTD_PSHUFW }, { gen_MOVq_dq, XTD_MOVQ_DQ },
+        { gen_EMMS, XTD_EMMS },
         { gen_VZEROUPPER, XTD_VZEROUPPER },
         { gen_VBROADCASTx128, XTD_VBROADCAST128 },
         { gen_VINSERTx128, XTD_VINSERT128 },

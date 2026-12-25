@@ -1297,4 +1297,29 @@ static inline uint32_t a64_sha256su0(int rd, int rn)
     return 0x5e282800 | (rn << 5) | rd;
 }
 
+/*
+ * The 64-bit forms of ZIP2, EXT and ADDP (SIZE as a64_zip), the upper half
+ * of Vd zeroed
+ */
+static inline uint32_t a64_zip2_d(int size, int rd, int rn, int rm)
+{
+    return a64_zip(true, size, rd, rn, rm) & ~(1u << 30);
+}
+
+static inline uint32_t a64_ext_d64(int rd, int rn, int rm, int imm)
+{
+    return a64_ext(rd, rn, rm, imm) & ~(1u << 30);
+}
+
+static inline uint32_t a64_addp_d64(int size, int rd, int rn, int rm)
+{
+    return a64_addp(size, rd, rn, rm) & ~(1u << 30);
+}
+
+/* UADDLV Hd, Vn.8b: the sum of the eight bytes, the rest of Vd zeroed */
+static inline uint32_t a64_uaddlv_8b(int rd, int rn)
+{
+    return 0x2e303800 | (rn << 5) | rd;
+}
+
 #endif
