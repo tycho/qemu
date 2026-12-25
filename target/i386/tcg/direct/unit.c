@@ -1728,6 +1728,10 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
                 /* The R/M field names a stack register, not a GPR. */
                 in->d.op[0].unit = X86_OP_SKIP;
             }
+            if (u->c32 && in->op >= XTD_BLENDVPS && in->op <= XTD_PBLENDVB) {
+                /* VBLENDV's mask register: 32-bit code ignores bit 7. */
+                in->d.immediate &= 0x7f;
+            }
             in->target = -1;
             mark_fields(u, in);
             flag_effects(in);

@@ -1720,7 +1720,7 @@ static bool gen_vint_blendv(DisasContext *s, X86DecodedInsn *decode,
 #define BLENDV_SSE(uname, uvname, lname, vece)                                \
 static void gen_##uvname(DisasContext *s, X86DecodedInsn *decode)             \
 {                                                                             \
-    int maskreg = (uint8_t)decode->immediate >> 4;                            \
+    int maskreg = extract32(decode->immediate, 4, CODE64(s) ? 4 : 3);         \
                                                                               \
     if (!gen_vint_blendv(s, decode, vece, maskreg)) {                         \
         gen_ternary_sse(s, decode, maskreg,                                   \
