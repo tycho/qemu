@@ -5944,12 +5944,31 @@ static bool lower_rorx(XtdUnit *u, XtdInsn *in)
     return true;
 }
 
-/* BSWAP r32/r64 (MOVBE, gen_MOVBE's other forms, declined). */
+/* BSWAP r32/r64, and MOVBE (gen_MOVBE's other forms): a load or a store. */
 static bool lower_bswap(XtdUnit *u, XtdInsn *in)
 {
     MemOp ot = in->d.op[0].ot;
-    int r;
+    int op = ot == MO_64 ? 3 : ot == MO_32 ? 2 : 1, r, s;
+    bool simm;
+    uint64_t sval;
 
+    if (in->d.op[0].has_ea) {
+        if (dt_off("movbe") || in->d.op[1].unit != X86_OP_INT ||
+            !operand(u, in, 1, XTD_T1, &s, &simm, &sval)) {
+            return NO(u);
+        }
+        emit(u, a64_dp1(op, ot == MO_64, XTD_T1, s));
+        return store(u, in, ot, XTD_T1);
+    }
+    if (in->d.op[1].has_ea) {
+        r = greg(u, in, in->d.op[0].n, ot);
+        if (dt_off("movbe") || r < 0 || !load(u, in, ot, XTD_T1)) {
+            return NO(u);
+        }
+        emit(u, a64_dp1(op, ot == MO_64, ot == MO_16 ? XTD_T1 : r, XTD_T1));
+        return ot == MO_16 ? write_reg(u, in, in->d.op[0].n, ot, XTD_T1)
+                           : true;
+    }
     if (ot < MO_32 || in->d.op[0].has_ea || in->d.op[1].has_ea ||
         in->d.op[1].unit != X86_OP_INT || in->d.op[1].n != in->d.op[0].n) {
         return NO(u);
