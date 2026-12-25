@@ -366,6 +366,14 @@ static void gen_load(DisasContext *s, X86DecodedInsn *decode, int opn, TCGv v)
 
     case X86_OP_MMX:
         compute_mmx_offset(op);
+        if (op->has_ea && decode->b >= 0x60 && decode->b <= 0x62) {
+            /* PUNPCKLBW, PUNPCKLWD, PUNPCKLDQ: a 32-bit operand */
+            TCGv_i64 t = tcg_temp_new_i64();
+
+            tcg_gen_qemu_ld_i64(t, s->A0, s->mem_index, MO_LEUL);
+            tcg_gen_st_i64(t, tcg_env, op->offset);
+            break;
+        }
         goto load_vector;
 
     case X86_OP_SSE:
