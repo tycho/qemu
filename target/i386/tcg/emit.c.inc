@@ -2951,7 +2951,9 @@ static void gen_MOVMSK(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_MOVQ(DisasContext *s, X86DecodedInsn *decode)
 {
-    int vec_len = vector_len(s, decode);
+    /* MOVDQ2Q's destination is 64 bits, though it has a prefix. */
+    int vec_len = decode->op[0].unit == X86_OP_MMX ? 8
+                  : vector_len(s, decode);
     int lo_ofs = vector_elem_offset(&decode->op[0], MO_64, 0);
     TCGv_i64 t = tcg_temp_new_i64();
 
