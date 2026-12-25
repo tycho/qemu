@@ -96,6 +96,7 @@ typedef enum XtdOp {
     XTD_LAHF,       /* LAHF */
     XTD_SAHF,       /* SAHF */
     XTD_MOVS,       /* MOVS and REP MOVS */
+    XTD_XLAT,       /* XLAT */
     XTD_CMPXCHG8B,  /* LOCK CMPXCHG8B m64, in 32-bit code */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of

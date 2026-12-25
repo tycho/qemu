@@ -2175,6 +2175,7 @@ static bool may_fault(const XtdInsn *in)
         return false;
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_STOS: case XTD_LEAVE: case XTD_MOVS:
+    case XTD_XLAT:
         return true;
     default:
         for (int k = 0; k < 3; k++) {
@@ -2306,6 +2307,7 @@ static bool vroot(const XtdInsn *in)
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_JMPM: case XTD_DIV: case XTD_IDIV:
     case XTD_STOS: case XTD_LEAVE: case XTD_WAIT: case XTD_MOVS:
+    case XTD_XLAT:
         return true;
     case XTD_X87:       /* its helpers' calls */
         return true;
@@ -7410,6 +7412,25 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     emit(u, a64_cb(true, sf, cx, 4 * (top - u->nc)));
     u->code[done] = a64_cb(false, sf, cx, 4 * (u->nc - done));
     return true;
+}
+
+/*
+ * XLAT: AL from [rBX + AL zero-extended], the address wrapped at the code's
+ * width; FS and GS decline.
+ */
+static bool lower_xlat(XtdUnit *u, XtdInsn *in)
+{
+    if (in->ds.aflag != (u->c32 ? MO_32 : MO_64) ||
+        in->ds.override == R_FS || in->ds.override == R_GS ||
+        dt_off("xlat")) {
+        return NO(u);
+    }
+    u->a_valid = false;
+    emit(u, a64_addsub_x(0, !u->c32, XTD_T0, xtd_gpr[R_EBX], xtd_gpr[R_EAX],
+                         0 /* UXTB */));
+    record(u);
+    emit(u, a64_ldapr(MO_8, XTD_T2, XTD_T0));
+    return write_reg(u, in, R_EAX, MO_8, XTD_T2);
 }
 
 /*
@@ -13845,6 +13866,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_lahf(u, in);
     case XTD_MOVS:
         return lower_movs(u, in);
+    case XTD_XLAT:
+        return lower_xlat(u, in);
     case XTD_SAHF:
         return lower_sahf(u, in);
     case XTD_WAIT:
@@ -15915,6 +15938,14 @@ static int mem_ot(const XtdInsn *in, int k)
     return in->op == XTD_X87 ? x87_size(x87_op(in)) : in->d.op[k].ot;
 }
 
+/* XLAT's address. */
+static uint64_t xlat_ea(CPUX86State *env)
+{
+    uint64_t a = env->regs[R_EBX] + (uint8_t)env->regs[R_EAX];
+
+    return xtd_rt32 ? (uint32_t)a : a;
+}
+
 static int ea_ok(CPUX86State *env, const XtdInsn *in)
 {
     uint64_t a;
@@ -15964,6 +15995,11 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
                ? RUN_CROSS : RUN_OK;
     }
 
+    if (in->op == XTD_XLAT) {
+        a = xlat_ea(env);
+        return a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16 ? RUN_OOB
+                                                              : RUN_OK;
+    }
     if (stack_ea(env, in, &a) &&
         (a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16)) {
         return RUN_OOB;
@@ -16160,6 +16196,11 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         return;
     }
 
+    if (in->op == XTD_XLAT) {
+        src_mem(&xtd_src[R_EAX], xlat_ea(env), 1);
+        return;
+    }
+
     if (in->op == XTD_PUSH || in->op == XTD_CALL || in->op == XTD_CALLM) {
         int k = xtd_nstored < ARRAY_SIZE(xtd_stored) ? xtd_nstored++
                 : ARRAY_SIZE(xtd_stored) - 1;
@@ -16275,6 +16316,10 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
 
         base = esi - XTD_SCR >= XTD_SCR_SIZE - 4096 ||
                (esi & ((1u << sz) - 1)) ? R_ESI : R_EDI;
+        index = -1;
+    }
+    if (in->op == XTD_XLAT) {
+        base = R_EBX;
         index = -1;
     }
     if (bt_reg(in) && (bt_ofs(env, in) < -0x100 || bt_ofs(env, in) > 0x100)) {
