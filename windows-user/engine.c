@@ -774,7 +774,7 @@ static const char xt_cpu_model_avx2[] =
     XT_CPU_X64 ",xsave=on,avx=on,avx2=on,fma=on,f16c=on,bmi1=on,bmi2=on,"
     "movbe=on,abm=on";
 static const char xt_cpu_model_max[] =
-    "max," XT_CPU_IDENTITY ",apxf=off,mpx=off,pku=off,"
+    "max," XT_CPU_IDENTITY ",adx=off,apxf=off,mpx=off,pku=off,"
     "monitor=off,erms=off,fsrm=off,fzrm=off,fsrs=off,fsrc=off,la57=off,"
     "mmxext=off,3dnow=off,3dnowext=off,fxsr-opt=off,svm=off,cr8legacy=off,"
     "sse4a=off,osvw=off,cmp-legacy=off,xsaveerptr=off,wbnoinvd=off,"
