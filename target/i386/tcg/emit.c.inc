@@ -788,7 +788,9 @@ static inline void gen_ternary_sse(DisasContext *s, X86DecodedInsn *decode,
 #define TERNARY_SSE(uname, uvname, lname)                                          \
 static void gen_##uvname(DisasContext *s, X86DecodedInsn *decode)                  \
 {                                                                                  \
-    gen_ternary_sse(s, decode, (uint8_t)decode->immediate >> 4,                    \
+    int maskreg = extract32(decode->immediate, 4, CODE64(s) ? 4 : 3);              \
+                                                                                   \
+    gen_ternary_sse(s, decode, maskreg,                                            \
                     gen_helper_##lname##_xmm, gen_helper_##lname##_ymm);           \
 }                                                                                  \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \
