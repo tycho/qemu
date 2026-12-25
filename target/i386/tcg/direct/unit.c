@@ -1468,6 +1468,10 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
         dt_off("altsub")) {
         return XTD_NONE;
     }
+    if (((op >= XTD_PHSUBW && op <= XTD_PHSUBSW) || op == XTD_PHMINPOSUW) &&
+        dt_off("hsub")) {
+        return XTD_NONE;
+    }
     if ((op == XTD_HSUBP || op == XTD_ADDSUBP) && dt_off("altsub")) {
         return XTD_NONE;
     }
@@ -10890,6 +10894,15 @@ static void lane_op(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
     }
 }
 
+/* PHSUBW, PHSUBD, PHADDSW, PHSUBSW: the pairs' lower elements OP the upper. */
+static uint32_t hpair_op(int op, int rd, int rn, int rm)
+{
+    if (op == XTD_PHSUBW || op == XTD_PHSUBD) {
+        return a64_vsub(op == XTD_PHSUBD ? 2 : 1, rd, rn, rm);
+    }
+    return a64_qaddsub(false, op == XTD_PHSUBSW, 1, rd, rn, rm);
+}
+
 /*
  * The multiplies, the AES rounds and PALIGNR: RD = RN OP RM, T2 a free
  * register (none of the three), Z the zero constant.  x86's AESENC is
@@ -11046,6 +11059,20 @@ static void lane_op2(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
     case XTD_PHADDW: case XTD_PHADDD:
         emit(u, a64_addp(op == XTD_PHADDW ? 1 : 2, rd, rn, rm));
         break;
+    case XTD_PHSUBW ... XTD_PHSUBSW:
+        /* The pairs' lower elements, and their upper ones. */
+        emit(u, a64_uzp(false, op == XTD_PHSUBD ? 2 : 1, t2, rn, rm));
+        emit(u, a64_uzp(true, op == XTD_PHSUBD ? 2 : 1, rd, rn, rm));
+        emit(u, hpair_op(op, rd, t2, rd));
+        break;
+    case XTD_PHMINPOSUW:
+        /* The least of {word, its index}, as dwords; Z holds the indices. */
+        emit(u, a64_zip(false, 1, t2, z, rm));
+        emit(u, a64_zip(true, 1, rd, z, rm));
+        emit(u, a64_minmax(true, true, 2, rd, rd, t2));
+        emit(u, a64_uminv_4s(rd, rd));
+        emit(u, a64_rev32_8h(rd, rd));
+        break;
     case XTD_PSLLV ... XTD_PSRAV:
         /*
          * Each element by RM's, unsigned; Z holds the element size in each
@@ -11192,6 +11219,8 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
         vconv(u, key, VF_X);
     } else if (aes || in->op == XTD_PALIGNR) {
         k = vcache_lit(u, 0, 0);
+    } else if (in->op == XTD_PHMINPOSUW) {
+        k = vcache_lit(u, 0x0003000200010000ull, 0x0007000600050004ull);
     } else if (shiftv) {
         lo = in->ds.vex_w ? 63
              : (in->op == XTD_PSRAV ? 31 : 32) * 0x100000001ull;
@@ -11246,7 +11275,9 @@ static bool avx_binop(XtdUnit *u, XtdInsn *in, bool vex)
     al = one ? bl : u->vs.x[a].loc;
     r = vdest(u, d);
     if ((in->op >= XTD_PMULHW && in->op <= XTD_AESDECLAST) || two || blend ||
-        shiftr || in->op == XTD_PMULHRSW || shiftv || (shufps && k >= 0)) {
+        shiftr || in->op == XTD_PMULHRSW || shiftv || (shufps && k >= 0) ||
+        (in->op >= XTD_PHSUBW && in->op <= XTD_PHSUBSW) ||
+        in->op == XTD_PHMINPOSUW) {
         t2 = vtemp(u, r);
         if (two) {
             k = vtemp(u, r);    /* PSIGN's, PMADDUBSW's second scratch */
@@ -13132,6 +13163,14 @@ static bool mmx_op(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm)
         break;
     case XTD_PHADDW: case XTD_PHADDD:
         emit(u, a64_addp_d64(op == XTD_PHADDW ? 1 : 2, rd, rn, rm));
+        break;
+    case XTD_PHSUBW ... XTD_PHSUBSW:
+        /* Both operands in VT1, then as for SSE. */
+        emit(u, a64_zip(false, 3, XTD_VT1, rn, rm));
+        t = op == XTD_PHSUBD ? 2 : 1;
+        emit(u, a64_uzp(true, t, rd, XTD_VT1, XTD_VT1));
+        emit(u, a64_uzp(false, t, XTD_VT1, XTD_VT1, XTD_VT1));
+        emit(u, hpair_op(op, rd, XTD_VT1, rd));
         break;
     case XTD_PMULHW: case XTD_PMULHUW:
         emit(u, a64_mull(op == XTD_PMULHUW, false, 1, XTD_VT1, rn, rm));

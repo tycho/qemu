@@ -1229,6 +1229,18 @@ static inline uint32_t a64_usdot(int rd, int rn, int rm)
     return 0x4e809c00 | (rm << 16) | (rn << 5) | rd;
 }
 
+/* UMINV Sd, Vn.4s: the least word, the rest of Vd zeroed */
+static inline uint32_t a64_uminv_4s(int rd, int rn)
+{
+    return 0x6eb1a800 | (rn << 5) | rd;
+}
+
+/* REV32 Vd.8h, Vn.8h: each word's halves exchanged */
+static inline uint32_t a64_rev32_8h(int rd, int rn)
+{
+    return 0x6e600800 | (rn << 5) | rd;
+}
+
 /* SQADD Vd, Vn, Vm, 128-bit: SIZE as a64_zip, signed saturation */
 static inline uint32_t a64_sqadd(int size, int rd, int rn, int rm)
 {
