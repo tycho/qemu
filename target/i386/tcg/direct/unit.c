@@ -5150,16 +5150,10 @@ static bool lower_setcc(XtdUnit *u, XtdInsn *in)
 }
 
 /*
- * BT with a register offset, and BTC, BTS and BTR, of a 32-bit memory
- * operand in 32-bit code.  A register offset also moves the address, by
- * (offset SAR 5) * 4, in W form as x86's sum wraps (TCG's rule,
- * gen_lea_modrm); an immediate is the bit, masked to 31.  BT loads the
- * dword; the others are one LSE operation on it (LDCLRAL, LDEORAL,
- * LDSETAL), acquire and release, with LOCK or without: an unlocked
- * read-modify-write needs no more order than that, and its atomicity
- * changes nothing a guest can see.  CF the old bit, ZF kept, the rest
- * undefined and left.  A fault at the access leaves with nothing written
- * (the record is a read-modify-write's, XTD_REC_RMW, but for BT's).
+ * BT, BTC, BTS and BTR of memory with the bit a register, whose bits above
+ * the operand's width select the word (signed), or, the last three, an
+ * immediate; 32 and 64 bits.  Locked: an LSE operation.  The flags last,
+ * so that an access's record leaves with them as they were.
  */
 static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
 {
@@ -5167,40 +5161,56 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
         [XTD_BTR] = 1, [XTD_BTC] = 2, [XTD_BTS] = 3,
     };
     bool bt = in->op == XTD_BT;
-    int base, b;
+    MemOp ot = in->d.op[bt ? 1 : 0].ot;
+    bool sf = ot == MO_64;
+    int base, b, lop = in->op == XTD_BTC ? 2 : 1;
     bool bimm;
     uint64_t bval;
     unsigned bit;
 
-    if (!u->c32 || in->d.op[bt ? 1 : 0].ot != MO_32 ||
+    if (ot < MO_32 || (!u->c32 && dt_off("btmem")) ||
         !operand(u, in, 2, XTD_T1, &b, &bimm, &bval) ||
         !atomic_address(u, in, &base) ||
         base == XTD_T2 || base == XTD_T3) {
         return NO(u);
     }
-    bit = bval & 31;
+    bit = bval & (sf ? 63 : 31);
     if (!bimm) {
-        emit(u, a64_asr_i(false, XTD_T2, b, 5));
-        emit(u, a64_addsub_r(0, false, XTD_ADDR, base, XTD_T2, A64_LSL, 2));
+        if (sf) {
+            emit(u, a64_asr_i(true, XTD_T2, b, 6));
+        } else {
+            /* SBFX: bits 5-31, sign-extended to 64 bits. */
+            emit(u, a64_bitfield(0, true, XTD_T2, b, 5, 31));
+        }
+        emit(u, a64_addsub_r(0, !u->c32, XTD_ADDR, base, XTD_T2, A64_LSL,
+                             ot));
         base = XTD_ADDR;
     }
     if (bt) {
         record(u);
-        emit(u, a64_ldapr(2, XTD_T3, base));
+        emit(u, a64_ldapr(ot, XTD_T3, base));
     } else {
         if (bimm) {
-            emit(u, a64_movw(2, false, XTD_T2, (1u << bit) >> (bit & 16),
-                             bit >> 4));
+            emit(u, a64_movw(2, sf, XTD_T2, 1u << (bit & 15), bit >> 4));
         } else {
             emit(u, a64_movw(2, false, XTD_T2, 1, 0));
-            emit(u, a64_shiftv(0, false, XTD_T2, XTD_T2, b));
+            emit(u, a64_shiftv(0, sf, XTD_T2, XTD_T2, b));
         }
         record(u);
-        emit(u, a64_ldopal(2, lse[in->op], XTD_T2, XTD_T3, base));
+        if (in->ds.prefix & PREFIX_LOCK) {
+            emit(u, a64_ldopal(ot, lse[in->op], XTD_T2, XTD_T3, base));
+        } else {
+            emit(u, a64_ldapr(ot, XTD_T3, base));
+            emit(u, in->op == XTD_BTR
+                    ? a64_bic(sf, XTD_T2, XTD_T3, XTD_T2)
+                    : a64_logic_r(lop, sf, XTD_T2, XTD_T3, XTD_T2));
+            record(u);
+            emit(u, a64_stlr(ot, XTD_T2, base));
+        }
     }
     if (in->flive & F_C) {
-        emit(u, bimm ? a64_bitfield(2, false, XTD_T3, XTD_T3, bit, bit)
-                     : a64_shiftv(1, false, XTD_T3, XTD_T3, b));
+        emit(u, bimm ? a64_bitfield(2, sf, XTD_T3, XTD_T3, bit, bit)
+                     : a64_shiftv(1, sf, XTD_T3, XTD_T3, b));
         emit(u, a64_rmif(XTD_T3, 63, 2));
         u->c_normal = true;
     }
@@ -5210,7 +5220,7 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
 /*
  * BT r/m, imm and BT r, r: CF the bit (RMIF: C itself, the carry normal),
  * ZF kept, the rest undefined and left.  A memory operand with a register
- * offset addresses beyond the operand: lower_bt_mem's, in 32-bit code.
+ * offset addresses beyond the operand: lower_bt_mem's.
  */
 static bool lower_bt(XtdUnit *u, XtdInsn *in)
 {
@@ -5221,10 +5231,10 @@ static bool lower_bt(XtdUnit *u, XtdInsn *in)
     bool aimm, bimm;
     uint64_t aval, bval;
 
-    if (u->c32 && o1->has_ea && o2->unit != X86_OP_IMM) {
+    if (o1->has_ea && o2->unit != X86_OP_IMM) {
         return lower_bt_mem(u, in);
     }
-    if ((o1->has_ea && o2->unit != X86_OP_IMM) || ot < MO_32) {
+    if (ot < MO_32) {
         return NO(u);
     }
     if (!operand(u, in, 1, XTD_T1, &a, &aimm, &aval) || aimm ||
@@ -7450,8 +7460,7 @@ static bool lower_mxcsr(XtdUnit *u, XtdInsn *in)
 /*
  * BTC/BTS/BTR of a register, the bit a register or an immediate: BT's
  * flags (CF the old bit by RMIF, ZF kept, the rest undefined and left),
- * then the bit complemented, set or cleared.  Of memory: lower_bt_mem's,
- * in 32-bit code.
+ * then the bit complemented, set or cleared.  Of memory: lower_bt_mem's.
  */
 static bool lower_btx(XtdUnit *u, XtdInsn *in)
 {
@@ -13349,16 +13358,16 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
     if (in->ds.prefix & PREFIX_LOCK) {
         /*
          * Atomic: LSE's read-modify-writes for INC, DEC and the ALU group
-         * on memory (the fourth list), and in 32-bit code BTC, BTS and BTR
-         * (lower_bt_mem); the rest TCG's.
+         * on memory (the fourth list), BTC, BTS and BTR (lower_bt_mem), and
+         * in 32-bit code CMPXCHG8B; the rest TCG's.
          */
         if (dt_off("lockcmp") || !in->d.op[0].has_ea ||
             !(in->op == XTD_INC || in->op == XTD_DEC || in->op == XTD_ADD ||
               in->op == XTD_SUB || in->op == XTD_AND || in->op == XTD_OR ||
               in->op == XTD_XOR || in->op == XTD_XADD ||
               in->op == XTD_CMPXCHG || in->op == XTD_XCHG ||
-              (u->c32 && (in->op == XTD_BTC || in->op == XTD_BTS ||
-                          in->op == XTD_BTR || in->op == XTD_CMPXCHG8B)))) {
+              in->op == XTD_BTC || in->op == XTD_BTS || in->op == XTD_BTR ||
+              (u->c32 && in->op == XTD_CMPXCHG8B))) {
             return NO(u);
         }
     }
