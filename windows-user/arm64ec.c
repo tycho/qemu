@@ -79,7 +79,7 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) != 0x100);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_src) != 0x118);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_op) != 0x128);
 QEMU_BUILD_BUG_ON(offsetof(X86CPU, eflags_in_tcg) -
-                  offsetof(X86CPU, env) != 0x3c60);
+                  offsetof(X86CPU, env) != 0x3c70);
 QEMU_BUILD_BUG_ON(CC_OP_EFLAGS != 0);
 QEMU_BUILD_BUG_ON(CC_C != 0x1 || CC_Z != 0x40 || CC_S != 0x80 ||
                   CC_O != 0x800);

@@ -127,7 +127,7 @@ static void fields_make(Unit *u, int body, uint64_t lo)
 static void unit_make(Unit *u, uint64_t page, bool moves, bool c32)
 {
     XtdUnitView *v = &u->v;
-    int body = rnd(8, 300), pairs = rnd(0, 12), at, lit;
+    int body = rnd(8, 300), pairs = rnd(0, 12), at;
     uint32_t off = rnd(0, 4000), start = off;
 
     memset(u, 0, sizeof(*u));
@@ -211,18 +211,13 @@ static void unit_make(Unit *u, uint64_t page, bool moves, bool c32)
         u->l64[3][k] = v->insn[rnd(0, v->insns - 1)];
     }
 
-    /* The pool: the lookup table's, moving, the host's and constants. */
-    v->lut_at = -1;
+    /* The pool: moving, the host's and constants. */
     v->pool_at = moves ? body : -1;
     v->mov_at = u->l32[7] = g_new(int32_t, pairs + 1);
     v->host_at = u->l32[8] = g_new(int32_t, pairs + 1);
     v->host_base = HOST_BASE;
-    lit = rnd(0, 12);
     for (at = body; at < v->words; at += 2) {
-        if (lit-- == 0) {
-            v->lut_at = at;
-            u->code[at] = u->code[at + 1] = 0;
-        } else if (moves && rnd(0, 1)) {
+        if (moves && rnd(0, 1)) {
             u->l32[7][v->nmov++] = at;
             if (c32) {
                 /* An address, or an exit's tagged one. */
@@ -281,7 +276,6 @@ static void same(const Unit *u, const XtdUnitView *w, uint64_t d)
     SAME(nlink);
     SAME(ndisp);
     SAME(nflt);
-    SAME(lut_at);
     SAME(nstop_unit);
     SAME(nkept);
     SAME(nmov);

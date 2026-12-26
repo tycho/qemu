@@ -1120,7 +1120,6 @@ static bool xtd_ok(void)
         xtd_prof = true;
     }
     xtd_lut = (uint64_t *)ROUND_UP((uintptr_t)lut, 16u << XTD_LUT_BITS);
-    xtd_lut_base = (uintptr_t)xtd_lut;
     {
         uint64_t frq;
 
@@ -1185,7 +1184,7 @@ static bool xtd_ok(void)
     }
     w[8] = a64_ldr_lit(11, 16);         /* out: */
     w[9] = a64_br(11);
-    memcpy(w + 10, &xtd_lut_base, 8);
+    memcpy(w + 10, &xtd_lut, 8);
     {
         /*
          * The x64 module's units leave through the departure to native
@@ -1989,8 +1988,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     v->nlink = b->nlink;
     v->nstop_unit = b->nstop_unit;
     v->nkept = b->nkept;
-    v->code = xtd_build_code(&v->disp_at, &v->ndisp, &v->flt_at, &v->nflt,
-                             &v->lut_at);
+    v->code = xtd_build_code(&v->disp_at, &v->ndisp, &v->flt_at, &v->nflt);
     w32 = i32;
     w64 = u64;
     w8 = u8;
@@ -2094,10 +2092,6 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
             return false;
         }
         dst[at] = a64_b(d);
-    }
-    if (v->lut_at >= 0) {
-        dst[v->lut_at] = (uint32_t)xtd_lut_base;
-        dst[v->lut_at + 1] = (uint32_t)(xtd_lut_base >> 32);
     }
     for (int k = 0; k < v->nhost; k++) {
         unitrec_lit_add(dst + v->host_at[k], v->host_base);
@@ -3365,6 +3359,7 @@ static XtDirectThread *direct_thread(XtThread *t)
             abort();
         }
         d->gen = qatomic_read(&xtd_gen) - 1;
+        t->env->direct_lut = (uintptr_t)xtd_lut;
         t->direct = d;
         qatomic_inc(&xtd_stats.threads);
     }

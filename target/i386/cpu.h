@@ -2427,6 +2427,9 @@ typedef struct CPUArchState {
     uint32_t host_fpcr_native;
     uint32_t host_fpcr_held;
 
+    /* The direct translator's lookup table (XTD_LUT_BITS), its units' x12 */
+    uint64_t direct_lut;
+
     /* The direct translator's: FDP if the x87 instruction has an exception */
     target_ulong fpdp_next;
 
