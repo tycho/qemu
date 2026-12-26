@@ -167,6 +167,7 @@ typedef struct XtdUnitInfo {
     uint32_t pcs, npcs;
     uint32_t ins, nins;     /* its instructions: offsets from lo, sorted */
     uint32_t hflags;        /* the build's */
+    uint32_t x87;           /* the same (XtdBuild) */
     bool retired;
     /*
      * TCG-resident: for TCG's entries alone, or (retired too) for every
@@ -492,6 +493,7 @@ static struct {
     uint64_t rt_installed, rt_differ, rt_refused, rt_stale;
     /* The unit cache (x-direct-cache) */
     uint64_t uc_lookups, uc_hits, uc_noimage, uc_nosnap, uc_declined;
+    uint64_t x87_refits;        /* units retired for another x87 state */
     uint64_t uc_stale_pages, uc_stale_bytes, uc_full;
     uint64_t uc_rejects[TCG_CACHE_V_MAX];
     uint64_t uc_put, uc_put_image, uc_put_big, uc_put_bytes;
@@ -690,6 +692,19 @@ static XtdProfEnt *prof_ent(XtdProfTab *t, vaddr a, vaddr b, uint32_t cls)
 static XtdRoute *route_find(vaddr pc, bool insert);
 
 /*
+ * 32-bit code has two units for a RIP: the one that begins there, and,
+ * for where one that holds x87's values as doubles left with a value that
+ * is none, the slow one (xtd_build_slow), its route's key and its lookup
+ * table's RIP with XTD_RIP_SLOW.  64-bit code has no slow units, and that
+ * bit is a RIP's own.
+ */
+#ifdef TARGET_X86_64
+#define RIP_SLOW        0
+#else
+#define RIP_SLOW        XTD_RIP_SLOW
+#endif
+
+/*
  * The RIPs route_tcg gave to TCG, for tcg_routes_forget.  Beyond this many,
  * a new one takes an earlier one's place, which is TCG's for good.  Under
  * the mmap lock.
@@ -724,11 +739,11 @@ static void route_tcg(XtdRoute *r, vaddr pc, int why)
 static void tcg_routes_forget(vaddr start, vaddr last)
 {
     for (unsigned i = 0; i < xtd_ntcg_pcs;) {
-        vaddr pc = xtd_tcg_pcs[i];
+        vaddr rip = xtd_tcg_pcs[i], pc = rip & ~RIP_SLOW;
 
         if (pc <= last && (pc >= start ||
                            start - pc < XTD_INSN_MAX)) {
-            XtdRoute *r = route_find(pc, false);
+            XtdRoute *r = route_find(rip, false);
 
             if (r && qatomic_read(&r->host) == XTD_TCG) {
                 qatomic_store_release(&r->host, 0);
@@ -1957,6 +1972,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     v->hflags = hflags;
     v->moves = xtd_build_reloc;
     v->c32 = hflags_c32(hflags);
+    v->x87 = b->x87;
     v->words = b->words;
     v->insns = b->insns;
     v->nrec = b->nrec;
@@ -2201,6 +2217,7 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
         xtd_nins += v->insns;
     }
     ui->hflags = v->hflags;
+    ui->x87 = v->x87;
     ui->retired = false;
     ui->resident = false;
     ui->checked = xtd_build_check;
@@ -2517,7 +2534,8 @@ static int ucache_valid(const void *e)
     uint64_t t0;
 
     QEMU_BUILD_BUG_ON(UNITREC_RIP_TAG != XTD_RIP_TCG);
-    if (env->cflags ||
+    if ((env->cflags && !(env->cflags & X86_FPKEY_ON)) ||
+        env->cflags > UINT16_MAX ||
         (env->kind == TCG_CACHE_KIND_UNIT
          ? moves != !env->cs_base
          : TARGET_LONG_BITS == 32 || !moves || env->id != XTD_COPY_ID ||
@@ -2548,6 +2566,7 @@ static bool ucache_page(vaddr p, const TCGCacheImage *img)
 typedef struct XtdUcUse {
     XtdRoute *r;
     const TCGCacheImage *img;   /* the entry's image; NULL: none */
+    uint32_t x87;               /* the key's (XtdBuild) */
     uintptr_t host;
     uint64_t t_use;
 } XtdUcUse;
@@ -2599,6 +2618,7 @@ static bool ucache_use(const TCGStoreEnv *env, void *opaque)
     }
     xtd_stats.uc_check_ticks += ticks_now() - t0;
     u->t_use += ticks_now() - t0;
+    xtd_uc_hit.v.x87 = u->x87;
     u->host = publish(u->r, v, NULL);
     return true;
 }
@@ -2613,8 +2633,12 @@ static uint64_t ucache_copy_hash(const uint8_t *page)
     return h;
 }
 
-/* Route R's unit for PC and HFLAGS from the files, or 0. */
-static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
+/*
+ * Route R's unit for PC, HFLAGS and the x87 state X87 (xtd_x87_key) from the
+ * files, or 0: one that is for any, else for that.
+ */
+static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags,
+                            uint32_t x87)
 {
     static uint8_t page[TARGET_PAGE_SIZE];
     TCGCacheImage img;
@@ -2653,13 +2677,16 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags)
         return 0;
     }
     xtd_uc_hit.pc = pc;
-    if (!tcg_cache_files_select(kind, id, rva, hflags, cs_base, 0, xtd_uc_buf,
-                                sizeof(TCGStoreEnv) + TCG_CACHE_ART_MAX,
-                                ucache_use, &u, xtd_stats.uc_rejects)) {
-        xtd_stats.uc_nosnap++;
-        tcg_cache_files_missed(id);
-        return 0;
-    }
+    do {
+        if (!tcg_cache_files_select(kind, id, rva, hflags, cs_base, u.x87,
+                                    xtd_uc_buf,
+                                    sizeof(TCGStoreEnv) + TCG_CACHE_ART_MAX,
+                                    ucache_use, &u, xtd_stats.uc_rejects)) {
+            xtd_stats.uc_nosnap++;
+            tcg_cache_files_missed(id);
+            return 0;
+        }
+    } while (!u.host && u.x87 != x87 && (u.x87 = x87));
     prefault_image(id);
     if (u.host) {
         /* Published, or refused for want of room (routed to TCG). */
@@ -2718,7 +2745,7 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page,
         key = (TCGStoreEnv){
             .kind = TCG_CACHE_KIND_UNIT_COPY, .id = XTD_COPY_ID,
             .rva = v->pc & ~TARGET_PAGE_MASK, .cs_base = ucache_copy_hash(page),
-            .flags = v->hflags,
+            .flags = v->hflags, .cflags = v->x87,
         };
         xtd_stats.uc_copy_put++;
         xtd_stats.uc_copy_put_bytes += n;
@@ -2730,6 +2757,7 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page,
             .kind = TCG_CACHE_KIND_UNIT, .id = img->id,
             .rva = v->pc - base,
             .cs_base = v->moves ? 0 : base, .flags = v->hflags,
+            .cflags = v->x87,
         };
     }
     tcg_cache_sink_put(&key, xtd_uc_wbuf, n, get_clock());
@@ -2908,9 +2936,15 @@ static void reloc_check(vaddr pc, const XtdUnitView *v)
             xtd_reloc_n, at);
 }
 
-/* As build_unit; CHECK, a checked unit (page_checkable). */
-static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
+/*
+ * As build_unit; CHECK, a checked unit (page_checkable).  RIP's unit, the
+ * slow one if it has RIP_SLOW: no other unit's code is it, and no cache
+ * has it (few programs need any).
+ */
+static uintptr_t build_unit(XtThread *t, vaddr rip, bool check)
 {
+    vaddr pc = rip & ~RIP_SLOW;
+    bool slow = rip != pc;
     static uint8_t bytes[2 * TARGET_PAGE_SIZE];
     static vaddr excl[64];
     CPUX86State *env = t->env;
@@ -2927,7 +2961,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     TCGCacheImage img;
     bool files, move, image;
 
-    r = route_find(pc, true);
+    r = route_find(rip, true);
     if (!r) {
         return XTD_TCG;
     }
@@ -2937,7 +2971,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     }
     hflags = env->hflags |
         (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
-    j = join_find(pc, hflags);
+    j = slow ? NULL : join_find(pc, hflags);
     if (j) {
         host = xtd_units[j->unit].start + 4 * (uintptr_t)j->word;
         qatomic_store_release(&r->host, host);
@@ -2950,10 +2984,11 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
         return host;
     }
     xtd_build_check = check;
+    xtd_build_slow = slow;
     /* A tracked page's code is the program's own, and may change yet. */
-    files = !check && !page_tracked(base) && ucache_on();
+    files = !check && !slow && !page_tracked(base) && ucache_on();
     if (files) {
-        host = ucache_get(r, pc, hflags);
+        host = ucache_get(r, pc, hflags, xtd_x87_key(env));
         if (host) {
             return host;
         }
@@ -2984,7 +3019,7 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     }
     xtd_build_hflags = hflags;
     /* A unit that may be kept so is built to move. */
-    move = files || (xtd_test_reloc == 2 && !check);
+    move = files || (xtd_test_reloc == 2 && !check && !slow);
     image = move && tcg_cache_host &&
             tcg_cache_host->page_image(base, &img);
     xtd_build_reloc = move && ucache_rel(base, image ? &img : NULL) &&
@@ -3006,15 +3041,20 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
         xtd_stats.declined_build++;
         xtd_stats.why[!strcmp(b.why, "entry") ? 0 : !strcmp(b.why, "size")
                       ? 1 : 2]++;
-        route_tcg(r, pc, !strcmp(b.why, "entry") ? XTD_END_ENTRY :
+        route_tcg(r, rip, !strcmp(b.why, "entry") ? XTD_END_ENTRY :
                   !strcmp(b.why, "size") ? XTD_END_SIZE : XTD_END_OTHER);
         return XTD_TCG;
     }
     view_built(&v, &b, pc, hflags, bytes + (b.lo - base));
+    v.pc = rip;
+    if (slow) {
+        g_assert(!v.nland && v.njoin <= 1);
+        v.njoin = 0;            /* its entry: no way in without the bit */
+    }
     if (xtd_build_reloc && xtd_test_reloc == 1) {
         reloc_check(pc, &v);
     }
-    if (xtd_test_rt) {
+    if (xtd_test_rt && !slow) {
         host = roundtrip(r, &v);
         if (host) {
             return host;
@@ -3030,6 +3070,44 @@ static uintptr_t build_unit(XtThread *t, vaddr pc, bool check)
     }
     return host;
 }
+
+static void direct_invalidate(vaddr start, vaddr last);
+
+#ifndef TARGET_X86_64
+/*
+ * A unit left at PC for the slow one, perhaps as x87's state isn't what it
+ * was built for (another precision, TOP or registers in use), not for one
+ * value: if so it is retired, for one to be built for the state there is.
+ * At most XTD_REFITS times (PCs share the counts), as code may be run in
+ * several states by turns.  Under the mmap lock.
+ */
+#define XTD_REFITS  4
+#define XTD_REFIT_ROOM  (256 * KiB)     /* more than a unit takes */
+
+static bool x87_refit(CPUX86State *env, vaddr pc)
+{
+    static uint8_t count[4096];
+    uint8_t *n = &count[(uint32_t)pc * 0x9e3779b1u >> 20];
+    uint32_t key = xtd_x87_key(env), hflags = env->hflags |
+        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
+    XtdRoute *r = route_find(pc, false);
+    uintptr_t host = r ? qatomic_read(&r->host) : 0;
+    XtdJoin *j = join_find(pc, hflags);
+    XtdUnitInfo *u = host > XTD_TCG ? unit_at(host) :
+                     j ? &xtd_units[j->unit] : NULL;
+
+    if (!(key & XTD_X87_MODE) || !u || u->retired || !u->x87 ||
+        !((u->x87 ^ key) & (host == u->start ? UINT32_MAX : XTD_X87_MODE)) ||
+        *n == XTD_REFITS || xtd_nunits + 2 > xtd_units_max ||
+        !code_place(XTD_REFIT_ROOM)) {
+        return false;
+    }
+    ++*n;
+    xtd_stats.x87_refits++;
+    direct_invalidate(u->lo, u->hi - 1);
+    return true;
+}
+#endif
 
 /* Whether the engine may run thread T's code now: its mode, no debugging. */
 static bool route_mode(XtThread *t)
@@ -3074,13 +3152,14 @@ static bool resident_for_tcg(uintptr_t host)
 }
 
 /*
- * The route for PC on thread T: its unit's code, built if PC has none
+ * The route for RIP on thread T: its unit's code, built if PC has none
  * yet, or 0 with WHY the reason TCG runs it.  TCG asks when TCG's code is
  * to leave for it; it is then refused a unit TCG-resident for TCG's
  * entries.
  */
-static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
+static uintptr_t route(XtThread *t, vaddr rip, int *why, bool tcg)
 {
+    vaddr pc = rip & ~RIP_SLOW;
     XtdRoute *r;
     uintptr_t host;
 
@@ -3088,12 +3167,13 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
         *why = XTD_END_MODE;
         return 0;
     }
-    r = route_find(pc, false);
+    r = route_find(rip, false);
     host = r ? qatomic_load_acquire(&r->host) : 0;
     if (host > XTD_TCG &&
-        qatomic_read(&xtd_lut[2 * (pc & ((1u << XTD_LUT_BITS) - 1))]) != pc) {
+        qatomic_read(&xtd_lut[2 * (rip & ((1u << XTD_LUT_BITS) - 1))]) !=
+        rip) {
         /* The table missed (another RIP took the entry): refill it. */
-        lut_refill(t, r, pc);
+        lut_refill(t, r, rip);
     }
     if (!r && qatomic_read(&xtd_routes_full)) {
         /* No room to note a unit, or that there is none: not even asked. */
@@ -3127,7 +3207,12 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
              */
             ok = page_admit(pc & TARGET_PAGE_MASK);
             if (ok || page_checkable(pc & TARGET_PAGE_MASK)) {
-                host = build_unit(t, pc, !ok);
+#ifndef TARGET_X86_64
+                if (rip != pc && x87_refit(t->env, pc)) {
+                    rip = pc;
+                }
+#endif
+                host = build_unit(t, rip, !ok);
                 ok = true;
             }
             xtd_stats.build_ticks += ticks_now() - t0;
@@ -3148,7 +3233,7 @@ static uintptr_t route(XtThread *t, vaddr pc, int *why, bool tcg)
         return host;
     }
     if (xtd_route_why) {
-        r = route_find(pc, false);
+        r = route_find(rip, false);
         *why = !r ? XTD_END_TABLE :
                !qatomic_read(&r->host) ? XTD_END_UNREADABLE :
                xtd_route_why[r - xtd_routes];
@@ -3646,10 +3731,10 @@ static bool once_exit(CPUX86State *env, vaddr pc)
 }
 #endif
 
-/* The checked unit that begins at PC, or NULL. */
-static XtdUnitInfo *checked_at(vaddr pc)
+/* The checked unit that begins at RIP, or NULL. */
+static XtdUnitInfo *checked_at(vaddr rip)
 {
-    XtdRoute *r = route_find(pc, false);
+    XtdRoute *r = route_find(rip, false);
     uintptr_t host = r ? qatomic_load_acquire(&r->host) : 0;
     XtdUnitInfo *u = host > XTD_TCG ? unit_at(host) : NULL;
 
@@ -3657,20 +3742,20 @@ static XtdUnitInfo *checked_at(vaddr pc)
 }
 
 /*
- * TCG is to run the instruction at PC once: if a checked unit left there
+ * TCG is to run the instruction at RIP once: if a checked unit left there
  * because its code changed, retire it, and so what else was built from
  * these bytes, for new ones to be built; or leave the page to TCG, if it
  * changes often.
  */
-static void checked_stale(vaddr pc)
+static void checked_stale(vaddr rip)
 {
-    if (!checked_at(pc)) {
+    if (!checked_at(rip)) {
         return;
     }
     WITH_MMAP_LOCK_GUARD() {
-        XtdUnitInfo *u = checked_at(pc);
+        XtdUnitInfo *u = checked_at(rip);
         uint8_t now[XTD_CHECK_MAX + 16];
-        vaddr page = pc & TARGET_PAGE_MASK;
+        vaddr page = (rip & ~RIP_SLOW) & TARGET_PAGE_MASK;
         uint64_t *s = ck_slot(page), v = *s;
 
         if (!u || u->retired ||
@@ -3990,6 +4075,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
     int ret = -1, end = XTD_END_POLL;
     /* A fresh activation is subject to TCG's entry policy. */
     bool from_tcg = true;
+    vaddr slow = 0;     /* RIP_SLOW, if the last unit left for a slow one */
 
     d->tcg_once = 0;
     for (;;) {
@@ -4006,10 +4092,14 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
             end = XTD_END_POLL;
             break;
         }
-        host = pre ? pre : route(t, env->eip, &end, from_tcg);
+        host = pre ? pre : route(t, env->eip | slow, &end, from_tcg);
         pre = 0;
         from_tcg = false;
         if (!host) {
+            if (slow) {
+                /* None: TCG runs the instruction, not the unit that left. */
+                d->tcg_once = env->eip;
+            }
             if (end == XTD_END_PAGE && !in_exec &&
                 direct_native(t, cs, env->eip)) {
                 /*
@@ -4055,7 +4145,18 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
         if (lean) {
             rcu_read_unlock_reader(rr);
         }
+#ifndef TARGET_X86_64
+        xtd_x87_pack(env);
+#endif
         xtd_mod_enter(&st, host, env);
+#ifndef TARGET_X86_64
+        slow = st.rip & RIP_SLOW;
+        if (slow && !env->fpkey && xtd_x87_pack(env)) {
+            /* Left as x87's state wasn't packed: it will be. */
+            slow = 0;
+        }
+        xtd_x87_release(env);
+#endif
         if (lean) {
             rcu_read_lock_reader(rr);
         }
@@ -4070,6 +4171,9 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
                 d->tcg_once = env->eip;
                 qatomic_inc(&xtd_stats.tcg_once);
                 checked_stale(env->eip);
+#ifndef TARGET_X86_64
+                checked_stale(env->eip | RIP_SLOW);
+#endif
                 end = XTD_END_ONCE;
                 break;
             }
@@ -4414,6 +4518,9 @@ void xt_direct_print_stats(void)
             }
         }
     }
+    fprintf(stderr,
+            "direct: units rebuilt for another x87 state: %" PRIu64 "\n",
+            xtd_stats.x87_refits);
     fprintf(stderr, "direct: units %" PRIu64 " (guest insns %" PRIu64
             ", words %" PRIu64 ", records %" PRIu64 ", landings %" PRIu64
             "); declined: by the build %" PRIu64 " (entry %" PRIu64

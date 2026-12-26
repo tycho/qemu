@@ -426,6 +426,11 @@ static inline uint32_t a64_nop(void)
  * A branch to OFFSET, or a NOP where that is the next instruction: an
  * always-taken branch to the next word is mispredicted on some cores.
  */
+static inline uint32_t a64_bl(int offset)
+{
+    return 0x94000000 | ((offset / 4) & 0x3ffffff);
+}
+
 static inline uint32_t a64_b_or_nop(int offset)
 {
     return offset == 4 ? a64_nop() : a64_b(offset);
@@ -796,6 +801,13 @@ static inline uint32_t a64_fp1(int op, bool dbl, int rd, int rn)
     return 0x1e204000 | ((uint32_t)dbl << 22) | (op << 15) | (rn << 5) | rd;
 }
 
+/* FCSEL Sd, Sn, Sm, COND, or of Dd (DBL) */
+static inline uint32_t a64_fcsel(bool dbl, int rd, int rn, int rm, int cond)
+{
+    return 0x1e200c00 | ((uint32_t)dbl << 22) | (rm << 16) | (cond << 12) |
+           (rn << 5) | rd;
+}
+
 /* FCMP / FCMPE (E: signaling) Rn, Rm */
 static inline uint32_t a64_fcmp(bool dbl, bool e, int rn, int rm)
 {
@@ -812,6 +824,12 @@ static inline uint32_t a64_fccmp(bool dbl, bool e, int rn, int rm,
 }
 
 /* SCVTF Sd/Dd, Wn/Xn (SF) */
+/* UCVTF Sd/Dd, Xn */
+static inline uint32_t a64_ucvtf_x(bool dbl, int rd, int rn)
+{
+    return 0x9e230000 | dbl << 22 | rn << 5 | rd;
+}
+
 static inline uint32_t a64_scvtf(bool sf, bool dbl, int rd, int rn)
 {
     return 0x1e220000 | a64_sf(sf) | ((uint32_t)dbl << 22) | (rn << 5) | rd;

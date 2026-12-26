@@ -3871,14 +3871,31 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         if (update_fdp) {
             int last_seg = s->override >= 0 ? s->override : decode->mem.def_seg;
 
+            TCGLabel *keep = NULL;
+
             t32 = tcg_temp_new_i32();
-            tcg_gen_ld_i32(t32, tcg_env,
-                           offsetof(CPUX86State,
-                                    segs[last_seg].selector));
-            tcg_gen_st16_i32(t32, tcg_env,
-                             offsetof(CPUX86State, fpds));
+            if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_FDP_EXCPTN_ONLY) {
+                /* The data pointer is kept but at an unmasked exception. */
+                TCGv_i32 t33 = tcg_temp_new_i32();
+
+                keep = gen_new_label();
+                tcg_gen_ld16u_i32(t32, tcg_env, offsetof(CPUX86State, fpus));
+                tcg_gen_ld16u_i32(t33, tcg_env, offsetof(CPUX86State, fpuc));
+                tcg_gen_andc_i32(t32, t32, t33);
+                tcg_gen_brcondi_i32(TCG_COND_TSTEQ, t32, 0x3f, keep);
+            }
+            if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_ZERO_FCS_FDS)) {
+                tcg_gen_ld_i32(t32, tcg_env,
+                               offsetof(CPUX86State,
+                                        segs[last_seg].selector));
+                tcg_gen_st16_i32(t32, tcg_env,
+                                 offsetof(CPUX86State, fpds));
+            }
             tcg_gen_st_tl(last_addr, tcg_env,
                           offsetof(CPUX86State, fpdp));
+            if (keep) {
+                gen_set_label(keep);
+            }
         }
     } else {
         /* register float ops */
@@ -4181,11 +4198,14 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
     }
 
     if (update_fip) {
-        TCGv_i32 t32 = tcg_temp_new_i32();
-        tcg_gen_ld_i32(t32, tcg_env,
-                       offsetof(CPUX86State, segs[R_CS].selector));
-        tcg_gen_st16_i32(t32, tcg_env,
-                         offsetof(CPUX86State, fpcs));
+        if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_ZERO_FCS_FDS)) {
+            TCGv_i32 t32 = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(t32, tcg_env,
+                           offsetof(CPUX86State, segs[R_CS].selector));
+            tcg_gen_st16_i32(t32, tcg_env,
+                             offsetof(CPUX86State, fpcs));
+        }
         tcg_gen_st_tl(eip_cur_tl(s),
                       tcg_env, offsetof(CPUX86State, fpip));
     }
@@ -5641,7 +5661,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VPBROADCASTQ, XTD_VPBROADCASTQ },
         { gen_SHLD, XTD_SHLD }, { gen_SHRD, XTD_SHRD },
         { gen_XADD, XTD_XADD }, { gen_CMPXCHG, XTD_CMPXCHG },
-        { gen_STOS, XTD_STOS },
+        { gen_STOS, XTD_STOS }, { gen_XLAT, XTD_XLAT },
         { gen_XCHG, XTD_XCHG }, { gen_INT, XTD_INT },
         { gen_LFENCE, XTD_LFENCE },
         { gen_SFENCE, XTD_SFENCE }, { gen_MFENCE, XTD_MFENCE },
