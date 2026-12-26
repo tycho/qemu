@@ -1214,10 +1214,10 @@ static int lower_x87d(XtdUnit *u, XtdInsn *in)
     case 0x09: case 0x29: case 0x39:    /* fxch */
         d = xst(u, rm);
         if (f->wide & (1u << p | 1u << d)) {
-            xc1(u);
             if (p != d) {
                 xwide_xchg(u, p, d);
             }
+            xc1(u);
             f->tags &= ~(1u << p | 1u << d);
             break;
         }

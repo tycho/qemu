@@ -16815,7 +16815,8 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
 
 typedef struct XtdRunStats {
     uint64_t states, oob, fault, longrun, cross, compared, bad, repairs,
-             unrepaired, hits_owed, hits_seen;
+             unrepaired, hits_owed, hits_seen, slow_compared,
+             slow_unseen;
     uint64_t hits[XTD_MAX_INSNS];
     uint64_t exit_rip[16], exit_n[4][16];   /* poll, count, join, record */
     uint64_t rec_reached, rec_compared;
@@ -17304,7 +17305,7 @@ static void rnd_x87d(XtdUnit *u, int start, CPUX86State *env, XtdX87 *x)
     const XtdFpu *f = &u->jv[start].f;
     float_status st = { 0 };
 
-    bool wide = rnd() % 8 == 0;
+    bool wide = rnd() % 8 == 0, any = rnd() % 6 == 0;
 
     x87_load(env, x);
     set_floatx80_rounding_precision(floatx80_precision_x, &st);
@@ -17315,6 +17316,9 @@ static void rnd_x87d(XtdUnit *u, int start, CPUX86State *env, XtdX87 *x)
             u->xsingle && !rnd_tie[0] && rnd() % 16
             ? float32_to_floatx80(make_float32(rnd_float()), &st)
             : float64_to_floatx80(make_float64(rnd_double()), &st);
+        if (any && rnd() % 3 == 0) {
+            env->fpregs[i].d = rnd_x80();   /* infinity, NaN and so on */
+        }
         env->fptags[i] = f->tags >> i & 1;
     }
     env->fpstt = f->top;
@@ -17529,6 +17533,71 @@ static bool leaves_at(XtdUnit *u, vaddr pc)
     int k = find_insn(u, pc);
 
     return k >= 0 && may_leave(&u->insn[k]);
+}
+
+/*
+ * A run from START to its first back edge that ended at RIP for the slow
+ * unit: the state D there against TCG's, where it first gets to RIP, or
+ * past the back edge if that is what D's registers are.
+ */
+static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
+                            const char *name, uint64_t state, vaddr start,
+                            const XtdState *in, uint64_t ef, uint32_t mx,
+                            const XtdX87 *xin, const XtdState *d,
+                            const uint8_t *pre,
+                            uint8_t *tscr, const uint8_t *dscr,
+                            XtdRunStats *rs)
+{
+    static uint64_t hits[XTD_MAX_INSNS];
+    static uint8_t xnow[XTD_XPAGES][4096];
+    static CPUX86State keep;
+    CPUX86State *env = cpu_env(cs);
+    XtdState at = *d, t;
+    XtdX87 xt, xd;
+    uint64_t ef_t;
+    uint8_t undef;
+    int fail, last = -1;
+    bool stopped, xok, found = false;
+
+    at.rip &= ~XTD_RIP_SLOW;
+    keep = *env;
+    x87_save(env, &xd);
+    xpages_get(xnow);
+    for (int back = 1; back >= 0 && !found; back--) {
+        memcpy(tscr, pre, XTD_SCR_SIZE);
+        xpages_set(xpre);
+        cpu_set_mxcsr(env, mx);
+        x87_load(env, xin);
+        found = tcg_run(cs, u, nlow, start, in, ef, 1, &t, &ef_t, &undef,
+                        hits, &fail, &last, back ? 0 : at.rip, -1,
+                        &stopped) == RUN_OK &&
+                (back ? t.rip == at.rip && last >= 0 &&
+                        !memcmp(t.r, at.r, sizeof(t.r)) : stopped);
+    }
+    rs->slow_unseen += !found;
+    if (found) {
+        x87_save(env, &xt);
+        xt.ft0 = xd.ft0;
+        set_float_exception_flags(0, &xt.fs);
+        set_float_exception_flags(0, &xd.fs);
+        if (u->xsingle) {
+            /*
+             * The host's inexact flag of what was tried in doubles: the
+             * slow unit's own try is inexact too.
+             */
+            xt.fpus |= xd.fpus & 0x20;
+        }
+        xok = x87_same(&xt, &xd, false);
+        if (!xok && rs->bad < 8) {
+            x87_print("tcg", &xt);
+            x87_print("direct", &xd);
+        }
+        compare(name, "slow exit", state, 1, in, ef, &t, ef_t, undef, &at,
+                tscr, dscr, rs, xok && xpages_are(xnow));
+        rs->slow_compared++;
+    }
+    xpages_set(xnow);
+    *env = keep;
 }
 
 static void run_region(CPUState *cs, XtdUnit *u, const char *name,
@@ -17890,6 +17959,10 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             mx_d = cpu_env(cs)->mxcsr;
             fm_d = fp_mode(&cpu_env(cs)->sse_status);
             in.rip = u->entry;
+            if (mode == 0 && (d.rip & XTD_RIP_SLOW) && u->x87d) {
+                slow_exit_check(cs, u, nlow, name, s, u->insn[start].pc, &in,
+                                ef, mx, &xin, &d, pre, tscr, dscr, &rs);
+            }
             resumed = false;
             out_rip = d.rip & ~(XTD_RIP_TCG | XTD_RIP_SLOW);
             if (((d.rip & XTD_RIP_SLOW) && u->xany) ||
@@ -18047,7 +18120,9 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             PRIu64, rs.hits_owed, rs.hits_seen);
     if (rs.x87d) {
         fprintf(stderr, "\n   doubles: runs %" PRIu64 ", ended by TCG %"
-                PRIu64, rs.x87d, rs.resumed);
+                PRIu64 ", compared where they left %" PRIu64 " (not found %"
+                PRIu64 ")", rs.x87d, rs.resumed, rs.slow_compared,
+                rs.slow_unseen);
         for (int i = 0; i < u->n; i++) {
             if (rs.resumed_at[i]) {
                 fprintf(stderr, " %" VADDR_PRIx ":%" PRIu64, u->insn[i].pc,
@@ -18409,6 +18484,9 @@ void xtd_run_tool(CPUX86State *env, const char *file)
          * module reserves it, so that a wrapped sum faults.
          */
         xtd_rt32 = true;
+        /* As the module's CPU: else no unit holds x87's values. */
+        env->features[FEAT_7_0_EBX] |= CPUID_7_0_EBX_FDP_EXCPTN_ONLY |
+                                       CPUID_7_0_EBX_ZERO_FCS_FDS;
         xtd_scr = 0x40000000ull;
         c32 = c32 ? c32 : "guard";
         xtd_build_policy = !strcmp(c32, "guard") ? XTD_POL_GUARD
