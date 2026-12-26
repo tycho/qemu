@@ -109,6 +109,22 @@ typedef struct XtdVCache {
  * fpregs[].mmx, never YH_ZERO; a register holding one may have anything in
  * its upper half.
  */
+/*
+ * In 32-bit code: an address formed by an access, kept in host register REG
+ * for later ones: guest BASE + (INDEX << SCALE) + DISP and, if FS, the FS
+ * base, modulo 2^32.  MV: DISP is a field's that moves with its image.  The
+ * unit's words before FROM (which wrote it) say nothing about it.
+ */
+typedef struct XtdSum {
+    bool valid, fs, mv;
+    int8_t base, index, scale, reg;
+    int from;
+    uint32_t used;
+    int64_t disp;
+} XtdSum;
+
+#define XTD_NSUM 3
+
 #define XTD_MM0 16
 #define XTD_NYH (XTD_MM0 + 8)
 
@@ -316,6 +332,10 @@ typedef struct XtdUnit {
     bool l_valid;
     int l_base, l_index, l_scale, l_reg, l_dst;
     bool a_new;             /* the LEA just lowered set the second */
+    /* 32-bit code's kept addresses, checked against the words before AT. */
+    XtdSum sum[XTD_NSUM];
+    int sum_at;
+    uint32_t sum_tick;
     /* XTD_PF holds 0 (PF set) or 1, as a floating point compare sets it. */
     bool pf_bool;
     /* The XMMs whose upper halves the unit has zeroed in env since a join. */
@@ -2827,6 +2847,35 @@ static void a_own(XtdUnit *u, const AddressParts *m, int64_t disp, bool fs)
     }
 }
 
+/* DISP as the immediate of one ADD or SUB. */
+static bool add_imm(int64_t disp, bool *sub, int *imm, bool *shift)
+{
+    uint64_t v = disp < 0 ? -disp : disp;
+
+    *sub = disp < 0;
+    *shift = v >= 4096;
+    *imm = *shift ? v >> 12 : v;
+    return v < 4096 || (!(v & 4095) && v < 4096 * 4096);
+}
+
+/* IN's displacement in the constant register, as 32 bits. */
+static void disp_const(XtdUnit *u, const XtdInsn *in)
+{
+    uint32_t v = in->d.mem.disp;
+
+    if (u->k_valid && u->k_val == v && u->k_mv == !!in->disp_mv) {
+        return;
+    }
+    if (in->disp_mv) {
+        movi_field(u, in, false, XTD_K, v);
+    } else {
+        movi(u, XTD_K, v);
+    }
+    u->k_valid = true;
+    u->k_mv = in->disp_mv;
+    u->k_val = v;
+}
+
 /*
  * V, a zero-extended 32-bit value (IN's base, scaled index and FS base),
  * plus DISP: folded into the access if FOLD and the access takes it as
@@ -2851,21 +2900,256 @@ static bool address32_disp(XtdUnit *u, int v, int64_t disp, bool fold,
         emit(u, a64_addsub_i(disp < 0 ? 2 : 0, fold, XTD_T0, v,
                              disp < 0 ? -disp : disp, false));
     } else {
-        if (!u->k_valid || u->k_val != (uint32_t)disp ||
-            u->k_mv != !!in->disp_mv) {
-            if (in->disp_mv) {
-                movi_field(u, in, false, XTD_K, disp);
-            } else {
-                movi(u, XTD_K, (uint32_t)disp);
-            }
-            u->k_valid = true;
-            u->k_mv = in->disp_mv;
-            u->k_val = (uint32_t)disp;
-        }
+        disp_const(u, in);
         emit(u, a64_addsub_r(0, fold, XTD_T0, v, XTD_K, A64_LSL, 0));
     }
     a_own(u, &in->d.mem, disp, fs);
     u->a_mv = in->disp_mv;
+    return true;
+}
+
+/* Whether 32-bit code keeps addresses in the registers of R13-R15. */
+static bool sums_on(const XtdUnit *u)
+{
+    return u->c32 && !dt_off("sums");
+}
+
+static void sums_drop(XtdUnit *u)
+{
+    for (int k = 0; k < XTD_NSUM; k++) {
+        u->sum[k].valid = false;
+    }
+    u->sum_at = u->nc;
+}
+
+static bool word_writes(uint32_t x, int r);
+
+/*
+ * A kept address ends where the code since has written its register, or one
+ * of those it was formed from.
+ */
+static void sums_check(XtdUnit *u)
+{
+    for (int k = 0; k < XTD_NSUM; k++) {
+        XtdSum *s = &u->sum[k];
+
+        for (int w = MAX(u->sum_at, s->from); w < u->nc && s->valid; w++) {
+            uint32_t x = u->code[w];
+
+            s->valid = !(word_writes(x, s->reg) ||
+                         (s->base >= 0 && word_writes(x, xtd_gpr[s->base])) ||
+                         (s->index >= 0 &&
+                          word_writes(x, xtd_gpr[s->index])));
+        }
+    }
+    u->sum_at = u->nc;
+}
+
+/* The kept addresses that survive an instruction that writes WR. */
+static void sums_after(XtdUnit *u, uint16_t wr)
+{
+    for (int k = 0; k < XTD_NSUM; k++) {
+        XtdSum *s = &u->sum[k];
+
+        if ((s->base >= 0 && (wr >> s->base & 1)) ||
+            (s->index >= 0 && (wr >> s->index & 1))) {
+            s->valid = false;
+        }
+    }
+    sums_check(u);
+}
+
+/*
+ * The displacement A less B, modulo 2^32: the same wherever an image that
+ * both move with is.
+ */
+static int64_t disp_less(int64_t a, int64_t b)
+{
+    return (int32_t)((uint32_t)a - (uint32_t)b);
+}
+
+static bool sum_same(const AddressParts *a, const AddressParts *b)
+{
+    return a->base == b->base && a->index == b->index &&
+           (a->index < 0 || a->scale == b->scale);
+}
+
+static uint16_t guest_writes(const XtdInsn *in);
+
+/* Whether IN accesses memory at its EA. */
+static bool insn_mem(const XtdInsn *in)
+{
+    if (in->op == XTD_LEA || in->op == XTD_NOP) {
+        return false;
+    }
+    if (in->op == XTD_X87) {
+        return in->ds.modrm < 0xc0;
+    }
+    for (int i = 0; i < ARRAY_SIZE(in->d.op); i++) {
+        if (in->d.op[i].has_ea) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The instruction whose displacement IN's address had best be formed with:
+ * the lowest of IN's and those of the accesses that follow it with the same
+ * registers, IN's being within reach (plain_off's, at SCALE) above it.
+ */
+static const XtdInsn *sum_lowest(XtdUnit *u, const XtdInsn *in, int scale)
+{
+    const AddressParts *m = &in->d.mem;
+    int i = in - u->insn;
+    uint16_t regs = (m->base >= 0 ? 1u << m->base : 0) |
+                    (m->index >= 0 ? 1u << m->index : 0);
+    const XtdInsn *best = in;
+    int64_t reach = 0;
+
+    for (int j = i + 1; j < u->n && j < i + 32; j++) {
+        const XtdInsn *x = &u->insn[j], *last = x - 1;
+        int64_t off = disp_less(m->disp, x->d.mem.disp);
+
+        if (x->join || last->ft != j || (guest_writes(last) & regs)) {
+            break;
+        }
+        if (insn_mem(x) && x->ds.aflag == MO_32 &&
+            x->ds.override != R_GS &&
+            (x->ds.override == R_FS) == (in->ds.override == R_FS) &&
+            !!x->disp_mv == !!in->disp_mv && sum_same(m, &x->d.mem) &&
+            off > reach && off < 65536 - 64 && plain_off(scale, off)) {
+            best = x;
+            reach = off;
+        }
+    }
+    return best;
+}
+
+/*
+ * address32 of a base or an index, its sum formed in a register that keeps
+ * it for the accesses after it.  FOLD: this displacement may be left to the
+ * access.  An offset the access adds to a kept address V, wrapped to 32
+ * bits, is never negative and below the 64 KiB - 64 the band above 4 GiB
+ * allows, so it is as exact as FOLD's.
+ */
+static bool address32_kept(XtdUnit *u, const XtdInsn *in, bool fs, bool fold,
+                           int scale, int *base_out, int *off_out)
+{
+    const AddressParts *m = &in->d.mem;
+    int64_t disp = (int32_t)m->disp, d;
+    bool mv = in->disp_mv, sub, shift;
+    int nsum = u->xext ? 1 : XTD_NSUM, v = -1, imm;
+    const XtdInsn *low;
+    XtdSum *s, *kin = NULL;
+
+    sums_check(u);
+    *off_out = 0;
+    if (m->index < 0 && !fs &&
+        (disp == 0 || (fold && plain_off(scale, disp)))) {
+        *base_out = xtd_gpr[m->base];
+        *off_out = disp;
+        return true;
+    }
+    for (int k = 0; k < nsum; k++) {
+        int64_t off;
+
+        s = &u->sum[k];
+        if (!s->valid || s->base != m->base || s->index != m->index ||
+            (m->index >= 0 && s->scale != m->scale) || s->fs != fs ||
+            s->mv != mv) {
+            continue;
+        }
+        off = disp_less(disp, s->disp);
+        if (off == 0 ||
+            (xtd_build_policy == XTD_POL_GUARD && off > 0 &&
+             off < 65536 - 64 && plain_off(scale, off))) {
+            s->used = ++u->sum_tick;
+            *base_out = s->reg;
+            *off_out = off;
+            return true;
+        }
+    }
+    if (fold && plain_off(scale, disp)) {
+        low = in;
+        d = 0;
+        mv = false;
+    } else {
+        low = xtd_build_policy == XTD_POL_GUARD ? sum_lowest(u, in, scale)
+                                                : in;
+        d = (int32_t)low->d.mem.disp;
+    }
+    s = &u->sum[0];
+    for (int k = 0; k < nsum; k++) {
+        XtdSum *o = &u->sum[k];
+
+        if (o->valid && o->base == m->base && o->index == m->index &&
+            (m->index < 0 || o->scale == m->scale) && o->fs == fs &&
+            o->mv == mv && add_imm(disp_less(d, o->disp), &sub, &imm, &shift)) {
+            kin = o;
+        }
+        if (s->valid && (!o->valid || o->used < s->used)) {
+            s = o;
+        }
+    }
+    s->reg = xtd_gpr[15 - (s - u->sum)];
+    if (kin) {
+        add_imm(disp_less(d, kin->disp), &sub, &imm, &shift);
+        emit(u, a64_addsub_i(sub ? 2 : 0, false, s->reg, kin->reg, imm,
+                             shift));
+        goto formed;
+    }
+    if (m->index >= 0 && !fs && u->l_valid && u->l_base == m->base &&
+        u->l_index == m->index && u->l_scale == m->scale) {
+        v = u->l_reg;       /* a LEA's result */
+    } else if (m->index >= 0 && m->base >= 0) {
+        v = s->reg;
+        emit(u, a64_addsub_r(0, false, v, xtd_gpr[m->base],
+                             xtd_gpr[m->index], A64_LSL, m->scale));
+    } else if (m->index >= 0 && m->scale == 0) {
+        v = xtd_gpr[m->index];
+    } else if (m->index >= 0 &&
+               (fs || (!mv && add_imm(d, &sub, &imm, &shift)))) {
+        v = s->reg;
+        emit(u, a64_lsl_i(false, v, xtd_gpr[m->index], m->scale));
+    } else if (m->base >= 0) {
+        v = xtd_gpr[m->base];
+    }
+    if (fs) {
+        emit(u, a64_addsub_r(0, false, s->reg, v, XTD_FS, A64_LSL, 0));
+        v = s->reg;
+    }
+    if (d == 0 && v >= 0 && v != s->reg) {
+        /* A register holds it already. */
+        *base_out = v;
+        *off_out = disp;
+        return true;
+    }
+    if (d == 0 && v == s->reg) {
+        /* no displacement to add */
+    } else if (!mv && v >= 0 && add_imm(d, &sub, &imm, &shift)) {
+        emit(u, a64_addsub_i(sub ? 2 : 0, false, s->reg, v, imm, shift));
+    } else {
+        disp_const(u, low);
+        if (v < 0) {
+            emit(u, a64_addsub_r(0, false, s->reg, XTD_K, xtd_gpr[m->index],
+                                 A64_LSL, m->scale));
+        } else {
+            emit(u, a64_addsub_r(0, false, s->reg, v, XTD_K, A64_LSL, 0));
+        }
+    }
+formed:
+    s->valid = true;
+    s->base = m->base;
+    s->index = m->index;
+    s->scale = m->scale;
+    s->fs = fs;
+    s->mv = mv;
+    s->disp = d;
+    s->from = u->nc;
+    s->used = ++u->sum_tick;
+    *base_out = s->reg;
+    *off_out = disp_less(disp, d);
     return true;
 }
 
@@ -2905,6 +3189,11 @@ static bool address32(XtdUnit *u, const XtdInsn *in, int *base_out,
         break;
     }
     fold = fold && disp >= 0 && disp < 65536 - 64;
+    if (in->op != XTD_LEA && (m->base >= 0 || m->index >= 0) && sums_on(u)) {
+        return address32_kept(u, in, fs, fold,
+                              (plain || !*ordered) ? scale : -1, base_out,
+                              off_out);
+    }
     if (u->a_valid && u->a_base == m->base && u->a_index == m->index &&
         u->a_scale == m->scale && u->a_fs == fs &&
         (m->base >= 0 || m->index >= 0)) {
@@ -4873,6 +5162,34 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
     return write_reg(u, in, d->n, d->ot, src);
 }
 
+/* 32-bit code's LEA of a base or an index, formed in R itself. */
+static void lea32(XtdUnit *u, const XtdInsn *in, int r)
+{
+    const AddressParts *m = &in->d.mem;
+    int64_t disp = (int32_t)m->disp;
+    int v = m->base >= 0 ? xtd_gpr[m->base] : -1, imm;
+    bool sub, shift, one = !in->disp_mv && add_imm(disp, &sub, &imm, &shift);
+
+    if (m->index >= 0 && v >= 0) {
+        emit(u, a64_addsub_r(0, false, r, v, xtd_gpr[m->index], A64_LSL,
+                             m->scale));
+        v = r;
+    } else if (m->index >= 0 && m->scale == 0) {
+        v = xtd_gpr[m->index];
+    } else if (m->index >= 0 && one) {
+        emit(u, a64_lsl_i(false, r, xtd_gpr[m->index], m->scale));
+        v = r;
+    }
+    if (!one) {
+        disp_const(u, in);
+        emit(u, v >= 0 ? a64_addsub_r(0, false, r, v, XTD_K, A64_LSL, 0)
+                       : a64_addsub_r(0, false, r, XTD_K, xtd_gpr[m->index],
+                                      A64_LSL, m->scale));
+    } else if (disp || v != r) {
+        emit(u, a64_addsub_i(sub ? 2 : 0, false, r, v, imm, shift));
+    }
+}
+
 static bool lower_lea(XtdUnit *u, XtdInsn *in)
 {
     const AddressParts *m = &in->d.mem;
@@ -4923,6 +5240,11 @@ static bool lower_lea(XtdUnit *u, XtdInsn *in)
         /* RIP-relative: the constant, from the pool, straight into r. */
         add_fix(u, 3, -1, -1, add_rip_lit(u, m->disp));
         emit(u, a64_ldr_lit(r, 0));
+        return true;
+    }
+    if (u->c32 && in->ds.aflag == MO_32 && !dt_off("lea32") &&
+        (m->base >= 0 || m->index >= 0)) {
+        lea32(u, in, r);
         return true;
     }
     if (!address(u, in, &base, &off, &ordered)) {
@@ -8658,19 +8980,10 @@ static void address_check(XtdUnit *u)
     }
 }
 
-/* Whether the cached address survives IN (run after lowering it). */
-static void address_after(XtdUnit *u, const XtdInsn *in)
+/* The general registers IN writes. */
+static uint16_t guest_writes(const XtdInsn *in)
 {
     const X86DecodedOp *d = &in->d.op[0];
-
-    if (writes_rsp(in)) {
-        if (u->a_base == R_ESP || u->a_index == R_ESP) {
-            u->a_valid = false;
-        }
-        if (u->l_base == R_ESP || u->l_index == R_ESP) {
-            u->l_valid = false;
-        }
-    }
     uint16_t wr = implicit_writes(in);
 
     if (d->unit == X86_OP_INT && !d->has_ea) {
@@ -8681,6 +8994,28 @@ static void address_after(XtdUnit *u, const XtdInsn *in)
     }
     if (in->op == XTD_CMPXCHG) {
         wr |= 1u << R_EAX;
+    }
+    if (writes_rsp(in)) {
+        wr |= 1u << R_ESP;
+    }
+    return wr;
+}
+
+/* Whether the cached address survives IN (run after lowering it). */
+static void address_after(XtdUnit *u, const XtdInsn *in)
+{
+    uint16_t wr = guest_writes(in);
+
+    if (u->c32) {
+        sums_after(u, wr);
+    }
+    if (writes_rsp(in)) {
+        if (u->a_base == R_ESP || u->a_index == R_ESP) {
+            u->a_valid = false;
+        }
+        if (u->l_base == R_ESP || u->l_index == R_ESP) {
+            u->l_valid = false;
+        }
     }
     if (u->a_new) {
         u->a_new = false;   /* its own LEA */
@@ -14394,6 +14729,7 @@ static void compile(XtdUnit *u, vaddr entry)
     u->dfr = 0;
     u->a_valid = u->k_valid = u->a_new = u->l_valid = false;
     u->a_nown = u->a_from = 0;
+    sums_drop(u);
     u->zx_reg = -1;
     u->zx_set = false;
     u->pf_bool = false;
@@ -14461,6 +14797,7 @@ static void compile(XtdUnit *u, vaddr entry)
             u->c_normal = false;
             u->dfr = 0;
             u->a_valid = u->k_valid = u->l_valid = false;
+            sums_drop(u);
             u->fuse_reg = u->fuse_src = -1;
             u->zx_reg = -1;
             u->pf_bool = false;
@@ -16857,6 +17194,20 @@ typedef struct XtdRunStats {
     int nexit;
 } XtdRunStats;
 
+/* Whether a run's states and scratch agree, but for the flags UNDEF. */
+static bool same_state(const XtdState *t, uint64_t ef_t, uint8_t undef,
+                       const XtdState *d, const uint8_t *tmem,
+                       const uint8_t *dmem)
+{
+    uint64_t mask = XTD_ARITH & ~f2ef(undef);
+
+    return t->rip == d->rip && (ef_t & mask) == (ef_from_direct(d) & mask) &&
+           !memcmp(t->r, d->r, CPU_NB_REGS * sizeof(t->r[0])) &&
+           !memcmp(t->x, d->x, 2 * CPU_NB_REGS * sizeof(t->x[0])) &&
+           !memcmp(t->y, d->y, 2 * CPU_NB_REGS * sizeof(t->y[0])) &&
+           !memcmp(tmem, dmem, XTD_SCR_SIZE);
+}
+
 /* Compare and report one run; true if they agree. */
 static bool compare(const char *name, const char *mode, uint64_t state,
                     int nback, const XtdState *in, uint64_t ef_in,
@@ -16866,11 +17217,7 @@ static bool compare(const char *name, const char *mode, uint64_t state,
 {
     uint64_t mask = XTD_ARITH & ~f2ef(undef);
     uint64_t ef_d = ef_from_direct(d);
-    bool ok = t->rip == d->rip && (ef_t & mask) == (ef_d & mask) &&
-              !memcmp(t->r, d->r, CPU_NB_REGS * sizeof(t->r[0])) &&
-              !memcmp(t->x, d->x, 2 * CPU_NB_REGS * sizeof(t->x[0])) &&
-              !memcmp(t->y, d->y, 2 * CPU_NB_REGS * sizeof(t->y[0])) &&
-              !memcmp(tmem, dmem, XTD_SCR_SIZE) && xok;
+    bool ok = same_state(t, ef_t, undef, d, tmem, dmem) && xok;
 
     rs->compared++;
     if (ok) {
@@ -17567,19 +17914,20 @@ static bool leaves_at(XtdUnit *u, vaddr pc)
 
 /*
  * A run from START to its first back edge that ended at RIP for the slow
- * unit: the state D there against TCG's, where it first gets to RIP, or
- * past the back edge if that is what D's registers are.
+ * unit: the state D there against TCG's past the back edge or, unless
+ * that is the same, where it first gets to RIP.
  */
 static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
                             const char *name, uint64_t state, vaddr start,
                             const XtdState *in, uint64_t ef, uint32_t mx,
                             const XtdX87 *xin, const XtdState *d,
                             const uint8_t *pre,
-                            uint8_t *tscr, const uint8_t *dscr,
+                            uint8_t *tscr, uint8_t *dscr,
                             XtdRunStats *rs)
 {
     static uint64_t hits[XTD_MAX_INSNS];
     static uint8_t xnow[XTD_XPAGES][4096];
+    static uint8_t mem[XTD_SCR_SIZE];
     static CPUX86State keep;
     CPUX86State *env = cpu_env(cs);
     XtdState at = *d, t;
@@ -17587,13 +17935,17 @@ static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
     uint64_t ef_t;
     uint8_t undef;
     int fail, last = -1;
-    bool stopped, xok, found = false;
+    bool stopped, xok = false, found = false, same = false;
 
     at.rip &= ~XTD_RIP_SLOW;
     keep = *env;
     x87_save(env, &xd);
     xpages_get(xnow);
-    for (int back = 1; back >= 0 && !found; back--) {
+    memcpy(mem, dscr, XTD_SCR_SIZE);    /* TSCR may be the same memory */
+    /* Where TCG never gets to RIP before the back edge: past it again. */
+    for (int try = 0; try < 3 && !same && !(try == 2 && found); try++) {
+        bool back = try != 1;
+
         memcpy(tscr, pre, XTD_SCR_SIZE);
         xpages_set(xpre);
         cpu_set_mxcsr(env, mx);
@@ -17603,9 +17955,9 @@ static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
                         &stopped) == RUN_OK &&
                 (back ? t.rip == at.rip && last >= 0 &&
                         !memcmp(t.r, at.r, sizeof(t.r)) : stopped);
-    }
-    rs->slow_unseen += !found;
-    if (found) {
+        if (!found) {
+            continue;
+        }
         x87_save(env, &xt);
         xt.ft0 = xd.ft0;
         set_float_exception_flags(0, &xt.fs);
@@ -17617,15 +17969,20 @@ static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
              */
             xt.fpus |= xd.fpus & 0x20;
         }
-        xok = x87_same(&xt, &xd, false);
+        xok = x87_same(&xt, &xd, false) && xpages_are(xnow);
+        same = xok && same_state(&t, ef_t, undef, &at, tscr, mem);
+    }
+    rs->slow_unseen += !found;
+    if (found) {
         if (!xok && rs->bad < 8) {
             x87_print("tcg", &xt);
             x87_print("direct", &xd);
         }
         compare(name, "slow exit", state, 1, in, ef, &t, ef_t, undef, &at,
-                tscr, dscr, rs, xok && xpages_are(xnow));
+                tscr, mem, rs, xok);
         rs->slow_compared++;
     }
+    memcpy(dscr, mem, XTD_SCR_SIZE);
     xpages_set(xnow);
     *env = keep;
 }
