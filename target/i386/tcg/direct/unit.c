@@ -28,6 +28,7 @@
 #include "../decode-new.h"
 #include "direct.h"
 #include "a64.h"
+#include "x87-fast.h"
 #include "host/cpuinfo.h"
 #include "disas/disas.h"
 #include "fpu/softfloat-helpers.h"
@@ -6223,16 +6224,68 @@ static void call_prep(XtdUnit *u)
     }
 }
 
+#define XH(f) ((const void *)(uintptr_t)(f))
+
+#ifdef XTD_X87_FAST
+#define XF_ALL(X)                                                       \
+    X(fmul_ST0_FT0) X(fadd_ST0_FT0) X(fsub_ST0_FT0) X(fsubr_ST0_FT0)    \
+    X(fmul_STN_ST0) X(fadd_STN_ST0) X(fsub_STN_ST0) X(fsubr_STN_ST0)    \
+    X(fdiv_ST0_FT0) X(fdivr_ST0_FT0) X(fdiv_STN_ST0) X(fdivr_STN_ST0)   \
+    X(fildl_ST0) X(fildll_ST0) X(fildl_FT0) X(fstl_ST0) X(fsts_ST0)     \
+    X(fist_ST0) X(fistl_ST0) X(fistll_ST0)                              \
+    X(fistt_ST0) X(fisttl_ST0) X(fisttll_ST0) X(fxchg_ST0_STN)          \
+    X(fcom_ST0_FT0) X(fucom_ST0_FT0) X(fcomi_ST0_FT0) X(fucomi_ST0_FT0) \
+    X(fldcw)
+#define X(f) void xtd_x87_##f(void);
+XF_ALL(X)
+#undef X
+
+QEMU_BUILD_BUG_ON(ENV_OFF(cc_src) != XF_CC_SRC || ENV_OFF(cc_op) != XF_CC_OP ||
+                  CC_OP_EFLAGS != 0 || ENV_OFF(fpstt) != XF_FPSTT ||
+                  ENV_OFF(fpus) != XF_FPUS || ENV_OFF(fpuc) != XF_FPUC ||
+                  ENV_OFF(fptags) != XF_FPTAGS ||
+                  ENV_OFF(fpregs) != XF_FPREGS || ENV_OFF(ft0) != XF_FT0 ||
+                  ENV_OFF(fp_status) != XF_FP_STATUS ||
+                  float_flag_inexact != 0x10 ||
+                  float_round_nearest_even != 0 || float_round_down != 1 ||
+                  float_round_up != 2 || float_round_to_zero != 3 ||
+                  floatx80_precision_x != 0 || floatx80_precision_d != 1 ||
+                  floatx80_precision_s != 2);
+#endif
+
+/*
+ * What a call of FN goes to: its fast form (x87-fast.S), which goes on to
+ * the stub itself where it must, or the stub.  Development, measurement
+ * only: XTCG_DT_OFF=fast87 leaves the fast forms out.
+ */
+static const void *call_entry(const void *fn)
+{
+#ifdef XTD_X87_FAST
+    static const struct {
+        const void *fn, *fast;
+    } tab[] = {
+#define X(f) { XH(HELPER(f)), XH(xtd_x87_##f) },
+        XF_ALL(X)
+#undef X
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(tab) && !dt_off("fast87"); i++) {
+        if (tab[i].fn == fn) {
+            return tab[i].fast;
+        }
+    }
+#endif
+    return xtd_call_stub;
+}
+
 /*
  * A call of FN (after call_prep), its values in x12 and x13.  After it no
  * cache in a register the call may change is valid: the address, LEA and
  * zero-extension caches and the constant register, as at a join.
  */
-#define XH(f) ((const void *)(uintptr_t)(f))
-
 static void emit_call(XtdUnit *u, const void *fn)
 {
-    add_fix(u, 3, -1, -1, add_host_lit(u, xtd_call_stub));
+    add_fix(u, 3, -1, -1, add_host_lit(u, call_entry(fn)));
     emit(u, a64_ldr_lit(XTD_T1, 0));
     add_fix(u, 3, -1, -1, add_host_lit(u, fn));
     emit(u, a64_ldr_lit(XTD_T0, 0));
@@ -6503,11 +6556,12 @@ static void x87_ft0(XtdUnit *u, int n)
 /*
  * The float (or DBL: double) in x12 pushed, or into FT0 if FT0: inline for
  * a normal number, by SLOW for the rest (zeros too).  Exact at any
- * precision control.
+ * precision control.  Pushed, IN's FDP is done as well (x87_fdp_done).
  */
-static void x87_ld_float(XtdUnit *u, bool dbl, bool ft0, const void *slow)
+static void x87_ld_float(XtdUnit *u, const XtdInsn *in, bool dbl, bool ft0,
+                         const void *slow)
 {
-    int fbits = dbl ? 52 : 23, ebits = dbl ? 11 : 8, at, at2, done;
+    int fbits = dbl ? 52 : 23, ebits = dbl ? 11 : 8, at, at2 = -1, done;
     int bias = 0x3fff - (dbl ? 0x3ff : 0x7f);
     uint32_t mask = 0, top = 0, exc = 0;
 
@@ -6520,13 +6574,18 @@ static void x87_ld_float(XtdUnit *u, bool dbl, bool ft0, const void *slow)
     emit(u, a64_logic_i(0, false, X87_S1, X87_S1, mask));
     at = u->nc;
     emit(u, a64_cb(false, false, X87_S1, 0));
-    /* An exception pending and now unmasked: SLOW sets FPUS's ES. */
-    emit(u, a64_ldst_u(1, true, X87_S1, XTD_ENV, ENV_OFF(fpus)));
-    emit(u, a64_ldst_u(1, true, XTD_T3, XTD_ENV, ENV_OFF(fpuc)));
-    emit(u, a64_bic(false, X87_S1, X87_S1, XTD_T3));
-    emit(u, a64_logic_i(0, false, X87_S1, X87_S1, exc));
-    at2 = u->nc;
-    emit(u, a64_cb(true, false, X87_S1, 0));
+    if (!ft0) {
+        /*
+         * An exception pending and now unmasked: SLOW sets FPUS's ES, as
+         * the operation on FT0 does itself.
+         */
+        emit(u, a64_ldst_u(1, true, X87_S1, XTD_ENV, ENV_OFF(fpus)));
+        emit(u, a64_ldst_u(1, true, XTD_T3, XTD_ENV, ENV_OFF(fpuc)));
+        emit(u, a64_bic(false, X87_S1, X87_S1, XTD_T3));
+        emit(u, a64_logic_i(0, false, X87_S1, X87_S1, exc));
+        at2 = u->nc;
+        emit(u, a64_cb(true, false, X87_S1, 0));
+    }
     emit(u, a64_addsub_i(0, false, X87_S0, X87_S0, bias >> 12, true));
     emit(u, a64_addsub_i(0, false, X87_S0, X87_S0, bias & 0xfff, false));
     emit(u, a64_bitfield(2, true, XTD_T3, XTD_T2, fbits + ebits,
@@ -6546,16 +6605,28 @@ static void x87_ld_float(XtdUnit *u, bool dbl, bool ft0, const void *slow)
     emit(u, a64_b(0));
     if (!u->overflow) {
         u->code[at] = a64_cb(false, false, X87_S1, 4 * (u->nc - at));
-        u->code[at2] = a64_cb(true, false, X87_S1, 4 * (u->nc - at2));
+        if (at2 >= 0) {
+            u->code[at2] = a64_cb(true, false, X87_S1, 4 * (u->nc - at2));
+        }
     }
     emit_call(u, slow);
+    if (ft0) {
+        emit(u, a64_ldst_u(3, true, XTD_T2, XTD_ENV, ENV_OFF(ft0)));
+        emit(u, a64_ldst_u(1, true, XTD_T3, XTD_ENV, ENV_OFF(ft0) + 8));
+    } else {
+        x87_fdp_done(u, in);
+    }
     if (!u->overflow) {
         u->code[done] = a64_b(4 * (u->nc - done));
     }
 }
 
-/* gen_helper_fp_arith_ST0_FT0's helpers, by the operation (fcomp: fpop). */
-static void x87_arith_ft0(XtdUnit *u, int op)
+/*
+ * gen_helper_fp_arith_ST0_FT0's helpers, by the operation (fcomp: fpop).
+ * FT0 is in x12 and x13 as well (x87-fast.S).  With a memory operand (IN),
+ * its FDP too, which waits for nothing after a fast form.
+ */
+static void x87_arith_ft0(XtdUnit *u, const XtdInsn *in, int op)
 {
     const void *const fn[8] = {
         XH(HELPER(fadd_ST0_FT0)), XH(HELPER(fmul_ST0_FT0)),
@@ -6565,6 +6636,13 @@ static void x87_arith_ft0(XtdUnit *u, int op)
     };
 
     emit_call(u, fn[op]);
+    if (in && x87_fdp_waits(u)) {
+        int at = u->nc;
+
+        emit(u, a64_cb(false, false, XTD_T1, 0));
+        x87_fdp_done(u, in);
+        xhere(u, at);
+    }
     if (op == 3) {
         x87_pop(u, false);
     }
@@ -6647,12 +6725,13 @@ static bool lower_x87_mem(XtdUnit *u, XtdInsn *in, int op)
             return false;
         }
         if (op < 0x10 || (op & 0x30) == 0x20) {
-            x87_ld_float(u, op >= 0x20, true, ld_ft0[op >> 4]);
+            x87_ld_float(u, in, op >= 0x20, true, ld_ft0[op >> 4]);
         } else {
             emit_call(u, ld_ft0[op >> 4]);
         }
-        x87_arith_ft0(u, op & 7);
-        break;
+        x87_arith_ft0(u, in, op & 7);
+        x87_fip(u, in);
+        return true;
     case 0x08: case 0x18: case 0x28: case 0x38: case 0x3d: {
         /* flds, fildl, fldl, filds, fildll */
         const void *fn = op == 0x08 ? XH(HELPER(flds_ST0))
@@ -6663,7 +6742,9 @@ static bool lower_x87_mem(XtdUnit *u, XtdInsn *in, int op)
             return false;
         }
         if (op == 0x08 || op == 0x28) {
-            x87_ld_float(u, op == 0x28, false, fn);
+            x87_ld_float(u, in, op == 0x28, false, fn);
+            x87_fip(u, in);
+            return true;
         } else {
             emit_call(u, fn);
         }
@@ -6899,6 +6980,8 @@ static bool lower_x87(XtdUnit *u, XtdInsn *in)
             break;
         case 4:     /* ftst */
             emit_call(u, XH(HELPER(fldz_FT0)));
+            movi(u, XTD_T2, 0);
+            movi(u, XTD_T3, 0);
             emit_call(u, XH(HELPER(fcom_ST0_FT0)));
             break;
         case 5:
@@ -6939,7 +7022,7 @@ static bool lower_x87(XtdUnit *u, XtdInsn *in)
     case 0x00 ... 0x07: case 0x22: case 0x23: case 0x32:
         /* fxxx st, sti; fcom2, fcomp3, fcomp5 */
         x87_ft0(u, rm);
-        x87_arith_ft0(u, op & 7);
+        x87_arith_ft0(u, NULL, op & 7);
         if (op >= 0x30) {
             x87_pop(u, false);
         }
@@ -18047,6 +18130,258 @@ static void dt_pick_joins(XtdUnit *u, uint64_t seed)
     }
 }
 
+#ifdef XTD_X87_FAST
+/*
+ * XTCG_DT_FAST87=N: each routine of x87-fast.S against its helper, on N
+ * random states: the x87 state, the result, and what the routine keeps
+ * must be the same.
+ */
+uint64_t xtd_fast87_shim(const void *entry, const void *fn, CPUX86State *env,
+                         uint64_t a, uint64_t b, uint64_t *io);
+asm(
+    "   .p2align 4\n"
+    "   .type xtd_fast87_shim, %function\n"
+    "xtd_fast87_shim:\n"
+    "   hint #34\n"
+    "   stp x29, x30, [sp, #-48]!\n"
+    "   stp x28, x5, [sp, #16]\n"
+    "   ldr x6, [x5]\n"
+    "   mov x11, x0\n"
+    "   mov x10, x1\n"
+    "   mov x28, x2\n"
+    "   mov x12, x3\n"
+    "   mov x13, x4\n"
+    "   mov x0, #1\n"
+    "   mov x1, #2\n"
+    "   mov x2, #3\n"
+    "   mov x3, #4\n"
+    "   mov x4, #5\n"
+    "   mov x8, #6\n"
+    "   mov x9, #7\n"
+    "   mov x17, #8\n"
+    "   mov x14, #0\n"
+    "   msr nzcv, x6\n"
+    "   blr x11\n"
+    "   mrs x6, nzcv\n"
+    "   ldr x5, [sp, #24]\n"
+    "   stp x6, x12, [x5]\n"
+    "   stp x13, x14, [x5, #16]\n"
+    "   str x11, [x5, #32]\n"
+    "   lsl x1, x1, #4\n"
+    "   add x0, x0, x1\n"
+    "   add x0, x0, x2, lsl #8\n"
+    "   add x0, x0, x3, lsl #12\n"
+    "   add x0, x0, x4, lsl #16\n"
+    "   add x0, x0, x8, lsl #20\n"
+    "   add x0, x0, x9, lsl #24\n"
+    "   add x0, x0, x17, lsl #28\n"
+    "   ldp x28, x1, [sp, #16]\n"
+    "   ldp x29, x30, [sp], #48\n"
+    "   ret\n"
+    "   .size xtd_fast87_shim, . - xtd_fast87_shim\n"
+);
+
+/* A significand: random, or with long runs of ones or zeros. */
+static uint64_t rnd_sig(void)
+{
+    uint64_t v = rnd();
+
+    switch (rnd() % 8) {
+    case 0:
+        v = -1ull << (rnd() % 64);
+        break;
+    case 1:
+        v = -1ull << (rnd() % 64) | 1ull << (rnd() % 64);
+        break;
+    case 2:
+        v = -1ull >> (rnd() % 64);
+        break;
+    case 3:
+        v &= -1ull << (rnd() % 64);
+        break;
+    case 4:
+        v = 1ull << (rnd() % 64) | (rnd() % 4 - 1);
+        break;
+    default:
+        break;
+    }
+    return v | 1ull << 63;
+}
+
+static floatx80 rnd_near(int exp)
+{
+    int e = exp + (rnd() % 4 ? (int)(rnd() % 7) - 3 : (int)(rnd() % 141) - 70);
+
+    if (rnd() % 32 == 0) {
+        return rnd_x80();
+    }
+    if (rnd() % 32 == 0) {
+        return make_floatx80(rnd() & 0x8000, 0);
+    }
+    return make_floatx80((rnd() & 0x8000) | (e & 0x7fff), rnd_sig());
+}
+
+/* V's low N bits half a unit above them, or next to that, or to 0 or 1. */
+static uint64_t rnd_half(uint64_t v, int n)
+{
+    uint64_t half = n ? 1ull << (n - 1) : 0;
+    uint64_t low[] = { half, half + 1, half - 1, 0, 1, -1ull };
+    uint64_t mask = n >= 64 ? -1ull : (1ull << n) - 1;
+
+    v = (v & ~mask) | (low[rnd() % ARRAY_SIZE(low)] & mask);
+    return v | 1ull << 63;
+}
+
+/*
+ * A and B made such that a product has about one bit more than fits, or
+ * that the part of the smaller below a sum's last place is about a half;
+ * and A such that it's about halfway between two of a narrower format.
+ */
+static void rnd_ties(floatx80 *a, floatx80 *b, bool mul, bool conv)
+{
+    if (conv) {
+        int e = 0x403e - (a->high & 0x7fff);
+
+        a->low = rnd_half(a->low, rnd() % 4 && e >= 0 && e <= 64 ? e
+                                  : rnd() % 2 ? 11 : 40);
+    } else if (mul) {
+        int i = 2 + rnd() % 61, j = 65 + rnd() % 2 - i;
+
+        a->low = (rnd() | 1) << (64 - i) | 1ull << 63;
+        b->low = (rnd() | 1) << (64 - j) | 1ull << 63;
+        if (rnd() % 8 == 0) {
+            b->low |= 1;
+        }
+    } else {
+        int d = rnd() % 67, cut = d + (int)(rnd() % 3) - 1;
+
+        b->high = (b->high & 0x8000) | (((a->high & 0x7fff) - d) & 0x7fff);
+        b->low = rnd_half(b->low, MAX(0, MIN(64, cut)));
+        if (rnd() % 2) {
+            floatx80 t = *a;
+
+            *a = *b;
+            *b = t;
+        }
+    }
+}
+
+static int fast87_bits(const char *name)
+{
+    if (strncmp(name, "fst", 3) && strncmp(name, "fis", 3)) {
+        return 0;
+    }
+    return strstr(name, "ll_") || !strncmp(name, "fstl", 4) ? 64 : 32;
+}
+
+static void fast87_tool(CPUX86State *env, uint64_t n)
+{
+    static const struct {
+        const char *name;
+        const void *fn, *fast;
+    } tab[] = {
+#define X(f) { #f, XH(HELPER(f)), XH(xtd_x87_##f) },
+        XF_ALL(X)
+#undef X
+    };
+    static uint64_t runs[ARRAY_SIZE(tab)], hits[ARRAY_SIZE(tab)];
+    unsigned bad = 0;
+
+    for (uint64_t k = 0; k < n; k++) {
+        static const int at[] = { 0x3fff, 0x3fff, 0x401e, 0x403e, 0x3c01,
+                                  0x43fe, 0x3f81, 0x407e, 0x7ffe, 1, 0x400e };
+        int i = rnd() % ARRAY_SIZE(tab), bits = fast87_bits(tab[i].name);
+        int exp = at[rnd() % ARRAY_SIZE(at)];
+        uint64_t a = 0, b = 0, flags = (rnd() & 15) << 28, kept[2];
+        uint64_t io[2][5] = { { flags }, { flags } };
+        uint64_t src = env->cc_src = rnd();
+        XtdX87 in, r[2];
+        uint64_t cc[2];
+        uint16_t fpuc = 0x37f | (rnd() % 4) << 10;
+
+        rnd_x87(env, &in);
+        for (int j = 0; j < 8; j++) {
+            env->fpregs[j].d = rnd_near(exp);
+        }
+        env->ft0 = rnd_near(exp);
+        if (rnd() % 16 == 0) {
+            env->ft0 = env->fpregs[env->fpstt].d;
+        }
+        if (rnd() % 16) {
+            cpu_set_fpuc(env, fpuc);
+        }
+        if (strstr(tab[i].name, "STN")) {
+            a = rnd() % 8;
+        }
+        if (rnd() % 2) {
+            floatx80 *st = &env->fpregs[env->fpstt].d;
+            floatx80 *other = strstr(tab[i].name, "STN")
+                              ? &env->fpregs[(env->fpstt + a) & 7].d
+                              : &env->ft0;
+
+            rnd_ties(st, other, strstr(tab[i].name, "mul"), bits);
+            if (strstr(tab[i].name, "div") && rnd() % 2) {
+                /* The one nearly a multiple of the other, or the same */
+                float_status fs = env->fp_status;
+
+                *st = floatx80_mul(*other, rnd_near(0x3fff), &fs);
+                st->low += (int64_t)(rnd() % 5) - 2;
+            }
+        }
+        if (strstr(tab[i].name, "STN")) {
+            /* the register's number alone */
+        } else if (!strcmp(tab[i].name, "fldcw")) {
+            a = rnd() & 0xffff;
+        } else if (!strncmp(tab[i].name, "fild", 4)) {
+            a = rnd() % 2 ? rnd_val(0, false) : (int64_t)rnd() >> (rnd() % 64);
+            if (strncmp(tab[i].name, "fildll", 6)) {
+                a = (uint32_t)a;
+            }
+        } else if (strstr(tab[i].name, "FT0")) {
+            a = env->ft0.low;
+            b = env->ft0.high;
+        }
+        x87_save(env, &in);
+        for (int m = 0; m < 2; m++) {
+            x87_load(env, &in);
+            env->cc_src = src;
+            env->cc_op = CC_OP_DYNAMIC;
+            kept[m] = xtd_fast87_shim(m ? tab[i].fast : xtd_call_stub,
+                                      tab[i].fn, env, a, b, io[m]);
+            x87_save(env, &r[m]);
+            cc[m] = env->cc_src ^ (uint64_t)env->cc_op << 40;
+        }
+        runs[i]++;
+        hits[i] += io[1][3] != 0xdead000000005a5aull;
+        if (memcmp(&r[0], &r[1], sizeof(r[0])) || kept[0] != kept[1] ||
+            io[1][0] != flags || cc[0] != cc[1] ||
+            !(uint32_t)io[0][4] ||
+            (!(uint32_t)io[1][4] && in.fpus & ~in.fpuc & 0x3f &&
+             strcmp(tab[i].name, "fldcw")) ||
+            (bits && (io[0][1] ^ io[1][1]) << (64 - bits)) ||
+            (!strcmp(tab[i].name, "fildl_FT0") &&
+             (io[1][1] != r[0].ft0.low ||
+              (uint16_t)io[1][2] != r[0].ft0.high))) {
+            if (bad++ < 20) {
+                fprintf(stderr, "== %s: arg %" PRIx64 " fpuc %04x result %"
+                        PRIx64 ", not %" PRIx64 "\n", tab[i].name, a, in.fpuc,
+                        io[1][1], io[0][1]);
+                x87_print("in    ", &in);
+                x87_print("helper", &r[0]);
+                x87_print("fast  ", &r[1]);
+            }
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(tab); i++) {
+        fprintf(stderr, "%-14s %12" PRIu64 " runs, %5.1f%% fast\n",
+                tab[i].name, runs[i],
+                100.0 * hits[i] / MAX(runs[i], 1));
+    }
+    fprintf(stderr, "fast87: %u mismatches of %" PRIu64 "\n", bad, n);
+    exit(bad != 0);
+}
+#endif
+
 void xtd_run_tool(CPUX86State *env, const char *file)
 {
     CPUState *cs = env_cpu(env);
@@ -18098,6 +18433,17 @@ void xtd_run_tool(CPUX86State *env, const char *file)
         fprintf(stderr, "xtd: bad XTCG_DT_STATES or XTCG_DT_SEED\n");
         exit(1);
     }
+#ifdef XTD_X87_FAST
+    if (getenv("XTCG_DT_FAST87")) {
+        uint64_t n;
+
+        if (qemu_strtou64(getenv("XTCG_DT_FAST87"), NULL, 0, &n)) {
+            fprintf(stderr, "xtd: bad XTCG_DT_FAST87\n");
+            exit(1);
+        }
+        fast87_tool(env, n);
+    }
+#endif
     if (!f) {
         fprintf(stderr, "xtd: can't open %s\n", file);
         exit(1);
