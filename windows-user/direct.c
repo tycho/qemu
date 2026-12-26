@@ -194,6 +194,9 @@ typedef struct XtdUnitInfo {
 #define XTD_INS         (64 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
 static unsigned xtd_nunits, xtd_units_max = XTD_UNITS;
+/* Checked units: a RIP's asks before it has one, and how many (unit_due). */
+#define XTD_CK_HOT      16
+static unsigned xtd_ck_hot_min = XTD_CK_HOT, xtd_ck_max = XTD_UNITS / 4;
 /*
  * For each 256-byte granule of the code buffer, 1 + the first unit that
  * ends above its start, or 0: unit_at's index (units are in address
@@ -1117,6 +1120,12 @@ static bool xtd_ok(void)
         xtd_routes2_max = MIN(2 * n, xtd_routes2_max);
         xtd_units_max = MIN(n, XTD_UNITS);
     }
+    if (getenv("XTCG_DIRECT_CK_HOT")) {
+        xtd_ck_hot_min = MIN(atoi(getenv("XTCG_DIRECT_CK_HOT")), 255);
+    }
+    if (getenv("XTCG_DIRECT_CK_MAX")) {
+        xtd_ck_max = atoi(getenv("XTCG_DIRECT_CK_MAX"));
+    }
     if (getenv("XTCG_DIRECT_TEST_SEG")) {
         size_t n = atoi(getenv("XTCG_DIRECT_TEST_SEG")) * KiB;
 
@@ -1723,7 +1732,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
  * is only slower.  A page whose units went stale XTD_STALE_MAX times is
  * TCG's from then on, since retired units' code is never freed.
  */
-#define XTD_CK_BITS     10
+#define XTD_CK_BITS     14
 #define XTD_STALE_MAX   16
 enum { XTD_CK_NONE, XTD_CK_NO, XTD_CK_YES };
 static uint64_t xtd_ck[1 << XTD_CK_BITS];   /* page | stale << 4 | state */
@@ -1738,11 +1747,11 @@ static uint64_t *ck_slot(vaddr page)
 /* Whether code on PAGE, which isn't eligible, may have checked units. */
 static bool page_checkable(vaddr page)
 {
-    int f = page_get_flags(page);
     uint64_t *s, v;
 
+    /* The flags last: a page without any is looked up under the mmap lock. */
     if (!tcg_direct_checked || page > guest_addr_max || xt_is_ec_code(page) ||
-        (f & (PAGE_VALID | PAGE_EXEC | PAGE_READ)) !=
+        (page_get_flags(page) & (PAGE_VALID | PAGE_EXEC | PAGE_READ)) !=
         (PAGE_VALID | PAGE_EXEC | PAGE_READ)) {
         return false;
     }
@@ -1756,6 +1765,62 @@ static bool page_checkable(vaddr page)
         qatomic_set(s, v);
     }
     return (v & 3) == XTD_CK_YES;
+}
+
+/*
+ * When code on a page_checkable page is to have a checked unit.  They are
+ * short, a branch or a store long, and a program may hold hundreds of
+ * megabytes of such code that it runs once, as copy protection does while it
+ * starts; its units would fill the tables, and leave the rest of the program
+ * without.  So a RIP is TCG's until it has been asked for xtd_ck_hot_min
+ * times, and checked units take a quarter of the table at most.  The counts
+ * are by hash, one RIP a slot: another's ask starts the slot again, so code
+ * that runs once doesn't add up.
+ */
+#define XTD_CK_HOT_BITS 16
+static uint32_t xtd_ck_hot[1 << XTD_CK_HOT_BITS];   /* tag << 8 | asks */
+
+/* An ask for RIP: true each xtd_ck_hot_min-th time. */
+static bool checked_ask(vaddr rip)
+{
+    uint64_t hash = rip * 0x9e3779b97f4a7c15ull;
+    uint32_t *n = &xtd_ck_hot[hash >> (64 - XTD_CK_HOT_BITS)];
+    uint32_t tag = (uint32_t)(hash >> 16) & ~0xffu, v = qatomic_read(n);
+    bool due;
+
+    v = (v & ~0xffu) == tag ? v + 1 : tag | 1;
+    due = (v & 0xff) >= xtd_ck_hot_min;
+    qatomic_set(n, due ? tag : v);
+    return due;
+}
+
+/*
+ * Whether RIP, on PAGE and without a route yet, may have a unit now.  Most
+ * asks are for cold code on a page known to be checkable: told without the
+ * mmap lock, which page_get_flags may take.  Its flags are looked at again
+ * when an ask is due, in case it has become eligible.
+ */
+static bool unit_due(vaddr rip, vaddr page)
+{
+    uint64_t v = qatomic_read(ck_slot(page));
+    bool known = (v & TARGET_PAGE_MASK) == page && (v & 3) == XTD_CK_YES;
+
+    if (known && !checked_ask(rip)) {
+        return false;
+    }
+    if (page_eligible(page)) {
+        return true;
+    }
+    if (page_checkable(page)) {
+        if (qatomic_read(&xtd_stats.checked) < xtd_ck_max &&
+            (known || checked_ask(rip))) {
+            return true;
+        }
+        /* An image's pages can't be: page_admit would only find that out. */
+        return tcg_direct_checked == TCG_DIRECT_CHECKED_ALL &&
+               page_trackable(page);
+    }
+    return page_trackable(page);
 }
 
 /* Room for N more records, committing the array's next steps as needed. */
@@ -3889,9 +3954,7 @@ static uintptr_t route(XtThread *t, vaddr rip, int *why, bool tcg)
     if (!host) {
         bool ok;
 
-        if (!page_eligible(pc & TARGET_PAGE_MASK) &&
-            !page_trackable(pc & TARGET_PAGE_MASK) &&
-            !page_checkable(pc & TARGET_PAGE_MASK)) {
+        if (!unit_due(rip, pc & TARGET_PAGE_MASK)) {
             xtd_stats.declined_page++;
             *why = XTD_END_PAGE;
             return 0;
