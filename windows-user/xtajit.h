@@ -975,6 +975,11 @@ bool xt_direct_fault(XtThread *t, XtFault *f);
 bool xt_direct_ring_fault(XtThread *t, vaddr addr, XtNativeContext *ctx);
 void xt_direct_thread_end(XtThread *t);
 void xt_direct_print_stats(void);
+/* A unit's record (unitrec.h) read where PC is, in ROOM. */
+#define XTD_UREC_ROOM (256 * KiB)
+typedef struct XtdUnitView XtdUnitView;
+bool xt_unit_unpack(const uint8_t *rec, size_t len, vaddr pc, uint32_t hflags,
+                    void *room, XtdUnitView *v);
 
 /* fault.c */
 bool xt_fault_redirect(EXCEPTION_RECORD *er, XtNativeContext *ctx);
