@@ -1018,7 +1018,8 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
           CPUID_7_0_EBX_CLFLUSHOPT |            \
           CPUID_7_0_EBX_CLWB | CPUID_7_0_EBX_MPX | CPUID_7_0_EBX_FSGSBASE | \
           CPUID_7_0_EBX_ERMS | CPUID_7_0_EBX_AVX2 | CPUID_7_0_EBX_RDSEED | \
-          CPUID_7_0_EBX_SHA_NI | CPUID_7_0_EBX_KERNEL_FEATURES)
+          CPUID_7_0_EBX_SHA_NI | CPUID_7_0_EBX_FDP_EXCPTN_ONLY | \
+          CPUID_7_0_EBX_ZERO_FCS_FDS | CPUID_7_0_EBX_KERNEL_FEATURES)
           /* missing:
           CPUID_7_0_EBX_HLE
           CPUID_7_0_EBX_INVPCID, CPUID_7_0_EBX_RTM */
@@ -1239,6 +1240,9 @@ FeatureWordInfo feature_word_info[FEATURE_WORDS] = {
             .reg = R_EBX,
         },
         .tcg_features = TCG_7_0_EBX_FEATURES,
+        /* They take away: only where asked for. */
+        .no_autoenable_flags = CPUID_7_0_EBX_FDP_EXCPTN_ONLY |
+                               CPUID_7_0_EBX_ZERO_FCS_FDS,
     },
     [FEAT_7_0_ECX] = {
         .type = CPUID_FEATURE_WORD,
