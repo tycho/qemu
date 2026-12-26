@@ -388,7 +388,8 @@ static bool fields_ok(const XtdUnitView *v)
 /* Whether RIP, an exit's perhaps, is an address of V's code size. */
 static bool rip_ok(const XtdUnitView *v, uint64_t rip)
 {
-    return !v->c32 || (rip & ~UNITREC_RIP_TAG) <= UINT32_MAX;
+    return !v->c32 ||
+           (rip & ~(UNITREC_RIP_TAG | UNITREC_RIP_TAG32)) <= UINT32_MAX;
 }
 
 /*

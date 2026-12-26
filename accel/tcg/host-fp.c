@@ -89,7 +89,8 @@ void tcg_host_fp_do_resume(CPUState *cpu)
 void tcg_host_fp_unwind(CPUState *cpu)
 {
     if (cpu->host_fp_suspended) {
-        cpu->host_fp_suspended = 1;
-        tcg_host_fp_do_resume(cpu);
+        cpu->host_fp_suspended = 0;
+        load_control(cpu->host_fp_control);
+        load_status(cpu->host_fp_status);
     }
 }

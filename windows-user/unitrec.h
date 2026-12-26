@@ -16,6 +16,7 @@
 typedef struct XtdUnitView {
     uint64_t pc, lo, hi;
     uint32_t hflags;
+    uint32_t x87;           /* XtdBuild's: not in a record */
     int words, insns, nrec, nland, njoin, nlink, ndisp, nflt, lut_at;
     int nstop_unit, nkept, nmov, nhost, pool_at, nbytes, nfield, nhalf;
     bool moves;             /* built with xtd_build_reloc */
@@ -41,6 +42,7 @@ typedef struct XtdUnitView {
 
 /* XTD_RIP_TCG: an exit's literal and link may have it, besides the RIP. */
 #define UNITREC_RIP_TAG     (1ull << 63)
+#define UNITREC_RIP_TAG32   (1ull << 62)    /* 32-bit code's alone */
 
 /*
  * A record is the view's counts, code and lists, then the bytes of its

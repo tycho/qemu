@@ -785,7 +785,7 @@ const char *xt_cpu_model =
     "qemu32," XT_CPU_IDENTITY ",clflush=on,mtrr=on,mca=on,pse36=on,"
     "ssse3=on,sse4.1=on,sse4.2=on,popcnt=on,aes=on,pclmulqdq=on,"
     "cx16=on,rdtscp=on,lahf-lm=on,3dnowprefetch=on,nx=on,rdrand=on,"
-    "rdseed=on";
+    "rdseed=on,fdp-excptn-only=on,zero-fcs-fds=on";
 #endif
 static const char *cpu_type;
 

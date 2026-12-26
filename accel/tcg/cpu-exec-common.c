@@ -25,6 +25,7 @@
 #include "qemu/plugin.h"
 #include "qemu/main-loop.h"
 #include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/host-fp.h"
 #include "internal-common.h"
 
 bool tcg_allowed;
@@ -146,6 +147,8 @@ void cpu_loop_exit(CPUState *cpu)
     cpu->neg.can_do_io = true;
     /* Undo any setting in generated code.  */
     qemu_plugin_disable_mem_helpers(cpu);
+    /* The guest's FP state, for tcg_host_fp_unwind: see host-fp.h. */
+    tcg_host_fp_suspend(cpu);
     siglongjmp(cpu->jmp_env, 1);
 }
 
