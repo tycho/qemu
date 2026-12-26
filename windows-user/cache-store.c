@@ -30,6 +30,7 @@ NTSTATUS NTAPI NtQueryVolumeInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID,
                                             ULONG, FS_INFORMATION_CLASS);
 NTSTATUS NTAPI NtQuerySecurityObject(HANDLE, SECURITY_INFORMATION,
                                      PSECURITY_DESCRIPTOR, ULONG, PULONG);
+NTSTATUS NTAPI NtSetInformationObject(HANDLE, int, PVOID, ULONG);
 NTSTATUS NTAPI NtCreateSection(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
                                PLARGE_INTEGER, ULONG, ULONG, HANDLE);
 NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE, HANDLE, PVOID *, PLARGE_INTEGER,
@@ -222,6 +223,27 @@ static void nt_name(UNICODE_STRING *us, WCHAR *w, const char *name)
     us->MaximumLength = us->Length + sizeof(WCHAR);
 }
 
+/*
+ * Whether the guest closing @h does nothing.  Some programs close all the
+ * handles they find; then one of ours would be, by its value, whatever file
+ * they open next, and what we write would go there.
+ */
+static void nt_protect(HANDLE h, bool on)
+{
+    /* ObjectHandleFlagInformation */
+    struct {
+        BOOLEAN inherit, protect;
+    } f = { FALSE, on };
+
+    NtSetInformationObject(h, 4, &f, sizeof(f));
+}
+
+static void nt_close(void *h)
+{
+    nt_protect(h, false);
+    NtClose(h);
+}
+
 /* Directory @name under @root opened, or created as ours; checked. */
 static HANDLE nt_open_dir(HANDLE root, const WCHAR *name, size_t len,
                           bool create)
@@ -245,8 +267,9 @@ static HANDLE nt_open_dir(HANDLE root, const WCHAR *name, size_t len,
                      XT_FILE_OPEN_REPARSE_POINT, NULL, 0) < 0) {
         return NULL;
     }
+    nt_protect(h, true);
     if (!nt_owned(h, true, NULL)) {
-        NtClose(h);
+        nt_close(h);
         return NULL;
     }
     return h;
@@ -315,12 +338,8 @@ void *xt_store_path(const WCHAR *path, size_t len, bool plain)
                    XT_FILE_SYNCHRONOUS_IO_NONALERT) < 0) {
         return NULL;
     }
+    nt_protect(h, true);
     return h;
-}
-
-static void nt_close(void *h)
-{
-    NtClose(h);
 }
 
 static bool nt_list(void *dir, TCGStoreEntryFn *fn, void *opaque, int max)
@@ -341,6 +360,7 @@ static bool nt_list(void *dir, TCGStoreEntryFn *fn, void *opaque, int max)
                    XT_FILE_OPEN_REPARSE_POINT) < 0) {
         return false;
     }
+    nt_protect(h, true);
     while (max > 0) {
         FILE_DIRECTORY_INFORMATION *e = (void *)buf;
 
@@ -369,7 +389,7 @@ static bool nt_list(void *dir, TCGStoreEntryFn *fn, void *opaque, int max)
             e = (void *)((uint8_t *)e + e->NextEntryOffset);
         }
     }
-    NtClose(h);
+    nt_close(h);
     return st >= 0 || st == XT_STATUS_NO_MORE_FILES;
 }
 
@@ -391,6 +411,8 @@ static NTSTATUS nt_named(HANDLE *h, void *dir, const char *name,
                       XT_FILE_OPEN_REPARSE_POINT, NULL, 0);
     if (st < 0) {
         *h = NULL;
+    } else {
+        nt_protect(*h, true);
     }
     return st;
 }
@@ -426,7 +448,7 @@ static void *nt_open(void *dir, const char *name, bool append,
     *bad = !h && !nt_passing(st);
     if (h && !nt_owned(h, false, size)) {
         *bad = true;
-        NtClose(h);
+        nt_close(h);
         h = NULL;
     }
     return h;
@@ -526,7 +548,7 @@ static bool nt_delete(void *dir, const char *name, ULONG kind)
         st = NtSetInformationFile(h, &io, &del, sizeof(del),
                                   FileDispositionInformation);
     }
-    NtClose(h);
+    nt_close(h);
     return st >= 0;
 }
 
@@ -641,7 +663,7 @@ static void *nt_trylock(void *dir)
                               READ_CONTROL, XT_FILE_OPEN_IF, &sd_file);
 
         if (h && !nt_owned(h, false, NULL)) {
-            NtClose(h);
+            nt_close(h);
             h = NULL;
         }
         /* One that isn't ours is nobody's lock: all of us refuse it. */
@@ -652,7 +674,7 @@ static void *nt_trylock(void *dir)
     /* Its last holder may have removed it: the next one makes another. */
     if (h && (NtLockFile(h, NULL, NULL, NULL, &io, &at, &len, 0, TRUE,
                          TRUE) < 0 || nt_dir_gone(h))) {
-        NtClose(h);
+        nt_close(h);
         h = NULL;
     }
     return h;
