@@ -2827,6 +2827,35 @@ static void a_own(XtdUnit *u, const AddressParts *m, int64_t disp, bool fs)
     }
 }
 
+/* DISP as the immediate of one ADD or SUB. */
+static bool add_imm(int64_t disp, bool *sub, int *imm, bool *shift)
+{
+    uint64_t v = disp < 0 ? -disp : disp;
+
+    *sub = disp < 0;
+    *shift = v >= 4096;
+    *imm = *shift ? v >> 12 : v;
+    return v < 4096 || (!(v & 4095) && v < 4096 * 4096);
+}
+
+/* IN's displacement in the constant register, as 32 bits. */
+static void disp_const(XtdUnit *u, const XtdInsn *in)
+{
+    uint32_t v = in->d.mem.disp;
+
+    if (u->k_valid && u->k_val == v && u->k_mv == !!in->disp_mv) {
+        return;
+    }
+    if (in->disp_mv) {
+        movi_field(u, in, false, XTD_K, v);
+    } else {
+        movi(u, XTD_K, v);
+    }
+    u->k_valid = true;
+    u->k_mv = in->disp_mv;
+    u->k_val = v;
+}
+
 /*
  * V, a zero-extended 32-bit value (IN's base, scaled index and FS base),
  * plus DISP: folded into the access if FOLD and the access takes it as
@@ -2851,17 +2880,7 @@ static bool address32_disp(XtdUnit *u, int v, int64_t disp, bool fold,
         emit(u, a64_addsub_i(disp < 0 ? 2 : 0, fold, XTD_T0, v,
                              disp < 0 ? -disp : disp, false));
     } else {
-        if (!u->k_valid || u->k_val != (uint32_t)disp ||
-            u->k_mv != !!in->disp_mv) {
-            if (in->disp_mv) {
-                movi_field(u, in, false, XTD_K, disp);
-            } else {
-                movi(u, XTD_K, (uint32_t)disp);
-            }
-            u->k_valid = true;
-            u->k_mv = in->disp_mv;
-            u->k_val = (uint32_t)disp;
-        }
+        disp_const(u, in);
         emit(u, a64_addsub_r(0, fold, XTD_T0, v, XTD_K, A64_LSL, 0));
     }
     a_own(u, &in->d.mem, disp, fs);
@@ -4873,6 +4892,34 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
     return write_reg(u, in, d->n, d->ot, src);
 }
 
+/* 32-bit code's LEA of a base or an index, formed in R itself. */
+static void lea32(XtdUnit *u, const XtdInsn *in, int r)
+{
+    const AddressParts *m = &in->d.mem;
+    int64_t disp = (int32_t)m->disp;
+    int v = m->base >= 0 ? xtd_gpr[m->base] : -1, imm;
+    bool sub, shift, one = !in->disp_mv && add_imm(disp, &sub, &imm, &shift);
+
+    if (m->index >= 0 && v >= 0) {
+        emit(u, a64_addsub_r(0, false, r, v, xtd_gpr[m->index], A64_LSL,
+                             m->scale));
+        v = r;
+    } else if (m->index >= 0 && m->scale == 0) {
+        v = xtd_gpr[m->index];
+    } else if (m->index >= 0 && one) {
+        emit(u, a64_lsl_i(false, r, xtd_gpr[m->index], m->scale));
+        v = r;
+    }
+    if (!one) {
+        disp_const(u, in);
+        emit(u, v >= 0 ? a64_addsub_r(0, false, r, v, XTD_K, A64_LSL, 0)
+                       : a64_addsub_r(0, false, r, XTD_K, xtd_gpr[m->index],
+                                      A64_LSL, m->scale));
+    } else if (disp || v != r) {
+        emit(u, a64_addsub_i(sub ? 2 : 0, false, r, v, imm, shift));
+    }
+}
+
 static bool lower_lea(XtdUnit *u, XtdInsn *in)
 {
     const AddressParts *m = &in->d.mem;
@@ -4923,6 +4970,11 @@ static bool lower_lea(XtdUnit *u, XtdInsn *in)
         /* RIP-relative: the constant, from the pool, straight into r. */
         add_fix(u, 3, -1, -1, add_rip_lit(u, m->disp));
         emit(u, a64_ldr_lit(r, 0));
+        return true;
+    }
+    if (u->c32 && in->ds.aflag == MO_32 && !dt_off("lea32") &&
+        (m->base >= 0 || m->index >= 0)) {
+        lea32(u, in, r);
         return true;
     }
     if (!address(u, in, &base, &off, &ordered)) {
