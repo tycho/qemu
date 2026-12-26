@@ -2426,7 +2426,40 @@ typedef struct CPUArchState {
     uint32_t host_fpcr_guest;
     uint32_t host_fpcr_native;
     uint32_t host_fpcr_held;
+
+    /* The direct translator's: FDP if the x87 instruction has an exception */
+    target_ulong fpdp_next;
+
+#ifndef TARGET_X86_64
+    /*
+     * The direct translator's x87 state while its 32-bit units run
+     * (xtd_x87_pack).  FPKEY not 0, it has TOP and the tags, fpregs' values
+     * are doubles or marked, and FPCC has FPUS's C0, C2 and C3, and C1 16
+     * bits up.  FPOWN X86_FPOWN_X87, the host's FPSR holds x87's inexact
+     * flag, and FPSR_SSE what it holds for SSE; X86_FPOWN_BOTH, the flag is
+     * set for both already.
+     */
+    uint16_t fpkey;
+    uint32_t fpcc;
+    uint32_t fpsr_sse;
+    uint32_t fpown;
+#endif
 } CPUX86State;
+
+/* CPUX86State.fpkey: TOP in the low bits */
+enum {
+    X86_FPKEY_ON = 1 << 3,
+    X86_FPKEY_D = 1 << 4,       /* 53 bits, to nearest, nothing unmasked */
+    X86_FPKEY_S = 1 << 5,       /* the same but 24 bits */
+    X86_FPKEY_VALID_SHIFT = 8,  /* registers not empty */
+};
+
+/* CPUX86State.fpown */
+enum {
+    X86_FPOWN_SSE = 0,
+    X86_FPOWN_X87 = 1,
+    X86_FPOWN_BOTH = 2,
+};
 
 enum {
     X86_HOST_FPCR_GUEST = 0,    /* the guest's mode, unlike native code's */

@@ -432,6 +432,33 @@ extern uint64_t xtd_lut_base;
  */
 #define XTD_RIP_TCG     (1ull << 63)
 
+/*
+ * An exit's RIP with this bit set, of a 32-bit unit that holds x87's
+ * values as doubles: a value or a mode it can't hold them in.  The next
+ * unit is the one for the RIP with the bit, which calls TCG's helpers for
+ * x87 (xtd_build_slow) until it leaves.
+ */
+#define XTD_RIP_SLOW    (1ull << 62)
+extern bool xtd_build_slow;
+
+/*
+ * env's x87 state as 32-bit units have it (fpkey): made so if its mode is
+ * one that they hold doubles in, else false; and undone.  After units have
+ * run, before anything else reads that state or FPSR, both are made what
+ * all other code has them as (release).
+ */
+bool xtd_x87_pack(CPUX86State *env);
+void xtd_x87_unpack(CPUX86State *env);
+void xtd_x87_release(CPUX86State *env);
+/*
+ * What env's x87 state is to units that hold doubles, for XtdBuild.x87:
+ * the mode, and in one of theirs TOP and the tags; never 0 but where no
+ * unit holds any.
+ */
+uint32_t xtd_x87_key(CPUX86State *env);
+/* Its bits that are the mode. */
+#define XTD_X87_MODE    (X86_FPKEY_D | X86_FPKEY_S)
+
 /* A unit built for the module (xtd_build). */
 typedef struct XtdBuild {
     const char *why;        /* not built: why */
@@ -446,6 +473,7 @@ typedef struct XtdBuild {
     int nfield;             /* moving fields (xtd_build_fields) */
     int nhalf;              /* words that load one (xtd_build_half) */
     vaddr lo, hi;           /* the guest bytes its instructions span */
+    uint32_t x87;           /* the xtd_x87_key it is for, 0: any */
 } XtdBuild;
 
 /*
