@@ -545,6 +545,11 @@ static inline uint32_t a64_mrs_nzcv(int rt)
     return 0xd53b4200 | rt;
 }
 
+static inline uint32_t a64_msr_nzcv(int rt)
+{
+    return 0xd51b4200 | rt;
+}
+
 /*
  * AdvSIMD and FP.  Vector registers are 0-31; .16b and .4s forms, 128 bits.
  */

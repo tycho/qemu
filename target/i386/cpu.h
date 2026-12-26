@@ -2454,6 +2454,8 @@ enum {
     X86_FPKEY_ON = 1 << 3,
     X86_FPKEY_D = 1 << 4,       /* 53 bits, to nearest, nothing unmasked */
     X86_FPKEY_S = 1 << 5,       /* the same but 24 bits */
+    X86_FPKEY_E = 1 << 6,       /* the same but 64 bits */
+    X86_FPKEY_Z = 1 << 7,       /* 64 bits, toward zero, nothing unmasked */
     X86_FPKEY_VALID_SHIFT = 8,  /* registers not empty */
 };
 

@@ -738,6 +738,520 @@ xtd_x87_\name:
     fcomi fcomi_ST0_FT0
     fcomi fucomi_ST0_FT0
 
+#ifdef XTD_X87_EXT
+/*
+ * For 32-bit units that hold the stack's values and know its state and the
+ * mode (x87-ext.c.inc), one form for each rounding, _n to nearest and _z
+ * toward zero (_r either, as FPUC says): operands and results in registers
+ * alone, the inexact flag to FPUS.
+ *
+ * In: x28 env; x14, w15 the first operand, x12, w13 the second or the only
+ * one, each zero or normal; of the sign and exponent the low 16 bits count.
+ * Out: w11 not 0, and the result, zero or normal, in x12, w13 or, an
+ * integer, a double or a float, in x12; or w11 0, for the slow unit to do
+ * it, nothing in env changed.  Changed: x6, x7, x10 to x15, v16, v17 and
+ * NZCV.
+ */
+    .macro ext name
+    .p2align 5
+    .globl xtd_x87_\name
+#ifdef CONFIG_LINUX_USER
+    .hidden xtd_x87_\name
+    .type xtd_x87_\name, %function
+#endif
+xtd_x87_\name:
+    .endm
+
+    .macro ext_done
+    mov w11, #1
+    ret
+    .endm
+
+    .macro ext_slow
+    mov w11, #0
+    ret
+    .endm
+
+    /* The end, w11 not 0 already; inexact if x\lo isn't 0 */
+    .macro ext_end lo
+    cbz x\lo, 83f
+    ldrh w11, [x28, #XF_FPUS]
+    tbz w11, #5, 84f
+83: ret
+84: orr w11, w11, #0x20
+    strh w11, [x28, #XF_FPUS]
+    ret
+    .endm
+
+    /*
+     * To SLOW unless w\T, a sum or difference of two signs and exponents
+     * (and of constants), has an exponent from 0x2000 to 0x5fff: its sign is
+     * right, that of w\S, the operands' exclusive or, if no carry from the
+     * exponent reached it.  S and w11 are lost.
+     */
+    .macro ext_range t, s, slow
+    eor w11, w\t, w\t, lsl #1
+    eor w\s, w\t, w\s
+    bic w11, w11, w\s, lsr #1
+    tbz w11, #14, \slow
+    .endm
+
+    /*
+     * The end of the routine: HI:LO (HI's top bit set), not in x11 to x13,
+     * rounded, with the sign and exponent w\SE.
+     */
+    .macro ext_finish hi, lo, se, rz
+    .if \rz == 0
+    /* A carry out of LO + 2^63 - 1 + HI's low bit */
+    and x13, x\hi, #1
+    mov x11, #0x7fffffffffffffff
+    cmp x13, #1
+    adcs xzr, x\lo, x11
+    adcs x12, x\hi, xzr
+    mov w13, w\se
+    b.cs 85f
+86: ext_end \lo
+85: mov x12, #0x8000000000000000
+    add w13, w13, #1
+    b 86b
+    .else
+    mov w11, #1
+    mov x12, x\hi
+    mov w13, w\se
+    ext_end \lo
+    .endif
+    .endm
+
+    .macro ext_mul name, rz
+    ext \name
+    and x6, x14, x12
+    tbz x6, #63, 7f
+    umulh x10, x14, x12
+    mul x14, x14, x12
+    add w7, w15, w13
+    eor w6, w15, w13
+    sub w7, w7, #4, lsl #12
+    extr x12, x10, x14, #63
+    lsl x13, x14, #1
+    add w7, w7, #2
+    cmp x10, #0
+    csel x10, x10, x12, mi
+    csel x14, x14, x13, mi
+    csetm w15, pl
+    add w7, w7, w15
+    ext_range 7, 6, 9f
+    ext_finish 10, 14, 7, \rz
+    /* A zero */
+7:  eor w13, w15, w13
+    mov x12, #0
+    and w13, w13, #0x8000
+    ext_done
+9:  ext_slow
+    .endm
+
+    ext_mul ext_mul_n, 0
+    ext_mul ext_mul_z, 1
+
+    /*
+     * The first plus the second, as 128 bits with one to spare above: the
+     * one with the larger exponent, x14, and the other, x7:x10, moved down by
+     * their distance, or its complement if the signs differ.
+     */
+    .macro ext_add name, rz
+    ext \name
+    and x6, x14, x12
+    lsl w10, w15, #17
+    tbz x6, #63, 7f
+    subs w6, w10, w13, lsl #17
+    csel x7, x12, x14, hs
+    csel x14, x14, x12, hs
+    csel w12, w15, w13, hs
+    cneg w6, w6, lo
+    eor w13, w13, w15
+    lsr w6, w6, #17
+    sbfx x13, x13, #15, #1
+    cmp w6, #63
+    b.hi 5f
+    mvn w10, w6
+    lsl x10, x7, x10
+    lsr x7, x7, #1
+    lsr x7, x7, x6
+1:  eor x10, x10, x13
+    eor x7, x7, x13
+    lsl x11, x14, #63
+    lsr x14, x14, #1
+    adds xzr, x13, x13
+    adcs x10, x10, x11
+    adcs x7, x7, x14
+    ccmp x13, #0, #4, cc
+    b.ne 3f
+2:  clz x6, x7
+    cbz x7, 4f
+    /* Normalized */
+    mvn w13, w6
+    lsr x14, x10, #1
+    lsl x7, x7, x6
+    lsr x14, x14, x13
+    lsl x10, x10, x6
+    orr x7, x7, x14
+    sub w6, w12, w6
+    add w6, w6, #1
+    eor w11, w6, w6, lsl #1
+    tbz w11, #14, 9f
+    ext_finish 7, 10, 6, \rz
+    /* Equal exponents, and the second the larger */
+3:  negs x10, x10
+    ngc x7, x7
+    eor w12, w12, #0x8000
+    b 2b
+4:  cbnz x10, 9f
+    mov w13, #0
+    mov x12, #0
+    ext_done
+    /*
+     * All of the smaller below the larger's last place: at 64 and 65 places
+     * its top bits still count, as the difference may be normalized by one
+     */
+5:  and x10, x7, #1
+    orr x10, x10, x7, lsr #1
+    and x11, x10, #1
+    cmp w6, #65
+    orr x11, x11, x10, lsr #1
+    csel x10, x11, x10, eq
+    csinc x10, x10, xzr, ls
+    mov x7, #0
+    b 1b
+    /* The other operand; of zeros with different signs, the positive */
+7:  and w13, w13, #0xffff
+    and w15, w15, #0xffff
+    and w6, w15, w13
+    orr x11, x12, x14
+    cmp x12, #0
+    csel x12, x12, x14, ne
+    csel w13, w13, w15, ne
+    cmp x11, #0
+    csel w13, w13, w6, ne
+    ext_done
+9:  ext_slow
+    .endm
+
+    ext_add ext_add_n, 0
+    ext_add ext_add_z, 1
+
+    /* The first over the second (as divcore) */
+    .macro ext_div name, rz
+    ext \name
+    and x6, x14, x12
+    tbz x6, #63, 7f
+    eor w7, w15, w13
+    sub w15, w15, w13
+    add w15, w15, #4, lsl #12
+    sub w15, w15, #2
+    cmp x14, x12
+    lsl x10, x14, #63
+    lsr x11, x14, #1
+    csel x10, x10, xzr, hs
+    csel x14, x11, x14, hs
+    cinc w15, w15, hs
+    ext_range 15, 7, 9f
+    lsr x7, x12, #32
+    mov w6, w12
+    udiv x13, x14, x7
+    msub x14, x13, x7, x14
+    lsr x11, x10, #32
+    orr x14, x11, x14, lsl #32
+    mul x11, x13, x6
+    cmp x14, x11
+    b.hs 1f
+    sub x13, x13, #1
+    adds x14, x14, x12
+    ccmp x14, x11, #2, lo
+    b.hs 1f
+    sub x13, x13, #1
+    add x14, x14, x12
+1:  sub x14, x14, x11
+    udiv x11, x14, x7
+    msub x14, x11, x7, x14
+    mov w10, w10
+    orr x14, x10, x14, lsl #32
+    mul x10, x11, x6
+    cmp x14, x10
+    b.hs 2f
+    sub x11, x11, #1
+    adds x14, x14, x12
+    ccmp x14, x10, #2, lo
+    b.hs 2f
+    sub x11, x11, #1
+    add x14, x14, x12
+2:  sub x14, x14, x10
+    add x6, x11, x13, lsl #32
+    /* The rest against half the divisor, which it never is */
+    sub x10, x12, x14
+    cmp x14, x10
+    cset x10, hi
+    cmp x14, #0
+    lsl x10, x10, #63
+    cinc x10, x10, ne
+    ext_finish 6, 10, 15, \rz
+    /* 0 over a normal number alone */
+7:  cbz x12, 9f
+    eor w13, w15, w13
+    mov x12, #0
+    and w13, w13, #0x8000
+    ext_done
+9:  ext_slow
+    .endm
+
+    ext_div ext_div_n, 0
+    ext_div ext_div_z, 1
+
+    /*
+     * The square root.  N, the significand moved up by 63 or 64 bits, is
+     * x14:x10 with its top bit or the next set; the root's upper half is
+     * that of x14, w6, by an estimate of the reciprocal, a step of Newton's
+     * and one of Heron's, at most one too large; the lower half is the rest
+     * over twice the upper, at most one too large as well.
+     */
+    .macro ext_sqrt name, rz
+    ext \name
+    tbnz w13, #15, 9f       /* FPUS's codes change, for -0 too */
+    tbz x12, #63, 7f
+    and w13, w13, #0x7fff
+    mov w15, #0x3fff
+    tst w13, #1
+    add w15, w15, w13
+    lsl x10, x12, #63
+    lsr x14, x12, #1
+    lsr w15, w15, #1
+    csel x10, x10, xzr, ne
+    csel x14, x14, x12, ne
+    /* 1 / sqrt(x11) in w12, 1.31, and the step */
+    lsr x11, x14, #32
+    fmov s16, w11
+    ursqrte v16.2s, v16.2s
+    fmov w12, s16
+    umull x13, w12, w12
+    lsr x13, x13, #32
+    mov x6, #0x4000000000000000
+    msub x13, x13, x11, x6
+    asr x13, x13, #32
+    mul x13, x13, x12
+    add x12, x12, x13, asr #31
+    add x12, x12, x12, lsr #16
+    /* The root by it, and the mean of that and what it divides x14 to */
+    mul x6, x12, x11
+    lsr x6, x6, #31
+    udiv x13, x14, x6
+    add x6, x6, x13
+    lsr x6, x6, #1
+    msub x13, x6, x6, x14
+    add x6, x6, x13, asr #63
+    msub x14, x6, x6, x14
+    /* The rest, x14, and the next 31 bits, over the root */
+    lsr x11, x10, #33
+    orr x11, x11, x14, lsl #31
+    udiv x12, x11, x6
+    msub x14, x12, x6, x11
+    ubfx x13, x10, #32, #1
+    orr x14, x13, x14, lsl #1
+    /* The root x7; what is left over x13:x14 */
+    add x7, x12, x6, lsl #32
+    lsr x13, x14, #32
+    bfi x10, x14, #32, #32
+    mul x6, x12, x12
+    umulh x11, x12, x12
+    subs x14, x10, x6
+    sbcs x13, x13, x11
+    b.pl 1f
+    sub x7, x7, #1
+    lsl x11, x7, #1
+    lsr x6, x7, #63
+    orr x11, x11, #1
+    adds x14, x14, x11
+    adc x13, x13, x6
+    /* Above half if more than the root is left */
+1:  cmp x7, x14
+    sbcs xzr, xzr, x13
+    cset x10, lo
+    orr x14, x14, x13
+    cmp x14, #0
+    lsl x10, x10, #63
+    cinc x10, x10, ne
+    ext_finish 7, 10, 15, \rz
+7:  ext_done
+9:  ext_slow
+    .endm
+
+    /*
+     * x12 rounded by x14, below it; RZ 2: by FPUC's rounding, or to SLOW if
+     * it is another
+     */
+    .macro ext_round rz, slow
+    .if \rz == 2
+    ldrh w11, [x28, #XF_FPUC]
+    eor w6, w11, w11, lsr #1
+    tbnz w6, #10, \slow
+    tbnz w11, #11, 82f
+    .endif
+    .if \rz != 1
+    and x11, x12, #1
+    mov x6, #0x7fffffffffffffff
+    cmp x11, #1
+    adcs xzr, x14, x6
+    adc x12, x12, xzr
+    .endif
+82:
+    .endm
+
+    /* As a double or a float (as tofloat), FRNDINT and to an integer */
+    .macro ext_tofloat name, frac, bias, maxe, sign, rz
+    ext \name
+    and w15, w13, #0x7fff
+    tbz x12, #63, 8f
+    mov w11, #0x3fff - \bias + 1
+    sub w15, w15, w11
+    cmp w15, #\maxe
+    b.hs 9f
+    lsl x14, x12, #\frac + 1
+    lsr x12, x12, #63 - \frac
+    add x12, x12, x15, lsl #\frac
+    ext_round \rz
+    ubfx w13, w13, #15, #1
+    mov w11, #1
+    orr x12, x12, x13, lsl #\sign
+    ext_end 14
+8:  ubfx w13, w13, #15, #1
+    lsl x12, x13, #\sign
+    ext_done
+9:  ext_slow
+    .endm
+
+    ext_tofloat ext_f64_n, 52, 0x3ff, 0x7fd, 63, 0
+    ext_tofloat ext_f64_z, 52, 0x3ff, 0x7fd, 63, 1
+    ext_tofloat ext_f32_n, 23, 0x7f, 0xfd, 31, 0
+    ext_tofloat ext_f32_z, 23, 0x7f, 0xfd, 31, 1
+
+    .macro ext_toint name, maxe, bits, rz
+    ext \name
+    and w15, w13, #0x7fff
+    tbz x12, #63, 8f
+    mov w11, #0x3fff
+    subs w15, w15, w11
+    b.lo 7f
+    cmp w15, #\maxe
+    b.hi 9f
+    mvn w11, w15
+    lsl x14, x12, #1
+    lsl x14, x14, x15
+    lsr x12, x12, x11
+1:  ext_round \rz, 9f
+    tst w13, #0x8000
+    cneg x12, x12, ne
+    .if \bits == 32
+    cmp x12, w12, sxtw
+    b.ne 9f
+    .elseif \bits == 16
+    cmp x12, w12, sxth
+    b.ne 9f
+    .endif
+    mov w11, #1
+    ext_end 14
+    /* Below 1: from 1/2 the significand is the part below, else sticky */
+7:  cmn w15, #1
+    csinc x14, x12, xzr, eq
+    mov x12, #0
+    b 1b
+8:  ext_done
+9:  ext_slow
+    .endm
+
+    ext_toint ext_i16_n, 15, 16, 0
+    ext_toint ext_i32_n, 31, 32, 0
+    ext_toint ext_i64_n, 61, 64, 0
+    ext_toint ext_i16_z, 15, 16, 1
+    ext_toint ext_i32_z, 31, 32, 1
+    ext_toint ext_i64_z, 61, 64, 1
+    ext_toint ext_i16_r, 15, 16, 2
+    ext_toint ext_i32_r, 31, 32, 2
+    ext_toint ext_i64_r, 61, 64, 2
+
+    .macro ext_rndint name, rz
+    ext \name
+    and w15, w13, #0x7fff
+    tbz x12, #63, 8f
+    mov w11, #0x3fff
+    sub w15, w15, w11
+    cmp w15, #63
+    b.ge 7f
+    tbnz w15, #31, 6f
+    mvn w7, w15
+    lsl x14, x12, #1
+    lsl x14, x14, x15
+    lsr x12, x12, x7
+    ext_round \rz
+    lsl x12, x12, x7
+    cbz x12, 5f
+    mov w11, #1
+    ext_end 14
+    /* Up to a power of two */
+5:  mov x12, #0x8000000000000000
+    add w13, w13, #1
+    mov w11, #1
+    ext_end 14
+    /* Below 1: 0, or 1 from more than a half */
+6:  mov x14, x12
+    .if \rz == 0
+    cmn w15, #1
+    mov x11, #0x8000000000000000
+    ccmp x12, x11, #0, eq
+    csel x12, x11, xzr, hi
+    and w13, w13, #0x8000
+    mov w15, #0x3fff
+    csel w15, w15, wzr, hi
+    orr w13, w13, w15
+    .else
+    mov x12, #0
+    and w13, w13, #0x8000
+    .endif
+    mov w11, #1
+    ext_end 14
+7:
+8:  ext_done
+    .endm
+
+    ext_rndint ext_rndint_n, 0
+    ext_rndint ext_rndint_z, 1
+
+    ext_sqrt ext_sqrt_n, 0
+    ext_sqrt ext_sqrt_z, 1
+
+    /* The first with the second: NZCV as FCMP has it */
+    ext ext_cmp
+    and w15, w15, #0xffff
+    and w13, w13, #0xffff
+    eor w6, w15, w13
+    lsr w7, w15, #15
+    tbnz w6, #15, 2f
+    cmp w15, w13
+    csel x6, x14, x15, eq
+    csel x11, x12, x13, eq
+    cmp x6, x11
+    cset w6, hi
+    cset w11, lo
+    eor w6, w6, w7
+    eor w11, w11, w7
+    cmp w6, w11
+    ext_done
+    /* Of different signs: equal if both are zero */
+2:  orr x6, x14, x12
+    eor w11, w7, #1
+    cmp x6, #0
+    csel w7, w7, wzr, ne
+    csel w11, w11, wzr, ne
+    cmp w11, w7
+    ext_done
+#endif
+
 #endif
 
 #ifdef CONFIG_LINUX_USER

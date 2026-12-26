@@ -18,6 +18,11 @@
 #endif
 #endif
 
+/* The forms on registers, which 32-bit units alone use. */
+#if defined(XTD_X87_FAST) && !defined(TARGET_X86_64)
+#define XTD_X87_EXT 1
+#endif
+
 /*
  * float_status, larger with Windows' layout of bit-fields: its first 16 bits
  * are float_exception_flags, the next 3 float_rounding_mode, the next 2

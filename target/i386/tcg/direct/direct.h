@@ -455,7 +455,8 @@ void xtd_x87_release(CPUX86State *env);
  */
 uint32_t xtd_x87_key(CPUX86State *env);
 /* Its bits that are the mode. */
-#define XTD_X87_MODE    (X86_FPKEY_D | X86_FPKEY_S)
+#define XTD_X87_MODE    (X86_FPKEY_D | X86_FPKEY_S | \
+                         X86_FPKEY_E | X86_FPKEY_Z)
 
 /* A unit built for the module (xtd_build). */
 typedef struct XtdBuild {
