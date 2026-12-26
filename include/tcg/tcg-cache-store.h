@@ -145,7 +145,14 @@ typedef struct TCGStoreOps {
                   bool *bad);
     /* A new file; none of the name may exist. */
     void *(*create)(void *dir, const char *name);
+    /*
+     * The same in place of one that nobody has open like this, which its
+     * maker left when it ended: NULL if somebody has.
+     */
+    void *(*create_alone)(void *dir, const char *name);
     bool (*write)(void *fh, const void *data, size_t len, uint64_t off);
+    /* @len bytes of a file that open returned; false if not all of them. */
+    bool (*read)(void *fh, void *data, size_t len, uint64_t off);
     /* A file that create returned renamed, never replacing one. */
     bool (*rename)(void *dir, void *fh, const char *from, const char *to);
     void (*close)(void *fh);
@@ -272,9 +279,12 @@ int tcg_store_select(const TCGStoreSnap *s, const TCGStoreEnv *key,
                      void *buf, size_t size,
                      bool (*use)(const TCGStoreEnv *env, void *opaque),
                      void *opaque, uint64_t *rejects);
-/* Every envelope of @s that passes its checksum, to @fn; the count. */
+/*
+ * Every envelope of @s that passes its checksum, to @fn, until that returns
+ * false; the count.
+ */
 uint64_t tcg_store_each(const TCGStoreSnap *s, void *buf, size_t size,
-                        void (*fn)(const TCGStoreEnv *env, void *opaque),
+                        bool (*fn)(const TCGStoreEnv *env, void *opaque),
                         void *opaque, uint64_t *rejects);
 /*
  * Page @page (4 KiB) of what @s maps read; false past the last, or if it

@@ -392,13 +392,12 @@ typedef struct XtdUnit {
     const XtdInsn *cur;     /* the instruction being lowered */
     int fuse_w;             /* the elided MOV's operand size */
     int rec_at[XTD_MAX_REC], rec_stub[XTD_MAX_REC];
-    int rec_word[XTD_MAX_REC];      /* the stub's word, after emission */
+    int rec_word[XTD_MAX_REC];      /* the stub's word, or -1: no code */
+    int rec_insn[XTD_MAX_REC];      /* the instruction (its place in insn) */
     uint8_t rec_live[XTD_MAX_REC];  /* flags live into the instruction */
     int8_t rec_elem[XTD_MAX_REC];   /* a masked move's element, or -1 */
     int flt_at[XTD_MAX_REC];        /* recovery stubs' fault-exit branches */
     int nflt;
-    int lut_lit;            /* the lookup table's literal, or -1 */
-    int lut_at;             /* its word, after emission, or -1 */
     bool overflow;          /* code, stubs, fixes or records past a limit */
 } XtdUnit;
 
@@ -444,7 +443,7 @@ static int add_lit_mv(XtdUnit *u, uint64_t v, bool mv)
 {
     mv &= xtd_build_reloc;
     for (int i = 0; i < u->nlit; i++) {
-        if (u->lit[i] == v && i != u->lut_lit && u->lit_mv[i] == mv &&
+        if (u->lit[i] == v && u->lit_mv[i] == mv &&
             !u->lit_host[i]) {
             return i;
         }
@@ -596,8 +595,8 @@ static int add_stub(vaddr rip, bool c_normal, bool poll)
 static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
 {
     for (int i = 0; i + 1 < u->nlit; i++) {
-        if (u->lit[i] == lo && u->lit[i + 1] == hi && i != u->lut_lit &&
-            i + 1 != u->lut_lit && !u->lit_mv[i] && !u->lit_mv[i + 1] &&
+        if (u->lit[i] == lo && u->lit[i + 1] == hi &&
+            !u->lit_mv[i] && !u->lit_mv[i + 1] &&
             !u->lit_host[i] && !u->lit_host[i + 1]) {
             return i;
         }
@@ -3180,6 +3179,7 @@ static void record(XtdUnit *u)
     }
     u->rec_at[u->records] = u->nc;
     u->rec_stub[u->records] = s;
+    u->rec_insn[u->records] = u->cur - u->insn;
     u->rec_live[u->records] = u->cur->lin |
                               (insn_rmw(u->cur) ? XTD_REC_RMW : 0);
     u->rec_elem[u->records] = -1;
@@ -8591,10 +8591,11 @@ static void address_after(XtdUnit *u, const XtdInsn *in)
 
 /*
  * The lookup table: 2^XTD_LUT_BITS entries of {guest RIP, host entry}, its
- * base (xtd_lut_base, a pool literal in each unit) aligned to its size,
- * indexed by the RIP's low bits.
+ * base (env's direct_lut) aligned to its size, indexed by the RIP's low
+ * bits.
  */
-uint64_t xtd_lut_base;
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, direct_lut) % 8 ||
+                  offsetof(CPUX86State, direct_lut) >= 4096 * 8);
 
 /*
  * Every flag computed and in the convention, every XMM in its place in x86
@@ -8617,7 +8618,7 @@ static void flags_out(XtdUnit *u)
  * The lookup (CH-105-design §7, in Prism's form: the RIP's low bits
  * inserted into the aligned base), target RIP in x10; a miss or a poll
  * leaves with x10 as the continuation RIP.
- *   ldr x12, =lut; bfi x12, x10, #4, #bits; ldp x12, x13, [x12]
+ *   ldr x12, [x28, #lut]; bfi x12, x10, #4, #bits; ldp x12, x13, [x12]
  *   sub x12, x12, x10; cbnz x12, out; ldur w11, [x28, #icount]
  *   tbnz w11, #31, out; br x13
  */
@@ -8626,19 +8627,8 @@ static void lookup(XtdUnit *u)
     int st = add_stub(0, false, false);
 
     xtd_stub[st].x10 = true;
-    if (u->lut_lit < 0) {
-        /* A slot of its own: no guest value shares it (relocation). */
-        if (u->nlit == XTD_MAX_LIT) {
-            u->overflow = true;
-        } else {
-            u->lut_lit = u->nlit;
-            u->lit_mv[u->nlit] = false;
-            u->lit_host[u->nlit] = false;
-            u->lit[u->nlit++] = xtd_lut_base;
-        }
-    }
-    add_fix(u, 3, -1, -1, u->lut_lit < 0 ? 0 : u->lut_lit);
-    emit(u, a64_ldr_lit(XTD_T2, 0));
+    emit(u, a64_ldst_u(3, true, XTD_T2, XTD_ENV,
+                       offsetof(CPUX86State, direct_lut)));
     emit(u, a64_bitfield(1, true, XTD_T2, XTD_T0, 60, XTD_LUT_BITS - 1));
     emit(u, a64_ldp(XTD_T2, XTD_T3, XTD_T2));
     emit(u, a64_addsub_r(2, true, XTD_T2, XTD_T2, XTD_T0, A64_LSL, 0));
@@ -14233,9 +14223,10 @@ static void stubs_out(XtdUnit *u, int from)
         if (st->rec) {
             /*
              * A record's recovery: as an exit to the instruction's own RIP,
-             * the elided MOV before it completed, to the fault exit.
+             * the elided MOV before it completed, to the fault exit.  With
+             * nothing to recover it has no code: who takes the fault loads
+             * the RIP, and goes to the fault exit.
              */
-            k = add_rip_lit(u, st->rip);
             stub_word[s] = u->nc;
             vout(u);
             if (st->dfr) {
@@ -14250,6 +14241,11 @@ static void stubs_out(XtdUnit *u, int from)
                 emit(u, a64_mov_r(st->fuse_w == MO_64, st->fuse_reg,
                                   st->fuse_src));
             }
+            if (u->nc == stub_word[s]) {
+                stub_word[s] = -1;
+                continue;
+            }
+            k = add_rip_lit(u, st->rip);
             add_fix(u, 3, -1, -1, k);
             emit(u, a64_ldr_lit(XTD_T0, 0));
             if (u->nflt < XTD_MAX_REC) {
@@ -14280,7 +14276,6 @@ static void compile(XtdUnit *u, vaddr entry)
     u->nc = u->nfix = u->nlit = u->nmov = u->nhost = u->nhalf = 0;
     u->records = 0;
     u->ndisp = u->nback = u->nflt = u->nlink = 0;
-    u->lut_lit = u->lut_at = -1;
     u->cur = NULL;
     u->overflow = false;
     u->fused = u->deferred_mat = u->ncf = 0;
@@ -14467,7 +14462,6 @@ static void compile(XtdUnit *u, vaddr entry)
         emit(u, 0xd503201f);        /* NOP, to align the pool */
     }
     lit_word = u->pool_at = u->nc;
-    u->lut_at = u->lut_lit < 0 ? -1 : lit_word + 2 * u->lut_lit;
     for (int k = 0; k < u->nlit; k++) {
         if (u->lit_mv[k]) {
             u->mov_at[u->nmov++] = u->nc;
@@ -14663,10 +14657,10 @@ bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault)
 /*
  * The unit just built, as compiled (xtd_build_emit's source): its code, the
  * words xtd_build_emit points at the dispatcher (*DISP) and at the fault
- * exit (*FLT), and the word of the lookup table's 64-bit literal (or -1).
+ * exit (*FLT).
  */
 const uint32_t *xtd_build_code(const int **disp, int *ndisp,
-                               const int **flt, int *nflt, int *lut_at)
+                               const int **flt, int *nflt)
 {
     XtdUnit *u = &xtd_built;
 
@@ -14674,7 +14668,6 @@ const uint32_t *xtd_build_code(const int **disp, int *ndisp,
     *ndisp = u->ndisp;
     *flt = u->flt_at;
     *nflt = u->nflt;
-    *lut_at = u->lut_at;
     return u->code;
 }
 
@@ -14720,13 +14713,13 @@ void xtd_build_half(int k, int *word, int *field)
 }
 
 /* Record K of the unit just built. */
-void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live)
+void xtd_build_record(int k, int *at, int *stub, int *insn, uint8_t *live)
 {
     XtdUnit *u = &xtd_built;
 
     *at = u->rec_at[k];
     *stub = u->rec_word[k];
-    *rip = xtd_stub[u->rec_stub[k]].rip;
+    *insn = u->rec_insn[k];
     *live = u->rec_live[k];
 }
 
@@ -16814,6 +16807,8 @@ static bool compare(const char *name, const char *mode, uint64_t state,
 
 /* The exit glue: to xtd_exit_asm with RIP in x10 (an empty entry's hit). */
 static uint32_t *xtd_glue;
+/* What takes a fault with no recovery stub: its RIP (word 2) into x10. */
+static uint32_t *xtd_fault_glue;
 
 /*
  * Landings for lookup-table entries and ring seeds, one per RIP: each
@@ -16916,7 +16911,7 @@ static void xpages_map(XtdUnit *u, vaddr code_lo, vaddr code_hi)
 /* The unit's code, linked for the run tool, in an executable buffer. */
 static uint32_t *link_unit(XtdUnit *u)
 {
-    size_t sz = 4 * (u->nc + 8 + 6 * u->nback) + 64;
+    size_t sz = 4 * (u->nc + 12 + 6 * u->nback) + 64;
     uint32_t *b = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint64_t exit_addr = (uintptr_t)xtd_exit_asm;
@@ -16936,6 +16931,10 @@ static uint32_t *link_unit(XtdUnit *u)
     b[w++] = a64_br(XTD_T1);
     b[w++] = (uint32_t)exit_addr;
     b[w++] = (uint32_t)(exit_addr >> 32);
+    xtd_fault_glue = b + w;
+    b[w++] = a64_ldr_lit(XTD_T0, 8);
+    b[w] = a64_b((glue - w) * 4);
+    w += 3;
     for (int i = 0; i < u->ndisp; i++) {
         b[u->disp_at[i]] = a64_b((glue - u->disp_at[i]) * 4);
     }
@@ -17347,6 +17346,7 @@ static void fp_to_fenv(void *fenv, const CPUX86State *env)
     e->host_fpcr_guest = env->host_fpcr_guest;
     e->host_fpcr_native = env->host_fpcr_native;
     e->host_fpcr_held = env->host_fpcr_held;
+    e->direct_lut = env->direct_lut;
     x87_copy(e, env);
     memcpy(e->segs, env->segs, sizeof(env->segs));
 }
@@ -17493,7 +17493,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
      * time with the return a RET will pop, so it takes the ring's hit path.
      */
     static uint64_t *ring;
-    uint64_t *lut = (uint64_t *)(uintptr_t)xtd_lut_base;
+    uint64_t *lut = (uint64_t *)(uintptr_t)cpu_env(cs)->direct_lut;
 
     if (!ring) {
         ring = g_malloc0(1 << 16);
@@ -17733,6 +17733,11 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                             ", stopped %d\n", s, rk, at, code[at],
                             u->rec_word[rk], stop_pc, stopped);
                 }
+                {
+                    uint64_t rip = u->insn[u->rec_insn[rk]].pc;
+
+                    memcpy(xtd_fault_glue + 2, &rip, 8);
+                }
                 for (int k = 0; k < u->records; k++) {
                     int ak = u->rec_at[k];
 
@@ -17742,7 +17747,9 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                         continue;
                     }
                     rec_was[k] = code[ak];
-                    code[ak] = a64_b((u->rec_word[k] - ak) * 4);
+                    code[ak] = a64_b(((u->rec_word[k] < 0
+                                       ? xtd_fault_glue - code
+                                       : u->rec_word[k]) - ak) * 4);
                     __builtin___clear_cache((char *)(code + ak),
                                             (char *)(code + ak + 1));
                 }
@@ -18110,8 +18117,8 @@ void xtd_run_tool(CPUX86State *env, const char *file)
         exit(1);
     }
     /* The lookup table, aligned to its size, before any unit's lookup. */
-    xtd_lut_base = (uintptr_t)qemu_memalign(16u << XTD_LUT_BITS,
-                                            16u << XTD_LUT_BITS);
+    env->direct_lut = (uintptr_t)qemu_memalign(16u << XTD_LUT_BITS,
+                                               16u << XTD_LUT_BITS);
     /* Static exits as the module builds them, left unlinked. */
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     /* Every unit a checked one: its code is where its RIPs say. */

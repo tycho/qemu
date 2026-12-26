@@ -223,9 +223,10 @@ static void test_basic(void)
     tmp_free(&d, path);
 }
 
-static void seen_env(const TCGStoreEnv *e, void *opaque)
+static bool seen_env(const TCGStoreEnv *e, void *opaque)
 {
     g_assert_true(art_ok(e));
+    return true;
 }
 
 /* Batches larger than one may be, and tables of many entries. */

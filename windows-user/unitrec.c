@@ -31,7 +31,9 @@
     X(flt_at, (v)->nflt, (v)->words)                \
     X(link_word, (v)->nlink, (v)->words)            \
     X(rec_at, (v)->nrec, (v)->words)                \
-    X(rec_stub, (v)->nrec, (v)->words)              \
+    X(rec_insn, (v)->nrec, (v)->insns)              \
+    X(stub_rec, (v)->nstub, (v)->nrec)              \
+    X(stub_word, (v)->nstub, (v)->words)            \
     X(land_word, (v)->nland, (v)->words)            \
     X(join_word, (v)->njoin, (v)->words)            \
     X(host_at, (v)->nhost, (v)->words)              \
@@ -49,7 +51,7 @@
 #define UNITREC_COUNTS(X)           \
     X(words) X(insns) X(nrec) X(nland) X(njoin) X(nlink) X(ndisp)   \
     X(nflt) X(nmov) X(nhost) X(nstop_unit) X(nkept) X(nbytes)   \
-    X(nfield) X(nhalf)
+    X(nfield) X(nhalf) X(nstub)
 
 /* The bytes of the bits for V's pool, a word pair each. */
 static size_t pool_bits(const XtdUnitView *v)
@@ -128,15 +130,11 @@ size_t unitrec_pack(const XtdUnitView *v, uint64_t host_base, uint8_t *out)
 #define X(count) p = put(p, v->count);
     UNITREC_COUNTS(X)
 #undef X
-    p = put(p, v->lut_at + 1);
     p = put(p, v->pool_at + 1);
     p = put(p, v->pc - v->lo);
 
     /* The code's words may be anywhere in the record: patched aligned. */
     code = g_memdup2(v->code, 4 * (size_t)v->words);
-    if (v->lut_at >= 0) {
-        code[v->lut_at] = code[v->lut_at + 1] = 0;
-    }
     for (int k = 0; k < v->nmov; k++) {
         unitrec_lit_add(code + v->mov_at[k], -v->pc);
     }
@@ -495,10 +493,10 @@ static bool view_ok(const XtdUnitView *v, const uint8_t *map,
             return false;
         }
     }
-    if (v->lut_at >= 0 &&
-        (v->lut_at > v->words - 2 || v->lut_at & 1 ||
-         v->code[v->lut_at] || v->code[v->lut_at + 1])) {
-        return false;
+    for (int k = 1; k < v->nstub; k++) {
+        if (v->stub_rec[k] <= v->stub_rec[k - 1]) {
+            return false;
+        }
     }
 
     /* The words the lists name are code; the literals come after it. */
@@ -510,7 +508,7 @@ static bool view_ok(const XtdUnitView *v, const uint8_t *map,
     X(flt_at, v->nflt)
     X(link_word, v->nlink)
     X(rec_at, v->nrec)
-    X(rec_stub, v->nrec)
+    X(stub_word, v->nstub)
     X(land_word, v->nland)
     X(join_word, v->njoin)
     X(half_at, v->nhalf)
@@ -520,21 +518,19 @@ static bool view_ok(const XtdUnitView *v, const uint8_t *map,
     }
     if (v->moves) {
         /* The pool: word pairs from pool_at to the end. */
-        if (v->pool_at < end || (v->pool_at | v->words) & 1 ||
-            (v->lut_at >= 0 &&
-             (v->lut_at < v->pool_at || pool_has(v, map, v->lut_at)))) {
+        if (v->pool_at < end || (v->pool_at | v->words) & 1) {
             return false;
         }
     }
     /*
      * The host's literals: pairs after the code, 8-byte aligned, in order,
-     * none the lookup table's or one that moves.
+     * none one that moves.
      */
     for (int k = 0; k < v->nhost; k++) {
         int32_t at = v->host_at[k];
 
         if (at < end || at > v->words - 2 || at & 1 ||
-            (k && at < v->host_at[k - 1] + 2) || at == v->lut_at ||
+            (k && at < v->host_at[k - 1] + 2) ||
             pool_has(v, map, at) || v->code[at + 1] || !v->code[at] ||
             v->code[at] >= host_size) {
             return false;
@@ -567,7 +563,6 @@ bool unitrec_unpack(const uint8_t *rec, size_t len, uint64_t pc,
 #define X(count) v->count = get_max(&r, UNITREC_WORDS_MAX);
     UNITREC_COUNTS(X)
 #undef X
-    v->lut_at = get_max(&r, UNITREC_WORDS_MAX) - 1;
     v->pool_at = get_max(&r, UNITREC_WORDS_MAX) - 1;
     entry = get_max(&r, UNITREC_SPAN_MAX);
     /* Each count is at most 2^20, so the sum can't wrap. */

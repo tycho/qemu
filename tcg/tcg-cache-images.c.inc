@@ -122,6 +122,8 @@ static QemuMutex dir_wwork;
 
 #define DIR_AGE_NS          (2 * NANOSECONDS_PER_SECOND)
 #define DIR_REFRESH_NS      NANOSECONDS_PER_SECOND
+/* The extra work's, at most, once the process ends. */
+#define DIR_EXTRA_NS        (100 * SCALE_MS)
 /* An image whose lock another process holds is tried again. */
 #define DIR_BUSY_TRIES      4
 #define DIR_BUSY_US         3000
@@ -506,9 +508,38 @@ int tcg_cache_files_touch(uint64_t id, uint64_t *gen, uint64_t page)
     return tcg_store_touch(&p->s, page);
 }
 
+bool tcg_cache_files_dir(uint64_t id, TCGStoreDir *d)
+{
+    char name[17];
+
+    if (!qatomic_read(&tcg_cache_have_files) || dir_setup || !dir_top) {
+        return false;
+    }
+    snprintf(name, sizeof(name), "%016" PRIx64, id);
+    *d = (TCGStoreDir) { .ops = &dir_ops, .id = id,
+                         .dir = dir_ops.dir_open(dir_top, name, false) };
+    if (!d->dir) {
+        return false;
+    }
+    memcpy(d->fp, tcg_cache_fingerprint, sizeof(d->fp));
+    if (!tcg_cache_no_write) {
+        tcg_upkeep_used(&dir_upkeep, d->dir);
+    }
+    return true;
+}
+
 static void dir_writer_wake(void)
 {
     qemu_cond_signal(&dir_wcond);
+}
+
+uint64_t (*tcg_cache_dir_extra)(bool (*stop)(void));
+static bool dir_extra_wanted;
+
+void tcg_cache_dir_extra_ask(void)
+{
+    qatomic_store_release(&dir_extra_wanted, true);
+    dir_writer_wake();
 }
 
 /*
@@ -1068,6 +1099,29 @@ static void dir_refresh(void)
     }
 }
 
+/*
+ * Short programs often end while the extra work is under way, each time
+ * they are run: it may go on a little then, or it would never be done.  Not
+ * where the thread that publishes at the exit waits for dir_wwork, which it
+ * does for a few milliseconds only.
+ */
+static bool dir_extra_stop(void)
+{
+    static int64_t since;
+
+    int shutdown = qatomic_read(&dir_shutdown);
+
+    if (shutdown != DIR_QUIESCED) {
+        return shutdown == DIR_EXITING || qatomic_read(&dir_abandoned)
+               || qatomic_read(&dir_wanted);
+    }
+    if (!since) {
+        since = get_clock();
+    }
+    return qatomic_read(&dir_abandoned)
+           || get_clock() - since > DIR_EXTRA_NS;
+}
+
 /* The images met, opened (dir_setup). */
 static void dir_open_images(void)
 {
@@ -1198,7 +1252,9 @@ static void *dir_writer_main(void *arg)
         bool idle = false;
 
         if (!(dir_open_wanted && !qatomic_read(&dir_shutdown))
-            && dir_asked == dir_answered) {
+            && dir_asked == dir_answered
+            && !(qatomic_read(&dir_extra_wanted)
+                 && !qatomic_read(&dir_shutdown))) {
             idle = !qemu_cond_timedwait(&dir_wcond, &dir_wlock, 100);
         }
         if (!qatomic_read(&dir_writer_on)) {
@@ -1228,9 +1284,15 @@ static void *dir_writer_main(void *arg)
             dir_refresh();
         }
         if (!tcg_cache_no_write && !qatomic_read(&dir_shutdown) && dir_top) {
-            if (dir_first || (dir_look_cut && idle)) {
+            uint64_t extra = 0;
+
+            if (qatomic_xchg(&dir_extra_wanted, false)
+                && tcg_upkeep_room(&dir_upkeep)) {
+                extra = tcg_cache_dir_extra(dir_extra_stop);
+            }
+            if (dir_first || (dir_look_cut && idle) || extra) {
                 dir_first = false;
-                dir_account(0, false);
+                dir_account(extra, false);
             }
             dir_used();
         }

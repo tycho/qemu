@@ -384,7 +384,7 @@ int tcg_store_select(const TCGStoreSnap *s, const TCGStoreEnv *key,
 }
 
 uint64_t tcg_store_each(const TCGStoreSnap *s, void *buf, size_t size,
-                        void (*fn)(const TCGStoreEnv *env, void *opaque),
+                        bool (*fn)(const TCGStoreEnv *env, void *opaque),
                         void *opaque, uint64_t *rejects)
 {
     uint64_t good = 0;
@@ -410,8 +410,8 @@ uint64_t tcg_store_each(const TCGStoreSnap *s, void *buf, size_t size,
                     continue;
                 }
                 good++;
-                if (fn) {
-                    fn(buf, opaque);
+                if (fn && !fn(buf, opaque)) {
+                    return good;
                 }
             }
         }

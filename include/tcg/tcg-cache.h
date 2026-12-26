@@ -659,6 +659,20 @@ void tcg_cache_files_missed(uint64_t id);
  */
 int tcg_cache_files_touch(uint64_t id, uint64_t *gen, uint64_t page);
 /*
+ * @id's directory opened as @d, for a file of the caller's beside its store
+ * (tcg-cache-upkeep.h: what names it may have): the caller's, to close.
+ * False if there is none.  Not with tcg_cache_dir_start_apart.  Any thread.
+ */
+bool tcg_cache_files_dir(uint64_t id, TCGStoreDir *d);
+/*
+ * More work for the writer, between its rounds: run once for each time it
+ * is asked for, if files may be written, until @stop says so, and soon, as
+ * the process's end waits for it; publications wait until it is done.
+ * Returns the bytes it wrote to files beside the stores.
+ */
+extern uint64_t (*tcg_cache_dir_extra)(bool (*stop)(void));
+void tcg_cache_dir_extra_ask(void);
+/*
  * Testing (XTCG_CACHE_FUZZ=seed): the stored artifacts, at most @arts,
  * damaged in every way their check must catch: the number it didn't.
  * Under mmap_lock.
