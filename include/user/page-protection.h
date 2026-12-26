@@ -57,6 +57,13 @@ typedef struct TCGSmcTracker {
     bool (*wants)(vaddr page);
     /* Track PAGE, writable: false if it isn't.  Under the mmap lock. */
     bool (*track)(vaddr page);
+    /*
+     * May be NULL.  Pages that aren't wanted for a time, and no other
+     * thread to end that time: called now and then while TBs of such pages
+     * run, even in a loop that never leaves generated code.  Its thread is
+     * in cpu_exec(), between TBs.
+     */
+    void (*poll)(void);
 } TCGSmcTracker;
 
 extern const TCGSmcTracker *tcg_smc_tracker;

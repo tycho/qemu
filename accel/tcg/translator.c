@@ -74,6 +74,7 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
 {
     TCGv_i32 count = NULL;
     TCGOp *icount_start_insn = NULL;
+    bool poll = db->smc_poll;
 
     if ((cflags & CF_USE_ICOUNT) || !(cflags & CF_NOIRQ || db->edge_checks)) {
         count = tcg_temp_new_i32();
@@ -90,6 +91,9 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
          */
         tcg_gen_sub_i32(count, count, tcg_constant_i32(0));
         icount_start_insn = tcg_last_op();
+    } else if (poll) {
+        /* The low half, unused without icount, counts such TBs' entries. */
+        tcg_gen_subi_i32(count, count, 1);
     }
 
     /*
@@ -106,7 +110,7 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
         tcg_gen_brcondi_i32(TCG_COND_LT, count, 0, tcg_ctx->exitreq_label);
     }
 
-    if (cflags & CF_USE_ICOUNT) {
+    if ((cflags & CF_USE_ICOUNT) || poll) {
         tcg_gen_st16_i32(count, tcg_env,
                          offsetof(CPUState, neg.icount_decr.u16.low) -
                          sizeof(CPUState));
@@ -587,6 +591,18 @@ static bool smc_page_needs_check(vaddr page)
 static bool smc_page_unchecked(vaddr page)
 {
     return !tcg_smc_check || !smc_page_needs_check(page);
+}
+
+/*
+ * x-smc=track: whether the TB counts its entries, for the tracker's poll:
+ * its page isn't wanted for now.  Not a TB of a set number of insns, whose
+ * caller runs it once, nor one that ignores exit requests.
+ */
+static bool smc_may_poll(const DisasContextBase *db, uint32_t cflags)
+{
+    return tcg_smc_track && tcg_smc_tracker->poll &&
+           !(cflags & (CF_NOIRQ | CF_COUNT_MASK)) &&
+           !tcg_smc_tracker->wants(db->pc_first & TARGET_PAGE_MASK);
 }
 #else
 static bool smc_page_unchecked(vaddr page)
@@ -1602,6 +1618,14 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 #endif
 
     /* Start translating.  */
+    db->smc_poll = false;
+#ifdef CONFIG_USER_ONLY
+    if (smc_may_poll(db, cflags)) {
+        db->smc_poll = true;
+        db->edge_checks = false;    /* the count is at the entry */
+        tcg_cache_exclude(tcg_ctx, TCG_CACHE_X_SMC);
+    }
+#endif
     icount_start_insn = gen_tb_start(db, cflags);
 #ifdef CONFIG_USER_ONLY
     smc_mark = tcg_last_op();
@@ -1618,11 +1642,12 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     /*
      * With tcg_region, a TB may branch back to its first insn instead
      * of chaining to itself.  Not with icount (the budget is charged per
-     * TB entry), plugins (they count TB executions) or without an exit
-     * check.  A keyed TB (tcg_ccentry) holds one block and is no region's
-     * head; it loops back to its first insn only with its entry state (the
-     * front end's choice), so an exit request there finds the key's state
-     * (the target's synchronize_from_tb).
+     * TB entry, as smc_poll's count is), plugins (they count TB
+     * executions) or without an exit check.  A keyed TB (tcg_ccentry)
+     * holds one block and is no region's head; it loops back to its first
+     * insn only with its entry state (the front end's choice), so an exit
+     * request there finds the key's state (the target's
+     * synchronize_from_tb).
      */
     db->loop_label = NULL;
     db->smc_loop_br = NULL;
@@ -1632,7 +1657,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->goto_tb_used = 0;
     if (tcg_region && !plugin_enabled
         && (tcg_ctx->exitreq_label || db->edge_checks)
-        && !(cflags & CF_USE_ICOUNT)) {
+        && !(cflags & CF_USE_ICOUNT) && !db->smc_poll) {
         db->loop_label = gen_new_label();
         db->loop_label->loop = true;
         gen_set_label(db->loop_label);

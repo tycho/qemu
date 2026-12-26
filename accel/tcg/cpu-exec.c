@@ -1647,6 +1647,16 @@ void cpu_loop_tb_after(CPUState *cpu, TranslationBlock *tb,
     }
 
     *last_tb = NULL;
+#ifdef CONFIG_USER_ONLY
+    if (!cpu_loop_exit_requested(cpu)) {
+        /* The count of a TB with DisasContextBase::smc_poll ran out. */
+        TCG_HOST_FP_SUSPEND_GUARD(cpu);
+
+        cpu->neg.icount_decr.u16.low = 0xffff;
+        tcg_smc_tracker->poll();
+        return;
+    }
+#endif
     if (tcg_superblock) {
         region_sample(cpu, tb);
     }
