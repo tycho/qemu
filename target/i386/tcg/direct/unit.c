@@ -17194,6 +17194,20 @@ typedef struct XtdRunStats {
     int nexit;
 } XtdRunStats;
 
+/* Whether a run's states and scratch agree, but for the flags UNDEF. */
+static bool same_state(const XtdState *t, uint64_t ef_t, uint8_t undef,
+                       const XtdState *d, const uint8_t *tmem,
+                       const uint8_t *dmem)
+{
+    uint64_t mask = XTD_ARITH & ~f2ef(undef);
+
+    return t->rip == d->rip && (ef_t & mask) == (ef_from_direct(d) & mask) &&
+           !memcmp(t->r, d->r, CPU_NB_REGS * sizeof(t->r[0])) &&
+           !memcmp(t->x, d->x, 2 * CPU_NB_REGS * sizeof(t->x[0])) &&
+           !memcmp(t->y, d->y, 2 * CPU_NB_REGS * sizeof(t->y[0])) &&
+           !memcmp(tmem, dmem, XTD_SCR_SIZE);
+}
+
 /* Compare and report one run; true if they agree. */
 static bool compare(const char *name, const char *mode, uint64_t state,
                     int nback, const XtdState *in, uint64_t ef_in,
@@ -17203,11 +17217,7 @@ static bool compare(const char *name, const char *mode, uint64_t state,
 {
     uint64_t mask = XTD_ARITH & ~f2ef(undef);
     uint64_t ef_d = ef_from_direct(d);
-    bool ok = t->rip == d->rip && (ef_t & mask) == (ef_d & mask) &&
-              !memcmp(t->r, d->r, CPU_NB_REGS * sizeof(t->r[0])) &&
-              !memcmp(t->x, d->x, 2 * CPU_NB_REGS * sizeof(t->x[0])) &&
-              !memcmp(t->y, d->y, 2 * CPU_NB_REGS * sizeof(t->y[0])) &&
-              !memcmp(tmem, dmem, XTD_SCR_SIZE) && xok;
+    bool ok = same_state(t, ef_t, undef, d, tmem, dmem) && xok;
 
     rs->compared++;
     if (ok) {
@@ -17904,19 +17914,20 @@ static bool leaves_at(XtdUnit *u, vaddr pc)
 
 /*
  * A run from START to its first back edge that ended at RIP for the slow
- * unit: the state D there against TCG's, where it first gets to RIP, or
- * past the back edge if that is what D's registers are.
+ * unit: the state D there against TCG's past the back edge or, unless
+ * that is the same, where it first gets to RIP.
  */
 static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
                             const char *name, uint64_t state, vaddr start,
                             const XtdState *in, uint64_t ef, uint32_t mx,
                             const XtdX87 *xin, const XtdState *d,
                             const uint8_t *pre,
-                            uint8_t *tscr, const uint8_t *dscr,
+                            uint8_t *tscr, uint8_t *dscr,
                             XtdRunStats *rs)
 {
     static uint64_t hits[XTD_MAX_INSNS];
     static uint8_t xnow[XTD_XPAGES][4096];
+    static uint8_t mem[XTD_SCR_SIZE];
     static CPUX86State keep;
     CPUX86State *env = cpu_env(cs);
     XtdState at = *d, t;
@@ -17924,13 +17935,17 @@ static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
     uint64_t ef_t;
     uint8_t undef;
     int fail, last = -1;
-    bool stopped, xok, found = false;
+    bool stopped, xok = false, found = false, same = false;
 
     at.rip &= ~XTD_RIP_SLOW;
     keep = *env;
     x87_save(env, &xd);
     xpages_get(xnow);
-    for (int back = 1; back >= 0 && !found; back--) {
+    memcpy(mem, dscr, XTD_SCR_SIZE);    /* TSCR may be the same memory */
+    /* Where TCG never gets to RIP before the back edge: past it again. */
+    for (int try = 0; try < 3 && !same && !(try == 2 && found); try++) {
+        bool back = try != 1;
+
         memcpy(tscr, pre, XTD_SCR_SIZE);
         xpages_set(xpre);
         cpu_set_mxcsr(env, mx);
@@ -17940,9 +17955,9 @@ static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
                         &stopped) == RUN_OK &&
                 (back ? t.rip == at.rip && last >= 0 &&
                         !memcmp(t.r, at.r, sizeof(t.r)) : stopped);
-    }
-    rs->slow_unseen += !found;
-    if (found) {
+        if (!found) {
+            continue;
+        }
         x87_save(env, &xt);
         xt.ft0 = xd.ft0;
         set_float_exception_flags(0, &xt.fs);
@@ -17954,15 +17969,20 @@ static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
              */
             xt.fpus |= xd.fpus & 0x20;
         }
-        xok = x87_same(&xt, &xd, false);
+        xok = x87_same(&xt, &xd, false) && xpages_are(xnow);
+        same = xok && same_state(&t, ef_t, undef, &at, tscr, mem);
+    }
+    rs->slow_unseen += !found;
+    if (found) {
         if (!xok && rs->bad < 8) {
             x87_print("tcg", &xt);
             x87_print("direct", &xd);
         }
         compare(name, "slow exit", state, 1, in, ef, &t, ef_t, undef, &at,
-                tscr, dscr, rs, xok && xpages_are(xnow));
+                tscr, mem, rs, xok);
         rs->slow_compared++;
     }
+    memcpy(dscr, mem, XTD_SCR_SIZE);
     xpages_set(xnow);
     *env = keep;
 }
