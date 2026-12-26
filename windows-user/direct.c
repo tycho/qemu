@@ -1040,8 +1040,8 @@ static bool xtd_ok(void)
         !(cpuinfo & CPUINFO_SHA1)) {
         return false;
     }
-    xtd_code = VirtualAlloc(NULL, XTD_CODE_SIZE, MEM_RESERVE,
-                            PAGE_EXECUTE_READWRITE);
+    /* Executable once committed: see alloc_code_gen_buffer (tcg/region.c). */
+    xtd_code = VirtualAlloc(NULL, XTD_CODE_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     lut = VirtualAlloc(NULL, 32u << XTD_LUT_BITS, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
     xtd_routes = VirtualAlloc(NULL, XTD_ROUTES * sizeof(XtdRoute),
