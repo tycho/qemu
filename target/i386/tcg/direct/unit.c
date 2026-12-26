@@ -1794,7 +1794,9 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
             u->nimm32 = 0;
             r = x86_decode_insn(u->env, pc, u->hflags, &xtd_fetch, u, &in->ds,
                                 &in->d, &in->len);
+            /* APX's prefixes: R16 to R31 have no host registers here. */
             if (r != X86_DECODE_OK || pc + in->len > u->win_hi ||
+                (in->ds.prefix & (PREFIX_REX2 | PREFIX_EVEX)) ||
                 overlaps(u, pc, in->len)) {
                 stop(u, pc, XTD_STOP_DECODE);
                 break;
