@@ -24,7 +24,8 @@
  *   tcg_host_fp_resume().  Between them the thread has QEMU's own FP
  *   environment, and what happens to the FP status there is discarded.
  *   Brackets nest.  One left by longjmp is closed when cpu_exec() catches
- *   the jump.
+ *   the jump.  cpu_loop_exit() opens one for every jump, since longjmp may
+ *   put back the FP registers of the setjmp (Windows on Arm's does).
  */
 
 #ifndef ACCEL_TCG_HOST_FP_H
