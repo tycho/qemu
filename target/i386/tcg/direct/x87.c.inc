@@ -141,7 +141,7 @@ void xtd_x87_release(CPUX86State *env)
 static void xunpack(XtdUnit *u)
 {
     XtdFpu *f = &u->vs.f;
-    int at;
+    int at = 0;
 
     if (!u->xany || f->pk == XPK_NO) {
         return;
