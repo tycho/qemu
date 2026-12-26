@@ -347,6 +347,9 @@ typedef struct XtdUnit {
     bool xany;              /* some 32-bit unit may */
     bool x87d;              /* the unit holds them */
     bool xsingle;           /* ... with 24-bit precision */
+    bool xext;              /* 80-bit values instead (x87-ext.c.inc) */
+    bool xrz;               /* ... which are rounded toward zero */
+    int xat, xatp;          /* (T2, T3) is register XATP's at word XAT */
     bool has_x87, has_mm, has_fp;   /* it has x87, MMX, SSE FP instructions */
     uint16_t xfpuc;         /* the control word it is for */
     int xmodebit;           /* ... and its fpkey bit */
@@ -6239,6 +6242,32 @@ static void call_prep(XtdUnit *u)
 #define X(f) void xtd_x87_##f(void);
 XF_ALL(X)
 #undef X
+
+#ifdef XTD_X87_EXT
+/* The forms on registers: what each does, and its rounding (2: FPUC's). */
+enum {
+    XT_ADD, XT_MUL, XT_DIV, XT_SQRT, XT_RNDINT, XT_CMP, XT_F64, XT_F32,
+    XT_I16, XT_I32, XT_I64,
+};
+
+#define XE_ALL(X)                                                       \
+    X(add_n, XT_ADD, 0) X(add_z, XT_ADD, 1)                             \
+    X(mul_n, XT_MUL, 0) X(mul_z, XT_MUL, 1)                             \
+    X(div_n, XT_DIV, 0) X(div_z, XT_DIV, 1)                             \
+    X(sqrt_n, XT_SQRT, 0) X(sqrt_z, XT_SQRT, 1)                         \
+    X(rndint_n, XT_RNDINT, 0) X(rndint_z, XT_RNDINT, 1)                 \
+    X(f64_n, XT_F64, 0) X(f64_z, XT_F64, 1)                             \
+    X(f32_n, XT_F32, 0) X(f32_z, XT_F32, 1)                             \
+    X(i16_n, XT_I16, 0) X(i16_z, XT_I16, 1)                             \
+    X(i32_n, XT_I32, 0) X(i32_z, XT_I32, 1)                             \
+    X(i64_n, XT_I64, 0) X(i64_z, XT_I64, 1)                             \
+    X(i16_r, XT_I16, 2) X(i32_r, XT_I32, 2) X(i64_r, XT_I64, 2)         \
+    X(cmp, XT_CMP, 0)
+
+#define X(f, k, z) void xtd_x87_ext_##f(void);
+XE_ALL(X)
+#undef X
+#endif
 
 QEMU_BUILD_BUG_ON(ENV_OFF(cc_src) != XF_CC_SRC || ENV_OFF(cc_op) != XF_CC_OP ||
                   CC_OP_EFLAGS != 0 || ENV_OFF(fpstt) != XF_FPSTT ||
@@ -14385,7 +14414,7 @@ static void compile(XtdUnit *u, vaddr entry)
     u->vrecords = u->vmat = 0;
     discover(u, entry);
     xplan(u);
-    u->xconv = u->xslow = -1;
+    u->xconv = u->xslow = u->xat = -1;
     liveness(u);
     vliveness(u);
     vprefs(u);
@@ -14439,6 +14468,7 @@ static void compile(XtdUnit *u, vaddr entry)
             u->mmx_in = false;
             vjoin_enter(u, &u->jv[i]);
             u->xset[i] = true;
+            u->xat = -1;
         }
         in->code_start = u->nc;
         u->cur = in;
@@ -16815,7 +16845,8 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
 
 typedef struct XtdRunStats {
     uint64_t states, oob, fault, longrun, cross, compared, bad, repairs,
-             unrepaired, hits_owed, hits_seen;
+             unrepaired, hits_owed, hits_seen, slow_compared,
+             slow_unseen;
     uint64_t hits[XTD_MAX_INSNS];
     uint64_t exit_rip[16], exit_n[4][16];   /* poll, count, join, record */
     uint64_t rec_reached, rec_compared;
@@ -17304,17 +17335,20 @@ static void rnd_x87d(XtdUnit *u, int start, CPUX86State *env, XtdX87 *x)
     const XtdFpu *f = &u->jv[start].f;
     float_status st = { 0 };
 
-    bool wide = rnd() % 8 == 0;
+    bool wide = rnd() % 8 == 0, any = rnd() % 6 == 0;
 
     x87_load(env, x);
     set_floatx80_rounding_precision(floatx80_precision_x, &st);
     for (int i = 0; i < 8; i++) {
-        env->fpregs[i].d = wide && rnd() % 2 ? rnd_wide() :
+        env->fpregs[i].d = (wide || u->xext) && rnd() % 2 ? rnd_wide() :
             rnd_tie[0] && rnd() % 8
             ? float64_to_floatx80(make_float64(rnd_tie[6 + rnd() % 2]), &st) :
             u->xsingle && !rnd_tie[0] && rnd() % 16
             ? float32_to_floatx80(make_float32(rnd_float()), &st)
             : float64_to_floatx80(make_float64(rnd_double()), &st);
+        if (any && rnd() % 3 == 0) {
+            env->fpregs[i].d = rnd_x80();   /* infinity, NaN and so on */
+        }
         env->fptags[i] = f->tags >> i & 1;
     }
     env->fpstt = f->top;
@@ -17529,6 +17563,71 @@ static bool leaves_at(XtdUnit *u, vaddr pc)
     int k = find_insn(u, pc);
 
     return k >= 0 && may_leave(&u->insn[k]);
+}
+
+/*
+ * A run from START to its first back edge that ended at RIP for the slow
+ * unit: the state D there against TCG's, where it first gets to RIP, or
+ * past the back edge if that is what D's registers are.
+ */
+static void slow_exit_check(CPUState *cs, XtdUnit *u, int nlow,
+                            const char *name, uint64_t state, vaddr start,
+                            const XtdState *in, uint64_t ef, uint32_t mx,
+                            const XtdX87 *xin, const XtdState *d,
+                            const uint8_t *pre,
+                            uint8_t *tscr, const uint8_t *dscr,
+                            XtdRunStats *rs)
+{
+    static uint64_t hits[XTD_MAX_INSNS];
+    static uint8_t xnow[XTD_XPAGES][4096];
+    static CPUX86State keep;
+    CPUX86State *env = cpu_env(cs);
+    XtdState at = *d, t;
+    XtdX87 xt, xd;
+    uint64_t ef_t;
+    uint8_t undef;
+    int fail, last = -1;
+    bool stopped, xok, found = false;
+
+    at.rip &= ~XTD_RIP_SLOW;
+    keep = *env;
+    x87_save(env, &xd);
+    xpages_get(xnow);
+    for (int back = 1; back >= 0 && !found; back--) {
+        memcpy(tscr, pre, XTD_SCR_SIZE);
+        xpages_set(xpre);
+        cpu_set_mxcsr(env, mx);
+        x87_load(env, xin);
+        found = tcg_run(cs, u, nlow, start, in, ef, 1, &t, &ef_t, &undef,
+                        hits, &fail, &last, back ? 0 : at.rip, -1,
+                        &stopped) == RUN_OK &&
+                (back ? t.rip == at.rip && last >= 0 &&
+                        !memcmp(t.r, at.r, sizeof(t.r)) : stopped);
+    }
+    rs->slow_unseen += !found;
+    if (found) {
+        x87_save(env, &xt);
+        xt.ft0 = xd.ft0;
+        set_float_exception_flags(0, &xt.fs);
+        set_float_exception_flags(0, &xd.fs);
+        if (u->xsingle) {
+            /*
+             * The host's inexact flag of what was tried in doubles: the
+             * slow unit's own try is inexact too.
+             */
+            xt.fpus |= xd.fpus & 0x20;
+        }
+        xok = x87_same(&xt, &xd, false);
+        if (!xok && rs->bad < 8) {
+            x87_print("tcg", &xt);
+            x87_print("direct", &xd);
+        }
+        compare(name, "slow exit", state, 1, in, ef, &t, ef_t, undef, &at,
+                tscr, dscr, rs, xok && xpages_are(xnow));
+        rs->slow_compared++;
+    }
+    xpages_set(xnow);
+    *env = keep;
 }
 
 static void run_region(CPUState *cs, XtdUnit *u, const char *name,
@@ -17881,6 +17980,10 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             xtd_enter_asm(&d, code + enter_word(u, start, mode),
                           fenv + XTD_FENV_AT);
             xtd_x87_release((CPUX86State *)(fenv + XTD_FENV_AT));
+            if (xtd_rt32) {
+                /* No guest register's: units hold 80-bit values there. */
+                memset(d.r + 8, 0, 8 * sizeof(d.r[0]));
+            }
             fh_d = fp_held((CPUX86State *)(fenv + XTD_FENV_AT));
             fp_from_fenv(fenv + XTD_FENV_AT, cpu_env(cs));
             ymm_from_env(fenv + XTD_FENV_AT, &d);
@@ -17890,6 +17993,10 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             mx_d = cpu_env(cs)->mxcsr;
             fm_d = fp_mode(&cpu_env(cs)->sse_status);
             in.rip = u->entry;
+            if (mode == 0 && (d.rip & XTD_RIP_SLOW) && u->x87d) {
+                slow_exit_check(cs, u, nlow, name, s, u->insn[start].pc, &in,
+                                ef, mx, &xin, &d, pre, tscr, dscr, &rs);
+            }
             resumed = false;
             out_rip = d.rip & ~(XTD_RIP_TCG | XTD_RIP_SLOW);
             if (((d.rip & XTD_RIP_SLOW) && u->xany) ||
@@ -18047,7 +18154,9 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             PRIu64, rs.hits_owed, rs.hits_seen);
     if (rs.x87d) {
         fprintf(stderr, "\n   doubles: runs %" PRIu64 ", ended by TCG %"
-                PRIu64, rs.x87d, rs.resumed);
+                PRIu64 ", compared where they left %" PRIu64 " (not found %"
+                PRIu64 ")", rs.x87d, rs.resumed, rs.slow_compared,
+                rs.slow_unseen);
         for (int i = 0; i < u->n; i++) {
             if (rs.resumed_at[i]) {
                 fprintf(stderr, " %" VADDR_PRIx ":%" PRIu64, u->insn[i].pc,
@@ -18380,6 +18489,196 @@ static void fast87_tool(CPUX86State *env, uint64_t n)
     fprintf(stderr, "fast87: %u mismatches of %" PRIu64 "\n", bad, n);
     exit(bad != 0);
 }
+
+#ifdef XTD_X87_EXT
+/* Zero or normal: what units give the routines. */
+static bool ext87_class(floatx80 a)
+{
+    int e = a.high & 0x7fff;
+
+    return a.low >> 63 ? e && e != 0x7fff : !a.low && !e;
+}
+
+/*
+ * XTCG_DT_EXT87=N: the same for the register forms (ext_*) against
+ * softfloat, half of each kind's operands made for ties.
+ */
+static void ext87_tool(CPUX86State *env, uint64_t n)
+{
+    static const struct {
+        const char *name;
+        const void *fn;
+        int kind, rz;
+    } tab[] = {
+#define X(f, k, z) { #f, XH(xtd_x87_ext_##f), k, z },
+        XE_ALL(X)
+#undef X
+    };
+    static uint64_t runs[ARRAY_SIZE(tab)], hits[ARRAY_SIZE(tab)];
+    unsigned bad = 0;
+
+    for (uint64_t k = 0; k < n; k++) {
+        static const int at[] = { 0x3fff, 0x3fff, 0x401e, 0x403e, 0x3c01,
+                                  0x43fe, 0x3f81, 0x407e, 0x7ffe, 1, 0x400e };
+        int i = rnd() % ARRAY_SIZE(tab), kind = tab[i].kind;
+        int exp = at[rnd() % ARRAY_SIZE(at)], flags;
+        floatx80 a = rnd_near(exp), b = rnd_near(exp), w = { 0 };
+        uint16_t was = rnd() % 2 ? 0 : 0x20, fpus;
+        uint64_t want = 0, got, nzcv;
+        uint32_t high, slow, wnz = 0, rz;
+        float_status st = env->fp_status;
+        bool ok = true;
+
+        if (rnd() % 2) {
+            rnd_ties(&a, &b, kind == XT_MUL, kind >= XT_F64 ||
+                                             kind == XT_RNDINT);
+            if (kind == XT_DIV && rnd() % 2) {
+                float_status s = st;
+
+                a = floatx80_mul(b, rnd_near(0x3fff), &s);
+                a.low += (int64_t)(rnd() % 5) - 2;
+            } else if (kind == XT_SQRT) {
+                /* A square, or next to one */
+                uint64_t r = rnd_sig() >> (rnd() % 2 ? 32 : 0);
+                __uint128_t q = (__uint128_t)r * r;
+                int z = q >> 64 ? clz64(q >> 64) : 64 + clz64(q);
+
+                a.low = (uint64_t)(q << z >> 64) + rnd() % 3 - 1;
+                a.high = (a.high & 0x7ffe) | (z & 1);
+            } else if (kind == XT_CMP && rnd() % 2) {
+                b = a;
+                b.low += (int64_t)(rnd() % 3) - 1;
+            }
+        }
+        if (kind == XT_SQRT && rnd() % 8) {
+            a.high &= 0x7fff;
+        }
+        if (rnd() % 64 == 0) {
+            b.high = a.high;
+            b.low = a.low;
+        }
+        set_floatx80_rounding_precision(floatx80_precision_x, &st);
+        if (!ext87_class(a) || !ext87_class(b)) {
+            continue;
+        }
+        env->fpuc = 0x37f | (rnd() % 4) << 10;
+        rz = tab[i].rz == 2 ? env->fpuc >> 10 & 3 : tab[i].rz ? 3 : 0;
+        set_float_rounding_mode(rz ? float_round_to_zero
+                                   : float_round_nearest_even, &st);
+        set_float_exception_flags(0, &st);
+        env->fpus = was;
+        {
+            register uint64_t x12 asm("x12") = kind < XT_SQRT ||
+                                               kind == XT_CMP ? b.low : a.low;
+            register uint32_t x13 asm("x13") = kind < XT_SQRT ||
+                                               kind == XT_CMP ? b.high : a.high;
+            register uint64_t x14 asm("x14") = a.low;
+            register uint32_t x15 asm("x15") = a.high;
+            register uint64_t x11 asm("x11");
+            register void *x28 asm("x28") = env;
+            register const void *x10 asm("x10") = tab[i].fn;
+
+            asm volatile("blr x10\n"
+                         "mrs %[f], nzcv"
+                         : "+r"(x10), "=r"(x11), "+r"(x12), "+r"(x13),
+                           "+r"(x14), "+r"(x15), [f] "=&r"(nzcv)
+                         : "r"(x28)
+                         : "x6", "x7", "x30", "v16", "v17", "cc", "memory");
+            got = x12;
+            high = (uint16_t)x13;
+            slow = !(uint32_t)x11;
+        }
+        fpus = env->fpus;
+        runs[i]++;
+        if (!slow && a.low && rz % 3 && bad++ < 20) {
+            fprintf(stderr, "== %s: rounding %u done\n", tab[i].name, rz);
+        }
+        if (slow) {
+            if (fpus != was && bad++ < 20) {
+                fprintf(stderr, "== %s: slow, but fpus changed\n",
+                        tab[i].name);
+            }
+            continue;
+        }
+        hits[i]++;
+        switch (kind) {
+        case XT_ADD:
+            w = floatx80_add(a, b, &st);
+            break;
+        case XT_MUL:
+            w = floatx80_mul(a, b, &st);
+            break;
+        case XT_DIV:
+            w = floatx80_div(a, b, &st);
+            break;
+        case XT_SQRT:
+            w = floatx80_sqrt(a, &st);
+            break;
+        case XT_RNDINT:
+            w = floatx80_round_to_int(a, &st);
+            break;
+        case XT_CMP:
+            switch (floatx80_compare(a, b, &st)) {
+            case float_relation_less:
+                wnz = 8;
+                break;
+            case float_relation_equal:
+                wnz = 6;
+                break;
+            case float_relation_greater:
+                wnz = 2;
+                break;
+            default:
+                wnz = 3;
+            }
+            ok = nzcv >> 28 == wnz;
+            break;
+        case XT_F64:
+            want = float64_val(floatx80_to_float64(a, &st));
+            break;
+        case XT_F32:
+            want = float32_val(floatx80_to_float32(a, &st));
+            got = (uint32_t)got;
+            break;
+        case XT_I16:
+            want = floatx80_to_int32(a, &st);
+            ok = (int32_t)want == (int16_t)want && (uint16_t)got ==
+                                                   (uint16_t)want;
+            break;
+        case XT_I32:
+            want = (uint32_t)floatx80_to_int32(a, &st);
+            got = (uint32_t)got;
+            break;
+        default:
+            want = floatx80_to_int64(a, &st);
+            break;
+        }
+        if (kind <= XT_RNDINT) {
+            ok = w.low == got && w.high == high;
+        } else if (kind >= XT_F64 && kind != XT_I16) {
+            ok = got == want;
+        }
+        flags = get_float_exception_flags(&st);
+        if (!ok || (flags & ~float_flag_inexact) ||
+            fpus != (was | (flags ? 0x20 : 0))) {
+            if (bad++ < 20) {
+                fprintf(stderr, "== %s: %04x:%016" PRIx64 " %04x:%016" PRIx64
+                        ": %04x:%016" PRIx64 " nzcv %x fpus %02x, not %04x:%016"
+                        PRIx64 " %016" PRIx64 " nzcv %x flags %x\n",
+                        tab[i].name, a.high, a.low, b.high, b.low, high, got,
+                        (int)(nzcv >> 28), fpus, w.high, w.low, want, wnz,
+                        flags);
+            }
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(tab); i++) {
+        fprintf(stderr, "%-14s %12" PRIu64 " runs, %5.1f%% fast\n",
+                tab[i].name, runs[i], 100.0 * hits[i] / MAX(runs[i], 1));
+    }
+    fprintf(stderr, "ext87: %u mismatches of %" PRIu64 "\n", bad, n);
+    exit(bad != 0);
+}
+#endif
 #endif
 
 void xtd_run_tool(CPUX86State *env, const char *file)
@@ -18390,6 +18689,7 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     const char *seed = getenv("XTCG_DT_SEED");
     uint64_t nstates = 2000;
     const char *c32 = getenv("XTCG_DT_CODE32");
+    const char *pc64 = getenv("XTCG_DT_PC64");   /* 1, z: toward zero */
     uint32_t hflags;
     static char line[40000];
     static XtdUnit u;
@@ -18409,6 +18709,9 @@ void xtd_run_tool(CPUX86State *env, const char *file)
          * module reserves it, so that a wrapped sum faults.
          */
         xtd_rt32 = true;
+        /* As the module's CPU: else no unit holds x87's values. */
+        env->features[FEAT_7_0_EBX] |= CPUID_7_0_EBX_FDP_EXCPTN_ONLY |
+                                       CPUID_7_0_EBX_ZERO_FCS_FDS;
         xtd_scr = 0x40000000ull;
         c32 = c32 ? c32 : "guard";
         xtd_build_policy = !strcmp(c32, "guard") ? XTD_POL_GUARD
@@ -18443,6 +18746,17 @@ void xtd_run_tool(CPUX86State *env, const char *file)
         }
         fast87_tool(env, n);
     }
+#ifdef XTD_X87_EXT
+    if (getenv("XTCG_DT_EXT87")) {
+        uint64_t n;
+
+        if (qemu_strtou64(getenv("XTCG_DT_EXT87"), NULL, 0, &n)) {
+            fprintf(stderr, "xtd: bad XTCG_DT_EXT87\n");
+            exit(1);
+        }
+        ext87_tool(env, n);
+    }
+#endif
 #endif
     if (!f) {
         fprintf(stderr, "xtd: can't open %s\n", file);
@@ -18478,7 +18792,9 @@ void xtd_run_tool(CPUX86State *env, const char *file)
             " region, guest_base %" PRIxPTR "%s%s%s%s%s\n", xtd_rng, nstates,
             guest_base, c32 ? ", 32-bit code, policy " : "", c32 ? c32 : "",
             xtd_build_check ? ", checked" : "", xtd_build_slow ? ", slow" : "",
-            getenv("XTCG_DT_PC24") ? ", 24-bit x87" : "");
+            pc64 ? (*pc64 == 'z' ? ", 64-bit x87 toward zero"
+                                 : ", 64-bit x87")
+            : getenv("XTCG_DT_PC24") ? ", 24-bit x87" : "");
     cpu_single_step(cs, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
     while (fgets(line, sizeof(line), f)) {
         static char name[64], hex[36000];
@@ -18504,7 +18820,8 @@ void xtd_run_tool(CPUX86State *env, const char *file)
         u.size = n;
         u.c32 = xtd_rt32;
         /* What a 32-bit unit that holds x87's doubles is built for. */
-        cpu_set_fpuc(env, getenv("XTCG_DT_PC24") ? 0x7f : 0x27f);
+        cpu_set_fpuc(env, pc64 ? (*pc64 == 'z' ? 0xf7f : 0x37f)
+                          : getenv("XTCG_DT_PC24") ? 0x7f : 0x27f);
         cpu_set_mxcsr(env, 0x1f80);
         env->fpstt = rnd() % 8;
         for (int i = 0; i < 8; i++) {

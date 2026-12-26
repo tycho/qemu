@@ -71,8 +71,21 @@ enum {
     XO_OP,          /* whether floats' operation fits (xfit_s) */
     XO_TIE,         /* a double between two floats (xround) */
     XO_ROUND,       /* a home's 80-bit value to be stored rounded */
+    XO_EXT,         /* a zero as an 80-bit value, or its check (xe_out) */
 };
 enum { XV_ZERO = 1, XV_ANY = 2, XV_DBL = 4 };
+
+/*
+ * With 64-bit precision, the pairs that hold 80-bit values (x87-ext.c.inc):
+ * the significand's register, and the sign and exponent's.
+ */
+#define XP_N    3
+#define XP_ARG  (XP_N + 1)      /* (T2, T3) */
+#define XE_CHECK    2           /* xe_out's part for xp_load */
+#define XP_ARG1 (XP_N + 2)      /* the first operand of two */
+
+static const uint8_t xp_m[] = { 0, 2, 4, 20, XTD_T2, 14 };
+static const uint8_t xp_e[] = { 0, 3, 5, 21, XTD_T3, 15 };
 
 enum { XA_ADD, XA_MUL, XA_DIV, XA_SUB, XA_SQRT };
 
@@ -232,6 +245,11 @@ static int xclean(XtdUnit *u, int d, int r)
     return xclean2(u, d, r, r);
 }
 
+static void xp_home(XtdUnit *u, bool load, int r, int p);
+static void xp_load(XtdUnit *u, int r, int p);
+static void xp_mov(XtdUnit *u, int to, int from);
+static void xe_out(XtdUnit *u, const XtdStub *st);
+
 /*
  * env made what the unit knows: the values' homes, TOP, the tags, FIP.
  * T2, T3 and VT0 are scratches; the values stay held.
@@ -250,6 +268,10 @@ static void xflush(XtdUnit *u)
         if (!(f->dirty >> p & 1)) {
             continue;
         }
+        if (u->xext) {
+            xp_home(u, false, f->reg[p], p);
+            continue;
+        }
         if (f->sg >> p & 1) {
             emit(u, a64_fp1(5, false, xclean(u, XTD_VT0, -1), f->reg[p]));
             emit(u, a64_vldst_u(3, false, XTD_VT0, XTD_ENV, at));
@@ -262,11 +284,13 @@ static void xflush(XtdUnit *u)
     f->dirty = 0;
     if (f->ekey != key) {
         if (!f->mode) {
-            /* The mode's bit is env's. */
-            key &= ~u->xmodebit;
+            /* The mode's bit is env's, or bits: of two for 64 bits. */
+            int bits = u->xext ? X86_FPKEY_E | X86_FPKEY_Z : u->xmodebit;
+
+            key &= ~bits;
             xldst(u, 1, true, XTD_T3, X87_KEY);
             emit(u, a64_logic_i(0, false, XTD_T3, XTD_T3,
-                                xlimm(u->xmodebit, false)));
+                                xlimm(bits, false)));
         }
         movi(u, XTD_T2, key);
         if (!f->mode) {
@@ -353,8 +377,9 @@ static void xunowned(XtdUnit *u)
 }
 
 /*
- * After LDMXCSR: another rounding takes fpkey's mode bit away.  Nearest
- * again doesn't bring it back: it leaves for a slow unit, once.
+ * After LDMXCSR: another rounding takes fpkey's mode bit away, but not one
+ * for 64 bits.  Nearest again doesn't bring it back: it leaves for a slow
+ * unit, once.
  */
 static void xmxcsr(XtdUnit *u)
 {
@@ -371,7 +396,7 @@ static void xmxcsr(XtdUnit *u)
                                   false)));
         xldst(u, 1, false, XTD_T2, X87_KEY);
         xhere(u, at);
-        u->vs.f.mode = false;
+        u->vs.f.mode &= u->xext;
     }
 }
 
@@ -489,6 +514,12 @@ static void xload(XtdUnit *u, int p, int r, bool s)
     uint8_t b = 1u << p;
     int ool = -1;
 
+    if (u->xext) {
+        xp_load(u, r, p);
+        f->reg[p] = r;
+        f->dirty &= ~b;
+        return;
+    }
     if (!(f->dk & b)) {
         int exit = xexit(u);
 
@@ -837,6 +868,9 @@ static void xool_emit(XtdUnit *u, const XtdStub *st)
     case XO_ROUND:
         xround_out(u, st);
         return;
+    case XO_EXT:
+        xe_out(u, st);
+        return;
     case XO_INT: {
         /* T3: the exponent's field less 1023 + 63 */
         bool zero = st->oarg & 1, half = st->oarg & 2;
@@ -869,10 +903,14 @@ static XtdFpu xjoin_of(const XtdUnit *u, const XtdFpu *f)
         /* One register each: another edge's values needn't be the same. */
         for (int q = 0; q < p && t.reg[p]; q++) {
             if (t.reg[q] == t.reg[p]) {
-                int r = 8;
+                int r = u->xext ? 1 : 8, end = u->xext ? XP_N + 1 : 16;
 
-                while (xrefs(&t, r)) {
+                while (r < end && xrefs(&t, r)) {
                     r++;
+                }
+                if (r == end) {         /* at home, then */
+                    r = 0;
+                    t.dirty &= ~(1u << p);
                 }
                 t.reg[p] = r;
             }
@@ -883,7 +921,16 @@ static XtdFpu xjoin_of(const XtdUnit *u, const XtdFpu *f)
             t.sg &= ~(1u << p);
         }
     }
-    t.nz = t.dk = 0;
+    t.nz = 0;
+    if (u->xext && t.on) {
+        /* One of a value held is nothing to go by, an empty one no use. */
+        t.dk &= ~t.tags;
+        for (int p = 0; p < 8; p++) {
+            t.dk &= ~((t.reg[p] != 0) << p);
+        }
+    } else {
+        t.dk = 0;
+    }
     t.fips = false;
     t.c1z = false;      /* the guest's: no edge can make it so */
     if (t.on && t.ekey != xkey(u, &t)) {
@@ -900,7 +947,8 @@ static bool xjoin_eq(const XtdFpu *a, const XtdFpu *b)
     return !a->on ||
            (a->mode == b->mode && a->top == b->top && a->tags == b->tags &&
             a->ekey == b->ekey && a->dirty == b->dirty &&
-            a->sg == b->sg && !memcmp(a->reg, b->reg, sizeof(a->reg)));
+            a->sg == b->sg && a->dk == b->dk &&
+            !memcmp(a->reg, b->reg, sizeof(a->reg)));
 }
 
 /* Whether the current state is join state T, no code needed. */
@@ -914,7 +962,7 @@ static bool xstate_is(const XtdUnit *u, const XtdFpu *f, const XtdFpu *t)
     }
     if (!f->on || (t->mode && !f->mode) || f->fips || f->top != t->top ||
         f->tags != t->tags || (t->ekey >= 0 && f->ekey != t->ekey) ||
-        (f->dirty & ~t->dirty)) {
+        (f->dirty & ~t->dirty) || (t->dk & ~f->dk)) {
         return false;
     }
     for (int p = 0; p < 8; p++) {
@@ -930,6 +978,7 @@ static bool xstate_is(const XtdUnit *u, const XtdFpu *f, const XtdFpu *t)
 static void xmoves(XtdUnit *u, const XtdFpu *t)
 {
     XtdFpu *f = &u->vs.f;
+    int out = u->xext ? XP_ARG : XTD_VT0;
 
     for (;;) {
         int p, stuck = -1;
@@ -947,16 +996,24 @@ static void xmoves(XtdUnit *u, const XtdFpu *t)
             return;
         }
         if (p < 8) {
-            emit(u, a64_fmov_d(t->reg[p], f->reg[p]));
+            if (u->xext) {
+                xp_mov(u, t->reg[p], f->reg[p]);
+            } else {
+                emit(u, a64_fmov_d(t->reg[p], f->reg[p]));
+            }
             f->reg[p] = t->reg[p];
             continue;
         }
         /* A cycle: one source out of the way. */
         p = f->reg[stuck];
-        emit(u, a64_fmov_d(XTD_VT0, p));
+        if (u->xext) {
+            xp_mov(u, out, p);
+        } else {
+            emit(u, a64_fmov_d(out, p));
+        }
         for (int q = 0; q < 8; q++) {
             if (f->reg[q] == p) {
-                f->reg[q] = XTD_VT0;
+                f->reg[q] = out;
             }
         }
     }
@@ -1012,8 +1069,9 @@ static void xnorm(XtdUnit *u, const XtdFpu *t, vaddr pc)
             }
         }
         for (int p = 0; p < 8; p++) {
-            if (!t->reg[p]) {
+            if (!t->reg[p] && f->reg[p]) {
                 f->reg[p] = 0;
+                f->dk |= u->xext << p;
             }
         }
         for (int p = 0; p < 8; p++) {
@@ -1035,6 +1093,8 @@ static void xnorm(XtdUnit *u, const XtdFpu *t, vaddr pc)
         for (int p = 0; p < 8; p++) {
             if (t->reg[p] && !f->reg[p]) {
                 xload(u, p, t->reg[p], t->sg >> p & 1);
+            } else if (t->dk & ~f->dk & 1u << p) {
+                xp_load(u, XP_ARG, p);
             }
         }
     }
