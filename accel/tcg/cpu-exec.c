@@ -796,6 +796,8 @@ static void region_sample(CPUState *cpu, TranslationBlock *tb)
         return;
     }
     region_sample_seen = gen;
+    /* GHashTable resizes with host floating point. */
+    TCG_HOST_FP_SUSPEND_GUARD(cpu);
     nv = translator_region_judge(v, ARRAY_SIZE(v));
     for (int i = 0; i < nv; i++) {
         region_invalidate(v[i].head, v[i].cs_base, v[i].flags, v[i].cflags);
