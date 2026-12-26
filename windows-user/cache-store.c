@@ -18,6 +18,8 @@
 
 void *xt_store_path(const WCHAR *path, size_t len, bool plain);
 
+NTSTATUS NTAPI NtReadFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
+                          PVOID, ULONG, PLARGE_INTEGER, PULONG);
 NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
                            PVOID, ULONG, PLARGE_INTEGER, PULONG);
 NTSTATUS NTAPI NtQueryDirectoryFile(HANDLE, HANDLE, PVOID, PVOID,
@@ -372,7 +374,8 @@ static bool nt_list(void *dir, TCGStoreEntryFn *fn, void *opaque, int max)
 }
 
 static NTSTATUS nt_named(HANDLE *h, void *dir, const char *name,
-                         ACCESS_MASK access, ULONG how, void *sd, ULONG kind)
+                         ACCESS_MASK access, ULONG share, ULONG how, void *sd,
+                         ULONG kind)
 {
     UNICODE_STRING us;
     OBJECT_ATTRIBUTES oa;
@@ -383,8 +386,7 @@ static NTSTATUS nt_named(HANDLE *h, void *dir, const char *name,
     nt_name(&us, w, name);
     InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, dir, sd);
     st = NtCreateFile(h, access | SYNCHRONIZE, &oa, &io, NULL,
-                      FILE_ATTRIBUTE_NORMAL, XT_SHARE_ALL, how,
-                      kind |
+                      FILE_ATTRIBUTE_NORMAL, share, how, kind |
                       XT_FILE_SYNCHRONOUS_IO_NONALERT |
                       XT_FILE_OPEN_REPARSE_POINT, NULL, 0);
     if (st < 0) {
@@ -396,7 +398,8 @@ static NTSTATUS nt_named(HANDLE *h, void *dir, const char *name,
 static NTSTATUS nt_file(HANDLE *h, void *dir, const char *name,
                         ACCESS_MASK access, ULONG how, void *sd)
 {
-    return nt_named(h, dir, name, access, how, sd, XT_FILE_NON_DIRECTORY_FILE);
+    return nt_named(h, dir, name, access, XT_SHARE_ALL, how, sd,
+                    XT_FILE_NON_DIRECTORY_FILE);
 }
 
 /* A refusal that may not come again: anything else is about the file. */
@@ -456,6 +459,25 @@ static bool nt_write(void *fh, const void *data, size_t len, uint64_t off)
     return true;
 }
 
+static bool nt_read(void *fh, void *data, size_t len, uint64_t off)
+{
+    IO_STATUS_BLOCK io;
+
+    while (len) {
+        LARGE_INTEGER at = { .QuadPart = off };
+        ULONG chunk = MIN(len, 1u << 30);
+
+        if (NtReadFile(fh, NULL, NULL, NULL, &io, data, chunk, &at,
+                       NULL) < 0 || !io.Information) {
+            return false;
+        }
+        data += io.Information;
+        off += io.Information;
+        len -= io.Information;
+    }
+    return true;
+}
+
 static bool nt_rename(void *dir, void *fh, const char *from, const char *to)
 {
     union {
@@ -492,8 +514,8 @@ static bool nt_delete(void *dir, const char *name, ULONG kind)
     XtFileDisposition del = { TRUE };
     IO_STATUS_BLOCK io;
     HANDLE h;
-    NTSTATUS st = nt_named(&h, dir, name, DELETE, XT_FILE_OPEN, NULL,
-                           kind);
+    NTSTATUS st = nt_named(&h, dir, name, DELETE, XT_SHARE_ALL, XT_FILE_OPEN,
+                           NULL, kind);
 
     if (st < 0) {
         return false;
@@ -511,6 +533,18 @@ static bool nt_delete(void *dir, const char *name, ULONG kind)
 static bool nt_remove(void *dir, const char *name)
 {
     return nt_delete(dir, name, XT_FILE_NON_DIRECTORY_FILE);
+}
+
+/* Not shared for deletion: one that somebody has open can't be removed. */
+static void *nt_create_alone(void *dir, const char *name)
+{
+    HANDLE h;
+
+    nt_remove(dir, name);
+    nt_named(&h, dir, name, FILE_WRITE_DATA | DELETE,
+             FILE_SHARE_READ | FILE_SHARE_WRITE, XT_FILE_CREATE, &sd_file,
+             XT_FILE_NON_DIRECTORY_FILE);
+    return h;
 }
 
 static bool nt_dir_remove(void *parent, const char *name)
@@ -640,7 +674,9 @@ const TCGStoreOps tcg_store_host_ops = {
     .list = nt_list,
     .open = nt_open,
     .create = nt_create,
+    .create_alone = nt_create_alone,
     .write = nt_write,
+    .read = nt_read,
     .rename = nt_rename,
     .close = nt_close,
     .remove = nt_remove,
