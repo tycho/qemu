@@ -22,9 +22,23 @@ static bool xmodel(const CPUX86State *env)
 }
 #endif
 
-/* The fpkey bit of the control word FPUC and MXCSR's rounding, or 0. */
+/*
+ * The fpkey bit of the control word FPUC and MXCSR's rounding, or 0; the
+ * latter is nothing to 64-bit precision, which FPCR has no part in.
+ */
 static int xmode_of(uint16_t fpuc, uint32_t mxcsr)
 {
+#ifdef XTD_X87_EXT
+    static int noext = -1;
+
+    if (noext < 0) {
+        noext = dt_off("ext80");
+    }
+    if ((fpuc & 0x33f) == 0x33f && !noext) {
+        return (fpuc >> 10 & 3) == 0 ? X86_FPKEY_E
+               : (fpuc >> 10 & 3) == 3 ? X86_FPKEY_Z : 0;
+    }
+#endif
     if ((fpuc & 0x3f) != 0x3f || (fpuc >> 10 & 3) || (mxcsr & 0x6000)) {
         return 0;
     }
@@ -213,6 +227,8 @@ static void xplan(XtdUnit *u)
     u->x87d = u->has_x87 && !u->has_mm && !xtd_build_slow && xtd_call_stub &&
               u->xmodebit && !(u->hflags & (HF_EM_MASK | HF_TS_MASK));
     u->xsingle = u->xmodebit == X86_FPKEY_S;
+    u->xext = u->x87d && (u->xmodebit & (X86_FPKEY_E | X86_FPKEY_Z));
+    u->xrz = u->xmodebit == X86_FPKEY_Z;
     u->xfpuc = env->fpuc;
     u->vs.f = (XtdFpu) { };
     if (u->x87d) {
@@ -968,6 +984,18 @@ static bool xldcw(XtdUnit *u, const XtdInsn *in, int rnd)
     xldst(u, 0, true, XTD_T3, at);
     emit(u, a64_bitfield(1, false, XTD_T3, XTD_T2, (32 - rnd % 8) % 32, 2));
     xldst(u, 0, false, XTD_T3, at);
+    if (u->xext) {
+        /* The mode's bits: 1, 0, 0 and 2 for the roundings. */
+        emit(u, a64_lsl_i(false, XTD_T2, XTD_T2, 1));
+        movi(u, XTD_T1, 0x81);
+        emit(u, a64_shiftv(1, false, XTD_T2, XTD_T1, XTD_T2));
+        xldst(u, 1, true, XTD_T3, X87_KEY);
+        emit(u, a64_bitfield(1, false, XTD_T3, XTD_T2,
+                             32 - ctz32(X86_FPKEY_E), 1));
+        xldst(u, 1, false, XTD_T3, X87_KEY);
+        u->vs.f.mode = false;
+        return true;
+    }
     /* The mode's bit: both roundings nearest. */
     xldst(u, 2, true, XTD_T3, ENV_OFF(mxcsr));
     emit(u, a64_logic_i(0, false, XTD_T3, XTD_T3, xlimm(0x6000, false)));
@@ -1078,8 +1106,10 @@ static bool xpack_after(const XtdUnit *u, int i)
     }
 }
 
+#include "x87-ext.c.inc"
+
 /*
- * An x87 instruction in a unit that holds doubles: 1 done, 0 for TCG's
+ * An x87 instruction in a unit that holds values: 1 done, 0 for TCG's
  * helpers to do, -1 not lowered.
  */
 static int lower_x87d(XtdUnit *u, XtdInsn *in)
@@ -1107,7 +1137,20 @@ static int lower_x87d(XtdUnit *u, XtdInsn *in)
         return x87_access(u, in, 1, false, false, false) ? 1 : -1;
     }
     if (!f->on) {
+        if (u->xext) {
+            /* A recipe's registers are the operands' after the guard. */
+            materialize(u);
+        }
         xguard(u, f->top, f->tags);
+    }
+    if (u->xext) {
+        d = lower_x87e(u, in);
+        if (d < 0) {
+            return -1;
+        }
+        if (d == 1) {
+            goto fip;
+        }
     }
     p = xst(u, 0);
     if (mem) {
@@ -1516,6 +1559,11 @@ static void xafter(XtdUnit *u, const XtdInsn *in)
     } else if (!mem && ((op == 0x0e && (rm == 0 || rm == 1 || rm == 3)) ||
                         (op == 0x0f && rm == 1))) {
         f->wide = 1u << f->top;
+    }
+    if (u->xext) {
+        /* The helper may have changed the pairs, and has made no other. */
+        memset(f->reg, 0, sizeof(f->reg));
+        f->wide = 0;
     }
     f->ekey = xkey(u, f);       /* once packed */
     f->dirty = 0;
