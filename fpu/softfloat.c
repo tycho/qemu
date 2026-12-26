@@ -1631,11 +1631,11 @@ floatx80 floatx80_round_pack_canonical(FloatParts128 *p, float_status *s)
 /*
  * Fast paths for the 80-bit format.
  *
- * Nearly every operation has normal operands, rounds to nearest even and
- * has a normal result.  These compute exactly that, with the significand
- * in one 64-bit word and what lies below it in a second, and return false
- * for anything else, having changed nothing: the general code follows.
- * Results and flags are the same either way.
+ * Nearly every operation has normal operands, or zeros, and a normal
+ * result.  These compute exactly that, with the significand in one 64-bit
+ * word and what lies below it in a second, and return false for anything
+ * else, having changed nothing: the general code follows.  Results and
+ * flags are the same either way.
  */
 static inline bool floatx80_is_norm(floatx80 a)
 {
@@ -1645,6 +1645,27 @@ static inline bool floatx80_is_norm(floatx80 a)
 static inline bool floatx80_is_norm_or_zero(floatx80 a)
 {
     return floatx80_is_norm(a) || floatx80_is_zero(a);
+}
+
+/*
+ * Whether an inexact result of SIGN, cut off, is one too small in magnitude
+ * in RMODE, one that rounds in a direction; *OK false for other modes.
+ */
+static inline QEMU_ALWAYS_INLINE
+bool floatx80_fast_directed_up(FloatRoundMode rmode, bool sign, bool *ok)
+{
+    *ok = true;
+    switch (rmode) {
+    case float_round_to_zero:
+        return false;
+    case float_round_up:
+        return !sign;
+    case float_round_down:
+        return sign;
+    default:
+        *ok = false;
+        return false;
+    }
 }
 
 /*
@@ -1659,8 +1680,7 @@ bool floatx80_fast_pack(floatx80 *r, bool sign, int exp, uint64_t hi,
     uint64_t lsb, rest;
     bool up, inexact;
 
-    if (unlikely(s->float_rounding_mode != float_round_nearest_even ||
-                 exp < 1)) {
+    if (unlikely(exp < 1)) {
         return false;
     }
 
@@ -1683,6 +1703,15 @@ bool floatx80_fast_pack(floatx80 *r, bool sign, int exp, uint64_t hi,
         hi -= rest;
         inexact = rest | lo;
         up = rest > lsb / 2 || (rest == lsb / 2 && (lo || (hi & lsb)));
+    }
+    if (unlikely(s->float_rounding_mode != float_round_nearest_even)) {
+        bool ok;
+
+        up = floatx80_fast_directed_up(s->float_rounding_mode, sign, &ok) &&
+             inexact;
+        if (!ok) {
+            return false;
+        }
     }
     if (up) {
         hi += lsb;
@@ -1709,11 +1738,20 @@ bool floatx80_fast_addsub(floatx80 *r, floatx80 a, floatx80 b,
     bool sign, minus;
     int exp, diff;
 
+    b.high ^= subtract << 15;
     if (unlikely(!floatx80_is_norm(a) || !floatx80_is_norm(b))) {
-        return false;
+        if (floatx80_is_zero(a)) {
+            floatx80 t = a;
+
+            a = b;
+            b = t;
+        }
+        /* The other operand, rounded; two zeros' sign is another matter. */
+        return floatx80_is_norm(a) && floatx80_is_zero(b) &&
+               floatx80_fast_pack(r, a.high >> 15, a.high & 0x7fff, a.low, 0,
+                                  s);
     }
 
-    b.high ^= subtract << 15;
     minus = (a.high ^ b.high) >> 15;
     diff = (a.high & 0x7fff) - (b.high & 0x7fff);
     if (diff < 0 || (diff == 0 && a.low < b.low)) {
@@ -1748,10 +1786,8 @@ bool floatx80_fast_addsub(floatx80 *r, floatx80 a, floatx80 b,
         blo = -blo;
         if (unlikely(!ahi)) {
             if (!blo) {
-                if (s->float_rounding_mode != float_round_nearest_even) {
-                    return false;
-                }
-                *r = packFloatx80(0, 0, 0);
+                *r = packFloatx80(s->float_rounding_mode == float_round_down,
+                                  0, 0);
                 return true;
             }
             ahi = blo;
@@ -1782,7 +1818,11 @@ bool floatx80_fast_mul(floatx80 *r, floatx80 a, floatx80 b, float_status *s)
     int exp;
 
     if (unlikely(!floatx80_is_norm(a) || !floatx80_is_norm(b))) {
-        return false;
+        if (!floatx80_is_norm_or_zero(a) || !floatx80_is_norm_or_zero(b)) {
+            return false;
+        }
+        *r = packFloatx80((a.high ^ b.high) >> 15, 0, 0);
+        return true;
     }
 
     mulu64(&lo, &hi, a.low, b.low);
@@ -1939,13 +1979,22 @@ bool floatx80_fast_to_float(uint64_t *r, floatx80 a, const FloatFmt *fmt,
         *r = (uint64_t)(a.high >> 15) << (fmt->frac_size + fmt->exp_size);
         return true;
     }
-    if (unlikely(s->float_rounding_mode != float_round_nearest_even ||
-                 exp < 1 || exp >= fmt->exp_max)) {
+    if (unlikely(exp < 1 || exp >= fmt->exp_max)) {
         return false;
     }
     /* The integer bit adds one to the exponent, as a carry out does. */
     n = (a.low >> drop) + ((uint64_t)(exp - 1) << fmt->frac_size);
-    n += rest > lsb / 2 || (rest == lsb / 2 && (n & 1));
+    if (likely(s->float_rounding_mode == float_round_nearest_even)) {
+        n += rest > lsb / 2 || (rest == lsb / 2 && (n & 1));
+    } else {
+        bool ok;
+
+        n += floatx80_fast_directed_up(s->float_rounding_mode, a.high >> 15,
+                                       &ok) && rest;
+        if (!ok) {
+            return false;
+        }
+    }
     if (unlikely(n >> fmt->frac_size >= fmt->exp_max)) {
         return false;
     }
@@ -4324,6 +4373,8 @@ floatx80 int64_to_floatx80(int64_t a, float_status *status)
                                status)) {
             return r;
         }
+    } else {
+        return packFloatx80(0, 0, 0);
     }
 
     parts128_sint_to_float(&p, a, 0, status);
