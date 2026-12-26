@@ -1749,12 +1749,8 @@ static bool page_checkable(vaddr page)
     s = ck_slot(page);
     v = qatomic_read(s);
     if ((v & TARGET_PAGE_MASK) != page || !(v & 3)) {
-        MEMORY_BASIC_INFORMATION mbi;
         bool yes = tcg_direct_checked == TCG_DIRECT_CHECKED_ALL ||
-                   (NtQueryVirtualMemory(GetCurrentProcess(),
-                                         (void *)(uintptr_t)page, 0, &mbi,
-                                         sizeof(mbi), NULL) >= 0 &&
-                    mbi.Type == MEM_IMAGE);
+                   xt_page_image(page);
 
         v = page | (yes ? XTD_CK_YES : XTD_CK_NO);
         qatomic_set(s, v);

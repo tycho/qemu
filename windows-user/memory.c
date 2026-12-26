@@ -60,6 +60,33 @@ int xt_find_protected(void *opaque, vaddr start, vaddr end, int flags)
 }
 
 /*
+ * Whether PAGE is a mapped image's.  Not asked of the page itself, whose
+ * basic information has the length of the run of pages like it: Windows
+ * finds that page by page, a millisecond in an image with 250 MiB of code.
+ * An allocation is of one type, and its base comes without such a walk; an
+ * image's headers, there, are a short run.
+ */
+bool xt_page_image(vaddr page)
+{
+    struct {                    /* WIN32_MEMORY_REGION_INFORMATION */
+        void *base;
+        ULONG protect, flags;
+        SIZE_T size, commit;
+    } region;
+    MEMORY_BASIC_INFORMATION mbi;
+    void *at = (void *)(uintptr_t)page;
+
+    if (NtQueryVirtualMemory(GetCurrentProcess(), at,
+                             3 /* MemoryRegionInformation */, &region,
+                             sizeof(region), NULL) >= 0) {
+        at = region.base;
+    }
+    return NtQueryVirtualMemory(GetCurrentProcess(), at, 0, &mbi,
+                                sizeof(mbi), NULL) >= 0 &&
+           mbi.Type == MEM_IMAGE;
+}
+
+/*
  * Memory notifications.  QEMU's page flags for the range are dropped
  * (with the translations of executable pages) and refilled from Windows
  * when next probed (xt_mem_refresh):

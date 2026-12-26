@@ -333,7 +333,8 @@ static bool track_page(vaddr page)
     if (!track_wants(page)) {
         return false;
     }
-    if (NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)page, 0,
+    if (!xt_page_image(page) &&
+        NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)page, 0,
                              &mbi, sizeof(mbi), NULL) >= 0 &&
         mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
         mbi.Protect == PAGE_EXECUTE_READWRITE &&
