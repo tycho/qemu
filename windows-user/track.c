@@ -251,32 +251,31 @@ static void page_written(vaddr page)
  * The pages whose pause has ended lose their translations, which check
  * their code, for new ones on a tracked page; one that couldn't be tracked
  * keeps them, and is asked about again at its next translation.  Every
- * 20 ms or so: on a thread of the x64 module's own, at the guest's system
- * calls in the other.  There the thread is in Windows' hands, where another
- * may terminate it at any point: an adapter scope keeps it from ending with
- * the locks held.
+ * 20 ms or so: on a thread of the x64 module's own; in the other, at the
+ * guest's system calls, and while the pages' own code runs (track_poll),
+ * which may be a loop that makes none.  At a system call the thread is in
+ * Windows' hands, where another may terminate it at any point: an adapter
+ * scope keeps it from ending with the locks held.
  */
-void xt_track_tick(void)
-{
-    static uint64_t seen, next;
-    uint64_t now;
-#ifndef TARGET_X86_64
-    bool began;
-#endif
+static uint64_t tick_seen;
 
-    if (!tracking || qatomic_read(&xt_track_stats.paused) == seen) {
-        return;
+static bool tick_due(uint64_t *now)
+{
+    static uint64_t next;
+
+    if (!tracking || qatomic_read(&xt_track_stats.paused) == tick_seen) {
+        return false;
     }
-    now = get_clock();
-    if (now < qatomic_read(&next)) {
-        return;
+    *now = get_clock();
+    if (*now < qatomic_read(&next)) {
+        return false;
     }
-    qatomic_set(&next, now + 20 * SCALE_MS);
-#ifdef TARGET_X86_64
-    xt_rcu_ensure();
-#else
-    began = xt_adapter_begin();
-#endif
+    qatomic_set(&next, *now + 20 * SCALE_MS);
+    return true;
+}
+
+static void tick_pages(uint64_t now)
+{
     WITH_MMAP_LOCK_GUARD() {
         uint64_t ended = xt_track_stats.resumed;
 
@@ -293,12 +292,38 @@ void xt_track_tick(void)
             }
         }
         qatomic_set(&xt_track_stats.resumed, ended);
-        seen = ended;
+        tick_seen = ended;
     }
-#ifndef TARGET_X86_64
-    xt_adapter_end(began);
-#endif
 }
+
+void xt_track_tick(void)
+{
+    uint64_t now;
+
+    if (tick_due(&now)) {
+#ifdef TARGET_X86_64
+        xt_rcu_ensure();
+        tick_pages(now);
+#else
+        bool began = xt_adapter_begin();
+
+        tick_pages(now);
+        xt_adapter_end(began);
+#endif
+    }
+}
+
+#ifndef TARGET_X86_64
+/* In the engine, whose threads aren't terminated there: no scope. */
+static void track_poll(void)
+{
+    uint64_t now;
+
+    if (tick_due(&now)) {
+        tick_pages(now);
+    }
+}
+#endif
 
 static bool track_page(vaddr page)
 {
@@ -681,6 +706,9 @@ static const TCGSmcTracker tracker = {
     .start = track_start,
     .wants = track_wants,
     .track = track_page,
+#ifndef TARGET_X86_64
+    .poll = track_poll,
+#endif
 };
 
 void xt_track_init(void)

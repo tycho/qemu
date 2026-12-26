@@ -94,6 +94,11 @@ struct DisasContextBase {
     struct TCGOp *smc_loop_br;
     bool rep_reentry;
     /*
+     * x-smc=track: the TB counts its entries, and leaves through the
+     * TB-start exit when the count runs out, for TCGSmcTracker::poll.
+     */
+    bool smc_poll;
+    /*
      * Whether the exit request is checked on the TB's backward and
      * indirect exits instead of at its entry (translator_edge_check).
      */
