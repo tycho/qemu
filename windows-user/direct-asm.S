@@ -119,6 +119,7 @@ xtd_call64:
     mov x2, x13
     blr x10
     mov x12, x0
+    mov w11, #1
     ldp q0, q1, [sp, #96]
     ldp q2, q3, [sp, #128]
     ldp q4, q5, [sp, #160]

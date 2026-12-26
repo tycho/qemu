@@ -588,7 +588,8 @@ extern vaddr xtd_build_image;
 extern uint64_t xtd_build_image_size;
 /*
  * The stub units call TCG's x87 helpers through (unit.c), set by the
- * platform; NULL: they call none, and decline x87.
+ * platform; NULL: they call none, and decline x87.  It leaves a value in
+ * w11 that is not 0 (x87-fast.S).
  */
 extern void *xtd_call_stub;
 const int *xtd_build_moving(int *n, int *pool);
