@@ -178,7 +178,8 @@ extern IMAGE_DOS_HEADER __ImageBase;
  */
 #define XT_SCAFFOLD                                                       \
     "smc=track,cache=files,ecinline=on,partrans=on,ncfpcr=guest,direct=on," \
-    "direct-exec=stay,direct-cache=copies,direct-prefault=on,"            \
+    "direct-exec=stay,direct-cache=copies,direct-image=copy,"             \
+    "direct-prefault=on,"                                                 \
     "direct-resident=entry,direct-checked=image"
 #endif
 
