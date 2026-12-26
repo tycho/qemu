@@ -638,8 +638,13 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
         return -1;
     }
 
-    /* Reserved only: tcg_region_commit commits the regions put to use. */
-    buf = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    /*
+     * Reserved only: tcg_region_commit commits the regions put to use, and
+     * makes them executable.  Where the process has Control Flow Guard, a
+     * range reserved as executable has its part of the guard's bitmap, a
+     * 64th of its size, written at once.
+     */
+    buf = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
     if (buf == NULL) {
         error_setg_win32(errp, GetLastError(),
                          "allocate %zu bytes for jit buffer", size);

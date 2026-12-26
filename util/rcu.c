@@ -50,6 +50,8 @@ unsigned long rcu_gp_ctr = RCU_GP_LOCKED;
 
 QemuEvent rcu_gp_event;
 static int in_drain_call_rcu;
+/* With rcu_registry_lock: a drain_call_rcu() began, for who polls. */
+static QemuCond rcu_drain_cond;
 static int rcu_call_count;
 static QemuMutex rcu_registry_lock;
 static QemuMutex rcu_sync_lock;
@@ -149,9 +151,8 @@ static void wait_for_readers(void)
          * below.  The invariant is that the node is part of one list when
          * rcu_registry_lock is released.
          */
-        qemu_mutex_unlock(&rcu_registry_lock);
-
         if (forced) {
+            qemu_mutex_unlock(&rcu_registry_lock);
             qemu_event_wait(&rcu_gp_event);
 
             /*
@@ -159,12 +160,11 @@ static void wait_for_readers(void)
              * while we walk the list.
              */
             qemu_event_reset(&rcu_gp_event);
-        } else {
-            g_usleep(10000);
+            qemu_mutex_lock(&rcu_registry_lock);
+        } else if (!qatomic_read(&in_drain_call_rcu)) {
+            qemu_cond_timedwait(&rcu_drain_cond, &rcu_registry_lock, 10);
             sleeps++;
         }
-
-        qemu_mutex_lock(&rcu_registry_lock);
     }
 
     /* put back the reader list in the registry */
@@ -400,6 +400,10 @@ void drain_call_rcu(void)
 
     qatomic_inc(&in_drain_call_rcu);
     call_rcu1(&rcu_drain.rcu, drain_rcu_callback);
+    /* A grace period under way ends its polling now, not at its timeout. */
+    WITH_QEMU_LOCK_GUARD(&rcu_registry_lock) {
+        qemu_cond_broadcast(&rcu_drain_cond);
+    }
     qemu_event_wait(&rcu_drain.drain_complete_event);
     qatomic_dec(&in_drain_call_rcu);
 
@@ -453,6 +457,7 @@ static void rcu_init_complete(void)
 
     qemu_mutex_init(&rcu_registry_lock);
     qemu_mutex_init(&rcu_sync_lock);
+    qemu_cond_init(&rcu_drain_cond);
     qemu_event_init(&rcu_gp_event, true);
 
     qemu_event_init(&rcu_call_ready_event, false);
