@@ -971,7 +971,7 @@ G_NORETURN void xt_ec_direct_depart(XtThread *t, uintptr_t sp);
 /* Raised whenever units go: what an activation holds may be stale. */
 extern uint32_t xtd_gen;
 bool xt_direct_pc(uintptr_t pc);
-uintptr_t xt_direct_fault(XtThread *t, const XtFault *f);
+bool xt_direct_fault(XtThread *t, XtFault *f);
 bool xt_direct_ring_fault(XtThread *t, vaddr addr, XtNativeContext *ctx);
 void xt_direct_thread_end(XtThread *t);
 void xt_direct_print_stats(void);

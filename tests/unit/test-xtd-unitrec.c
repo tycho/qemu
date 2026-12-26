@@ -20,7 +20,7 @@
 typedef struct Unit {
     XtdUnitView v;
     uint32_t *code;
-    int32_t *l32[12];
+    int32_t *l32[14];
     uint64_t *l64[4];
     uint8_t *len, *live, *bytes;
 } Unit;
@@ -38,7 +38,7 @@ static int rnd(int lo, int hi)
 static void unit_free(Unit *u)
 {
     g_free(u->code);
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < 14; i++) {
         g_free(u->l32[i]);
     }
     for (int i = 0; i < 4; i++) {
@@ -179,7 +179,10 @@ static void unit_make(Unit *u, uint64_t page, bool moves, bool c32)
     v->flt_at = u->l32[1] = words(v->nflt, body, false);
     v->link_word = u->l32[2] = words(v->nlink, body, false);
     v->rec_at = u->l32[3] = words(v->nrec, body, true);
-    v->rec_stub = u->l32[4] = words(v->nrec, body, false);
+    v->rec_insn = u->l32[4] = words(v->nrec, v->insns, false);
+    v->nstub = rnd(0, v->nrec);
+    v->stub_rec = u->l32[12] = words(v->nstub, v->nrec, true);
+    v->stub_word = u->l32[13] = words(v->nstub, body, false);
     v->land_word = u->l32[5] = words(v->nland, body, false);
     v->join_word = u->l32[6] = words(v->njoin, body, false);
     for (int k = 0; k < v->nlink; k++) {
@@ -276,6 +279,7 @@ static void same(const Unit *u, const XtdUnitView *w, uint64_t d)
     SAME(nlink);
     SAME(ndisp);
     SAME(nflt);
+    SAME(nstub);
     SAME(nstop_unit);
     SAME(nkept);
     SAME(nmov);
@@ -292,7 +296,9 @@ static void same(const Unit *u, const XtdUnitView *w, uint64_t d)
     SAME(flt_at, v->nflt);
     SAME(link_word, v->nlink);
     SAME(rec_at, v->nrec);
-    SAME(rec_stub, v->nrec);
+    SAME(rec_insn, v->nrec);
+    SAME(stub_rec, v->nstub);
+    SAME(stub_word, v->nstub);
     SAME(land_word, v->nland);
     SAME(join_word, v->njoin);
     SAME(mov_at, v->nmov);

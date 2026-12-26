@@ -392,7 +392,8 @@ typedef struct XtdUnit {
     const XtdInsn *cur;     /* the instruction being lowered */
     int fuse_w;             /* the elided MOV's operand size */
     int rec_at[XTD_MAX_REC], rec_stub[XTD_MAX_REC];
-    int rec_word[XTD_MAX_REC];      /* the stub's word, after emission */
+    int rec_word[XTD_MAX_REC];      /* the stub's word, or -1: no code */
+    int rec_insn[XTD_MAX_REC];      /* the instruction (its place in insn) */
     uint8_t rec_live[XTD_MAX_REC];  /* flags live into the instruction */
     int8_t rec_elem[XTD_MAX_REC];   /* a masked move's element, or -1 */
     int flt_at[XTD_MAX_REC];        /* recovery stubs' fault-exit branches */
@@ -3178,6 +3179,7 @@ static void record(XtdUnit *u)
     }
     u->rec_at[u->records] = u->nc;
     u->rec_stub[u->records] = s;
+    u->rec_insn[u->records] = u->cur - u->insn;
     u->rec_live[u->records] = u->cur->lin |
                               (insn_rmw(u->cur) ? XTD_REC_RMW : 0);
     u->rec_elem[u->records] = -1;
@@ -14221,9 +14223,10 @@ static void stubs_out(XtdUnit *u, int from)
         if (st->rec) {
             /*
              * A record's recovery: as an exit to the instruction's own RIP,
-             * the elided MOV before it completed, to the fault exit.
+             * the elided MOV before it completed, to the fault exit.  With
+             * nothing to recover it has no code: who takes the fault loads
+             * the RIP, and goes to the fault exit.
              */
-            k = add_rip_lit(u, st->rip);
             stub_word[s] = u->nc;
             vout(u);
             if (st->dfr) {
@@ -14238,6 +14241,11 @@ static void stubs_out(XtdUnit *u, int from)
                 emit(u, a64_mov_r(st->fuse_w == MO_64, st->fuse_reg,
                                   st->fuse_src));
             }
+            if (u->nc == stub_word[s]) {
+                stub_word[s] = -1;
+                continue;
+            }
+            k = add_rip_lit(u, st->rip);
             add_fix(u, 3, -1, -1, k);
             emit(u, a64_ldr_lit(XTD_T0, 0));
             if (u->nflt < XTD_MAX_REC) {
@@ -14705,13 +14713,13 @@ void xtd_build_half(int k, int *word, int *field)
 }
 
 /* Record K of the unit just built. */
-void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live)
+void xtd_build_record(int k, int *at, int *stub, int *insn, uint8_t *live)
 {
     XtdUnit *u = &xtd_built;
 
     *at = u->rec_at[k];
     *stub = u->rec_word[k];
-    *rip = xtd_stub[u->rec_stub[k]].rip;
+    *insn = u->rec_insn[k];
     *live = u->rec_live[k];
 }
 
@@ -16799,6 +16807,8 @@ static bool compare(const char *name, const char *mode, uint64_t state,
 
 /* The exit glue: to xtd_exit_asm with RIP in x10 (an empty entry's hit). */
 static uint32_t *xtd_glue;
+/* What takes a fault with no recovery stub: its RIP (word 2) into x10. */
+static uint32_t *xtd_fault_glue;
 
 /*
  * Landings for lookup-table entries and ring seeds, one per RIP: each
@@ -16901,7 +16911,7 @@ static void xpages_map(XtdUnit *u, vaddr code_lo, vaddr code_hi)
 /* The unit's code, linked for the run tool, in an executable buffer. */
 static uint32_t *link_unit(XtdUnit *u)
 {
-    size_t sz = 4 * (u->nc + 8 + 6 * u->nback) + 64;
+    size_t sz = 4 * (u->nc + 12 + 6 * u->nback) + 64;
     uint32_t *b = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint64_t exit_addr = (uintptr_t)xtd_exit_asm;
@@ -16921,6 +16931,10 @@ static uint32_t *link_unit(XtdUnit *u)
     b[w++] = a64_br(XTD_T1);
     b[w++] = (uint32_t)exit_addr;
     b[w++] = (uint32_t)(exit_addr >> 32);
+    xtd_fault_glue = b + w;
+    b[w++] = a64_ldr_lit(XTD_T0, 8);
+    b[w] = a64_b((glue - w) * 4);
+    w += 3;
     for (int i = 0; i < u->ndisp; i++) {
         b[u->disp_at[i]] = a64_b((glue - u->disp_at[i]) * 4);
     }
@@ -17719,6 +17733,11 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                             ", stopped %d\n", s, rk, at, code[at],
                             u->rec_word[rk], stop_pc, stopped);
                 }
+                {
+                    uint64_t rip = u->insn[u->rec_insn[rk]].pc;
+
+                    memcpy(xtd_fault_glue + 2, &rip, 8);
+                }
                 for (int k = 0; k < u->records; k++) {
                     int ak = u->rec_at[k];
 
@@ -17728,7 +17747,9 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                         continue;
                     }
                     rec_was[k] = code[ak];
-                    code[ak] = a64_b((u->rec_word[k] - ak) * 4);
+                    code[ak] = a64_b(((u->rec_word[k] < 0
+                                       ? xtd_fault_glue - code
+                                       : u->rec_word[k]) - ak) * 4);
                     __builtin___clear_cache((char *)(code + ak),
                                             (char *)(code + ak + 1));
                 }

@@ -158,7 +158,9 @@ static uint32_t xtd_route_checked[DIV_ROUND_UP(XTD_ROUTES, 32)];
  * lead into them from (the entry, its landings, its other joins).
  */
 typedef struct XtdRec {
-    uintptr_t at, stub;
+    uint32_t at;            /* the access, from the code buffer's start */
+    uint32_t stub;          /* its recovery stub, the same, or 0: none */
+    uint16_t insn;          /* its instruction: the unit's insn-th */
     uint8_t live;
 } XtdRec;
 typedef struct XtdUnitInfo {
@@ -186,7 +188,7 @@ typedef struct XtdUnitInfo {
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
 #define XTD_RECS_STEP   (64 * 1024)
 #define XTD_PCS         (16 * 1024 * 1024)
-#define XTD_INS         (32 * 1024 * 1024)
+#define XTD_INS         (64 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
 static unsigned xtd_nunits, xtd_units_max = XTD_UNITS;
 /*
@@ -1703,7 +1705,7 @@ static void join_add(vaddr pc, uint32_t unit, uint32_t word)
     xtd_stats.joins_full++;
 }
 
-/* Whether UI has an instruction at PC (its list kept, if room was). */
+/* Whether UI has an instruction at PC. */
 static bool unit_holds(const XtdUnitInfo *ui, vaddr pc)
 {
     const uint16_t *v = xtd_ins + ui->ins;
@@ -1953,7 +1955,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     int nmov, pool, nhost;
     const int *mov = xtd_build_moving(&nmov, &pool);
     const int *hosts = xtd_build_host(&nhost);
-    size_t need32 = b->nlink + 2 * b->nrec + b->nland + b->njoin + nmov +
+    size_t need32 = b->nlink + 4 * b->nrec + b->nland + b->njoin + nmov +
                     nhost + b->nfield + 2 * b->nhalf;
     size_t need64 = b->nlink + b->insns + b->nland + b->njoin;
     size_t need8 = 16 * (size_t)b->insns + b->nrec;
@@ -2022,17 +2024,23 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     }
     v->nbytes = w8 - v->bytes;
     v->rec_at = w32;
-    v->rec_stub = w32 + b->nrec;
+    v->rec_insn = w32 + b->nrec;
+    v->stub_rec = w32 + 2 * b->nrec;
+    v->stub_word = w32 + 3 * b->nrec;
     v->rec_live = w8;
+    v->nstub = 0;
     for (int k = 0; k < b->nrec; k++) {
-        int at, stub;
-        vaddr rip;
+        int at, stub, insn;
 
-        xtd_build_record(k, &at, &stub, &rip, w8++);
+        xtd_build_record(k, &at, &stub, &insn, w8++);
         w32[k] = at;
-        w32[b->nrec + k] = stub;
+        w32[b->nrec + k] = insn;
+        if (stub >= 0) {
+            w32[2 * b->nrec + v->nstub] = k;
+            w32[3 * b->nrec + v->nstub++] = stub;
+        }
     }
-    w32 += 2 * b->nrec;
+    w32 += 4 * b->nrec;
     v->land_rip = w64;
     v->land_word = w32;
     for (int k = 0; k < b->nland; k++) {
@@ -2154,7 +2162,9 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
                  (xtd_nunits + 1) * sizeof(*xtd_units), PAGE_READWRITE) ||
         !grow_to(&xtd_pcs_grow, xtd_pcs,
                  (xtd_npcs + 1 + v->nland + v->njoin) * sizeof(*xtd_pcs),
-                 PAGE_READWRITE)) {
+                 PAGE_READWRITE) ||
+        !grow_to(&xtd_ins_grow, xtd_ins,
+                 (xtd_nins + v->insns) * sizeof(*xtd_ins), PAGE_READWRITE)) {
         xtd_stats.full++;
         route_tcg(r, 0, XTD_END_FULL);
         return XTD_TCG;
@@ -2208,16 +2218,12 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     ui->pcs = xtd_npcs;
     ui->npcs = 1;
     ui->ins = xtd_nins;
-    ui->nins = 0;
-    if (v->hi - v->lo <= UINT16_MAX &&
-        grow_to(&xtd_ins_grow, xtd_ins,
-                (xtd_nins + v->insns) * sizeof(*xtd_ins), PAGE_READWRITE)) {
-        for (int k = 0; k < v->insns; k++) {
-            xtd_ins[xtd_nins + k] = v->insn[k] - v->lo;
-        }
-        ui->nins = v->insns;
-        xtd_nins += v->insns;
+    ui->nins = v->insns;
+    g_assert(v->hi - v->lo <= UINT16_MAX);
+    for (int k = 0; k < v->insns; k++) {
+        xtd_ins[xtd_nins + k] = v->insn[k] - v->lo;
     }
+    xtd_nins += v->insns;
     ui->hflags = v->hflags;
     ui->x87 = v->x87;
     ui->retired = false;
@@ -2229,9 +2235,13 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     for (int k = 0; k < v->nrec; k++) {
         XtdRec *rc = &xtd_recs[xtd_nrecs + k];
 
-        rc->at = (uintptr_t)(dst + v->rec_at[k]);
-        rc->stub = (uintptr_t)(dst + v->rec_stub[k]);
+        rc->at = at + 4 * v->rec_at[k];
+        rc->stub = 0;
+        rc->insn = v->rec_insn[k];
         rc->live = v->rec_live[k];
+    }
+    for (int k = 0; k < v->nstub; k++) {
+        xtd_recs[xtd_nrecs + v->stub_rec[k]].stub = at + 4 * v->stub_word[k];
     }
     xtd_nrecs += v->nrec;
     if (xtd_map && b) {
@@ -3421,14 +3431,20 @@ static XtdUnitInfo *unit_at(uintptr_t pc)
     return NULL;
 }
 
-uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
+/*
+ * A unit's access faulted: F's context to resume in its recovery stub, or
+ * straight in the fault exit, with the instruction's RIP in x10 as a stub
+ * would leave it.  False if there is no record of the access.
+ */
+bool xt_direct_fault(XtThread *t, XtFault *f)
 {
     XtDirectThread *d = t->direct;
     XtdUnitInfo *ui = unit_at(f->ctx.Pc);
+    uint32_t at = f->ctx.Pc - (uintptr_t)xtd_code;
     unsigned lo, hi;
 
     if (!d || !ui) {
-        return 0;
+        return false;
     }
     lo = ui->rec;
     hi = ui->rec + ui->nrec;
@@ -3436,9 +3452,9 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
         unsigned mid = (lo + hi) / 2;
         XtdRec *rc = &xtd_recs[mid];
 
-        if (f->ctx.Pc < rc->at) {
+        if (at < rc->at) {
             hi = mid;
-        } else if (f->ctx.Pc > rc->at) {
+        } else if (at > rc->at) {
             lo = mid + 1;
         } else {
             d->f.pending = true;
@@ -3454,10 +3470,16 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
             d->f.tracked = f->tracked;
             d->f.replay = f->tracked || (rc->live & XTD_REC_REPLAY);
             qatomic_inc(&xtd_stats.faults);
-            return rc->stub;
+            if (rc->stub) {
+                f->ctx.Pc = (uintptr_t)xtd_code + rc->stub;
+            } else {
+                f->ctx.X10 = ui->lo + xtd_ins[ui->ins + rc->insn];
+                f->ctx.Pc = xtd_out;
+            }
+            return true;
         }
     }
-    return 0;
+    return false;
 }
 
 /*

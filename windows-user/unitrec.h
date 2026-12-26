@@ -19,6 +19,7 @@ typedef struct XtdUnitView {
     uint32_t x87;           /* XtdBuild's: not in a record */
     int words, insns, nrec, nland, njoin, nlink, ndisp, nflt;
     int nstop_unit, nkept, nmov, nhost, pool_at, nbytes, nfield, nhalf;
+    int nstub;
     bool moves;             /* built with xtd_build_reloc */
     bool c32;               /* of 32-bit code */
     /*
@@ -27,10 +28,12 @@ typedef struct XtdUnitView {
      */
     uint64_t host_base;
     const uint32_t *code;
-    const int32_t *disp_at, *flt_at, *link_word, *rec_at, *rec_stub;
+    const int32_t *disp_at, *flt_at, *link_word, *rec_at, *rec_insn;
     const int32_t *land_word, *join_word, *mov_at, *host_at;
     const uint64_t *link_rip, *insn, *land_rip, *join_rip;
     const uint8_t *insn_len, *rec_live;
+    /* The records with a recovery stub, in order, and the stubs. */
+    const int32_t *stub_rec, *stub_word;
     /* The guest's: the instructions' bytes one after another, nbytes. */
     const uint8_t *bytes;
     /*

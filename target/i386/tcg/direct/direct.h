@@ -514,12 +514,14 @@ const uint32_t *xtd_build_code(const int **disp, int *ndisp,
                                const int **flt, int *nflt);
 
 /*
- * Record K: the word of its access, the word of its recovery stub, the
- * instruction's RIP and the flags live into it (CC_* bits' order: C, P, A,
- * Z, S, O as bits 0-5), with XTD_REC_REPLAY where TCG is to run the
- * instruction again before a fault there is raised: an access performing
- * two instructions' (a pair of PUSHes or POPs: the fault may be the
- * second's), or a gather's element (x86 leaves the elements before the
+ * Record K: the word of its access, the word of its recovery stub, which
+ * ends at the fault exit (-1: none, the fault exit itself is entered, with
+ * the instruction's RIP in x10 and all else as at the access), its
+ * instruction (for xtd_build_insn) and the flags live into it (CC_* bits'
+ * order: C, P, A, Z, S, O as bits 0-5), with XTD_REC_REPLAY where TCG is to
+ * run the instruction again before a fault there is raised: an access
+ * performing two instructions' (a pair of PUSHes or POPs: the fault may be
+ * the second's), or a gather's element (x86 leaves the elements before the
  * faulting one loaded).
  */
 #define XTD_REC_REPLAY 0x80
@@ -528,7 +530,7 @@ const uint32_t *xtd_build_code(const int **disp, int *ndisp,
  * operand: x86 raises a fault there as a write's, its read's included.
  */
 #define XTD_REC_RMW 0x40
-void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live);
+void xtd_build_record(int k, int *at, int *stub, int *insn, uint8_t *live);
 void xtd_build_landing(int k, vaddr *rip, int *word);
 /*
  * With xtd_build_linkable, a static exit's stub (polling first if the

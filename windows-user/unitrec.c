@@ -31,7 +31,9 @@
     X(flt_at, (v)->nflt, (v)->words)                \
     X(link_word, (v)->nlink, (v)->words)            \
     X(rec_at, (v)->nrec, (v)->words)                \
-    X(rec_stub, (v)->nrec, (v)->words)              \
+    X(rec_insn, (v)->nrec, (v)->insns)              \
+    X(stub_rec, (v)->nstub, (v)->nrec)              \
+    X(stub_word, (v)->nstub, (v)->words)            \
     X(land_word, (v)->nland, (v)->words)            \
     X(join_word, (v)->njoin, (v)->words)            \
     X(host_at, (v)->nhost, (v)->words)              \
@@ -49,7 +51,7 @@
 #define UNITREC_COUNTS(X)           \
     X(words) X(insns) X(nrec) X(nland) X(njoin) X(nlink) X(ndisp)   \
     X(nflt) X(nmov) X(nhost) X(nstop_unit) X(nkept) X(nbytes)   \
-    X(nfield) X(nhalf)
+    X(nfield) X(nhalf) X(nstub)
 
 /* The bytes of the bits for V's pool, a word pair each. */
 static size_t pool_bits(const XtdUnitView *v)
@@ -491,6 +493,11 @@ static bool view_ok(const XtdUnitView *v, const uint8_t *map,
             return false;
         }
     }
+    for (int k = 1; k < v->nstub; k++) {
+        if (v->stub_rec[k] <= v->stub_rec[k - 1]) {
+            return false;
+        }
+    }
 
     /* The words the lists name are code; the literals come after it. */
 #define X(list, count)                      \
@@ -501,7 +508,7 @@ static bool view_ok(const XtdUnitView *v, const uint8_t *map,
     X(flt_at, v->nflt)
     X(link_word, v->nlink)
     X(rec_at, v->nrec)
-    X(rec_stub, v->nrec)
+    X(stub_word, v->nstub)
     X(land_word, v->nland)
     X(join_word, v->njoin)
     X(half_at, v->nhalf)
