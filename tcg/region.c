@@ -568,7 +568,7 @@ static size_t tcg_n_regions(size_t tb_size, unsigned max_threads)
  */
 #define MIN_CODE_GEN_BUFFER_SIZE     (1 * MiB)
 
-#ifdef CONFIG_USER_ONLY
+#if defined(CONFIG_USER_ONLY) && !defined(_WIN32)
 /*
  * As user-mode emulation typically means running multiple instances
  * of the translator don't go too nuts with our default code gen
@@ -579,6 +579,13 @@ static size_t tcg_n_regions(size_t tb_size, unsigned max_threads)
  * pages used are touched; still capped at an eighth of host memory.
  */
 #define DEFAULT_CODE_GEN_BUFFER_SIZE_1 (512 * MiB)
+#elif defined(CONFIG_USER_ONLY)
+/*
+ * [DEV] On Windows the buffer is reserved, and committed a region at a time
+ * as it is used, so its size costs a small program nothing.  A large game
+ * with copy protection generates gigabytes of code.
+ */
+#define DEFAULT_CODE_GEN_BUFFER_SIZE_1 (4 * GiB)
 #else
 /*
  * We expect most system emulation to run one or two guests per host.
