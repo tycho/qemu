@@ -113,12 +113,11 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
     /*
      * A direct unit's access: a write to a page QEMU protected for its
      * translations is unprotected and retried; anything else resumes the
-     * unit at the access's recovery stub, which leaves with the state at
-     * the instruction's start for the engine to raise the fault from.
+     * unit where it recovers, and leaves with the state at the
+     * instruction's start for the engine to raise the fault from.
      */
     if (f->kind == XT_FK_DIRECT) {
-        uintptr_t stub = 0;
-        bool unprotected;
+        bool unprotected, resumed = false;
 
         /*
          * Units may run outside RCU's read section (xt_direct_run's lean
@@ -140,7 +139,7 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
                           page_unprotect(NULL, f->addr, 0);  /* not in a TB */
         }
         if (!unprotected) {
-            stub = xt_direct_fault(t, f);
+            resumed = xt_direct_fault(t, f);
         }
         rcu_read_unlock();
         if (unprotected) {
@@ -148,7 +147,7 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
             f->busy = 0;
             xt_continue_native(&f->ctx);
         }
-        if (!stub) {
+        if (!resumed) {
             fprintf(stderr, "xtajit: a fault in direct code at %" PRIx64
                     " with no record (address %" VADDR_PRIx ")\n",
                     (uint64_t)f->ctx.Pc, f->addr);
@@ -157,7 +156,6 @@ static void G_NORETURN xt_fault_continue(XtThread *t, XtActive prev)
         }
         t->active = prev;
         f->busy = 0;
-        f->ctx.Pc = stub;
         xt_continue_native(&f->ctx);
     }
     /*

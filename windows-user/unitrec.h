@@ -9,16 +9,17 @@
 
 /*
  * A unit to publish, as compiled: its code before placement, the words
- * placing it patches (its branches to the dispatcher and the fault exit,
- * the lookup table's literal), its links, instructions, records, landings
- * and joins.  From the builder or a record.
+ * placing it patches (its branches to the dispatcher and the fault exit),
+ * its links, instructions, records, landings and joins.  From the builder
+ * or a record.
  */
 typedef struct XtdUnitView {
     uint64_t pc, lo, hi;
     uint32_t hflags;
     uint32_t x87;           /* XtdBuild's: not in a record */
-    int words, insns, nrec, nland, njoin, nlink, ndisp, nflt, lut_at;
+    int words, insns, nrec, nland, njoin, nlink, ndisp, nflt;
     int nstop_unit, nkept, nmov, nhost, pool_at, nbytes, nfield, nhalf;
+    int nstub;
     bool moves;             /* built with xtd_build_reloc */
     bool c32;               /* of 32-bit code */
     /*
@@ -27,10 +28,12 @@ typedef struct XtdUnitView {
      */
     uint64_t host_base;
     const uint32_t *code;
-    const int32_t *disp_at, *flt_at, *link_word, *rec_at, *rec_stub;
+    const int32_t *disp_at, *flt_at, *link_word, *rec_at, *rec_insn;
     const int32_t *land_word, *join_word, *mov_at, *host_at;
     const uint64_t *link_rip, *insn, *land_rip, *join_rip;
     const uint8_t *insn_len, *rec_live;
+    /* The records with a recovery stub, in order, and the stubs. */
+    const int32_t *stub_rec, *stub_word;
     /* The guest's: the instructions' bytes one after another, nbytes. */
     const uint8_t *bytes;
     /*
@@ -49,12 +52,12 @@ typedef struct XtdUnitView {
  * instructions.  What lies between them the unit doesn't depend on, as
  * every way there is an exit.  It holds no address: RIPs are differences
  * from the unit's first, the moving literals from its entry, those of host
- * code from the module's base, and the lookup table's literal is zero.  A
- * moving field is its difference from the entry too, and the halves loaded
- * from it are zero, made from it again when the record is read.  So one
- * unit's records are the same bytes in every process, and those of a unit
- * that moves wherever its page is.  Its entry's RIP and hflags are its
- * key's, for the reader to give; so is a checksum, for the record's keeper.
+ * code from the module's base.  A moving field is its difference from the
+ * entry too, and the halves loaded from it are zero, made from it again
+ * when the record is read.  So one unit's records are the same bytes in
+ * every process, and those of a unit that moves wherever its page is.  Its
+ * entry's RIP and hflags are its key's, for the reader to give; so is a
+ * checksum, for the record's keeper.
  */
 
 /* At most this many bytes for V's record. */

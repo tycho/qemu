@@ -419,11 +419,9 @@ G_NORETURN void xtd_corpus_tool(CPUX86State *env, const char *file);
 
 /*
  * The lookup table units index (CH-105-design §7): 2^XTD_LUT_BITS entries
- * of {guest RIP, host entry}, at XTD_LUT_BASE, aligned to its size.  Set
- * before the first build.
+ * of {guest RIP, host entry}, at env's direct_lut, aligned to its size.
  */
 #define XTD_LUT_BITS    18
-extern uint64_t xtd_lut_base;
 
 /*
  * An exit's RIP with this bit set: TCG runs the instruction at the RIP
@@ -513,15 +511,17 @@ bool xtd_may_leave_at(CPUX86State *env, uint32_t hflags, vaddr pc,
                       const uint8_t *bytes, size_t size);
 bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault);
 const uint32_t *xtd_build_code(const int **disp, int *ndisp,
-                               const int **flt, int *nflt, int *lut_at);
+                               const int **flt, int *nflt);
 
 /*
- * Record K: the word of its access, the word of its recovery stub, the
- * instruction's RIP and the flags live into it (CC_* bits' order: C, P, A,
- * Z, S, O as bits 0-5), with XTD_REC_REPLAY where TCG is to run the
- * instruction again before a fault there is raised: an access performing
- * two instructions' (a pair of PUSHes or POPs: the fault may be the
- * second's), or a gather's element (x86 leaves the elements before the
+ * Record K: the word of its access, the word of its recovery stub, which
+ * ends at the fault exit (-1: none, the fault exit itself is entered, with
+ * the instruction's RIP in x10 and all else as at the access), its
+ * instruction (for xtd_build_insn) and the flags live into it (CC_* bits'
+ * order: C, P, A, Z, S, O as bits 0-5), with XTD_REC_REPLAY where TCG is to
+ * run the instruction again before a fault there is raised: an access
+ * performing two instructions' (a pair of PUSHes or POPs: the fault may be
+ * the second's), or a gather's element (x86 leaves the elements before the
  * faulting one loaded).
  */
 #define XTD_REC_REPLAY 0x80
@@ -530,7 +530,7 @@ const uint32_t *xtd_build_code(const int **disp, int *ndisp,
  * operand: x86 raises a fault there as a write's, its read's included.
  */
 #define XTD_REC_RMW 0x40
-void xtd_build_record(int k, int *at, int *stub, vaddr *rip, uint8_t *live);
+void xtd_build_record(int k, int *at, int *stub, int *insn, uint8_t *live);
 void xtd_build_landing(int k, vaddr *rip, int *word);
 /*
  * With xtd_build_linkable, a static exit's stub (polling first if the
@@ -568,10 +568,8 @@ extern int xtd_build_policy;
  * hflags, guest CPU (its features decide decoding), settings,
  * instructions left out (each D on) and answers from IS_JOIN (asked D
  * on), its entry's page and the next both from 4 GiB to 2^47, is the same
- * code with D added to each of them, and its RIPs D more.  The lookup
- * table's literal (xtd_lut_base, the process's) isn't one of them: it is
- * the same in both.  Without the flag, the code is as it always was (no
- * moving literals).
+ * code with D added to each of them, and its RIPs D more.  Without the
+ * flag, the code is as it always was (no moving literals).
  *
  * 32-bit code holds addresses, which the loader rewrites where it puts the
  * image elsewhere.  There the unit is one of the image at xtd_build_image
@@ -597,9 +595,8 @@ const int *xtd_build_moving(int *n, int *pool);
 /*
  * The unit's literals that are addresses of host code, xtd_call_stub's or
  * a helper's (x87's alone), each a 64-bit word pair at a word
- * of this, in order: *N of them.  All else in the code but the lookup
- * table's literal is the same in every process running the same program
- * image.
+ * of this, in order: *N of them.  All else in the code is the same in
+ * every process running the same program image.
  */
 const int *xtd_build_host(int *n);
 /*

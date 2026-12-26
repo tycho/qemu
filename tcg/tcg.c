@@ -410,6 +410,7 @@ bool tcg_direct;
 int tcg_direct_cache = TCG_DIRECT_CACHE_ON;
 bool tcg_direct_stay;
 bool tcg_direct_prefault;
+int tcg_direct_image;
 bool tcg_direct_resident_entry;
 int tcg_direct_checked;
 bool (*tcg_direct_ok)(void);
