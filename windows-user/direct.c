@@ -136,6 +136,7 @@ static uint64_t *xtd_lut;
  */
 #define XTD_TCG         1
 #define XTD_ROUTE_BITS  19
+#define XTD_ROUTE_AREA  8       /* see probe_init */
 #define XTD_ROUTE2_BITS 22
 #define XTD_ROUTES      ((1u << XTD_ROUTE_BITS) + (1u << XTD_ROUTE2_BITS))
 typedef struct XtdRoute {
@@ -327,6 +328,7 @@ static size_t code_place(size_t need)
  * units built under other hflags).
  */
 #define XTD_JOIN_BITS   20
+#define XTD_JOIN_AREA   9
 typedef struct XtdJoin {
     vaddr pc;
     uint32_t unit, word;
@@ -769,14 +771,14 @@ static int xtd_poll_off(void)
  * - the files of each image units are looked up in (the first lookup in
  *   an image queues it), in the order of their pages, the index first;
  * - the code buffer's XTD_PF_WINDOW past what is used, moved on by
- *   publish each XTD_PF_STEP;
- * - the route, join and pending-link tables, whole, when the
- *   XTD_PF_TABLES'th unit is published: hash tables, of which that many
- *   units' entries touch most pages anyway.
+ *   publish each XTD_PF_STEP.
  *
- * It changes no value.  File pages are read, guarded; the code buffer and
- * tables, which the engine writes meanwhile, get atomic adds of 0 in
- * assembly (FEAT_LSE; without it they are left alone): one indivisible
+ * Not the hash tables: a program touches the pages of them its pages of
+ * code have their entries in (probe_init), which are few.
+ *
+ * It changes no value.  File pages are read, guarded; the code buffer,
+ * which the engine writes meanwhile, gets atomic adds of 0 in
+ * assembly (FEAT_LSE; without it it is left alone): one indivisible
  * read-modify-write of the same value, which a racing store lands before
  * or after, and which isn't a C access to race with the engine's.
  *
@@ -785,8 +787,7 @@ static int xtd_poll_off(void)
  * to an allowance that grows with the code published, XTD_PF_FILES_STEP
  * per XTD_PF_STEP from XTD_PF_FILES_BASE up to XTD_PF_FILES_MAX: a
  * process that doesn't run much of an image's cached code doesn't read
- * all its records.  The code window and the tables come before the next
- * chunk.
+ * all its records.  The code window comes before the next chunk.
  *
  * A chunk may overrun the allowance by up to a chunk.
  *
@@ -803,7 +804,6 @@ static int xtd_poll_off(void)
 #define XTD_PF_IMGS         64
 #define XTD_PF_WINDOW       (8 * MiB)
 #define XTD_PF_STEP         (2 * MiB)
-#define XTD_PF_TABLES       1024
 #define XTD_PF_CHUNK        256
 #define XTD_PF_IDLE_MS      50
 #define XTD_PF_FILES_BASE   (8 * MiB)
@@ -820,12 +820,10 @@ static uint64_t xtd_pf_seen;        /* the last image asked for */
 static bool xtd_pf_seen_ok;
 static size_t xtd_pf_code_end;      /* page-aligned, stored with release */
 static size_t xtd_pf_code_next;     /* SIZE_MAX: the helper is off */
-static bool xtd_pf_tables;          /* asked for: stored with release */
 /* The helper's, read with qatomic_read while it may run. */
 static struct {
     uint64_t file_pages, file_bytes, code_pages, ticks;
     uint32_t walked, stale, waits;
-    bool tables;
 } xtd_pf_stats;
 
 /* The helper's own: its walk through the images' files. */
@@ -894,7 +892,7 @@ static unsigned __stdcall prefault_main(void *arg)
     LARGE_INTEGER forever = { .QuadPart = INT64_MIN };
     LARGE_INTEGER slice = { .QuadPart = -XTD_PF_IDLE_MS * 10000LL };
     bool lse = cpuinfo & CPUINFO_LSE;
-    bool tables_done = false, alertable = xt_internal_alertable();
+    bool alertable = xt_internal_alertable();
     size_t code_done = 0;
 
     if (xt_internal_stopping()) {
@@ -909,29 +907,13 @@ static unsigned __stdcall prefault_main(void *arg)
     for (;;) {
         uint32_t nimg = qatomic_load_acquire(&xtd_pf_nimg);
         size_t end = qatomic_load_acquire(&xtd_pf_code_end);
-        bool tables = !tables_done && qatomic_load_acquire(&xtd_pf_tables);
         uint64_t t0 = ticks_now();
 
         /* The process's end: here it holds nothing. */
         if (xt_internal_stopping()) {
             xt_internal_park();
         }
-        if (tables) {
-            if (lse) {
-                size_t pages = ((sizeof(XtdRoute) << XTD_ROUTE_BITS) +
-                                (sizeof(XtdJoin) << XTD_JOIN_BITS) +
-                                (sizeof(uint32_t) << XTD_PEND_BITS)) / 4096;
-
-                pages -= prefault_rw(xtd_routes,
-                                     sizeof(XtdRoute) << XTD_ROUTE_BITS);
-                pages -= prefault_rw(xtd_joins,
-                                     sizeof(XtdJoin) << XTD_JOIN_BITS);
-                pages -= prefault_rw(xtd_pend,
-                                     sizeof(uint32_t) << XTD_PEND_BITS);
-                qatomic_set(&xtd_pf_stats.tables, pages == 0);
-            }
-            tables_done = true;
-        } else if (code_done < end) {
+        if (code_done < end) {
             if (lse) {
                 /* From the first page with nothing in it. */
                 size_t from = ROUND_UP(qatomic_read(&xtd_code_used), 4096);
@@ -994,15 +976,6 @@ static void prefault_code(void)
     NtAlertThread(xtd_pf_thread);
 }
 
-/* The tables asked for: under the lock. */
-static void prefault_tables(void)
-{
-    if (prefault_ready()) {
-        qatomic_store_release(&xtd_pf_tables, true);
-        NtAlertThread(xtd_pf_thread);
-    }
-}
-
 /* Image @id's files to be touched: under the mmap lock. */
 static void prefault_image(uint64_t id)
 {
@@ -1040,8 +1013,8 @@ static bool xtd_ok(void)
         !(cpuinfo & CPUINFO_SHA1)) {
         return false;
     }
-    xtd_code = VirtualAlloc(NULL, XTD_CODE_SIZE, MEM_RESERVE,
-                            PAGE_EXECUTE_READWRITE);
+    /* Executable once committed: see alloc_code_gen_buffer (tcg/region.c). */
+    xtd_code = VirtualAlloc(NULL, XTD_CODE_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     lut = VirtualAlloc(NULL, 32u << XTD_LUT_BITS, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
     xtd_routes = VirtualAlloc(NULL, XTD_ROUTES * sizeof(XtdRoute),
@@ -1255,14 +1228,51 @@ void xt_direct_exit_lean(void)
 }
 #endif
 
+/*
+ * Where a table of 1 << BITS entries by RIP is probed: first near the place
+ * of the RIP in its page's 1 << AREA entries, so that a program's few pages
+ * of code take a few pages of the table, then from a hash of the RIP in
+ * strides.  The areas of dense code fill up whole, many in a row, so each
+ * stride is about 0.618 of the table, which leaves any such run, and
+ * differs with the RIP.  It is odd, so that no entry comes twice.
+ */
+#define XTD_NEAR        4
+#define XTD_PROBES      64
+
+typedef struct XtdProbe {
+    unsigned near_at, far_at, stride, mask;
+} XtdProbe;
+
+static XtdProbe probe_init(vaddr pc, unsigned bits, unsigned area)
+{
+    const uint64_t golden = 0x9e3779b97f4a7c15ull;
+    unsigned n = bits - area;
+    uint64_t page = pc >> TARGET_PAGE_BITS, hash = pc * golden;
+
+    /* Pages next to each other have areas next to each other. */
+    page += (page >> n) * golden >> (64 - n);
+    return (XtdProbe) {
+        .near_at = (page & ((1u << n) - 1)) << area |
+                   (pc & ~TARGET_PAGE_MASK) >> (TARGET_PAGE_BITS - area),
+        .far_at = hash >> (64 - bits),
+        .stride = ((golden >> (64 - bits)) + (hash >> 20 & 0xffe)) | 1,
+        .mask = (1u << bits) - 1,
+    };
+}
+
+static unsigned probe_at(const XtdProbe *p, unsigned i)
+{
+    return (i < XTD_NEAR ? p->near_at + i :
+            p->far_at + (i - XTD_NEAR) * p->stride) & p->mask;
+}
+
 static XtdRoute *route_probe(XtdRoute *tab, unsigned bits, vaddr pc,
                              bool insert)
 {
-    unsigned mask = (1u << bits) - 1;
-    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - bits);
+    XtdProbe at = probe_init(pc, bits, XTD_ROUTE_AREA);
 
-    for (unsigned i = 0; i < 64; i++) {
-        XtdRoute *r = &tab[(h + i) & mask];
+    for (unsigned i = 0; i < XTD_PROBES; i++) {
+        XtdRoute *r = &tab[probe_at(&at, i)];
         vaddr k = qatomic_load_acquire(&r->pc);
 
         if (k == pc) {
@@ -1658,11 +1668,10 @@ static bool recs_room(unsigned n)
 /* A valid unit's join at PC built under HFLAGS (the mmap lock held). */
 static XtdJoin *join_find(vaddr pc, uint32_t hflags)
 {
-    unsigned mask = (1u << XTD_JOIN_BITS) - 1;
-    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_JOIN_BITS);
+    XtdProbe at = probe_init(pc, XTD_JOIN_BITS, XTD_JOIN_AREA);
 
-    for (unsigned i = 0; i < 64; i++) {
-        XtdJoin *j = &xtd_joins[(h + i) & mask];
+    for (unsigned i = 0; i < XTD_PROBES; i++) {
+        XtdJoin *j = &xtd_joins[probe_at(&at, i)];
 
         if (j->pc == 0) {
             return NULL;
@@ -1677,12 +1686,11 @@ static XtdJoin *join_find(vaddr pc, uint32_t hflags)
 
 static void join_add(vaddr pc, uint32_t unit, uint32_t word)
 {
-    unsigned mask = (1u << XTD_JOIN_BITS) - 1;
-    unsigned h = (pc * 0x9e3779b97f4a7c15ull) >> (64 - XTD_JOIN_BITS);
+    XtdProbe at = probe_init(pc, XTD_JOIN_BITS, XTD_JOIN_AREA);
 
-    if (xtd_njoins < (mask + 1) / 4 * 3) {
-        for (unsigned i = 0; i < 64; i++) {
-            XtdJoin *j = &xtd_joins[(h + i) & mask];
+    if (xtd_njoins < (1u << XTD_JOIN_BITS) / 4 * 3) {
+        for (unsigned i = 0; i < XTD_PROBES; i++) {
+            XtdJoin *j = &xtd_joins[probe_at(&at, i)];
 
             if (j->pc == 0) {
                 j->unit = unit;
@@ -2244,9 +2252,6 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     }
     pages_add(xtd_nunits, ui->lo, ui->hi);
     qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
-    if (xtd_nunits == XTD_PF_TABLES) {
-        prefault_tables();
-    }
 
     host = (uintptr_t)dst;
     if (ui->checked) {
@@ -4659,14 +4664,13 @@ void xt_direct_print_stats(void)
         fprintf(stderr, "direct: prefault: images asked %u, walked %u (ended "
                 "by a new snapshot %u), file pages %" PRIu64
                 " (%.1f MB read, waits for the allowance %u), code pages %"
-                PRIu64 ", tables %s, busy %.1f ms\n",
+                PRIu64 ", busy %.1f ms\n",
                 qatomic_read(&xtd_pf_nimg), qatomic_read(&xtd_pf_stats.walked),
                 qatomic_read(&xtd_pf_stats.stale),
                 qatomic_read(&xtd_pf_stats.file_pages),
                 qatomic_read(&xtd_pf_stats.file_bytes) / 1e6,
                 qatomic_read(&xtd_pf_stats.waits),
                 qatomic_read(&xtd_pf_stats.code_pages),
-                qatomic_read(&xtd_pf_stats.tables) ? "touched" : "not touched",
                 qatomic_read(&xtd_pf_stats.ticks) * 1e3 / xtd_cntfrq);
     }
     fprintf(stderr, "direct: building (declines included) %" PRIu64 " ms\n",
