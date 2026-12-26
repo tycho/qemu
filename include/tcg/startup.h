@@ -923,6 +923,17 @@ enum {
 };
 extern int tcg_direct_cache;
 /*
+ * x-direct-image: with x-direct-cache, all the units the files have for an
+ * image made into one file, linked to each other, which is brought in whole
+ * at the first lookup in the image: copied into the code buffer (copy).
+ * Outside the files' fingerprint, like it.
+ */
+enum {
+    TCG_DIRECT_IMAGE_OFF,
+    TCG_DIRECT_IMAGE_COPY,
+};
+extern int tcg_direct_image;
+/*
  * x-direct-exec: with x-direct, whether the direct translator's code runs
  * from cpu_exec's main loop where a lookup finds it (stay, through
  * tcg_foreign_run), or after cpu_exec has returned for it (leave).

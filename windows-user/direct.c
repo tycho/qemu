@@ -58,6 +58,8 @@
 #include "target/i386/tcg/direct/a64.h"
 #include "tcg/host-fpenv.h"
 #include "xtajit.h"
+#include "imgfile.h"
+#include "imgmaker.h"
 #include "unitrec.h"
 #ifdef TARGET_X86_64
 #include "arm64ec.h"
@@ -158,7 +160,9 @@ static uint32_t xtd_route_checked[DIV_ROUND_UP(XTD_ROUTES, 32)];
  * lead into them from (the entry, its landings, its other joins).
  */
 typedef struct XtdRec {
-    uintptr_t at, stub;
+    uint32_t at;            /* the access, from the code buffer's start */
+    uint32_t stub;          /* its recovery stub, the same, or 0: none */
+    uint16_t insn;          /* its instruction: the unit's insn-th */
     uint8_t live;
 } XtdRec;
 typedef struct XtdUnitInfo {
@@ -176,6 +180,7 @@ typedef struct XtdUnitInfo {
      */
     bool resident;
     bool checked;           /* it checks its code (xtd_build_check) */
+    uint16_t image;         /* 1 + the image it came with (xtd_images), or 0 */
     uint64_t sum;           /* checked: tcg_cache_hash64 of [lo, hi) */
     uint32_t in;            /* 1 + the first link into it (xtd_links), or 0 */
     uint32_t acts;          /* activations it began (entered from TCG) */
@@ -186,7 +191,7 @@ typedef struct XtdUnitInfo {
 #define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
 #define XTD_RECS_STEP   (64 * 1024)
 #define XTD_PCS         (16 * 1024 * 1024)
-#define XTD_INS         (32 * 1024 * 1024)
+#define XTD_INS         (64 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
 static unsigned xtd_nunits, xtd_units_max = XTD_UNITS;
 /*
@@ -220,6 +225,60 @@ static unsigned xtd_recs_committed;
 static unsigned xtd_nrecs;
 static vaddr *xtd_pcs;
 static uint16_t *xtd_ins;
+
+/*
+ * Images whose units come from a file (x-direct-image, imgfile.h).  Each
+ * unit is an XtdUnitInfo like any other, but its lists (records,
+ * instructions, the RIPs that lead into it, the links into it) are in
+ * the file's tables, which stay as read: only what changes is noted
+ * elsewhere.  One of these is for one time an image was there: its units
+ * retired, it stays, for the threads still in them, and another is made
+ * if the image comes again.
+ *
+ * All units have their place in the code buffer from the start, but in a
+ * large file (XTD_IMAGE_WHOLE), much of which a program may never run, a
+ * chunk's code comes with the first of them that is entered, and only then
+ * is what they were made from compared with the image.  Until then nothing
+ * leads there: a link between two chunks is a branch while both are there
+ * and the unit it leads to is valid; else its site goes on to the
+ * dispatcher, whose lookup brings the chunk in.
+ */
+typedef struct XtdImage {
+    uint64_t id;
+    vaddr base, end;
+    uint32_t hflags;
+    uint32_t live;          /* its units not retired: 0 if it has no file */
+    uint32_t first;         /* its units: the file's, in order, from here */
+    uint32_t *code;
+    unsigned long *moved;   /* the exits that have a link record: bits */
+    ImgFile f;
+    /* The file, open while there are chunks to come. */
+    const TCGStoreOps *ops;
+    void *fh;
+    uint32_t to_come;
+    bool there[IMGFILE_CHUNKS_MAX];
+    /* Whether code came for an exit of it before it did (link_exits). */
+    bool late[IMGFILE_CHUNKS_MAX];
+    uint8_t *page;          /* XTD_PAGE_*, for each of the file's */
+    uint32_t odd;           /* pages not as in the file, though shared */
+    bool told;              /* a file was asked for in place of this one */
+    /*
+     * The units installed one by one that a new file would have as well,
+     * and at how many one is asked for.
+     */
+    uint32_t single, ask;
+} XtdImage;
+enum { XTD_PAGE_UNSEEN, XTD_PAGE_SAME, XTD_PAGE_CHANGED };
+#define XTD_IMAGES      256
+#define XTD_IMAGE_TRIES 4       /* the times one image is brought in */
+#define XTD_IMAGE_ASK   32
+/*
+ * A file of so many chunks comes at once: reading it takes less than going
+ * back for most of them, one by one, as programs that use such an image do.
+ */
+#define XTD_IMAGE_WHOLE 32
+static XtdImage xtd_images[XTD_IMAGES];
+static unsigned xtd_nimages;
 
 /* Links' records (link_add, below) */
 typedef struct XtdLink {
@@ -301,6 +360,9 @@ static size_t code_place(size_t need)
     size_t at = xtd_code_used, in = at % xtd_seg_size;
     bool begin = !in || in + need > xtd_seg_size;
 
+    if (need > xtd_seg_size - XTD_DISP_SIZE) {
+        return 0;
+    }
     if (begin) {
         at = DIV_ROUND_UP(at, xtd_seg_size) * xtd_seg_size + XTD_DISP_SIZE;
     }
@@ -512,6 +574,12 @@ static struct {
     /* publish's parts, [0] installs, [1] builds: emit, flush, the rest */
     uint64_t pub_ticks[2][3], pub_n[2];
 } xtd_stats;
+/* x-direct-image: images brought in, and why units weren't. */
+static struct {
+    uint32_t n, units, gone, pages, bad, moved, damaged, asked;
+    uint32_t chunks, chunks_in;
+    uint64_t code, tables, ticks, chunk_ticks;
+} xtd_is;
 /* Records the validator refused. */
 static uint64_t xtd_uc_invalid;
 
@@ -1068,6 +1136,9 @@ static bool xtd_ok(void)
     if (getenv("XTCG_DIRECT_TEST_UC")) {
         xtd_test_uc = atoi(getenv("XTCG_DIRECT_TEST_UC"));
     }
+    if (getenv("XTCG_DIRECT_TEST_IMG")) {
+        xt_image_test = atoi(getenv("XTCG_DIRECT_TEST_IMG"));
+    }
     if (getenv("XTCG_DIRECT_TEST_MISS")) {
         xtd_test_miss = atoi(getenv("XTCG_DIRECT_TEST_MISS"));
     }
@@ -1120,7 +1191,6 @@ static bool xtd_ok(void)
         xtd_prof = true;
     }
     xtd_lut = (uint64_t *)ROUND_UP((uintptr_t)lut, 16u << XTD_LUT_BITS);
-    xtd_lut_base = (uintptr_t)xtd_lut;
     {
         uint64_t frq;
 
@@ -1185,7 +1255,7 @@ static bool xtd_ok(void)
     }
     w[8] = a64_ldr_lit(11, 16);         /* out: */
     w[9] = a64_br(11);
-    memcpy(w + 10, &xtd_lut_base, 8);
+    memcpy(w + 10, &xtd_lut, 8);
     {
         /*
          * The x64 module's units leave through the departure to native
@@ -1391,6 +1461,46 @@ static void lut_refill(XtThread *t, XtdRoute *r, vaddr pc)
     qatomic_dec(slot);          /* a release: after the entry's store */
 }
 
+/* The image UI came with, *U which of its units it is, or NULL. */
+static const XtdImage *unit_image(const XtdUnitInfo *ui, uint32_t *u)
+{
+    const XtdImage *m = ui->image ? &xtd_images[ui->image - 1] : NULL;
+
+    *u = m ? ui - xtd_units - m->first : 0;
+    return m;
+}
+
+/*
+ * The next of the RIPs that routes may lead into UI from, its entry's not
+ * always the first: false after the last.  *K is 0 at first.
+ */
+static bool unit_next_pc(const XtdUnitInfo *ui, uint32_t *k, vaddr *pc)
+{
+    uint32_t u;
+    const XtdImage *m = unit_image(ui, &u);
+
+    if (m) {
+        const ImgEnt *e = imgfile_next(&m->f, u, k);
+
+        *pc = e ? m->base + e->rva : 0;
+        return e;
+    }
+    if (*k == ui->npcs) {
+        return false;
+    }
+    *pc = xtd_pcs[ui->pcs + (*k)++];
+    return true;
+}
+
+/* The RIP UI was made for. */
+static vaddr unit_pc(const XtdUnitInfo *ui)
+{
+    uint32_t u;
+    const XtdImage *m = unit_image(ui, &u);
+
+    return m ? m->base + m->f.unit[u].rva : xtd_pcs[ui->pcs];
+}
+
 /*
  * Empty the entries that lead into UI: {0, the miss path}.  An entry is
  * set only for a RIP whose route leads into a unit, and every such RIP is
@@ -1398,6 +1508,9 @@ static void lut_refill(XtThread *t, XtdRoute *r, vaddr pc)
  */
 static void lut_clear_unit(const XtdUnitInfo *ui)
 {
+    uint32_t k = 0;
+    vaddr pc;
+
     /* The routes into UI changed first: wait out the refills (lut_refill). */
     smp_mb();
     for (unsigned i = 0; i < XTD_REFILL_SLOTS; i++) {
@@ -1405,8 +1518,7 @@ static void lut_clear_unit(const XtdUnitInfo *ui)
             cpu_relax();
         }
     }
-    for (unsigned k = 0; k < ui->npcs; k++) {
-        vaddr pc = xtd_pcs[ui->pcs + k];
+    while (unit_next_pc(ui, &k, &pc)) {
         uint64_t *e = xtd_lut + 2 * (pc & ((1u << XTD_LUT_BITS) - 1));
         uintptr_t h = qatomic_read(&e[1]);
 
@@ -1704,14 +1816,79 @@ static void join_add(vaddr pc, uint32_t unit, uint32_t word)
     xtd_stats.joins_full++;
 }
 
-/* Whether UI has an instruction at PC (its list kept, if room was). */
+/* The image with units that covers PC, or NULL (the mmap lock held). */
+static XtdImage *image_at(vaddr pc)
+{
+    static XtdImage *last;
+
+    if (last && last->live && pc >= last->base && pc < last->end) {
+        return last;
+    }
+    for (unsigned i = 0; i < xtd_nimages; i++) {
+        XtdImage *m = &xtd_images[i];
+
+        if (m->live && pc >= m->base && pc < m->end) {
+            last = m;
+            return m;
+        }
+    }
+    return NULL;
+}
+
+static void image_chunks(XtdImage *m, uint32_t k, uint32_t n);
+
+/* Whether M's chunk with WORD is there, brought in if it isn't and BRING. */
+static bool image_there(XtdImage *m, uint32_t word, bool bring)
+{
+    uint32_t k = word >> IMGFILE_CHUNK_BITS;
+
+    if (!m->there[k] && bring) {
+        image_chunks(m, k, 1);
+    }
+    return m->there[k];
+}
+
+/*
+ * The valid unit built under HFLAGS that can be entered at PC, its *WORD, or
+ * NULL: one with a join there, or an image's (the mmap lock held).
+ */
+static XtdUnitInfo *enter_at(vaddr pc, uint32_t hflags, bool bring,
+                             uint32_t *word)
+{
+    XtdJoin *j = join_find(pc, hflags);
+    XtdImage *m;
+    const ImgEnt *e;
+    int u;
+
+    if (j) {
+        *word = j->word;
+        return &xtd_units[j->unit];
+    }
+    m = image_at(pc);
+    e = m && m->hflags == hflags ? imgfile_ent(&m->f, pc - m->base) : NULL;
+    u = e ? imgfile_unit(&m->f, e->word) : -1;
+    if (u < 0 || xtd_units[m->first + u].retired ||
+        !image_there(m, e->word, bring) || xtd_units[m->first + u].retired) {
+        return NULL;
+    }
+    *word = e->word - m->f.unit[u].word;
+    return &xtd_units[m->first + u];
+}
+
+/* Whether UI has an instruction at PC. */
 static bool unit_holds(const XtdUnitInfo *ui, vaddr pc)
 {
     const uint16_t *v = xtd_ins + ui->ins;
     unsigned a = 0, b = ui->nins;
+    const XtdImage *m;
+    uint32_t u;
 
     if (pc < ui->lo || pc >= ui->hi) {
         return false;
+    }
+    m = unit_image(ui, &u);
+    if (m) {
+        return imgfile_holds(&m->f, u, pc - m->base);
     }
     while (a < b) {
         unsigned m = (a + b) / 2;
@@ -1734,12 +1911,13 @@ static bool unit_holds(const XtdUnitInfo *ui, vaddr pc)
  */
 static bool join_query(vaddr pc, vaddr entry, bool *holds)
 {
-    XtdJoin *j = join_find(pc, xtd_build_hflags);
+    uint32_t word;
+    XtdUnitInfo *ui = enter_at(pc, xtd_build_hflags, true, &word);
 
-    if (j) {
-        *holds = unit_holds(&xtd_units[j->unit], entry);
+    if (ui) {
+        *holds = unit_holds(ui, entry);
     }
-    return j != NULL;
+    return ui != NULL;
 }
 
 /*
@@ -1861,6 +2039,40 @@ static bool link_add(uint32_t *site, uint32_t owner, vaddr rip,
  */
 static uintptr_t link_host(vaddr rip, uint32_t hflags, XtdSync *y);
 
+/*
+ * The exits to RIP in its image's file pointed at HOST, in unit V, those
+ * that have no record of their own yet.  From then on they do.
+ */
+static void link_exits(vaddr rip, uintptr_t host, const XtdUnitInfo *v,
+                       XtdSync *y)
+{
+    XtdImage *m = image_at(rip);
+    const ImgExit *x;
+    uint32_t n;
+
+    if (!m || !same_seg(m->code, host)) {
+        return;
+    }
+    x = imgfile_exits(&m->f, rip - m->base, &n);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t k = x + i - m->f.exit, site = x[i].site;
+        int u = imgfile_unit(&m->f, site);
+
+        if (!image_there(m, site, false)) {
+            m->late[site >> IMGFILE_CHUNK_BITS] = true;
+            continue;
+        }
+        if (u < 0 || imgfile_unit(&m->f, site + 1) != u ||
+            xtd_units[m->first + u].retired || test_bit(k, m->moved) ||
+            !link_add(m->code + site, m->first + u, rip, v - xtd_units)) {
+            continue;
+        }
+        set_bit(k, m->moved);
+        link_point(y, m->code + site, host);
+        xtd_stats.links_published++;
+    }
+}
+
 /* Pending links to RIP pointed at HOST, the code just routed there. */
 static void link_pending(vaddr rip, uintptr_t host, XtdSync *y)
 {
@@ -1892,33 +2104,71 @@ static void link_pending(vaddr rip, uintptr_t host, XtdSync *y)
         v->in = l - xtd_links + 1;
         xtd_stats.links_published++;
     }
+    link_exits(rip, host, v, y);
+}
+
+/*
+ * R, the route of RIP, which has none, led into the valid unit that can be
+ * entered there, if there is one: its code, or 0.
+ */
+static uintptr_t route_enter(XtdRoute *r, vaddr rip, uint32_t hflags,
+                             bool bring, XtdSync *y)
+{
+    uint32_t word;
+    XtdUnitInfo *ui = enter_at(rip, hflags, bring, &word);
+    uintptr_t host;
+
+    r = ui && !r ? route_find(rip, true) : r;
+    if (!ui || !r) {
+        return 0;
+    }
+    host = ui->start + 4 * (uintptr_t)word;
+    qatomic_store_release(&r->host, host);
+    lut_set(rip, host);
+    xtd_stats.join_entries++;
+    if (xtd_link) {
+        link_pending(rip, host, y);
+    }
+    return host;
 }
 
 static uintptr_t link_host(vaddr rip, uint32_t hflags, XtdSync *y)
 {
     XtdRoute *r = route_find(rip, false);
     uintptr_t host = r ? qatomic_read(&r->host) : 0;
-    XtdJoin *j;
 
-    if (host > XTD_TCG) {
-        return host;
-    }
-    j = host ? NULL : join_find(rip, hflags);
-    r = j ? route_find(rip, true) : NULL;
-    if (!r) {
-        return 0;
-    }
-    host = xtd_units[j->unit].start + 4 * (uintptr_t)j->word;
-    qatomic_store_release(&r->host, host);
-    lut_set(rip, host);
-    xtd_stats.join_entries++;
-    link_pending(rip, host, y);
-    return host;
+    return host > XTD_TCG ? host : host ? 0
+           : route_enter(r, rip, hflags, false, y);
 }
 
-/* UI's incoming links back to the dispatcher, pending again. */
+/*
+ * UI's incoming links back to the dispatcher, pending again: for one that
+ * came with an image, those in the file too, which then have records.  It
+ * is retired next, so this is once.
+ */
 static void unlink_unit(XtdUnitInfo *ui, XtdSync *y)
 {
+    uint32_t u, n;
+    const XtdImage *m = unit_image(ui, &u);
+    const ImgLink *l = m ? imgfile_links(&m->f, m->f.unit[u].word,
+                                         m->f.unit[u].words, &n) : NULL;
+
+    for (uint32_t i = 0; l && i < n; i++) {
+        uint32_t site = l[i].site;
+        int o = imgfile_unit(&m->f, site);
+
+        /* A chunk to come finds it retired. */
+        if (o < 0 || imgfile_unit(&m->f, site + 1) != o ||
+            !m->there[site >> IMGFILE_CHUNK_BITS]) {
+            continue;
+        }
+        link_point(y, m->code + site, (uintptr_t)(m->code + site + 1));
+        if (!xtd_units[m->first + o].retired) {
+            link_add(m->code + site, m->first + o,
+                     m->base + m->f.ent[l[i].ent].rva, XTD_UNLINKED);
+        }
+        xtd_stats.unlinks++;
+    }
     while (ui->in) {
         XtdLink *l = &xtd_links[ui->in - 1];
         uint32_t *head = pend_bucket(l->rip);
@@ -1954,7 +2204,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     int nmov, pool, nhost;
     const int *mov = xtd_build_moving(&nmov, &pool);
     const int *hosts = xtd_build_host(&nhost);
-    size_t need32 = b->nlink + 2 * b->nrec + b->nland + b->njoin + nmov +
+    size_t need32 = b->nlink + 4 * b->nrec + b->nland + b->njoin + nmov +
                     nhost + b->nfield + 2 * b->nhalf;
     size_t need64 = b->nlink + b->insns + b->nland + b->njoin;
     size_t need8 = 16 * (size_t)b->insns + b->nrec;
@@ -1989,8 +2239,7 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     v->nlink = b->nlink;
     v->nstop_unit = b->nstop_unit;
     v->nkept = b->nkept;
-    v->code = xtd_build_code(&v->disp_at, &v->ndisp, &v->flt_at, &v->nflt,
-                             &v->lut_at);
+    v->code = xtd_build_code(&v->disp_at, &v->ndisp, &v->flt_at, &v->nflt);
     w32 = i32;
     w64 = u64;
     w8 = u8;
@@ -2024,17 +2273,23 @@ static void view_built(XtdUnitView *v, const XtdBuild *b, vaddr pc,
     }
     v->nbytes = w8 - v->bytes;
     v->rec_at = w32;
-    v->rec_stub = w32 + b->nrec;
+    v->rec_insn = w32 + b->nrec;
+    v->stub_rec = w32 + 2 * b->nrec;
+    v->stub_word = w32 + 3 * b->nrec;
     v->rec_live = w8;
+    v->nstub = 0;
     for (int k = 0; k < b->nrec; k++) {
-        int at, stub;
-        vaddr rip;
+        int at, stub, insn;
 
-        xtd_build_record(k, &at, &stub, &rip, w8++);
+        xtd_build_record(k, &at, &stub, &insn, w8++);
         w32[k] = at;
-        w32[b->nrec + k] = stub;
+        w32[b->nrec + k] = insn;
+        if (stub >= 0) {
+            w32[2 * b->nrec + v->nstub] = k;
+            w32[3 * b->nrec + v->nstub++] = stub;
+        }
     }
-    w32 += 2 * b->nrec;
+    w32 += 4 * b->nrec;
     v->land_rip = w64;
     v->land_word = w32;
     for (int k = 0; k < b->nland; k++) {
@@ -2095,10 +2350,6 @@ static bool view_emit(uint32_t *dst, const XtdUnitView *v)
         }
         dst[at] = a64_b(d);
     }
-    if (v->lut_at >= 0) {
-        dst[v->lut_at] = (uint32_t)xtd_lut_base;
-        dst[v->lut_at + 1] = (uint32_t)(xtd_lut_base >> 32);
-    }
     for (int k = 0; k < v->nhost; k++) {
         unitrec_lit_add(dst + v->host_at[k], v->host_base);
     }
@@ -2135,6 +2386,17 @@ static void pages_add(uint32_t i, vaddr lo, vaddr hi)
     }
 }
 
+/* Unit I, UI, in unit_at's index: after those before it. */
+static void grain_add(const XtdUnitInfo *ui, uint32_t i)
+{
+    for (size_t g = (ui->start - (uintptr_t)xtd_code) >> XTD_GRAIN_SHIFT;
+         g <= (ui->end - 1 - (uintptr_t)xtd_code) >> XTD_GRAIN_SHIFT; g++) {
+        if (!xtd_grain[g]) {
+            qatomic_set(&xtd_grain[g], i + 1);
+        }
+    }
+}
+
 /*
  * Publish unit V for route R (the mmap lock held): placed, linked, its
  * records, landings and joins listed.  Its entry, or XTD_TCG if there is
@@ -2160,7 +2422,9 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
                  (xtd_nunits + 1) * sizeof(*xtd_units), PAGE_READWRITE) ||
         !grow_to(&xtd_pcs_grow, xtd_pcs,
                  (xtd_npcs + 1 + v->nland + v->njoin) * sizeof(*xtd_pcs),
-                 PAGE_READWRITE)) {
+                 PAGE_READWRITE) ||
+        !grow_to(&xtd_ins_grow, xtd_ins,
+                 (xtd_nins + v->insns) * sizeof(*xtd_ins), PAGE_READWRITE)) {
         xtd_stats.full++;
         route_tcg(r, 0, XTD_END_FULL);
         return XTD_TCG;
@@ -2214,18 +2478,15 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     ui->pcs = xtd_npcs;
     ui->npcs = 1;
     ui->ins = xtd_nins;
-    ui->nins = 0;
-    if (v->hi - v->lo <= UINT16_MAX &&
-        grow_to(&xtd_ins_grow, xtd_ins,
-                (xtd_nins + v->insns) * sizeof(*xtd_ins), PAGE_READWRITE)) {
-        for (int k = 0; k < v->insns; k++) {
-            xtd_ins[xtd_nins + k] = v->insn[k] - v->lo;
-        }
-        ui->nins = v->insns;
-        xtd_nins += v->insns;
+    ui->nins = v->insns;
+    g_assert(v->hi - v->lo <= UINT16_MAX);
+    for (int k = 0; k < v->insns; k++) {
+        xtd_ins[xtd_nins + k] = v->insn[k] - v->lo;
     }
+    xtd_nins += v->insns;
     ui->hflags = v->hflags;
     ui->x87 = v->x87;
+    ui->image = 0;
     ui->retired = false;
     ui->resident = false;
     ui->checked = xtd_build_check;
@@ -2235,21 +2496,20 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
     for (int k = 0; k < v->nrec; k++) {
         XtdRec *rc = &xtd_recs[xtd_nrecs + k];
 
-        rc->at = (uintptr_t)(dst + v->rec_at[k]);
-        rc->stub = (uintptr_t)(dst + v->rec_stub[k]);
+        rc->at = at + 4 * v->rec_at[k];
+        rc->stub = 0;
+        rc->insn = v->rec_insn[k];
         rc->live = v->rec_live[k];
+    }
+    for (int k = 0; k < v->nstub; k++) {
+        xtd_recs[xtd_nrecs + v->stub_rec[k]].stub = at + 4 * v->stub_word[k];
     }
     xtd_nrecs += v->nrec;
     if (xtd_map && b) {
         map_unit(dst, b, pc);
     }
     xtd_pcs[xtd_npcs++] = pc;
-    for (size_t g = (ui->start - (uintptr_t)xtd_code) >> XTD_GRAIN_SHIFT;
-         g <= (ui->end - 1 - (uintptr_t)xtd_code) >> XTD_GRAIN_SHIFT; g++) {
-        if (!xtd_grain[g]) {
-            qatomic_set(&xtd_grain[g], xtd_nunits + 1);
-        }
-    }
+    grain_add(ui, xtd_nunits);
     pages_add(xtd_nunits, ui->lo, ui->hi);
     qatomic_store_release(&xtd_nunits, xtd_nunits + 1);
 
@@ -2316,7 +2576,6 @@ static uint64_t own_size(void)
 }
 
 /* Units' lists unpacked from records take at most this. */
-#define XTD_UREC_ROOM (256 * KiB)
 
 /*
  * The record of V (unitrec.h) into *BUF (grown as needed, *CAP its size):
@@ -2333,9 +2592,8 @@ static size_t urec_pack(const XtdUnitView *v, uint8_t **buf, size_t *cap)
     return unitrec_pack(v, own_base(), *buf);
 }
 
-/* unitrec_unpack in this module, ROOM of XTD_UREC_ROOM bytes. */
-static bool urec_unpack(const uint8_t *rec, size_t len, vaddr pc,
-                        uint32_t hflags, void *room, XtdUnitView *v)
+bool xt_unit_unpack(const uint8_t *rec, size_t len, vaddr pc, uint32_t hflags,
+                    void *room, XtdUnitView *v)
 {
     return unitrec_unpack(rec, len, pc, hflags, own_base(), own_size(), room,
                           XTD_UREC_ROOM, v);
@@ -2363,7 +2621,7 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v)
     if (xtd_test_rt == 2) {
         a[n - 1] ^= 1;
     }
-    if (!urec_unpack(a, n - (xtd_test_rt == 3), v->pc, v->hflags, room,
+    if (!xt_unit_unpack(a, n - (xtd_test_rt == 3), v->pc, v->hflags, room,
                      &w)) {
         xtd_stats.rt_refused++;
         return 0;
@@ -2548,7 +2806,7 @@ static int ucache_valid(const void *e)
         return TCG_CACHE_V_KEY;
     }
     t0 = ticks_now();
-    ok = urec_unpack(rec, len, xtd_uc_hit.pc, env->flags, xtd_uc_hit.room,
+    ok = xt_unit_unpack(rec, len, xtd_uc_hit.pc, env->flags, xtd_uc_hit.room,
                      &xtd_uc_hit.v) &&
          xtd_uc_hit.v.c32 == hflags_c32(env->flags);
     xtd_stats.uc_unpack_ticks += ticks_now() - t0;
@@ -2566,6 +2824,436 @@ static bool ucache_page(vaddr p, const TCGCacheImage *img)
 
     return page_eligible(p) && tcg_cache_host->page_image(p, &im) &&
            im.id == img->id && im.base == img->base;
+}
+
+int xt_image_test;
+
+/* The slot of IMG as it is there now, or NULL. */
+static XtdImage *image_slot(const TCGCacheImage *img)
+{
+    for (unsigned i = xtd_nimages; i-- > 0;) {
+        XtdImage *m = &xtd_images[i];
+
+        if (m->id == img->id && m->base == img->base) {
+            /* With units, once, and now none: it went, and came again. */
+            return m->f.nunit && !m->live ? NULL : m;
+        }
+    }
+    return NULL;
+}
+
+/* A field across two pages, of the image at *OPAQUE. */
+static bool image_field(void *opaque, uint32_t rva, void *to)
+{
+    return xt_code_read(to, *(const vaddr *)opaque + rva, 4);
+}
+
+/*
+ * The pages of [RVA, END) that units of M's file were made from, in *IMG as
+ * it is there, each looked at once: how many of them have changed or aren't
+ * eligible.
+ */
+static uint32_t image_pages(XtdImage *m, const TCGCacheImage *img,
+                            uint32_t rva, uint32_t end)
+{
+    static uint8_t bytes[TARGET_PAGE_SIZE];
+    uint32_t n = 0;
+
+    for (uint32_t k = imgfile_page_from(&m->f, rva);
+         k < m->f.npage && m->f.page[k].rva < end; k++) {
+        vaddr page = m->base + m->f.page[k].rva;
+        bool bad;
+
+        if (m->page[k] != XTD_PAGE_UNSEEN) {
+            n += m->page[k] == XTD_PAGE_CHANGED;
+            continue;
+        }
+        /* What is known of an image's pages comes as they are first run. */
+        if (!(page_get_flags(page) & PAGE_VALID)) {
+            page_refresh_flags(page, MMU_INST_FETCH);
+        }
+        bad = !ucache_page(page, img) ||
+              !xt_code_read(bytes, page, TARGET_PAGE_SIZE);
+        if (!bad && !imgfile_page(&m->f, k, bytes, m->base - m->f.h.base,
+                                  image_field, (void *)&m->base)) {
+            bad = true;
+            m->odd += xt_page_shared(page);
+        }
+        bad = bad || (xt_image_test & XT_IMAGE_TEST_PAGES &&
+                      (m->f.page[k].rva >> TARGET_PAGE_BITS) * 0x9e3779b1u
+                      >> 28 == 0);
+        m->page[k] = bad ? XTD_PAGE_CHANGED : XTD_PAGE_SAME;
+        xtd_is.pages++;
+        xtd_is.bad += bad;
+        n += bad;
+    }
+    return n;
+}
+
+/* Whether unit U of M is on a page that changed (if PAGES), or declined. */
+static bool image_unit_bad(const XtdImage *m, uint32_t u, bool pages)
+{
+    uint32_t lo, hi;
+
+    imgfile_span(&m->f, u, &lo, &hi);
+    for (unsigned i = 0; i < xtd_ndeclined; i++) {
+        if (xtd_declined[i] >= m->base + lo && xtd_declined[i] < m->base + hi) {
+            return true;
+        }
+    }
+    /* A page it covers without an instruction there has none here. */
+    for (uint32_t k = pages ? imgfile_page_from(&m->f, lo & TARGET_PAGE_MASK)
+                            : m->f.npage;
+         k < m->f.npage && m->f.page[k].rva < hi; k++) {
+        if (m->page[k] == XTD_PAGE_CHANGED) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* M's file is needed no more. */
+static void image_close(XtdImage *m)
+{
+    if (m->fh) {
+        m->ops->close(m->fh);
+        m->fh = NULL;
+    }
+}
+
+static void unit_retired(XtdUnitInfo *ui)
+{
+    ui->retired = true;
+    if (ui->image && !--xtd_images[ui->image - 1].live) {
+        image_close(&xtd_images[ui->image - 1]);
+    }
+}
+
+static void code_flush(void *at, size_t size)
+{
+    if (qemu_icache_batch) {
+        flush_idcache_range((uintptr_t)at, (uintptr_t)at, size);
+    } else {
+        FlushInstructionCache(GetCurrentProcess(), at, size);
+    }
+}
+
+/*
+ * The word SITE of M's code, a link or an exit to RIP, pointed at the code
+ * RIP's route leads to, with a record of it.  If there is none, it goes on
+ * to the dispatcher, with a record if PENDING.
+ */
+static void image_site(XtdImage *m, uint32_t site, vaddr rip, bool pending,
+                       XtdSync *y)
+{
+    XtdRoute *r = route_find(rip, false);
+    uintptr_t host = r ? qatomic_read(&r->host) : 0;
+    XtdUnitInfo *v = host > XTD_TCG && same_seg(m->code, host) ? unit_at(host)
+                                                              : NULL;
+    int u = v || pending ? imgfile_unit(&m->f, site) : -1;
+
+    if (u >= 0 && v &&
+        link_add(m->code + site, m->first + u, rip, v - xtd_units)) {
+        link_point(y, m->code + site, host);
+        return;
+    }
+    link_point(y, m->code + site, (uintptr_t)(m->code + site + 1));
+    if (u >= 0 && pending) {
+        link_add(m->code + site, m->first + u, rip, XTD_UNLINKED);
+    }
+}
+
+/*
+ * M's N chunks from K on read to their places, their units compared with the
+ * image as it is now, and their links set right: those to and from chunks
+ * that are there.  Nothing led to their code before (XtdImage), so that no
+ * thread is in it.
+ */
+static void image_chunks(XtdImage *m, uint32_t k, uint32_t n)
+{
+    const ImgFile *f = &m->f;
+    const ImgChunk *c = &f->chunk[k], *past = c + n;
+    const TCGCacheImage img = { m->id, m->base, m->end - m->base };
+    const uint32_t first = c->unit, end = past->unit;
+    const uint32_t word = k * IMGFILE_CHUNK;
+    const uint32_t words = MIN(n * IMGFILE_CHUNK,
+                               f->h.code_size / 4 - word);
+    uint64_t t0 = ticks_now();
+    bool ok = m->fh, damaged = false, late = false;
+    uint32_t cold = past->at - c->at, nbad = 0, nlink;
+    XtdSync y = { 0 };
+    const ImgLink *l;
+
+    ok = ok && m->ops->read(m->fh, (void *)(f->cold + c->at), cold,
+                            f->h.cold_at + c->at) &&
+         m->ops->read(m->fh, m->code + word, 4 * (size_t)words,
+                      f->h.code_at + 4 * (uint64_t)word);
+    for (uint32_t i = k; i < k + n; i++) {
+        damaged = damaged || (ok && !imgfile_chunk(f, i, m->code));
+        late |= m->late[i];
+    }
+    ok = ok && !damaged;
+    xtd_is.tables += cold;
+    xtd_is.code += 4 * (size_t)words;
+    xtd_is.chunks_in += n;
+    m->to_come -= n;
+    if (!m->to_come) {
+        image_close(m);
+    }
+    if (ok) {
+        for (uint32_t i = k; i < k + n; i++) {
+            imgfile_move(f, i, m->code, m->base - f->h.base);
+        }
+        /* A unit is on the page it is entered on, and at most one more. */
+        nbad = image_pages(m, &img, f->unit[first].rva & TARGET_PAGE_MASK,
+                           (f->unit[end - 1].rva & TARGET_PAGE_MASK) +
+                           2 * TARGET_PAGE_SIZE);
+        /* With all there, and all valid, they are as they should be. */
+        for (uint32_t i = c->site;
+             i < past->site && (n < f->nchunk || m->live != f->nunit); i++) {
+            const ImgEnt *e;
+
+            l = &f->link[f->site[i]];
+            e = &f->ent[l->ent];
+            if (l->site - word >= words ||
+                (l->site + 1) % IMGFILE_CHUNK == 0) {
+                continue;
+            }
+            if (m->live != f->nunit) {
+                int u = imgfile_unit(f, e->word);
+
+                if (u >= 0 && xtd_units[m->first + u].retired) {
+                    image_site(m, l->site, m->base + e->rva, true, &y);
+                    continue;
+                }
+            }
+            if (e->word - word >= words &&
+                !m->there[e->word >> IMGFILE_CHUNK_BITS]) {
+                link_point(&y, m->code + l->site,
+                           (uintptr_t)(m->code + l->site + 1));
+            }
+        }
+        memset(m->there + k, true, n);
+    }
+    for (uint32_t u = first; u < end && (!ok || nbad || xtd_ndeclined); u++) {
+        XtdUnitInfo *ui = &xtd_units[m->first + u];
+
+        if (!ui->retired && (!ok || image_unit_bad(m, u, nbad))) {
+            unlink_unit(ui, &y);
+            unit_retired(ui);
+            xtd_is.gone++;
+        }
+    }
+    if (ok) {
+        for (uint32_t i = c->out; late && i < past->out; i++) {
+            const ImgExit *x = &f->exit[f->out[i]];
+            vaddr rip = m->base + x->rva;
+            XtdRoute *r = route_find(rip, false);
+
+            if (r && qatomic_read(&r->host) > XTD_TCG &&
+                x->site - word < words && (x->site + 1) % IMGFILE_CHUNK) {
+                uint32_t had = xtd_nlinks;
+
+                image_site(m, x->site, rip, false, &y);
+                if (xtd_nlinks != had) {
+                    set_bit(f->out[i], m->moved);
+                }
+            }
+        }
+        code_flush(m->code + word, 4 * (size_t)words);
+        /* The code is there to be run: the links into it from the others. */
+        l = imgfile_links(f, word, words, &nlink);
+        for (uint32_t i = 0, u = first; n < f->nchunk && i < nlink; i++) {
+            uint32_t to = f->ent[l[i].ent].word, site = l[i].site;
+
+            while (u + 1 < end && f->unit[u + 1].word <= to) {
+                u++;
+            }
+            if (site - word >= words &&
+                m->there[site >> IMGFILE_CHUNK_BITS] &&
+                !xtd_units[m->first + u].retired) {
+                link_point(&y, m->code + site, (uintptr_t)(m->code + to));
+            }
+        }
+    }
+    link_sync(&y, true);
+    if (!m->told && (damaged || m->odd > f->npage / 8)) {
+        /*
+         * Damaged, or it has the image's own bytes otherwise: what was taken
+         * for an address there may not be.
+         */
+        m->told = true;
+        m->ask = UINT32_MAX;
+        xtd_is.damaged++;
+        xt_image_ask(&img, m->hflags, XT_IMAGE_DAMAGED);
+    }
+    xtd_is.chunk_ticks += ticks_now() - t0;
+}
+
+/*
+ * IMG's file FH, of SIZE bytes, brought in for M: its tables read, and its
+ * units given their places.  Then FH is M's; else false, and M->ask 0 if the
+ * file is damaged.
+ */
+static bool image_load(XtdImage *m, const TCGCacheImage *img,
+                       const TCGStoreOps *ops, void *fh, uint64_t size)
+{
+    const size_t lead = IMGFILE_LEAD;
+    uint32_t n = xtd_nunits;
+    size_t need, at, room;
+    uint8_t *to, *tab;
+    ImgHdr h;
+
+    QEMU_BUILD_BUG_ON(IMGFILE_LEAD != XTD_DISP_SIZE);
+    if (size < sizeof(h) || !ops->read(fh, &h, sizeof(h), 0) ||
+        !imgfile_head(&h, size, tcg_cache_fingerprint, img->id)) {
+        m->ask = 0;
+        return false;
+    }
+    if (h.hflags != m->hflags || h.image_size > img->size ||
+        xtd_out - (uintptr_t)xtd_code != IMGFILE_OUT) {
+        /* One with more units may take its place. */
+        m->ask = XTD_IMAGE_ASK;
+        return false;
+    }
+    /* The chunks' own tables after the others: memory once they come. */
+    room = ROUND_UP((size_t)h.tab_size, 64);
+    tab = VirtualAlloc(NULL, room + h.cold_size, MEM_RESERVE | MEM_COMMIT,
+                       PAGE_READWRITE);
+    if (!tab) {
+        return false;
+    }
+    if (!ops->read(fh, tab, h.tab_size, h.tab_at) ||
+        !imgfile_tables(&m->f, &h, tab, tab + room)) {
+        m->ask = 0;
+        goto fail;
+    }
+    if (m->f.nunit > xtd_units_max - n ||
+        !grow_to(&xtd_units_grow, xtd_units,
+                 (n + m->f.nunit) * sizeof(*xtd_units), PAGE_READWRITE)) {
+        goto fail;
+    }
+    need = lead + ROUND_UP(h.code_size, 16);
+    at = code_place(need);
+    if (!at) {
+        goto fail;
+    }
+    to = xtd_code + at;
+    m->code = (uint32_t *)(to + lead);
+    /* From here it is taken. */
+    memcpy(to, xtd_code, lead);
+    code_flush(to, lead);
+    xtd_is.moved += m->base != h.base;
+    qatomic_store_release(&xtd_code_used, at + need);
+    if (xtd_code_used >= xtd_pf_code_next) {
+        prefault_code();
+    }
+    m->ops = ops;
+    m->fh = fh;
+    m->first = n;
+    m->to_come = m->f.nchunk;
+    m->moved = bitmap_new(m->f.nexit + 1);
+    m->page = g_malloc0(m->f.npage);
+    for (uint32_t u = 0; u < m->f.nunit; u++) {
+        const ImgUnit *v = &m->f.unit[u];
+        XtdUnitInfo *ui = &xtd_units[n + u];
+        uint32_t lo, hi;
+
+        imgfile_span(&m->f, u, &lo, &hi);
+        *ui = (XtdUnitInfo) {
+            .start = (uintptr_t)(m->code + v->word),
+            .end = (uintptr_t)(m->code + v->word + v->words),
+            .lo = m->base + lo, .hi = m->base + hi, .hflags = m->hflags,
+            .image = m - xtd_images + 1,
+        };
+        grain_add(ui, n + u);
+        pages_add(n + u, ui->lo, ui->hi);
+    }
+    m->live = m->f.nunit;
+    qatomic_store_release(&xtd_nunits, n + m->f.nunit);
+    m->ask = h.left + MAX(XTD_IMAGE_ASK, m->f.nunit / 16);
+    xtd_is.units += m->f.nunit;
+    xtd_is.chunks += m->f.nchunk;
+    xtd_is.tables += h.tab_size;
+    if (m->f.nchunk <= XTD_IMAGE_WHOLE &&
+        !(xt_image_test & XT_IMAGE_TEST_CHUNKS)) {
+        image_chunks(m, 0, m->f.nchunk);
+    }
+    return true;
+
+fail:
+    VirtualFree(tab, 0, MEM_RELEASE);
+    m->f = (ImgFile) { 0 };
+    return false;
+}
+
+/*
+ * IMG is looked up in for the first time since it is there: its file, if it
+ * has one, brought in, and true if it was.
+ */
+static bool image_meet(const TCGCacheImage *img, uint32_t hflags)
+{
+    XtdImage *m = image_slot(img);
+    uint64_t t0 = ticks_now(), size;
+    unsigned tries = 0;
+    bool there, bad;
+    TCGStoreDir d;
+    void *fh;
+
+    if (m || xtd_nimages == XTD_IMAGES) {
+        return false;
+    }
+    for (unsigned i = 0; i < xtd_nimages; i++) {
+        tries += xtd_images[i].id == img->id && xtd_images[i].f.nunit;
+    }
+    m = &xtd_images[xtd_nimages++];
+    m->id = img->id;
+    m->base = img->base;
+    m->end = img->base + img->size;
+    m->hflags = hflags;
+    m->ask = UINT32_MAX;
+    if (tries == XTD_IMAGE_TRIES || !tcg_cache_files_dir(img->id, &d)) {
+        /* No store yet: nothing to make a file from. */
+        return false;
+    }
+    fh = d.ops->open(d.dir, XT_IMAGE_FILE, false, &size, &bad);
+    there = fh && image_load(m, img, d.ops, fh, size);
+    if (!fh) {
+        m->ask = XTD_IMAGE_ASK;
+    } else if (!there) {
+        d.ops->close(fh);
+    }
+    d.ops->dir_close(d.dir);
+    if (xt_image_test & XT_IMAGE_TEST_SOON && m->ask != UINT32_MAX) {
+        m->ask = MIN(m->ask, 1);
+    }
+    if (!m->ask) {
+        xtd_is.damaged++;
+        m->ask = UINT32_MAX;
+        xt_image_ask(img, hflags, XT_IMAGE_DAMAGED);
+    }
+    xtd_is.n += there;
+    xtd_is.ticks += ticks_now() - t0;
+    return there;
+}
+
+/*
+ * V, of IMG, was installed by itself from the cache's files: a file made now
+ * would have it too, if it is of a kind they have.
+ */
+static void image_single(const TCGCacheImage *img, const XtdUnitView *v)
+{
+    XtdImage *m = image_slot(img);
+
+    if (!m || m->ask == UINT32_MAX || v->x87 || v->nhost || !v->moves ||
+        v->hflags != m->hflags || imgfile_ent(&m->f, v->pc - m->base) ||
+        !xt_page_shared(v->pc & TARGET_PAGE_MASK)) {
+        return;
+    }
+    if (++m->single >= m->ask) {
+        m->ask = UINT32_MAX;
+        xtd_is.asked += xt_image_ask(img, m->hflags, m->f.nunit);
+    }
 }
 
 typedef struct XtdUcUse {
@@ -2625,6 +3313,9 @@ static bool ucache_use(const TCGStoreEnv *env, void *opaque)
     u->t_use += ticks_now() - t0;
     xtd_uc_hit.v.x87 = u->x87;
     u->host = publish(u->r, v, NULL);
+    if (tcg_direct_image && u->img && u->host != XTD_TCG) {
+        image_single(u->img, v);
+    }
     return true;
 }
 
@@ -2662,6 +3353,15 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags,
         id = img.id;
         rva = pc - img.base;
         cs_base = ucache_rel(pc & TARGET_PAGE_MASK, &img) ? 0 : img.base;
+        if (tcg_direct_image && !cs_base && image_meet(&img, hflags)) {
+            XtdSync y = { 0 };
+
+            u.host = route_enter(r, pc, hflags, true, &y);
+            link_sync(&y, true);
+            if (u.host) {
+                return u.host;
+            }
+        }
     } else if (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
         xtd_stats.uc_copy_lookups++;
         if (!ucache_rel(pc & TARGET_PAGE_MASK, NULL)) {
@@ -2692,7 +3392,9 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags,
             return 0;
         }
     } while (!u.host && u.x87 != x87 && (u.x87 = x87));
-    prefault_image(id);
+    if (!image_at(pc)) {
+        prefault_image(id);
+    }
     if (u.host) {
         /* Published, or refused for want of room (routed to TCG). */
         xtd_stats.uc_hits += u.host != XTD_TCG;
@@ -2910,7 +3612,7 @@ static void reloc_check(vaddr pc, const XtdUnitView *v)
         room = g_malloc(XTD_UREC_ROOM);
     }
     if (n == xtd_reloc_n && !memcmp(a, xtd_reloc_buf, n)) {
-        if (urec_unpack(a, n, pc + xtd_reloc_d, v->hflags, room, &w) &&
+        if (xt_unit_unpack(a, n, pc + xtd_reloc_d, v->hflags, room, &w) &&
             urec_pack(&w, &z, &cz) == n && !memcmp(a, z, n)) {
             return;
         }
@@ -2921,7 +3623,7 @@ static void reloc_check(vaddr pc, const XtdUnitView *v)
         }
         return;
     }
-    if (!urec_unpack(a, n, pc + xtd_reloc_d, v->hflags, room, &w)) {
+    if (!xt_unit_unpack(a, n, pc + xtd_reloc_d, v->hflags, room, &w)) {
         xtd_stats.reloc_refused++;
         fprintf(stderr, "direct: relocation test: unit at 0x%" PRIx64
                 " refused 0x%" PRIx64 " on\n", (uint64_t)pc,
@@ -2960,7 +3662,6 @@ static uintptr_t build_unit(XtThread *t, vaddr rip, bool check)
     XtdUnitView v;
     XtdRoute *r;
     XtdBuild b;
-    XtdJoin *j;
     uintptr_t host;
     XtdSync y = { 0 };
     TCGCacheImage img;
@@ -2976,16 +3677,9 @@ static uintptr_t build_unit(XtThread *t, vaddr rip, bool check)
     }
     hflags = env->hflags |
         (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
-    j = slow ? NULL : join_find(pc, hflags);
-    if (j) {
-        host = xtd_units[j->unit].start + 4 * (uintptr_t)j->word;
-        qatomic_store_release(&r->host, host);
-        lut_set(pc, host);
-        xtd_stats.join_entries++;
-        if (xtd_link) {
-            link_pending(pc, host, &y);
-            link_sync(&y, true);
-        }
+    host = slow ? 0 : route_enter(r, pc, hflags, true, &y);
+    if (host) {
+        link_sync(&y, true);
         return host;
     }
     xtd_build_check = check;
@@ -3049,6 +3743,17 @@ static uintptr_t build_unit(XtThread *t, vaddr rip, bool check)
         route_tcg(r, rip, !strcmp(b.why, "entry") ? XTD_END_ENTRY :
                   !strcmp(b.why, "size") ? XTD_END_SIZE : XTD_END_OTHER);
         return XTD_TCG;
+    }
+    /*
+     * Bringing in a chunk of an image, join_query learns what Windows says
+     * of its pages, and maybe of these: a unit on one that may be written
+     * now is not told of it.
+     */
+    for (vaddr p = b.lo & TARGET_PAGE_MASK; p < b.hi && !check;
+         p += TARGET_PAGE_SIZE) {
+        if (!page_eligible(p)) {
+            return XTD_TCG;
+        }
     }
     view_built(&v, &b, pc, hflags, bytes + (b.lo - base));
     v.pc = rip;
@@ -3305,7 +4010,7 @@ static XtdProfEnt *prof_start(XtDirectThread *d, vaddr pc, uintptr_t host,
     }
     d->p_hooks = 0;
     if (ui) {
-        if (host == ui->start && pc == xtd_pcs[ui->pcs]) {
+        if (host == ui->start && pc == unit_pc(ui)) {
             xtd_p.start_entry++;
         } else {
             xtd_p.start_inner++;
@@ -3365,6 +4070,7 @@ static XtDirectThread *direct_thread(XtThread *t)
             abort();
         }
         d->gen = qatomic_read(&xtd_gen) - 1;
+        t->env->direct_lut = (uintptr_t)xtd_lut;
         t->direct = d;
         qatomic_inc(&xtd_stats.threads);
     }
@@ -3426,43 +4132,82 @@ static XtdUnitInfo *unit_at(uintptr_t pc)
     return NULL;
 }
 
-uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
+/*
+ * The record of UI's access at host PC: what is live there, its recovery
+ * stub's address, or 0, and its instruction's RIP.  False if it has none.
+ */
+static bool rec_at(const XtdUnitInfo *ui, uintptr_t pc, uint8_t *live,
+                   uintptr_t *stub, vaddr *rip)
+{
+    uint32_t at = pc - (uintptr_t)xtd_code, u, word;
+    unsigned lo = ui->rec, hi = ui->rec + ui->nrec;
+    const XtdImage *m = unit_image(ui, &u);
+
+    if (m) {
+        const ImgRec *rc = imgfile_rec(&m->f, (uint32_t *)pc - m->code,
+                                       &word);
+
+        if (!rc) {
+            return false;
+        }
+        *live = rc->word_live;
+        *stub = word ? (uintptr_t)(m->code + word) : 0;
+        *rip = m->base + rc->rva;
+        return true;
+    }
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        const XtdRec *rc = &xtd_recs[mid];
+
+        if (at < rc->at) {
+            hi = mid;
+        } else if (at > rc->at) {
+            lo = mid + 1;
+        } else {
+            *live = rc->live;
+            *stub = rc->stub ? (uintptr_t)xtd_code + rc->stub : 0;
+            *rip = ui->lo + xtd_ins[ui->ins + rc->insn];
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * A unit's access faulted: F's context to resume in its recovery stub, or
+ * straight in the fault exit, with the instruction's RIP in x10 as a stub
+ * would leave it.  False if there is no record of the access.
+ */
+bool xt_direct_fault(XtThread *t, XtFault *f)
 {
     XtDirectThread *d = t->direct;
     XtdUnitInfo *ui = unit_at(f->ctx.Pc);
-    unsigned lo, hi;
+    uintptr_t stub;
+    uint8_t live;
+    vaddr rip;
 
-    if (!d || !ui) {
-        return 0;
+    if (!d || !ui || !rec_at(ui, f->ctx.Pc, &live, &stub, &rip)) {
+        return false;
     }
-    lo = ui->rec;
-    hi = ui->rec + ui->nrec;
-    while (lo < hi) {
-        unsigned mid = (lo + hi) / 2;
-        XtdRec *rc = &xtd_recs[mid];
-
-        if (f->ctx.Pc < rc->at) {
-            hi = mid;
-        } else if (f->ctx.Pc > rc->at) {
-            lo = mid + 1;
-        } else {
-            d->f.pending = true;
-            d->f.cross = f->code == STATUS_DATATYPE_MISALIGNMENT ||
-                         f->code == STATUS_ILLEGAL_INSTRUCTION;
-            d->f.code = f->code;
-            d->f.addr = f->addr;
-            d->f.access = (rc->live & XTD_REC_RMW) &&
-                          f->access == MMU_DATA_LOAD ? MMU_DATA_STORE
-                                                     : f->access;
-            d->f.maperr = !(page_get_flags(f->addr) & PAGE_VALID);
-            d->f.live = rc->live & ~(XTD_REC_REPLAY | XTD_REC_RMW);
-            d->f.tracked = f->tracked;
-            d->f.replay = f->tracked || (rc->live & XTD_REC_REPLAY);
-            qatomic_inc(&xtd_stats.faults);
-            return rc->stub;
-        }
+    d->f.pending = true;
+    d->f.cross = f->code == STATUS_DATATYPE_MISALIGNMENT ||
+                 f->code == STATUS_ILLEGAL_INSTRUCTION;
+    d->f.code = f->code;
+    d->f.addr = f->addr;
+    d->f.access = (live & XTD_REC_RMW) && f->access == MMU_DATA_LOAD
+                  ? MMU_DATA_STORE : f->access;
+    d->f.maperr = !(page_get_flags(f->addr) & PAGE_VALID);
+    d->f.live = live & ~(XTD_REC_REPLAY | XTD_REC_RMW);
+    d->f.tracked = f->tracked;
+    d->f.replay = f->tracked || (live & XTD_REC_REPLAY);
+    qatomic_inc(&xtd_stats.faults);
+    if (stub) {
+        f->ctx.Pc = stub;
+    } else {
+        f->ctx.X10 = rip;
+        f->ctx.Pc = xtd_out;
     }
-    return 0;
+    return true;
 }
 
 /*
@@ -3471,6 +4216,9 @@ uintptr_t xt_direct_fault(XtThread *t, const XtFault *f)
  */
 static bool retire_in(XtdUnitInfo *ui, vaddr start, vaddr last, XtdSync *y)
 {
+    uint32_t k = 0;
+    vaddr pc;
+
     if (ui->lo > last || ui->hi <= start) {
         return false;
     }
@@ -3485,10 +4233,10 @@ static bool retire_in(XtdUnitInfo *ui, vaddr start, vaddr last, XtdSync *y)
         return any;
     }
     unlink_unit(ui, y);
-    ui->retired = true;
+    unit_retired(ui);
     qatomic_set(&ui->resident, false);
-    for (unsigned k = 0; k < ui->npcs; k++) {
-        XtdRoute *r = route_find(xtd_pcs[ui->pcs + k], false);
+    while (unit_next_pc(ui, &k, &pc)) {
+        XtdRoute *r = route_find(pc, false);
 
         if (r) {
             uintptr_t h = qatomic_read(&r->host);
@@ -3569,6 +4317,8 @@ static void make_resident(XtdUnitInfo *ui, bool bounce)
 {
     WITH_MMAP_LOCK_GUARD() {
         XtdSync y = { 0 };
+        uint32_t k = 0;
+        vaddr pc;
 
         if (ui->retired || ui->resident) {
             break;
@@ -3581,9 +4331,8 @@ static void make_resident(XtdUnitInfo *ui, bool bounce)
         }
         unlink_unit(ui, &y);
         link_sync(&y, false);
-        ui->retired = true;
-        for (unsigned k = 0; k < ui->npcs; k++) {
-            vaddr pc = xtd_pcs[ui->pcs + k];
+        unit_retired(ui);
+        while (unit_next_pc(ui, &k, &pc)) {
             XtdRoute *r = route_find(pc, false);
 
             if (r) {
@@ -4518,7 +5267,7 @@ void xt_direct_print_stats(void)
     if (xtd_corpus) {
         WITH_MMAP_LOCK_GUARD() {
             for (unsigned i = 0; i < xtd_nunits; i++) {
-                corpus_rec('A', 0, xtd_pcs[xtd_units[i].pcs],
+                corpus_rec('A', 0, unit_pc(&xtd_units[i]),
                            xtd_units[i].acts, NULL);
             }
         }
@@ -4636,6 +5385,24 @@ void xt_direct_print_stats(void)
         }
         fprintf(stderr, "; by the record's %" PRIu64 "\n",
                 qatomic_read(&xtd_uc_invalid));
+        if (tcg_direct_image) {
+            XtImageStats *s = &xt_image_stats;
+
+            fprintf(stderr, "direct: images' files: %u brought in (%.2f ms, "
+                    "and %u of %u chunks, %.2f ms; %u units, code %.1f MB, tables %.1f MB; %u at another "
+                    "base), %u damaged; pages %u, changed %u, units left out "
+                    "for that %u; asked for %u, made %u of %u (%u units, %u "
+                    "that couldn't be in one; %.1f ms)\n", xtd_is.n,
+                    xtd_is.ticks * 1e3 / xtd_cntfrq, xtd_is.chunks_in,
+                    xtd_is.chunks, xtd_is.chunk_ticks * 1e3 / xtd_cntfrq,
+                    xtd_is.units,
+                    xtd_is.code / 1e6, xtd_is.tables / 1e6, xtd_is.moved,
+                    xtd_is.damaged, xtd_is.pages, xtd_is.bad, xtd_is.gone,
+                    xtd_is.asked, qatomic_read(&s->made),
+                    qatomic_read(&s->makes), qatomic_read(&s->made_units),
+                    qatomic_read(&s->left),
+                    qatomic_read(&s->make_ns) / 1e6);
+        }
         if (tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
             fprintf(stderr, "direct: unit cache outside images: lookups %"
                     PRIu64 ", hits %" PRIu64 ", unreadable %" PRIu64
@@ -4726,6 +5493,7 @@ void xt_direct_init(void)
     xtd_map = out_open(getenv("XTCG_DIRECT_MAP"), "xtd-map", "txt");
     tcg_direct_ok = xtd_ok;
     tcg_direct_invalidate = direct_invalidate;
+    tcg_cache_dir_extra = xt_images_make;
     tcg_cache_kind_validate[TCG_CACHE_KIND_UNIT] = ucache_valid;
     tcg_cache_kind_validate[TCG_CACHE_KIND_UNIT_COPY] = ucache_valid;
 }

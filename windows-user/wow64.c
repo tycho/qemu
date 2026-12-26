@@ -49,7 +49,7 @@ NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
  */
 #define XT_SCAFFOLD                                                       \
     "smc=track,cache=files,partrans=on,direct=on,direct-exec=stay,"       \
-    "direct-resident=entry,direct-checked=image"
+    "direct-image=copy,direct-resident=entry,direct-checked=image"
 #endif
 
 /*

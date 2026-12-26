@@ -27,6 +27,7 @@ tests = {
   'test-cutils': [],
   'test-div128': [],
   'test-xtd-unitrec': ['../../windows-user/unitrec.c'],
+  'test-xtd-imgfile': ['../../windows-user/imgfile.c'],
   'test-shift128': [],
   'test-mul64': [],
   # all code tested by test-int128 is inside int128.h

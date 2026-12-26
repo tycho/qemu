@@ -194,6 +194,45 @@ static bool posix_rename(void *dir, void *fh, const char *from,
            && !renameat(fd, from, fd, to);
 }
 
+/* Its lock tells that somebody has it open, and goes with who does. */
+static void *posix_create_alone(void *dir, const char *name)
+{
+    struct stat st, now;
+    int fd = openat(dir_fd(dir), name, O_WRONLY | O_CREAT | O_NOFOLLOW
+                    | O_NONBLOCK | O_CLOEXEC, 0600);
+
+    if (fd < 0) {
+        return NULL;
+    }
+    /* Renamed or removed since it was opened, it isn't the one there. */
+    if (flock(fd, LOCK_EX | LOCK_NB) || fstat(fd, &st) || !S_ISREG(st.st_mode)
+        || fstatat(dir_fd(dir), name, &now, AT_SYMLINK_NOFOLLOW)
+        || now.st_ino != st.st_ino || now.st_dev != st.st_dev
+        || ftruncate(fd, 0)) {
+        close(fd);
+        return NULL;
+    }
+    return of_fd(fd);
+}
+
+static bool posix_read(void *fh, void *data, size_t len, uint64_t off)
+{
+    while (len) {
+        ssize_t n = pread(fd_of(fh), data, len, off);
+
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        data += n;
+        off += n;
+        len -= n;
+    }
+    return true;
+}
+
 static bool posix_remove(void *dir, const char *name)
 {
     return !unlinkat(dir_fd(dir), name, 0);
@@ -305,7 +344,9 @@ const TCGStoreOps tcg_store_host_ops = {
     .list = posix_list,
     .open = posix_open,
     .create = posix_create,
+    .create_alone = posix_create_alone,
     .write = posix_write,
+    .read = posix_read,
     .rename = posix_rename,
     .close = posix_close,
     .remove = posix_remove,

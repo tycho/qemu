@@ -1350,6 +1350,23 @@ static void tcg_set_direct_cache(Object *obj, const char *value,
     error_setg(errp, "x-direct-cache must be off, on or copies");
 }
 
+static char *tcg_get_direct_image(Object *obj, Error **errp)
+{
+    return g_strdup(tcg_direct_image ? "copy" : "off");
+}
+
+static void tcg_set_direct_image(Object *obj, const char *value,
+                                 Error **errp)
+{
+    if (!strcmp(value, "off")) {
+        tcg_direct_image = TCG_DIRECT_IMAGE_OFF;
+    } else if (!strcmp(value, "copy")) {
+        tcg_direct_image = TCG_DIRECT_IMAGE_COPY;
+    } else {
+        error_setg(errp, "x-direct-image must be off or copy");
+    }
+}
+
 static bool tcg_get_ecinline(Object *obj, Error **errp)
 {
     return tcg_ecinline;
@@ -1997,6 +2014,14 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         "units in the translation cache's files, and install them from "
         "there: units of image code (on), or also of code outside any "
         "image, at the same address (copies)");
+
+    object_class_property_add_str(oc, "x-direct-image",
+                                  tcg_get_direct_image,
+                                  tcg_set_direct_image);
+    object_class_property_set_description(oc, "x-direct-image",
+        "With x-direct-cache: make the units the files have for an image "
+        "into one file, linked to each other, and bring that in whole at "
+        "the first lookup in the image, copied into the code buffer (copy)");
 
     object_class_property_add_bool(oc, "x-direct-prefault",
                                    tcg_get_direct_prefault,

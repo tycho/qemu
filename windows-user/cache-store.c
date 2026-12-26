@@ -18,6 +18,8 @@
 
 void *xt_store_path(const WCHAR *path, size_t len, bool plain);
 
+NTSTATUS NTAPI NtReadFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
+                          PVOID, ULONG, PLARGE_INTEGER, PULONG);
 NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
                            PVOID, ULONG, PLARGE_INTEGER, PULONG);
 NTSTATUS NTAPI NtQueryDirectoryFile(HANDLE, HANDLE, PVOID, PVOID,
@@ -28,6 +30,7 @@ NTSTATUS NTAPI NtQueryVolumeInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID,
                                             ULONG, FS_INFORMATION_CLASS);
 NTSTATUS NTAPI NtQuerySecurityObject(HANDLE, SECURITY_INFORMATION,
                                      PSECURITY_DESCRIPTOR, ULONG, PULONG);
+NTSTATUS NTAPI NtSetInformationObject(HANDLE, int, PVOID, ULONG);
 NTSTATUS NTAPI NtCreateSection(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
                                PLARGE_INTEGER, ULONG, ULONG, HANDLE);
 NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE, HANDLE, PVOID *, PLARGE_INTEGER,
@@ -220,6 +223,27 @@ static void nt_name(UNICODE_STRING *us, WCHAR *w, const char *name)
     us->MaximumLength = us->Length + sizeof(WCHAR);
 }
 
+/*
+ * Whether the guest closing @h does nothing.  Some programs close all the
+ * handles they find; then one of ours would be, by its value, whatever file
+ * they open next, and what we write would go there.
+ */
+static void nt_protect(HANDLE h, bool on)
+{
+    /* ObjectHandleFlagInformation */
+    struct {
+        BOOLEAN inherit, protect;
+    } f = { FALSE, on };
+
+    NtSetInformationObject(h, 4, &f, sizeof(f));
+}
+
+static void nt_close(void *h)
+{
+    nt_protect(h, false);
+    NtClose(h);
+}
+
 /* Directory @name under @root opened, or created as ours; checked. */
 static HANDLE nt_open_dir(HANDLE root, const WCHAR *name, size_t len,
                           bool create)
@@ -243,8 +267,9 @@ static HANDLE nt_open_dir(HANDLE root, const WCHAR *name, size_t len,
                      XT_FILE_OPEN_REPARSE_POINT, NULL, 0) < 0) {
         return NULL;
     }
+    nt_protect(h, true);
     if (!nt_owned(h, true, NULL)) {
-        NtClose(h);
+        nt_close(h);
         return NULL;
     }
     return h;
@@ -313,12 +338,8 @@ void *xt_store_path(const WCHAR *path, size_t len, bool plain)
                    XT_FILE_SYNCHRONOUS_IO_NONALERT) < 0) {
         return NULL;
     }
+    nt_protect(h, true);
     return h;
-}
-
-static void nt_close(void *h)
-{
-    NtClose(h);
 }
 
 static bool nt_list(void *dir, TCGStoreEntryFn *fn, void *opaque, int max)
@@ -339,6 +360,7 @@ static bool nt_list(void *dir, TCGStoreEntryFn *fn, void *opaque, int max)
                    XT_FILE_OPEN_REPARSE_POINT) < 0) {
         return false;
     }
+    nt_protect(h, true);
     while (max > 0) {
         FILE_DIRECTORY_INFORMATION *e = (void *)buf;
 
@@ -367,12 +389,13 @@ static bool nt_list(void *dir, TCGStoreEntryFn *fn, void *opaque, int max)
             e = (void *)((uint8_t *)e + e->NextEntryOffset);
         }
     }
-    NtClose(h);
+    nt_close(h);
     return st >= 0 || st == XT_STATUS_NO_MORE_FILES;
 }
 
 static NTSTATUS nt_named(HANDLE *h, void *dir, const char *name,
-                         ACCESS_MASK access, ULONG how, void *sd, ULONG kind)
+                         ACCESS_MASK access, ULONG share, ULONG how, void *sd,
+                         ULONG kind)
 {
     UNICODE_STRING us;
     OBJECT_ATTRIBUTES oa;
@@ -383,12 +406,13 @@ static NTSTATUS nt_named(HANDLE *h, void *dir, const char *name,
     nt_name(&us, w, name);
     InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, dir, sd);
     st = NtCreateFile(h, access | SYNCHRONIZE, &oa, &io, NULL,
-                      FILE_ATTRIBUTE_NORMAL, XT_SHARE_ALL, how,
-                      kind |
+                      FILE_ATTRIBUTE_NORMAL, share, how, kind |
                       XT_FILE_SYNCHRONOUS_IO_NONALERT |
                       XT_FILE_OPEN_REPARSE_POINT, NULL, 0);
     if (st < 0) {
         *h = NULL;
+    } else {
+        nt_protect(*h, true);
     }
     return st;
 }
@@ -396,7 +420,8 @@ static NTSTATUS nt_named(HANDLE *h, void *dir, const char *name,
 static NTSTATUS nt_file(HANDLE *h, void *dir, const char *name,
                         ACCESS_MASK access, ULONG how, void *sd)
 {
-    return nt_named(h, dir, name, access, how, sd, XT_FILE_NON_DIRECTORY_FILE);
+    return nt_named(h, dir, name, access, XT_SHARE_ALL, how, sd,
+                    XT_FILE_NON_DIRECTORY_FILE);
 }
 
 /* A refusal that may not come again: anything else is about the file. */
@@ -423,7 +448,7 @@ static void *nt_open(void *dir, const char *name, bool append,
     *bad = !h && !nt_passing(st);
     if (h && !nt_owned(h, false, size)) {
         *bad = true;
-        NtClose(h);
+        nt_close(h);
         h = NULL;
     }
     return h;
@@ -447,6 +472,25 @@ static bool nt_write(void *fh, const void *data, size_t len, uint64_t off)
 
         if (NtWriteFile(fh, NULL, NULL, NULL, &io, (void *)data, chunk, &at,
                         NULL) < 0 || !io.Information) {
+            return false;
+        }
+        data += io.Information;
+        off += io.Information;
+        len -= io.Information;
+    }
+    return true;
+}
+
+static bool nt_read(void *fh, void *data, size_t len, uint64_t off)
+{
+    IO_STATUS_BLOCK io;
+
+    while (len) {
+        LARGE_INTEGER at = { .QuadPart = off };
+        ULONG chunk = MIN(len, 1u << 30);
+
+        if (NtReadFile(fh, NULL, NULL, NULL, &io, data, chunk, &at,
+                       NULL) < 0 || !io.Information) {
             return false;
         }
         data += io.Information;
@@ -492,8 +536,8 @@ static bool nt_delete(void *dir, const char *name, ULONG kind)
     XtFileDisposition del = { TRUE };
     IO_STATUS_BLOCK io;
     HANDLE h;
-    NTSTATUS st = nt_named(&h, dir, name, DELETE, XT_FILE_OPEN, NULL,
-                           kind);
+    NTSTATUS st = nt_named(&h, dir, name, DELETE, XT_SHARE_ALL, XT_FILE_OPEN,
+                           NULL, kind);
 
     if (st < 0) {
         return false;
@@ -504,13 +548,25 @@ static bool nt_delete(void *dir, const char *name, ULONG kind)
         st = NtSetInformationFile(h, &io, &del, sizeof(del),
                                   FileDispositionInformation);
     }
-    NtClose(h);
+    nt_close(h);
     return st >= 0;
 }
 
 static bool nt_remove(void *dir, const char *name)
 {
     return nt_delete(dir, name, XT_FILE_NON_DIRECTORY_FILE);
+}
+
+/* Not shared for deletion: one that somebody has open can't be removed. */
+static void *nt_create_alone(void *dir, const char *name)
+{
+    HANDLE h;
+
+    nt_remove(dir, name);
+    nt_named(&h, dir, name, FILE_WRITE_DATA | DELETE,
+             FILE_SHARE_READ | FILE_SHARE_WRITE, XT_FILE_CREATE, &sd_file,
+             XT_FILE_NON_DIRECTORY_FILE);
+    return h;
 }
 
 static bool nt_dir_remove(void *parent, const char *name)
@@ -607,7 +663,7 @@ static void *nt_trylock(void *dir)
                               READ_CONTROL, XT_FILE_OPEN_IF, &sd_file);
 
         if (h && !nt_owned(h, false, NULL)) {
-            NtClose(h);
+            nt_close(h);
             h = NULL;
         }
         /* One that isn't ours is nobody's lock: all of us refuse it. */
@@ -618,7 +674,7 @@ static void *nt_trylock(void *dir)
     /* Its last holder may have removed it: the next one makes another. */
     if (h && (NtLockFile(h, NULL, NULL, NULL, &io, &at, &len, 0, TRUE,
                          TRUE) < 0 || nt_dir_gone(h))) {
-        NtClose(h);
+        nt_close(h);
         h = NULL;
     }
     return h;
@@ -640,7 +696,9 @@ const TCGStoreOps tcg_store_host_ops = {
     .list = nt_list,
     .open = nt_open,
     .create = nt_create,
+    .create_alone = nt_create_alone,
     .write = nt_write,
+    .read = nt_read,
     .rename = nt_rename,
     .close = nt_close,
     .remove = nt_remove,
