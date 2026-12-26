@@ -114,7 +114,8 @@ QEMU_BUILD_BUG_ON(offsetof(XtDirectState, rip) != 32);
  * segment alone; the dispatcher takes them to any.
  */
 #define XTD_SEG_SIZE    (120 * MiB)
-#define XTD_CODE_SIZE   (4 * XTD_SEG_SIZE)  /* reserved; committed as used */
+#define XTD_CODE_SIZE   (16 * XTD_SEG_SIZE)  /* reserved; committed as used */
+QEMU_BUILD_BUG_ON(XTD_CODE_SIZE > UINT32_MAX);      /* XtdRec's offsets */
 #define XTD_DISP_SIZE   96
 static size_t xtd_seg_size = XTD_SEG_SIZE;
 /* Its start is the first segment's dispatcher (arm64ec.S's lean resume). */
@@ -188,10 +189,10 @@ typedef struct XtdUnitInfo {
     uint32_t bounces;       /* of its last acts % 1024, those that bounced */
 } XtdUnitInfo;
 #define XTD_UNITS       (2 * 1024 * 1024)   /* reserved; committed as used */
-#define XTD_RECS        (16 * 1024 * 1024)  /* reserved; committed as used */
+#define XTD_RECS        (128 * 1024 * 1024)  /* reserved; committed as used */
 #define XTD_RECS_STEP   (64 * 1024)
-#define XTD_PCS         (16 * 1024 * 1024)
-#define XTD_INS         (64 * 1024 * 1024)
+#define XTD_PCS         (64 * 1024 * 1024)
+#define XTD_INS         (256 * 1024 * 1024)
 static XtdUnitInfo *xtd_units;
 static unsigned xtd_nunits, xtd_units_max = XTD_UNITS;
 /* Checked units: a RIP's asks before it has one, and how many (unit_due). */
