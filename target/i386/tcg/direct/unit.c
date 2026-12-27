@@ -14360,7 +14360,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
-        [XTD_BEXTR] = "bextr", [XTD_BZHI] = "bzhi",
+        [XTD_BEXTR] = "bextr", [XTD_BZHI] = "bzhi", [XTD_PAUSE] = "pause",
         [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
         [XTD_BLSR] = "bls", [XTD_BLSMSK] = "bls", [XTD_BLSI] = "bls",
         [XTD_SHLX] = "shx", [XTD_SHRX] = "shx", [XTD_SARX] = "shx",
@@ -14444,6 +14444,13 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         /* As TCG's barriers on the host: DMB ISHLD, ISHST, ISH. */
         emit(u, in->op == XTD_LFENCE ? 0xd50339bf
                 : in->op == XTD_SFENCE ? 0xd5033abf : 0xd5033bbf);
+        return true;
+    case XTD_PAUSE:
+        /* As TCG's spin hint, where it doesn't leave the run loop. */
+        if (!tcg_pause_hint) {
+            return NO(u);
+        }
+        emit(u, 0xd5033fdf);                    /* ISB */
         return true;
     case XTD_SHL: case XTD_SHR: case XTD_SAR:
         return lower_shift(u, in);
