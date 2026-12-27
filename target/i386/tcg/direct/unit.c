@@ -545,6 +545,12 @@ bool xtd_build_reloc;
 vaddr xtd_build_image;
 uint64_t xtd_build_image_size;
 bool xtd_build_check;
+/*
+ * The run tool's: report an instruction whose memory operand no access was
+ * emitted for.  Its runs compare results, which a dropped load that would
+ * only have faulted doesn't change.
+ */
+static bool xtd_check_reads;
 bool xtd_build_slow;
 
 /*
@@ -14798,6 +14804,8 @@ static void compile(XtdUnit *u, vaddr entry)
     }
     for (int i = 0; i < u->n; i++) {
         XtdInsn *in = &u->insn[i];
+        int records;
+        bool folded;
 
         if (in->join) {
             /* Every edge in arrives normalized; the caches hold for none. */
@@ -14829,6 +14837,8 @@ static void compile(XtdUnit *u, vaddr entry)
         deferred_before(u, in);
         u->no_line = 0;
         u->vres = 0;
+        records = u->records;
+        folded = u->skip_next;
         if (u->skip_next) {
             u->skip_next = false;       /* folded into the previous one */
         } else if (fusable(u, i)) {
@@ -14847,6 +14857,13 @@ static void compile(XtdUnit *u, vaddr entry)
                 u->overflow = true;
             }
             return;
+        }
+        if (unlikely(xtd_check_reads) && u->records == records && !folded &&
+            in->op != XTD_LEA && in->op != XTD_NOP &&
+            (in->d.op[0].has_ea || in->d.op[1].has_ea ||
+             in->d.op[2].has_ea)) {
+            fprintf(stderr, "MISMATCH no access for the memory operand at %"
+                    VADDR_PRIx " (op %d)\n", in->pc, in->op);
         }
         in->code_end = u->nc;
         u->fuse_reg = u->fuse_src = -1;
@@ -19147,6 +19164,7 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     /* Every unit a checked one: its code is where its RIPs say. */
     xtd_build_check = getenv("XTCG_DT_CHECK") != NULL;
+    xtd_check_reads = true;
     xtd_build_slow = getenv("XTCG_DT_SLOW") != NULL;
     /* The mode native code is given, as x-ncfpcr has it in the module. */
     if (getenv("XTCG_DT_NCFPCR")) {
