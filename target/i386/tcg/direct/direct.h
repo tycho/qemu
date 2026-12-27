@@ -80,7 +80,7 @@ typedef enum XtdOp {
     XTD_ADCX,       /* ADCX, ADOX r32/64, r/m: CF or OF alone */
     XTD_ADOX,
     XTD_CRC32,      /* CRC32 r32/64, r/m8 to 64 */
-    XTD_XADD,       /* LOCK XADD m, r */
+    XTD_XADD,       /* XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_XCHG,       /* XCHG r/m, r (with memory, locked) */
     XTD_INT,        /* INT imm8: INT 0x81 with xtd_build_counter */
