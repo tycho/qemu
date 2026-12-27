@@ -4895,7 +4895,14 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
         return lower_alu_narrow(u, in, is_cmp, ot, want, real);
     }
     if (cmp && !nzcv && !pa && !later) {
-        return true;        /* nothing it computes is read */
+        /*
+         * Nothing it computes is read, but a memory operand is still
+         * loaded, for its fault: a stack probe (TEST [r], r before
+         * another compare) has the stack grow by it.
+         */
+        int m = in->d.op[1].has_ea ? 1 : in->d.op[2].has_ea ? 2 : 0;
+
+        return !m || operand(u, in, m, XTD_T1, &a, &aimm, &aval);
     }
     if (!operand(u, in, 1, later ? XTD_DOP : XTD_T1, &a, &aimm, &aval) ||
         aimm ||
