@@ -545,6 +545,12 @@ bool xtd_build_reloc;
 vaddr xtd_build_image;
 uint64_t xtd_build_image_size;
 bool xtd_build_check;
+/*
+ * The run tool's: report an instruction whose memory operand no access was
+ * emitted for.  Its runs compare results, which a dropped load that would
+ * only have faulted doesn't change.
+ */
+static bool xtd_check_reads;
 bool xtd_build_slow;
 
 /*
@@ -4895,7 +4901,14 @@ static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
         return lower_alu_narrow(u, in, is_cmp, ot, want, real);
     }
     if (cmp && !nzcv && !pa && !later) {
-        return true;        /* nothing it computes is read */
+        /*
+         * Nothing it computes is read, but a memory operand is still
+         * loaded, for its fault: a stack probe (TEST [r], r before
+         * another compare) has the stack grow by it.
+         */
+        int m = in->d.op[1].has_ea ? 1 : in->d.op[2].has_ea ? 2 : 0;
+
+        return !m || operand(u, in, m, XTD_T1, &a, &aimm, &aval);
     }
     if (!operand(u, in, 1, later ? XTD_DOP : XTD_T1, &a, &aimm, &aval) ||
         aimm ||
@@ -12429,22 +12442,19 @@ static bool avx_movmsk(XtdUnit *u, XtdInsn *in)
 
 /*
  * VPERM2X128's lane source SEL (0-3: a's low and upper halves, b's; bit 3:
- * zero) into T.  b's halves from memory at BASE + OFF when B < 0.
+ * zero) into T.  b's halves are in the registers MEM when B < 0.
  */
 static void perm2_src(XtdUnit *u, int t, unsigned sel, int a, int b,
-                      int base, int off)
+                      const int *mem)
 {
     int n = sel & 2 ? b : a, l;
 
     if (sel & 8) {
         emit(u, a64_movi16b(t, 0));
-    } else if (n < 0) {
-        record(u);
-        emit(u, a64_vldur(4, true, t, base, off + (sel & 1) * 16));
-    } else if (sel & 1) {
+    } else if (n >= 0 && (sel & 1)) {
         yget(u, t, n);
     } else {
-        l = u->vs.x[n].loc;
+        l = n < 0 ? mem[sel & 1] : u->vs.x[n].loc;
         if (l != t) {
             emit(u, a64_vmov(t, l));
         }
@@ -12565,22 +12575,36 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         record(u);
         emit(u, vldst(4, false, l, base, off));
         return true;
-    case XTD_VPERM2X128:
+    case XTD_VPERM2X128: {
         /* The upper result into VT1, then the low one; every read first. */
+        int mem[2] = { XTD_VT0, XTD_VT1 };
+
         if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) || !y) {
             return NO(u);
         }
         vconv(u, a, VF_X);
         if (b >= 0) {
             vconv(u, b, VF_X);
-        } else if (!yaddress(u, in, true, &base, &off)) {
-            return NO(u);
+        } else {
+            if (!yaddress(u, in, true, &base, &off)) {
+                return NO(u);
+            }
+            /*
+             * All of memory is read, for its faults, whatever is taken.
+             * Its upper half goes to VT0 if only the low result takes it,
+             * as making the upper one overwrites VT1.
+             */
+            if ((imm & 11) == 3 && ((imm >> 4) & 11) != 3) {
+                mem[0] = XTD_VT1;
+                mem[1] = XTD_VT0;
+            }
+            yload(u, true, mem[0], mem[1], base, off);
         }
         if (u->vfail) {
             return NO(u);
         }
-        perm2_src(u, XTD_VT1, imm >> 4, a, b, base, off);
-        perm2_src(u, XTD_VT0, imm & 15, a, b, base, off);
+        perm2_src(u, XTD_VT1, imm >> 4, a, b, mem);
+        perm2_src(u, XTD_VT0, imm & 15, a, b, mem);
         r = vdest(u, d);
         emit(u, a64_vmov(r, XTD_VT0));
         vwrite(u, d, r, VF_X);
@@ -12590,6 +12614,7 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         }
         ydone(u, d, dh);
         return !u->vfail;
+    }
     case XTD_VPERMQ: {
         /* {VT0, VT1} = the source, by TBL of both: the upper half first. */
         uint8_t ix[2][16];
@@ -14791,6 +14816,8 @@ static void compile(XtdUnit *u, vaddr entry)
     }
     for (int i = 0; i < u->n; i++) {
         XtdInsn *in = &u->insn[i];
+        int records;
+        bool folded;
 
         if (in->join) {
             /* Every edge in arrives normalized; the caches hold for none. */
@@ -14822,6 +14849,8 @@ static void compile(XtdUnit *u, vaddr entry)
         deferred_before(u, in);
         u->no_line = 0;
         u->vres = 0;
+        records = u->records;
+        folded = u->skip_next;
         if (u->skip_next) {
             u->skip_next = false;       /* folded into the previous one */
         } else if (fusable(u, i)) {
@@ -14840,6 +14869,13 @@ static void compile(XtdUnit *u, vaddr entry)
                 u->overflow = true;
             }
             return;
+        }
+        if (unlikely(xtd_check_reads) && u->records == records && !folded &&
+            in->op != XTD_LEA && in->op != XTD_NOP &&
+            (in->d.op[0].has_ea || in->d.op[1].has_ea ||
+             in->d.op[2].has_ea)) {
+            fprintf(stderr, "MISMATCH no access for the memory operand at %"
+                    VADDR_PRIx " (op %d)\n", in->pc, in->op);
         }
         in->code_end = u->nc;
         u->fuse_reg = u->fuse_src = -1;
@@ -19140,6 +19176,7 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     xtd_build_linkable = getenv("XTCG_DT_LINKABLE") != NULL;
     /* Every unit a checked one: its code is where its RIPs say. */
     xtd_build_check = getenv("XTCG_DT_CHECK") != NULL;
+    xtd_check_reads = true;
     xtd_build_slow = getenv("XTCG_DT_SLOW") != NULL;
     /* The mode native code is given, as x-ncfpcr has it in the module. */
     if (getenv("XTCG_DT_NCFPCR")) {
