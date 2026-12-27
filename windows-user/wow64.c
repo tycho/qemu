@@ -48,8 +48,9 @@ NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
  * XTAJIT_SETTINGS overrides them.
  */
 #define XT_SCAFFOLD                                                       \
-    "smc=track,cache=files,partrans=on,direct=on,direct-exec=stay,"       \
-    "direct-image=copy,direct-resident=entry,direct-checked=image"
+    "smc=track,smc-store=test,cache=files,partrans=on,direct=on,"         \
+    "direct-exec=stay,direct-image=copy,direct-resident=entry,"           \
+    "direct-checked=image"
 #endif
 
 /*
