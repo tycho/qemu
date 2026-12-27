@@ -12442,22 +12442,19 @@ static bool avx_movmsk(XtdUnit *u, XtdInsn *in)
 
 /*
  * VPERM2X128's lane source SEL (0-3: a's low and upper halves, b's; bit 3:
- * zero) into T.  b's halves from memory at BASE + OFF when B < 0.
+ * zero) into T.  b's halves are in the registers MEM when B < 0.
  */
 static void perm2_src(XtdUnit *u, int t, unsigned sel, int a, int b,
-                      int base, int off)
+                      const int *mem)
 {
     int n = sel & 2 ? b : a, l;
 
     if (sel & 8) {
         emit(u, a64_movi16b(t, 0));
-    } else if (n < 0) {
-        record(u);
-        emit(u, a64_vldur(4, true, t, base, off + (sel & 1) * 16));
-    } else if (sel & 1) {
+    } else if (n >= 0 && (sel & 1)) {
         yget(u, t, n);
     } else {
-        l = u->vs.x[n].loc;
+        l = n < 0 ? mem[sel & 1] : u->vs.x[n].loc;
         if (l != t) {
             emit(u, a64_vmov(t, l));
         }
@@ -12578,22 +12575,36 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         record(u);
         emit(u, vldst(4, false, l, base, off));
         return true;
-    case XTD_VPERM2X128:
+    case XTD_VPERM2X128: {
         /* The upper result into VT1, then the low one; every read first. */
+        int mem[2] = { XTD_VT0, XTD_VT1 };
+
         if (d < 0 || a < 0 || (b < 0 && !o[2].has_ea) || !y) {
             return NO(u);
         }
         vconv(u, a, VF_X);
         if (b >= 0) {
             vconv(u, b, VF_X);
-        } else if (!yaddress(u, in, true, &base, &off)) {
-            return NO(u);
+        } else {
+            if (!yaddress(u, in, true, &base, &off)) {
+                return NO(u);
+            }
+            /*
+             * All of memory is read, for its faults, whatever is taken.
+             * Its upper half goes to VT0 if only the low result takes it,
+             * as making the upper one overwrites VT1.
+             */
+            if ((imm & 11) == 3 && ((imm >> 4) & 11) != 3) {
+                mem[0] = XTD_VT1;
+                mem[1] = XTD_VT0;
+            }
+            yload(u, true, mem[0], mem[1], base, off);
         }
         if (u->vfail) {
             return NO(u);
         }
-        perm2_src(u, XTD_VT1, imm >> 4, a, b, base, off);
-        perm2_src(u, XTD_VT0, imm & 15, a, b, base, off);
+        perm2_src(u, XTD_VT1, imm >> 4, a, b, mem);
+        perm2_src(u, XTD_VT0, imm & 15, a, b, mem);
         r = vdest(u, d);
         emit(u, a64_vmov(r, XTD_VT0));
         vwrite(u, d, r, VF_X);
@@ -12603,6 +12614,7 @@ static bool avx_only(XtdUnit *u, XtdInsn *in)
         }
         ydone(u, d, dh);
         return !u->vfail;
+    }
     case XTD_VPERMQ: {
         /* {VT0, VT1} = the source, by TBL of both: the upper half first. */
         uint8_t ix[2][16];
