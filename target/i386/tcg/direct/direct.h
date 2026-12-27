@@ -68,6 +68,7 @@ typedef enum XtdOp {
     XTD_SHLD,       /* SHLD/SHRD r/m, r, imm */
     XTD_SHRD,
     XTD_BEXTR,      /* BEXTR r32/64, r/m, r */
+    XTD_BZHI,       /* BZHI r32/64, r/m, r */
     XTD_RORX,       /* RORX r32/64, r/m, imm8 */
     XTD_ANDN,       /* ANDN r32/64, r, r/m */
     XTD_BLSR,       /* BLSR, BLSMSK, BLSI r32/64, r/m */
