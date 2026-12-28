@@ -48,7 +48,8 @@ static size_t art_make(Art *a, uint32_t n, uint32_t variant)
     a->n = n;
     a->variant = variant;
     for (uint32_t i = 0; i < words; i++) {
-        a->w[i] = mix(n * 31 + variant * 1009 + i);
+        /* Half of them as in others, as code is. */
+        a->w[i] = i & 2 ? mix(i) : mix(n * 31 + variant * 1009 + i);
     }
     /* Lengths that aren't a multiple of 8 too. */
     return sizeof(*a) + words * 4 - (words ? n & 3 : 0);
@@ -189,6 +190,151 @@ static TCGStoreResult put(TCGStoreWriter *w, const TCGStoreDir *d,
 
     g_free(b.b);
     return r;
+}
+
+/*
+ * Coded entries: what each generation has after its first bytes is
+ * smaller, is found, and isn't written again; with those bytes damaged,
+ * none that needs them is used.
+ */
+static void test_coded(void)
+{
+    TCGStoreDir d;
+    char *path = tmp_new(&d);
+    TCGStoreWriter *w = tcg_store_writer_new();
+    TCGStoreStats st = { 0 }, plain = { 0 }, again = { 0 };
+    const uint32_t n = 4000;
+    g_autofree char *name = NULL;
+    uint8_t b;
+    FILE *f;
+
+    put(w, &d, 0, n, &plain);
+    g_assert_cmpint(count(&d, 0, n), ==, n);
+    dir_empty(path);
+    tcg_store_writer_lz4(w, 8, NULL);
+    g_assert_cmpint(put(w, &d, 0, n, &st), ==, TCG_STORE_OK);
+    g_assert_cmpint(st.batches, >, 1);
+    g_assert_cmpuint(st.bytes, <, plain.bytes * 9 / 10);
+    g_assert_cmpint(count(&d, 0, n), ==, n);
+    g_assert_cmpint(put(w, &d, 0, n, &again), ==, TCG_STORE_NOTHING);
+    g_assert_cmpint(again.dups, ==, n);
+    /* A writer that doesn't code reads and knows them too. */
+    tcg_store_writer_lz4(w, 0, NULL);
+    g_assert_cmpint(put(w, &d, 0, n + 10, NULL), ==, TCG_STORE_OK);
+    g_assert_cmpint(count(&d, 0, n + 10), ==, n + 10);
+
+    name = g_build_filename(path, "g-0000000000000001.dat", NULL);
+    f = fopen(name, "r+b");
+    g_assert_nonnull(f);
+    fseek(f, 30000, SEEK_SET);
+    g_assert_cmpint(fread(&b, 1, 1, f), ==, 1);
+    b ^= 1;
+    fseek(f, 30000, SEEK_SET);
+    fwrite(&b, 1, 1, f);
+    fclose(f);
+    g_assert_cmpint(count(&d, 0, n + 10), <, n / 2);
+    /* And they are written again. */
+    tcg_store_writer_lz4(w, 8, NULL);
+    g_assert_cmpint(put(w, &d, 0, n + 10, NULL), ==, TCG_STORE_OK);
+    g_assert_cmpint(count(&d, 0, n + 10), ==, n + 10);
+    tcg_store_writer_free(w);
+    tmp_free(&d, path);
+}
+
+/*
+ * The bytes that others are coded against, at the @bad_nth read of a file's
+ * start from now on: not read at all, or (bad_flip) read wrong.
+ */
+static int bad_nth;
+static bool bad_flip;
+
+static int64_t bad_copy(void *dst, const void *src, size_t len)
+{
+    bool start = len >= 1024 && !((uintptr_t)src & 4095);
+
+    memcpy(dst, src, len);
+    if (!start || !bad_nth || --bad_nth) {
+        return 0;
+    }
+    if (bad_flip) {
+        ((uint8_t *)dst)[1000] ^= 1;
+        return 0;
+    }
+    return 1;
+}
+
+static void bad_fault(int64_t code)
+{
+}
+
+static void test_coded_unread(void)
+{
+    TCGStoreDir d;
+    char *path = tmp_new(&d);
+    TCGStoreWriter *w = tcg_store_writer_new();
+    TCGStoreOps ops = tcg_store_host_ops;
+    g_autofree TCGStoreSnap *s = g_new0(TCGStoreSnap, 1);
+    g_autofree TCGStoreSnap *t = g_new0(TCGStoreSnap, 1);
+    TCGStoreStats st = { 0 };
+    const uint32_t n = 2000;
+
+    ops.copy = bad_copy;
+    ops.fault = bad_fault;
+    d.ops = &ops;
+    tcg_store_writer_lz4(w, 8, NULL);
+    g_assert_cmpint(put(w, &d, 0, n, NULL), ==, TCG_STORE_OK);
+
+    /* A snapshot without it says so, and isn't the same as one with it. */
+    bad_nth = 1;
+    tcg_store_snap_open(s, &d);
+    g_assert_true(s->partial);
+    tcg_store_snap_open(t, &d);
+    g_assert_false(t->partial);
+    g_assert_false(tcg_store_snap_same(s, t));
+    tcg_store_snap_close(s);
+    tcg_store_snap_close(t);
+    /* A writer leaves the files alone. */
+    for (int nth = 1; nth < 40; nth++) {
+        TCGStoreStats again = { 0 };
+
+        bad_nth = nth;
+        put(w, &d, 0, n, &again);
+        g_assert_cmpint(again.entries, ==, 0);
+    }
+    /* Read wrong at any time, it never makes entries that are wrong. */
+    bad_flip = true;
+    for (int nth = 1; nth < 40; nth++) {
+        bad_nth = nth;
+        put(w, &d, n + nth * 20, n + nth * 20 + 20, &st);
+    }
+    bad_nth = 0;
+    put(w, &d, 0, n + 800, NULL);
+    g_assert_cmpint(count(&d, 0, n + 800), ==, n + 800);
+    tcg_store_writer_free(w);
+    tcg_store_host_ops.dir_close(d.dir);
+    dir_empty(path);
+    g_rmdir(path);
+    g_free(path);
+}
+
+/* Told to hurry, a writer codes no more; what it writes is right. */
+static void test_coded_hurry(void)
+{
+    TCGStoreDir d;
+    char *path = tmp_new(&d);
+    TCGStoreWriter *w = tcg_store_writer_new();
+    TCGStoreStats coded = { 0 }, plain = { 0 };
+    int hurry = 0;
+
+    tcg_store_writer_lz4(w, 8, &hurry);
+    put(w, &d, 0, 1000, NULL);
+    put(w, &d, 1000, 2000, &coded);
+    hurry = 1;
+    put(w, &d, 2000, 3000, &plain);
+    g_assert_cmpuint(coded.bytes, <, plain.bytes * 9 / 10);
+    g_assert_cmpint(count(&d, 0, 3000), ==, 3000);
+    tcg_store_writer_free(w);
+    tmp_free(&d, path);
 }
 
 static void test_basic(void)
@@ -1513,6 +1659,9 @@ int main(int argc, char **argv)
     }
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/cache-store/basic", test_basic);
+    g_test_add_func("/cache-store/coded", test_coded);
+    g_test_add_func("/cache-store/coded-unread", test_coded_unread);
+    g_test_add_func("/cache-store/coded-hurry", test_coded_hurry);
     g_test_add_func("/cache-store/large", test_large);
     g_test_add_func("/cache-store/variants", test_variants);
     g_test_add_func("/cache-store/order", test_order);

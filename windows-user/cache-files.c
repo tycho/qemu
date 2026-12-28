@@ -115,10 +115,11 @@ static bool fingerprint(CPUState *first, char hex[33])
     object_property_iter_init(&iter, accel);
     while ((prop = object_property_iter_next(&iter))) {
         /*
-         * What is kept, when pages fault or which engine runs a RIP, not
-         * what is emitted.
+         * What is kept and how, when pages fault or which engine runs a
+         * RIP, not what is emitted.
          */
-        if (prop->get && strcmp(prop->name, "x-direct-cache") &&
+        if (prop->get && strcmp(prop->name, "x-cache-lz4") &&
+            strcmp(prop->name, "x-direct-cache") &&
             strcmp(prop->name, "x-direct-image") &&
             strcmp(prop->name, "x-direct-prefault") &&
             strcmp(prop->name, "x-direct-resident") &&
