@@ -3505,6 +3505,20 @@ static void record(XtdUnit *u)
     u->records++;
 }
 
+/*
+ * The record of an access whose fault TCG raises, running the instruction
+ * again (XTD_REC_REPLAY): one that performs two guest instructions' (a
+ * pair of PUSHes or POPs), whose fault may be the second's, or a gather's
+ * element.
+ */
+static void record_replay(XtdUnit *u)
+{
+    record(u);
+    if (!u->overflow) {
+        u->rec_live[u->records - 1] |= XTD_REC_REPLAY;
+    }
+}
+
 /* A guest load of SIZE (log2) into RT, zero-extended. */
 static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
 {
@@ -8000,6 +8014,80 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * The bulk of a REP MOVS, RCX not 0: 64 bytes at a time while as many are
+ * left, if there are XTD_MOVS_BULK to begin with and RSI and RDI aren't
+ * within 64 bytes of each other, where a chunk would load what an earlier
+ * element is to store (or, run again after a fault, what it stored):
+ *   lsr x12, x0, #(7 - size); cbz x12, elements
+ *   sub x12, x26, x25; add x12, x12, #64; lsr x12, x12, #7
+ *   cbz x12, elements
+ *   dmb ish
+ *   bulk: ldr w11, [x28, #poll]; tbnz w11, #31, out
+ *         ldp q16, q17, [x25];      stp q16, q17, [x26]
+ *         ldp q16, q17, [x25, #32]; stp q16, q17, [x26, #32]
+ *         add x25, x25, #64; add x26, x26, #64; sub x0, x0, #(64 >> size)
+ *         lsr x12, x0, #(6 - size); cbnz x12, bulk
+ *   out: dmb ishld
+ *   cbz x0, <done, returned>
+ *   elements:
+ * A poll that fires leaves by the elements' own, past the barrier.
+ * The string's stores are unordered among themselves, as fast-string
+ * operation allows.  So are its loads, among themselves and with its
+ * stores, which x86 doesn't allow; helper_rep_fast's bulk copies do the
+ * same.  The barriers order the string with what comes before and after,
+ * and later ordered stores follow its own.
+ * To write-combining memory, such as a mapped buffer of a graphics card,
+ * ordered stores go out one by one, and these as whole lines; a barrier
+ * in the loop would drain them each time.
+ * A chunk that faults has changed no register: TCG runs the instruction
+ * from there, element by element where it must (XTD_REC_REPLAY).
+ * RSI and RDI are compared as the guest's addresses: two views of the same
+ * memory that overlap otherwise are copied by chunks.
+ */
+#define XTD_MOVS_BULK_LOG 7
+
+static int movs_bulk(XtdUnit *u, XtdInsn *in, int size)
+{
+    int cx = xtd_gpr[R_ECX], si = xtd_gpr[R_ESI], di = xtd_gpr[R_EDI];
+    int few, apart, top, poll, done;
+    bool sf = !u->c32;
+
+    emit(u, a64_lsr_i(sf, XTD_T2, cx, XTD_MOVS_BULK_LOG - size));
+    few = u->nc;
+    emit(u, 0);
+    emit(u, a64_addsub_r(2, sf, XTD_T2, di, si, A64_LSL, 0));
+    emit(u, a64_addsub_i(0, sf, XTD_T2, XTD_T2, 64, false));
+    emit(u, a64_lsr_i(sf, XTD_T2, XTD_T2, 7));
+    apart = u->nc;
+    emit(u, 0);
+    emit(u, 0xd5033bbf);                        /* DMB ISH */
+    top = u->nc;
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                     (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                           sizeof(CPUState))));
+    poll = u->nc;
+    emit(u, 0);
+    for (int off = 0; off < 64; off += 32) {
+        record_replay(u);
+        emit(u, a64_ldp_q(XTD_VT0, XTD_VT1, si, off));
+        record_replay(u);
+        emit(u, a64_stp_q(XTD_VT0, XTD_VT1, di, off));
+    }
+    emit(u, a64_addsub_i(0, sf, si, si, 64, false));
+    emit(u, a64_addsub_i(0, sf, di, di, 64, false));
+    emit(u, a64_addsub_i(2, sf, cx, cx, 64 >> size, false));
+    emit(u, a64_lsr_i(sf, XTD_T2, cx, 6 - size));
+    emit(u, a64_cb(true, sf, XTD_T2, 4 * (top - u->nc)));
+    u->code[poll] = a64_tbnz(XTD_T1, 31, 4 * (u->nc - poll));
+    emit(u, 0xd50339bf);                        /* DMB ISHLD */
+    done = u->nc;
+    emit(u, 0);
+    u->code[few] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - few));
+    u->code[apart] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - apart));
+    return done;
+}
+
+/*
  * MOVS and REP MOVS (REP and REPNZ alike), 64-bit addressing, or 32-bit in
  * 32-bit code: an element from [RSI] (its segment flat: FS and GS decline)
  * to [RDI] (ES), both advanced; under REP, RCX times, RCX counted down.
@@ -8009,6 +8097,7 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
  * STLR), as a MOV's, and both come before any register changes:
  *   ldr w11, [x28, #df]; tbnz w11, #31, <TCG>
  *   cbz x0, done
+ *   <the bulk, if long: movs_bulk>
  *   loop: <poll: RIP the instruction>
  *         <record> ldapr rT, [x25]; <record> stlr rT, [x26]
  *         add x25, x25, #n; add x26, x26, #n; sub x0, x0, #1; cbnz x0, loop
@@ -8022,7 +8111,7 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
 {
     int size = in->d.b & 1 ? in->ds.dflag : MO_8;
     int cx = xtd_gpr[R_ECX], si = xtd_gpr[R_ESI], di = xtd_gpr[R_EDI];
-    int top, done, s;
+    int top, done, bulk = -1, s;
     bool sf = !u->c32;              /* ESI, EDI and ECX wrap at 2^32 */
 
     if (in->ds.aflag != (u->c32 ? MO_32 : MO_64) ||
@@ -8044,6 +8133,9 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     }
     done = u->nc;
     emit(u, a64_cb(false, sf, cx, 0));
+    if (!dt_off("movsbulk")) {
+        bulk = movs_bulk(u, in, size);
+    }
     top = u->nc;
     s = add_stub(in->pc, u->c_normal, true);
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
@@ -8060,6 +8152,9 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
     emit(u, a64_cb(true, sf, cx, 4 * (top - u->nc)));
     u->code[done] = a64_cb(false, sf, cx, 4 * (u->nc - done));
+    if (bulk >= 0) {
+        u->code[bulk] = a64_cb(false, sf, cx, 4 * (u->nc - bulk));
+    }
     return true;
 }
 
@@ -9239,20 +9334,6 @@ static int stack_pair(XtdUnit *u, const XtdInsn *in, int i, int r)
         return -1;
     }
     return r2;
-}
-
-/*
- * The record of an access whose fault TCG raises, running the instruction
- * again (XTD_REC_REPLAY): one that performs two guest instructions' (a
- * pair of PUSHes or POPs), whose fault may be the second's, or a gather's
- * element.
- */
-static void record_replay(XtdUnit *u)
-{
-    record(u);
-    if (!u->overflow) {
-        u->rec_live[u->records - 1] |= XTD_REC_REPLAY;
-    }
 }
 
 static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
@@ -17935,8 +18016,9 @@ static void fp_from_fenv(const void *fenv, CPUX86State *env)
 }
 
 /*
- * Whether the instruction at PC is an FSTP m80.  Its two stores lie in one
- * page (it leaves the unit otherwise), so the second never faults alone.
+ * Whether the instruction at PC is an FSTP m80, whose two stores lie in one
+ * page (it leaves the unit otherwise), so that the second never faults
+ * alone.
  */
 static bool stores_two(const XtdUnit *u, vaddr pc)
 {
@@ -17949,6 +18031,30 @@ static bool stores_two(const XtdUnit *u, vaddr pc)
         }
     }
     return false;
+}
+
+/*
+ * A REP MOVS with registers R, about to iterate: whether record K is its
+ * first load (*STORE false) or its first store (true), in bulk or by
+ * element (movs_bulk).  The others are reached with some of it done, which
+ * TCG's state, stopped at the instruction, doesn't have.
+ */
+static bool movs_first(const XtdUnit *u, int k, const uint64_t *r, bool *store)
+{
+    const XtdInsn *in = &u->insn[u->rec_insn[k]];
+    int size = in->d.b & 1 ? in->ds.dflag : MO_8, n = 0, at;
+    uint64_t mask = u->c32 ? UINT32_MAX : UINT64_MAX;
+    bool bulk;
+
+    while (n < k && u->rec_insn[k - n - 1] == u->rec_insn[k]) {
+        n++;
+    }
+    bulk = !dt_off("movsbulk") &&
+           ((r[R_ECX] & mask) >> (XTD_MOVS_BULK_LOG - size)) &&
+           ((r[R_EDI] - r[R_ESI] + 64) & mask) >= 128;
+    at = bulk || dt_off("movsbulk") ? 0 : 4;    /* the bulk's four first */
+    *store = n == at + 1;
+    return n == at || n == at + 1;
 }
 
 /*
@@ -18375,7 +18481,14 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             if (mode == 3) {
                 int at = u->rec_at[rk];
 
+                bool store, first = true;
+
                 alone = rnd() % 2 && !stores_two(u, stop_pc);
+                if (u->insn[u->rec_insn[rk]].op == XTD_MOVS &&
+                    is_rep(&u->insn[u->rec_insn[rk]])) {
+                    first = movs_first(u, rk, t.r, &store);
+                    alone = first && store;
+                }
                 if (getenv("XTCG_DT_VERBOSE")) {
                     fprintf(stderr, "xtd: state %" PRIu64 " record %d at"
                             " word %d (%08x), stub %d, rip %" VADDR_PRIx
@@ -18403,7 +18516,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                                             (char *)(code + ak + 1));
                 }
                 rs.rec_reached += stopped;
-                rs.rec_hit[rk] += stopped;
+                rs.rec_hit[rk] += stopped && first;
                 undef |= stopped ? F_ALL & ~u->rec_live[rk] : 0;
             }
             in.rip = d.rip = u->insn[start].pc;
