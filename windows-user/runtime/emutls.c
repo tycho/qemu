@@ -275,7 +275,7 @@ static uintptr_t register_object(EmutlsObject *o)
     emutls_fail("libarm64ecxtcg: too many thread-local variables\n");
 }
 
-static void *emutls_get_slow(EmutlsObject *o)
+static __attribute__((noinline)) void *emutls_get_slow(EmutlsObject *o)
 {
     uintptr_t i = qatomic_load_acquire(&o->index);
     TlsRoot *r;
