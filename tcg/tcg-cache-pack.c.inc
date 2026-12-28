@@ -36,6 +36,13 @@ typedef struct PackHdr {
 } PackHdr;
 QEMU_BUILD_BUG_ON(sizeof(PackHdr) != 32);
 
+/* After it with TCG_CACHE_ART_SMC: the artifact's fields. */
+typedef struct PackSmc {
+    uint32_t crc, stale;
+    uint16_t len, check_end;
+} PackSmc;
+QEMU_BUILD_BUG_ON(sizeof(PackSmc) != 12);
+
 #define PACK_BASE_SHIFT 16
 #define PACK_FLAGS      0x0f    /* TCGCacheArt.flags */
 #define PACK_LOOPS      0x10
@@ -120,7 +127,9 @@ static bool pack_slot(const TCGCacheArtSlot *s, PackSlot *p)
 /* The lengths before the tail, packed and not. */
 static size_t pack_head(const PackHdr *p)
 {
-    return ROUND_UP(sizeof(*p) + sizeof(TCGCacheArtRel) * p->n_whole
+    return ROUND_UP(sizeof(*p)
+                    + (p->flags & TCG_CACHE_ART_SMC ? sizeof(PackSmc) : 0)
+                    + sizeof(TCGCacheArtRel) * p->n_whole
                     + sizeof(TCGCacheArtCon) * p->n_con
                     + sizeof(PackSlot) * p->nb_slots
                     + sizeof(uint32_t) * p->n_rel
@@ -167,7 +176,8 @@ static size_t tcg_cache_pack(void *out, const TCGStoreEnv *key,
         || h->search_len > UINT16_MAX || h->ext_bytes > UINT16_MAX
         || h->n_con > PACK_CON_MAX || whole > PACK_WHOLE_MAX
         || h->n_ext > UINT8_MAX || h->n_guard > UINT8_MAX
-        || h->nb_slots > UINT8_MAX || h->flags & ~PACK_FLAGS) {
+        || h->nb_slots > UINT8_MAX || h->flags & ~PACK_FLAGS
+        || h->smc_check_end > UINT16_MAX) {
         return 0;
     }
     p = (PackHdr) {
@@ -192,6 +202,15 @@ static size_t tcg_cache_pack(void *out, const TCGStoreEnv *key,
     memset(out, 0, head);
     memcpy(o, &p, sizeof(p));
     o += sizeof(p);
+    if (h->flags & TCG_CACHE_ART_SMC) {
+        PackSmc smc = {
+            .crc = h->smc_crc, .stale = h->smc_stale, .len = h->smc_len,
+            .check_end = h->smc_check_end,
+        };
+
+        memcpy(o, &smc, sizeof(smc));
+        o += sizeof(smc);
+    }
     for (int i = 0; i < h->n_rel; i++) {
         if (!pack_rel(&v.rel[i], &w)) {
             memcpy(o, &v.rel[i], sizeof(v.rel[i]));
@@ -246,6 +265,7 @@ static bool tcg_cache_unpack(TCGStoreEnv *env)
     TCGCacheArtRel *rel;
     uint64_t *acq;
     PackHdr p;
+    PackSmc smc = { };
     int n_whole = 0;
     uint64_t pc;
 
@@ -259,6 +279,10 @@ static bool tcg_cache_unpack(TCGStoreEnv *env)
         return false;
     }
     in += sizeof(p);
+    if (p.flags & TCG_CACHE_ART_SMC) {
+        memcpy(&smc, in, sizeof(smc));
+        in += sizeof(smc);
+    }
     if (p.n_whole | p.n_con) {
         memcpy(whole, in, sizeof(whole[0]) * p.n_whole);
         in += sizeof(whole[0]) * p.n_whole;
@@ -280,7 +304,8 @@ static bool tcg_cache_unpack(TCGStoreEnv *env)
         .cs_base = env->cs_base, .hot_len = 4 * p.hot,
         .pool_off = 4 * p.pool, .cold_len = 4 * p.cold,
         .search_len = p.search, .ext_bytes = p.ext_bytes,
-        .n_guard = p.n_guard,
+        .n_guard = p.n_guard, .smc_crc = smc.crc, .smc_len = smc.len,
+        .smc_stale = smc.stale, .smc_check_end = smc.check_end,
     };
     for (int i = 0; i < p.nb_slots; i++) {
         PackSlot s;

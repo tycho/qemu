@@ -69,6 +69,11 @@ void helper_st16_mmu(CPUArchState *env, uint64_t addr, Int128 val,
 tcg_target_ulong helper_tso_cross_ld(CPUArchState *env, uint64_t addr,
                                      MemOpIdx oi, uintptr_t retaddr,
                                      uint64_t site);
+/*
+ * x-smc=check: the check before @retaddr found its TB's code changed; or,
+ * with x-smc-store=test, the store at @retaddr would change it.
+ */
+G_NORETURN void helper_smc_hit(CPUArchState *env, uintptr_t retaddr);
 void helper_tso_cross_st(CPUArchState *env, uint64_t addr, uint64_t val,
                          MemOpIdx oi, uintptr_t retaddr, uint64_t site);
 
