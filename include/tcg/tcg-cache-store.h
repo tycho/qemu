@@ -117,7 +117,7 @@ typedef struct TCGStoreIdxHdr {
 } TCGStoreIdxHdr;
 
 /* The hard limits. */
-#define TCG_STORE_FILE_MAX      (512u << 20)
+#define TCG_STORE_FILE_MAX      (2048u << 20)
 #define TCG_STORE_BATCH_MAX     (8u << 20)
 #define TCG_STORE_BATCH_N       16384   /* envelopes */
 #define TCG_STORE_ART_MAX       (256u << 10)

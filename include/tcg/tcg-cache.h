@@ -100,6 +100,9 @@ enum {
     TCG_CACHE_X_MAX
 };
 
+/* Keep TBs that check their own code, from images' writable pages. */
+extern bool tcg_cache_smc;
+
 extern const char *const tcg_cache_x_names[TCG_CACHE_X_MAX];
 /* Why the last capture returned NULL. */
 extern __thread unsigned tcg_cache_last_reason;
@@ -157,11 +160,12 @@ enum {
  * every multi-byte field is in host order.
  */
 #define TCG_CACHE_MAGIC     0x41435458      /* "XTCA" */
-#define TCG_CACHE_VERSION   3
+#define TCG_CACHE_VERSION   4
 
 /* TCGCacheArt.flags */
 #define TCG_CACHE_ART_SPLIT     1   /* hot and cold parts (tcg_tblayout) */
 #define TCG_CACHE_ART_PAGE2     2   /* the TB uses the next page too */
+#define TCG_CACHE_ART_SMC       4   /* checks its own code at its start */
 
 /* A place in the TB: bit 31 says the cold part. */
 #define TCG_CACHE_COLD_BIT      0x80000000u
@@ -187,7 +191,7 @@ typedef struct TCGCacheArt {
     uint8_t pad[3];
     uint32_t tb_flags;
     uint32_t cflags;
-    uint32_t pad1;
+    uint32_t smc_crc;       /* TCG_CACHE_ART_SMC: the TB's, as below */
     uint64_t pc;
     uint64_t cs_base;
     uint32_t hot_len;       /* code and pool */
@@ -196,7 +200,9 @@ typedef struct TCGCacheArt {
     uint32_t search_len;    /* unwind data, after the cold code */
     uint32_t ext_bytes;     /* the guest bytes of all extents */
     uint16_t n_guard;
-    uint16_t pad2;
+    uint16_t smc_len;
+    uint32_t smc_stale;     /* a place */
+    uint32_t smc_check_end;
 } TCGCacheArt;
 
 typedef struct TCGCacheArtSlot {
@@ -317,6 +323,11 @@ typedef struct TCGCacheHost {
      * come from, and its image.  Called with mmap_lock held.
      */
     bool (*page_image)(vaddr page, TCGCacheImage *img);
+    /*
+     * The same for a page of an image that is writable, for a TB that
+     * checks its own code (tcg_cache_smc); may be NULL.
+     */
+    bool (*page_image_smc)(vaddr page, TCGCacheImage *img);
     /*
      * Copy or compare host memory that may change or go under the
      * caller: 0 when copied or equal, 1 when different, or a fault code

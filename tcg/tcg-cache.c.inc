@@ -175,6 +175,8 @@ void tcg_cache_trace_event(const char *what, const TranslationBlock *tb,
     tcg_cache_out(line);
 }
 
+bool tcg_cache_smc;
+
 const char *const tcg_cache_x_names[TCG_CACHE_X_MAX] = {
     [TCG_CACHE_X_NONE] = "none",
     [TCG_CACHE_X_SMC] = "smc",
@@ -213,7 +215,12 @@ static QemuMutex cache_lock;
 static void tcg_cache_init(void)
 {
     const char *m = getenv("XTCG_CACHE");
+    const char *smc = getenv("XTCG_CACHE_SMC");
     const char *k = getenv("XTCG_CACHE_SKEW");
+
+    if (smc && *smc == '1') {
+        tcg_cache_smc = true;
+    }
 
     qemu_mutex_init(&cache_lock);
     if (tcg_cache_mode == TCG_CACHE_OFF && m && !strcmp(m, "capture")) {
@@ -825,7 +832,7 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         return NULL;
     }
 #ifdef CONFIG_USER_ONLY
-    if (tb->smc_check || tb->smc_inline) {
+    if (tb->smc_check && !(tcg_cache_smc && tb->smc_inline)) {
         cap_reject(s, TCG_CACHE_X_SMC);
         return NULL;
     }
@@ -965,6 +972,20 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         ext_bytes += s->cap_ext[i].len;
     }
     h.ext_bytes = ext_bytes;
+#ifdef CONFIG_USER_ONLY
+    if (tb->smc_check) {
+        uint32_t stale = (uintptr_t)tb->smc_stale - p.hot_rx;
+
+        h.flags |= TCG_CACHE_ART_SMC;
+        h.smc_crc = tb->smc_crc;
+        h.smc_len = tb->smc_len;
+        h.smc_check_end = tb->smc_check_end;
+        if (!cap_place(&p, stale, &h.smc_stale)) {
+            cap_reject(s, TCG_CACHE_X_PROV);
+            return NULL;
+        }
+    }
+#endif
 
     slots = g_newa(TCGCacheArtSlot, tb->nb_slots + 1);
     for (i = 0; i < tb->nb_slots; i++) {
@@ -1292,13 +1313,14 @@ TranslationBlock *tcg_cache_place(TCGContext *s, const TCGCacheArtView *v,
     memset(&tb->itree, 0, sizeof(tb->itree));
     tb->pt_state = TB_PT_ABSENT;
     tb->pt_index = 0;
-    tb->smc_check = false;
+    tb->smc_check = h->flags & TCG_CACHE_ART_SMC;
     tb->smc_reject = false;
-    tb->smc_inline = false;
-    tb->smc_len = 0;
-    tb->smc_check_end = 0;
-    tb->smc_crc = 0;
-    tb->smc_stale = NULL;
+    tb->smc_inline = tb->smc_check;
+    tb->smc_len = h->smc_len;
+    tb->smc_check_end = h->smc_check_end;
+    tb->smc_crc = h->smc_crc;
+    tb->smc_stale = tb->smc_check
+                    ? (void *)(hot_rx + res_off(r, h->smc_stale)) : NULL;
 #else
     tb->page_next[0] = tb->page_next[1] = 0;
     tb->page_addr[0] = tb->page_addr[1] = -1;

@@ -1378,7 +1378,7 @@ static void smc_gen_store_tests(DisasContextBase *db, TranslationBlock *tb)
  * than the CRC steps it replaces; longer, the compare's constants cost
  * more than the steps.
  */
-#define SMC_INLINE_MAX 256
+#define SMC_INLINE_MAX (tcg_cache_smc ? 512 : 256)
 #define SMC_EXACT_MAX 16
 
 /* A CRC32C step of the word at OFF, shifted right by SHIFT bits. */
@@ -1533,13 +1533,16 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
      * predecessor may skip storing the chain-dead globals for it.
      */
     tb->chain_dead_in = false;
-    tcg_cache_exclude(s, TCG_CACHE_X_SMC);
+    if (!tcg_cache_smc) {
+        tcg_cache_exclude(s, TCG_CACHE_X_SMC);
+    }
 
     s->emit_before_op = mark ? QTAILQ_NEXT(mark, link)
                              : QTAILQ_FIRST(&s->ops);
     if (reject || tcg_smc_call || s->smc_fault_retry ||
         len > SMC_INLINE_MAX ||
         !tcg_op_supported(INDEX_op_crc32c, TCG_TYPE_I64, 0)) {
+        tcg_cache_exclude(s, TCG_CACHE_X_SMC);
         gen_helper_tb_smc_check(tcg_env, tcg_constant_ptr(tb));
         s->emit_before_op = NULL;
         return;
@@ -1575,6 +1578,7 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
                          sizeof(CPUState));
         tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
     } else {
+        tcg_cache_exclude(s, TCG_CACHE_X_SMC);
         gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
     }
     s->smc_stale = stale;
