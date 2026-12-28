@@ -636,6 +636,7 @@ struct TCGContext {
     uint8_t cap_adrp;
     uint8_t cap_fail;
     uint8_t cap_excl;
+    bool cap_checked;           /* the last capture was validated */
     uintptr_t cap_val;
     struct TCGCapRec *cap_rec;
     int cap_nrec, cap_maxrec;

@@ -1626,28 +1626,31 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
                 bool files = qatomic_read(&tcg_cache_sink_on);
                 bool keep = !tcg_cache_have_files
                             || !tb_cache_host()->files_only;
+                TCGStoreEnv key = {
+                    .kind = TCG_CACHE_KIND_TB, .id = cache_img.id,
+                    .rva = s.pc - cache_img.base, .cs_base = s.cs_base,
+                    .flags = s.flags, .cflags = s.cflags,
+                };
 
                 if (tcg_cache_trace) {
                     cache_ghash = tcg_cache_art_ghash(art, art_len);
                 }
                 /* The files have a bound of their own. */
-                if (files && keep && tcg_cache_store_is_full(art_len)) {
+                if (files && keep && (!tcg_ctx->cap_checked ||
+                                      tcg_cache_store_is_full(art_len))) {
                     tcg_cache_stats.store_full++;
                     keep = false;
                 }
-                cache_outcome = keep ? tcg_cache_store_put(&cache_img, art,
-                                                           art_len) : "file";
-                /* A new artifact, still the store's: to the files too. */
-                if (files && (!keep || !strcmp(cache_outcome, "stored"))) {
-                    TCGStoreEnv key = {
-                        .kind = TCG_CACHE_KIND_TB, .id = cache_img.id,
-                        .rva = s.pc - cache_img.base, .cs_base = s.cs_base,
-                        .flags = s.flags, .cflags = s.cflags,
-                    };
-
-                    tcg_cache_sink_put(&key, art, art_len, get_clock());
-                }
-                if (!keep) {
+                /* A new artifact goes to the files too. */
+                if (keep) {
+                    cache_outcome = tcg_cache_store_put(&cache_img, art,
+                                                        art_len,
+                                                        files ? &key : NULL);
+                } else {
+                    cache_outcome = "file";
+                    if (files) {
+                        tcg_cache_sink_put(&key, art, art_len, get_clock());
+                    }
                     g_free(art);
                 }
             } else {

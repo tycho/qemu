@@ -408,11 +408,13 @@ void tcg_cache_store_unlock(void);
 /*
  * Keep @art (g_malloc'd; the store owns it now, or frees it): "stored",
  * "dup" (an identical candidate is kept) or "full".  A fifth candidate
- * for a key replaces the oldest.
+ * for a key replaces the oldest.  One stored goes to the files too, with
+ * @file_key, unless that is NULL.
  */
-bool tcg_cache_store_is_full(size_t len);
 const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
-                                size_t len);
+                                size_t len,
+                                const struct TCGStoreEnv *file_key);
+bool tcg_cache_store_is_full(size_t len);
 /* A hash of the guest bytes an artifact read: offsets, lengths, bytes. */
 uint64_t tcg_cache_art_ghash(const void *art, size_t len);
 int tcg_cache_store_find(uint64_t id, uint64_t rva, uint32_t flags,

@@ -1068,8 +1068,9 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
     }
     t1 = TCG_CACHE_CLOCK();
     /* One for the files alone is validated by their writer (sink_seal). */
-    if (!(qatomic_read(&tcg_cache_sink_on) && tcg_cache_store_is_full(a->len))
-        && tcg_cache_validate(a->data, a->len)) {
+    s->cap_checked = !(qatomic_read(&tcg_cache_sink_on)
+                       && tcg_cache_store_is_full(a->len));
+    if (s->cap_checked && tcg_cache_validate(a->data, a->len)) {
         g_free(a->data);
         cap_reject(s, TCG_CACHE_X_INVALID);
         tcg_cache_stats.capture_val_ns += TCG_CACHE_CLOCK() - t1;
@@ -1557,7 +1558,7 @@ bool tcg_cache_store_is_full(size_t len)
 }
 
 const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
-                                size_t len)
+                                size_t len, const TCGStoreEnv *file_key)
 {
     const TCGCacheArt *h = art;
     uint64_t rva = h->pc - img->base;
@@ -1615,6 +1616,12 @@ const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
             break;
         }
     }
+#ifdef CONFIG_USER_ONLY
+    /* With the lock: later candidates may free it. */
+    if (file_key) {
+        tcg_cache_sink_put(file_key, art, len, get_clock());
+    }
+#endif
     qemu_mutex_unlock(&cache_lock);
     return "stored";
 }
