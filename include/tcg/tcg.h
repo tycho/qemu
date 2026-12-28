@@ -777,6 +777,8 @@ struct TCGContext {
     uint32_t smc_ck_len;
     uint32_t smc_ck_crc;
     const void *smc_ck_stale;
+    /* What its ways out share (tcg_out_smc_hit_path), or NULL. */
+    const void *smc_hit_tail, *smc_hit_call, *smc_hit_pin;
     uint32_t smc_st_len;
     int smc_st_last;
     /* Set for a TB's retry with the check as a helper call. */

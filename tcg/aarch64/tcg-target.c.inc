@@ -2170,6 +2170,8 @@ static void tcg_out_pinned_st_tail(TCGContext *s)
     tcg_out_insn(s, bcond_reg, RET, TCG_REG_LR);
 }
 
+static void tcg_out_ldst_wb(TCGContext *s, TCGLabelQemuLdst *lb);
+
 static void tcg_out_ldst_writeback(TCGContext *s, TCGLabelQemuLdst *lb)
 {
     /* The helper may leave generated code: the pinned globals first. */
@@ -2182,6 +2184,11 @@ static void tcg_out_ldst_writeback(TCGContext *s, TCGLabelQemuLdst *lb)
     } else {
         tcg_out_pinned_st(s);
     }
+    tcg_out_ldst_wb(s, lb);
+}
+
+static void tcg_out_ldst_wb(TCGContext *s, TCGLabelQemuLdst *lb)
+{
     for (unsigned i = 0; i < lb->nb_wb; i++) {
         const TCGLdstWriteback *wb = &lb->wb[i];
 
@@ -2511,7 +2518,7 @@ static void tcg_out_smc_store_test(TCGContext *s, TCGReg base, TCGReg index,
     tcg_out_ubfm(s, ext, TCG_REG_TMP0, TCG_REG_TMP0, bits,
                  ext == TCG_TYPE_I32 ? 31 : 63);
     lb = new_ldst_label(s);
-    lb->smc_hit = helper_smc_store_hit;
+    lb->smc_hit = true;
     lb->label_ptr[0] = s->code_ptr;
     tcg_out_insn(s, cbz, CBZ, ext, TCG_REG_TMP0, 0);
     lb->raddr = tcg_splitwx_to_rx(s->code_ptr);
@@ -2568,28 +2575,81 @@ static void tcg_out_smc_check(TCGContext *s)
         tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I32, sum, sum, w);
     }
     lb = new_ldst_label(s);
-    lb->smc_hit = helper_smc_check_hit;
+    lb->smc_hit = true;
     lb->smc_entry = true;
     lb->label_ptr[0] = s->code_ptr;
     tcg_out_insn(s, cbz, CBNZ, TCG_TYPE_I64, sum, 0);
     lb->raddr = tcg_splitwx_to_rx(s->code_ptr);
 }
 
-/* As for a store that faults: the globals to env, and unwind to its insn. */
+/* A branch, with BL to come back, to TARGET in the same slow-path code. */
+static void tcg_out_smc_hit_branch(TCGContext *s, const void *target, bool bl)
+{
+    ptrdiff_t offset = tcg_pcrel_diff(s, target) >> 2;
+
+    tcg_debug_assert(offset == sextract64(offset, 0, 26));
+    if (bl) {
+        tcg_out_insn(s, branch, BL, offset);
+    } else {
+        tcg_out_insn(s, branch, B, offset);
+    }
+}
+
+/*
+ * As for a store that faults: the globals to env, and unwind to its insn.
+ * The pinned globals go first, since the writeback list has the values of
+ * those whose registers are out of date (tcg_flagdesc).  A TB's ways out
+ * share what is after the first: the call, with the place to unwind from in
+ * TMP2; the pinned globals' stores before it, for a list that has none of
+ * them; and those stores to return from, for the others.
+ */
 static bool tcg_out_smc_hit_path(TCGContext *s, TCGLabelQemuLdst *lb)
 {
+    bool pinned = false;
+
+    for (unsigned i = 0; i < lb->nb_wb && !pinned; i++) {
+        for (int k = 0; k < s->nb_pinned && !pinned; k++) {
+            pinned = lb->wb[i].offset == s->pinned[k]->mem_offset &&
+                     lb->wb[i].base == s->pinned[k]->mem_base->reg;
+        }
+    }
+    if (pinned && !s->smc_hit_pin) {
+        s->smc_hit_pin = tcg_splitwx_to_rx(s->code_ptr);
+        tcg_out_pinned_st_tail(s);
+    }
     if (!tcg_out_ldst_slow_entry(s, lb)) {
         return false;
     }
     if (lb->smc_entry) {
         s->smc_ck_stale = tcg_splitwx_to_rx(s->code_ptr);
     }
-    tcg_out_ldst_writeback(s, lb);
-    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
+    if (pinned) {
+        tcg_out_smc_hit_branch(s, s->smc_hit_pin, true);
+    }
+    tcg_out_ldst_wb(s, lb);
     tcg_cap_prov(s, TCG_CAP_HOT);
-    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_X1, (uintptr_t)lb->raddr);
+    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_TMP2, (uintptr_t)lb->raddr);
     tcg_cap_prov(s, TCG_CAP_NONE);
-    tcg_out_call_int(s, lb->smc_hit);
+    if (!pinned) {
+        if (s->smc_hit_tail) {
+            tcg_out_smc_hit_branch(s, s->smc_hit_tail, false);
+            return true;
+        }
+        s->smc_hit_tail = tcg_splitwx_to_rx(s->code_ptr);
+        tcg_out_pinned_st_pairs(s);
+    }
+    if (s->smc_hit_call) {
+        tcg_out_smc_hit_branch(s, s->smc_hit_call, false);
+        return true;
+    }
+    s->smc_hit_call = tcg_splitwx_to_rx(s->code_ptr);
+    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
+    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X1, TCG_REG_TMP2);
+#ifdef CONFIG_USER_ONLY
+    tcg_out_call_int(s, (const void *)helper_smc_hit);
+#else
+    g_assert_not_reached();
+#endif
     return true;
 }
 
@@ -7935,6 +7995,24 @@ static bool tcg_cache_apply(void *p, uintptr_t pc, int form, uint16_t aux,
         return true;
     default:
         return false;
+    }
+}
+
+/*
+ * The verifier: whether @insn is neither PC-relative nor starts a MOVZ/MOVN
+ * group, by its major opcode, as most are.
+ */
+static bool tcg_cache_insn_plain(uint32_t insn)
+{
+    switch (extract32(insn, 24, 5)) {
+    case 0x10:                  /* ADR, ADRP */
+    case 0x14 ... 0x17:         /* branches */
+    case 0x18: case 0x1c:       /* loads of a literal */
+        return false;
+    case 0x12:                  /* logical or move wide, immediate */
+        return !(insn & (1u << 23));
+    default:
+        return true;
     }
 }
 

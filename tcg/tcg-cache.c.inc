@@ -698,6 +698,9 @@ static bool cap_verify_range(TCGContext *s, const CapParts *p,
                 r = &recs[q];
             }
         }
+        if (!r && tcg_cache_insn_plain(w[i])) {
+            continue;
+        }
         if (r) {
             i += (r->form == TCG_CAPF_DATA ? r->aux / 4 : 1) - 1;
             continue;

@@ -147,8 +147,8 @@ struct TCGLabelQemuLdst {
     /* qemu_atomic: its TCGAtomicOp + 1 (else 0), and its compare operand */
     int atomic;
     TCGReg cmp_reg;
-    /* x-smc=check: call this, which leaves: the TB's code has changed */
-    const void *smc_hit;
+    /* x-smc=check: helper_smc_hit, which leaves: the TB's code changes */
+    bool smc_hit;
     bool smc_entry;         /* ... at its entry: smc_ck_stale */
     /* qemu_ld_vec_x, qemu_st_vec_x: the address is addr_reg + addr_ofs */
     int addr_ofs;
@@ -1030,6 +1030,7 @@ static int tcg_out_ldst_finalize(TCGContext *s)
         tcg_out_pinned_st_tail(s);
     }
 #endif
+    s->smc_hit_tail = s->smc_hit_call = s->smc_hit_pin = NULL;
     /* qemu_ld/st slow paths */
     QSIMPLEQ_FOREACH(lb, &s->ldst_labels, next) {
 #ifdef TCG_TARGET_HAS_SMC_STORE_TEST

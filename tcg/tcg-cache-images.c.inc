@@ -544,9 +544,9 @@ void tcg_cache_dir_extra_ask(void)
 
 /*
  * The sink: captured artifacts in a queue of buffers the back end's writer
- * makes envelopes of (sink_seal) and publishes. A buffer is free, filling
+ * makes envelopes of (sink_seal) and publishes.  A buffer is free, filling
  * (the producer's, at most one), queued (full, or handed over), or being
- * written. All of it under sink_lock, held to copy. With no free buffer,
+ * written.  All of it under sink_lock, held to copy.  With no free buffer,
  * captures are dropped and counted.
  *
  * The buffers' size follows the rate of capture, so that a burst (a

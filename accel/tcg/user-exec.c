@@ -840,21 +840,18 @@ void tb_smc_store_exit(CPUState *cpu, TranslationBlock *tb, unsigned insn)
     cpu_loop_exit_noexc(cpu);
 }
 
-void helper_smc_check_hit(CPUArchState *env, uintptr_t retaddr)
-{
-    TranslationBlock *tb = tcg_tb_lookup(retaddr - GETPC_ADJ);
-
-    assert(tb);
-    tb_smc_stale(env_cpu(env), tb);
-}
-
-void helper_smc_store_hit(CPUArchState *env, uintptr_t retaddr)
+void helper_smc_hit(CPUArchState *env, uintptr_t retaddr)
 {
     CPUState *cpu = env_cpu(env);
     TranslationBlock *tb = tcg_tb_lookup(retaddr - GETPC_ADJ);
     vaddr pc;
 
-    assert(tb && cpu_restore_state(cpu, retaddr));
+    assert(tb);
+    /* The check comes before the first insn's code; every store after. */
+    if (retaddr - (uintptr_t)tb->tc.ptr <= tb->smc_check_end) {
+        tb_smc_stale(cpu, tb);
+    }
+    assert(cpu_restore_state(cpu, retaddr));
     pc = cpu->cc->get_pc(cpu);
     qatomic_set(smc_store_slot(pc), (uint64_t)pc + 1);
     mmap_lock();

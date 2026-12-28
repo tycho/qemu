@@ -1752,6 +1752,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 #ifdef CONFIG_USER_ONLY
     tb->smc_check = false;
     tb->smc_inline = false;
+    tb->smc_check_end = 0;
     tcg_ctx->smc_stale = NULL;
     tcg_ctx->smc_st_len = 0;
     if (tcg_ctx->smc_have) {
