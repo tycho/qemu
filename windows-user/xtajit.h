@@ -188,7 +188,7 @@ typedef struct XtThread {
     XtActive active;
     uint32_t activation;
     int suspend_req;        /* set by another thread (cpu_exit after) */
-    int terminating;        /* another thread is terminating this one */
+    uint32_t terminating;   /* another thread's mark (xt_mark_terminating) */
     XtGuestFault gfault;
     bool wow64;             /* under wow64.dll: slot 2, the CPU area */
     bool rcu_registered;
@@ -245,6 +245,7 @@ typedef struct XtThread {
     XtEvent *ring;          /* RING_SIZE of them, a power of two */
     unsigned ring_size;
     void *cpu_image;        /* the CPU as it was built (xt_cpu_get) */
+    int retired;            /* by the thread terminating this one */
 } XtThread;
 
 extern __thread XtThread *xt_self;
@@ -579,6 +580,7 @@ void xt_log_flush(XtThread *t);
 void xt_log_open(void);
 void xt_log_text(const char *s);
 bool xt_guest_read(XtThread *t, vaddr addr, void *buf, size_t len);
+void xt_mark_terminating(XtThread *t);
 void xt_record_hold(void);
 void xt_record_release(void);
 void xt_thread_retire(XtThread *t, void *thread_handle);
@@ -749,7 +751,8 @@ static inline void xt_inject(XtThread *t, int point)
 
 /*
  * A thread another one is terminating stops here, where it holds nothing
- * of the engine's and slot 2 bit 0 is clear, until Windows ends it.
+ * of the engine's and slot 2 bit 0 is clear, until Windows ends it or the
+ * other thread hasn't tried again for a while.
  */
 static inline void xt_park_if_terminating(XtThread *t)
 {
@@ -761,6 +764,7 @@ static inline void xt_park_if_terminating(XtThread *t)
 /* WOW64's TLS slots, in the 64-bit TEB's TlsSlots (TEB + 0x1480). */
 #define TEB_TLS_SLOTS 0x1480
 #define WOW64_TLS_CPURESERVED_FLAGS 2   /* bit 0: running guest code */
+#define WOW64_TLS_WORK_LIST 6           /* its cross-process work list */
 #define XT_TLS_THREAD 16                /* ours; unused by wow64.dll */
 
 static inline void **xt_tls_slots(void *teb)

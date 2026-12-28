@@ -33,6 +33,7 @@ NTSTATUS NTAPI NtGetContextThread(HANDLE, PCONTEXT);
 NTSTATUS NTAPI NtResumeThread(HANDLE, PULONG);
 NTSTATUS NTAPI NtDelayExecution(BOOLEAN, PLARGE_INTEGER);
 NTSTATUS NTAPI NtYieldExecution(void);
+NTSTATUS NTAPI NtReadVirtualMemory(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
 NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR, PSIZE_T,
                                        ULONG, ULONG);
 NTSTATUS NTAPI NtProtectVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG,
@@ -76,9 +77,36 @@ static uint32_t nr_protect_vm = ~0u;  /* NtProtectVirtualMemory's */
 static void guard_added(uint32_t *args);
 static void bring_out(DWORD tid, void *teb, HANDLE h, bool retire);
 
-static XtThread *thread_of_teb(void *teb)
+/*
+ * How often another thread that can't be suspended, or that has no record,
+ * is tried or waited for: some seconds, the yields aside.
+ */
+#define XT_BRING_OUT_TRIES 400
+
+/* Threads making or freeing their own record, with the engine's locks. */
+static int unrecorded;
+
+/* The process is ending its other threads: new ones wait for that. */
+static bool ending_others;
+
+/*
+ * One thread at a time has another suspended to look at it: two that
+ * suspend each other at once would both stay so.  Taken in an adapter
+ * scope, so that no thread is found to be outside while it waits.
+ */
+static int suspender_lock;
+
+/* The N-th wait for another thread. */
+static void wait_a_little(int n)
 {
-    return qatomic_read(&((XtThread **)((char *)teb + TEB_TLS_SLOTS))[16]);
+    LARGE_INTEGER tick = { .QuadPart = -10000 };
+
+    /* A sleep lasts a timer tick (15.6 ms): yield first. */
+    if (n < 64) {
+        NtYieldExecution();
+    } else {
+        NtDelayExecution(FALSE, &tick);
+    }
 }
 
 /*
@@ -293,10 +321,13 @@ static void bring_out_others(void)
     bool began = xt_adapter_begin();
     CPUState *cs;
 
+    qatomic_set(&ending_others, true);
+    /* Set before the list and the count are read (BTCpuThreadInit). */
+    smp_mb();
     /*
-     * The records stay while held, though their threads may exit; a thread
-     * that has ended (another's termination, its record not yet reaped)
-     * is passed over, its TEB gone.
+     * The records stay while held, though their threads may exit: a copy
+     * of what bring_out needs is taken.  A thread that has ended (another's
+     * termination, its record not yet reaped) is passed over, its TEB gone.
      */
     xt_record_hold();
     cpu_list_lock();
@@ -314,13 +345,17 @@ static void bring_out_others(void)
         }
     }
     cpu_list_unlock();
+    xt_record_release();
     xt_adapter_end(began);
     for (guint i = 0; i < threads->len; i++) {
         XtThreadRef *r = &g_array_index(threads, XtThreadRef, i);
 
         bring_out(r->tid, r->teb, r->h, false);
     }
-    xt_record_release();
+    /* Those with no record to be listed by, in their first or last scope. */
+    for (int n = 0; qatomic_read(&unrecorded) && n < XT_BRING_OUT_TRIES; n++) {
+        wait_a_little(n);
+    }
     g_array_free(threads, TRUE);
 }
 
@@ -357,6 +392,10 @@ XTEXPORT void WINAPI BTCpuProcessTerm(HANDLE h, BOOL after, ULONG status)
         tcg_cache_dir_quiesce();
         xt_adapter_end(began);
     }
+    /* The other threads gone, detach code may start one and wait for it. */
+    if (after && !h) {
+        qatomic_set(&ending_others, false);
+    }
     /* This process's last call, its other threads gone. */
     if (!after && h && xt_tls_ready() && is_self(h)) {
         began = xt_adapter_begin();
@@ -388,15 +427,42 @@ XTEXPORT void WINAPI BTCpuProcessTerm(HANDLE h, BOOL after, ULONG status)
     }
 }
 
+/*
+ * For a new thread, holding nothing.  Bounded: the thread ending the process
+ * may be terminated before it is done.
+ */
+static void wait_others_ended(void)
+{
+    for (int n = 0; qatomic_read(&ending_others) && n < XT_BRING_OUT_TRIES;
+         n++) {
+        wait_a_little(n);
+    }
+}
+
 XTEXPORT NTSTATUS WINAPI BTCpuThreadInit(void)
 {
     bool began;
 
     xt_tls_attach();
     began = xt_adapter_begin();
+    qatomic_inc(&unrecorded);
+    /* Counted before the flag is read (pairs with bring_out_others). */
+    smp_mb();
+    if (qatomic_read(&ending_others)) {
+        /* Not to be killed with a lock: none is taken until then. */
+        qatomic_dec(&unrecorded);
+        xt_adapter_end(began);
+        wait_others_ended();
+        began = xt_adapter_begin();
+        qatomic_inc(&unrecorded);
+    }
     xt_reap();
     xt_thread_new(true);
+    qatomic_dec(&unrecorded);
+    /* The record listed before the flag is read (bring_out_others). */
+    smp_mb();
     xt_adapter_end(began);
+    wait_others_ended();
     return STATUS_SUCCESS;
 }
 
@@ -419,8 +485,7 @@ XTEXPORT NTSTATUS WINAPI BTCpuThreadInit(void)
  * thread's suspension of the same target would be in its way.  The record
  * is read only while the target is suspended, so its own exit, which
  * waits for the record's users, can't be waiting on this.
- */
-/*
+ *
  * Bring another thread out of the engine before Windows ends it: suspend
  * it where it owns no engine state (outside simulation, not inside an
  * adapter's locks or wow64.dll's), else ask it to leave and try again.
@@ -429,92 +494,113 @@ XTEXPORT NTSTATUS WINAPI BTCpuThreadInit(void)
  * be read is a suspension that may not have taken effect: resumed and
  * tried again, and so is a suspension that fails, until the thread has
  * ended: one that runs on must not be terminated where it is.  One that has
- * ended, or fails XT_BRING_OUT_FAILURES times in a row (some seconds), is
- * left as it is, its record kept.
+ * ended, or fails XT_BRING_OUT_TRIES times in a row, is left as it is, its
+ * record kept.
+ *
+ * A thread without a record isn't the engine's, or is making or freeing
+ * its record in an adapter scope, with the engine's locks: that scope is
+ * waited for.
+ *
+ * Each try is an adapter scope of this thread's, so that it isn't stopped
+ * itself with a record held; the waits are outside it.  Two threads can so
+ * find each other in one, and both park at its end: the first to go on
+ * finds the other parked (xt_park).  The TEB is read through
+ * NtReadVirtualMemory: a third thread may terminate the target meanwhile,
+ * though it is suspended.
  */
-#define XT_BRING_OUT_FAILURES 400
-
-/* The N-th wait for another thread. */
-static void wait_a_little(int n)
-{
-    LARGE_INTEGER tick = { .QuadPart = -10000 };
-
-    /* A sleep lasts a timer tick (15.6 ms): yield first. */
-    if (n < 64) {
-        NtYieldExecution();
-    } else {
-        NtDelayExecution(FALSE, &tick);
-    }
-}
-
 static void bring_out(DWORD tid, void *teb, HANDLE h, bool retire)
 {
-    CONTEXT ctx = { .ContextFlags = CONTEXT_CONTROL };
     LARGE_INTEGER zero = { .QuadPart = 0 };
-    uint64_t *slot2 = (uint64_t *)((char *)teb + TEB_TLS_SLOTS + 2 * 8);
-    uint64_t *slot6 = (uint64_t *)((char *)teb + TEB_TLS_SLOTS + 6 * 8);
-    XtThread *t;
-    int tries, failed = 0;
+    int tries, failed = 0, absent = 0;
+    NTSTATUS st = STATUS_SUCCESS;
+    bool done = false;
 
-    /* Its TEB is read only once it is suspended: it may have ended. */
-    for (tries = 0;; tries++) {
-        bool suspended = NtSuspendThread(h, NULL) >= 0;
+    for (tries = 0; !done; tries++) {
+        CONTEXT ctx = { .ContextFlags = CONTEXT_CONTROL };
+        void *slots[XT_TLS_THREAD + 1];
+        bool began = xt_adapter_begin();
+        XtThread *t;
 
-        /*
-         * The suspension takes effect by the time the context is read:
-         * until it has been read, the thread may still be running.
-         */
-        if (!suspended || NtGetContextThread(h, &ctx) < 0) {
-            if (suspended) {
+        while (qatomic_xchg(&suspender_lock, 1)) {
+            NtYieldExecution();
+        }
+        st = NtSuspendThread(h, NULL);
+        if (st >= 0) {
+            /*
+             * The suspension takes effect by the time the context is read:
+             * until it has been read, the thread may still be running.
+             */
+            st = NtGetContextThread(h, &ctx);
+            if (st < 0) {
                 NtResumeThread(h, NULL);
             }
-            if (NtWaitForSingleObject(h, FALSE, &zero) == STATUS_SUCCESS ||
-                ++failed == XT_BRING_OUT_FAILURES) {
-                break;
+        }
+        if (st < 0) {
+            qatomic_store_release(&suspender_lock, 0);
+            done = st == STATUS_THREAD_IS_TERMINATING ||
+                   NtWaitForSingleObject(h, FALSE, &zero) == STATUS_SUCCESS ||
+                   ++failed == XT_BRING_OUT_TRIES;
+            xt_adapter_end(began);
+            if (!done) {
+                wait_a_little(failed);
             }
-            wait_a_little(failed);
             continue;
         }
         failed = 0;
-        t = thread_of_teb(teb);
-        if (!t) {
-            /*
-             * Not ours, a second notification for the same thread, or its
-             * own exit has begun: let it finish.
-             */
-            NtResumeThread(h, NULL);
-            break;
-        }
-        if (t->state == XT_WINDOWS && !(qatomic_read(slot2) & 3) &&
-            (!retire || !qatomic_read(slot6))) {
-            bool began;
 
-            qatomic_set(&t->terminating, 1);
-            xt_gevent(XT_EV_THREAD_TERM, tid, 2 | tries << 8 | !retire << 4);
-            if (!retire) {
-                xt_handle_close(h);
+        xt_record_hold();
+        st = NtReadVirtualMemory(GetCurrentProcess(), xt_tls_slots(teb),
+                                 slots, sizeof(slots), NULL);
+        t = st >= 0 ? slots[XT_TLS_THREAD] : NULL;
+        if (st < 0) {
+            /* Terminated by another thread, its TEB gone. */
+            done = true;
+        } else if (!t) {
+            done = !((uintptr_t)slots[WOW64_TLS_CPURESERVED_FLAGS] & 3) ||
+                   ++absent == XT_BRING_OUT_TRIES;
+        } else if (t->tid != tid) {
+            /* Another thread's TEB by now. */
+            done = true;
+        } else if (qatomic_read(&t->retired)) {
+            /* Another thread is using the TEB, until it unlinks the record. */
+            done = ++absent == XT_BRING_OUT_TRIES;
+        } else {
+            xt_mark_terminating(t);
+            if (t->state == XT_WINDOWS &&
+                !((uintptr_t)slots[WOW64_TLS_CPURESERVED_FLAGS] & 3) &&
+                (!retire || !slots[WOW64_TLS_WORK_LIST]) &&
+                (!retire || !qatomic_xchg(&t->retired, 1))) {
+                xt_gevent(XT_EV_THREAD_TERM, tid,
+                          2 | tries << 8 | !retire << 4);
+                if (retire) {
+                    xt_thread_retire(t, h);
+                } else {
+                    xt_handle_close(h);
+                }
+                xt_record_release();
+                qatomic_store_release(&suspender_lock, 0);
+                xt_adapter_end(began);
                 return;
             }
-            /* A scope: the reaper's lock, if this thread is terminated too. */
-            began = xt_adapter_begin();
-            xt_thread_retire(t, h);
-            xt_adapter_end(began);
-            return;
+            qatomic_set(&t->suspend_req, 1);
+            cpu_exit(t->cpu);
         }
-        qatomic_set(&t->terminating, 1);
-        qatomic_set(&t->suspend_req, 1);
-        cpu_exit(t->cpu);
         NtResumeThread(h, NULL);
-        wait_a_little(tries);
+        xt_record_release();
+        qatomic_store_release(&suspender_lock, 0);
+        xt_adapter_end(began);
+        if (!done) {
+            wait_a_little(tries);
+        }
     }
-    xt_gevent(XT_EV_THREAD_TERM, tid, 3);
+    xt_gevent(XT_EV_THREAD_TERM, tid, 3 | (uint64_t)(uint32_t)st << 32);
     xt_handle_close(h);
 }
 
 /*
- * The suspension of another thread is outside an adapter scope: two
- * threads terminating each other would otherwise each wait for the
- * other's notification.  A thread Windows won't end (xt_terminated_thread)
+ * bring_out waits for another thread outside an adapter scope: two threads
+ * terminating each other would otherwise each wait for the other's
+ * notification.  A thread Windows won't end (xt_terminated_thread)
  * is left alone.
  */
 XTEXPORT void WINAPI BTCpuThreadTerm(HANDLE thread, LONG code)
@@ -534,19 +620,19 @@ XTEXPORT void WINAPI BTCpuThreadTerm(HANDLE thread, LONG code)
     own_exit = t && tid == t->tid;
     xt_enter();
     began = xt_adapter_begin();
+    qatomic_add(&unrecorded, own_exit);
     xt_reap();
     if (own_exit) {
         xt_thread_free(t);
-    }
-    xt_adapter_end(began);
-    /*
-     * The thread's allocator heap goes back for the next thread to take;
-     * allocations after this one (ntdll's exit may notify) start a new
-     * one.
-     */
-    if (own_exit) {
+        /*
+         * The thread's allocator heap goes back for the next thread to
+         * take; allocations after this one (ntdll's exit may notify) start
+         * a new one.
+         */
         xt_crt_thread_fini();
     }
+    qatomic_sub(&unrecorded, own_exit);
+    xt_adapter_end(began);
     if (tid != GetCurrentThreadId()) {
         bring_out(tid, teb, own, true);
     } else if (own) {
@@ -678,7 +764,12 @@ XTEXPORT NTSTATUS WINAPI BTCpuSuspendLocalThread(HANDLE thread, void *info,
      * waits for this use to end.
      */
     xt_record_hold();
-    t = thread_of_teb(tbi.TebBaseAddress);
+    /* A thread terminated meanwhile has no TEB any more. */
+    if (NtReadVirtualMemory(GetCurrentProcess(),
+                            &xt_tls_slots(tbi.TebBaseAddress)[XT_TLS_THREAD],
+                            &t, sizeof(t), NULL) < 0) {
+        t = NULL;
+    }
     if (t && request) {
         qatomic_set(&t->suspend_req, 1);
         cpu_exit(t->cpu);
