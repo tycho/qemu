@@ -1230,6 +1230,130 @@ static bool smc_ops_may_store(TCGOp *op, TCGOp *end)
 }
 
 /*
+ * x-smc-store=test: the address OP stores to, if it is a store whose address
+ * can be tested before it (smc_gen_store_tests), at most SMC_STORE_MAX bytes.
+ */
+#define SMC_STORE_MAX 16
+
+static TCGTemp *smc_store_addr(TCGOp *op)
+{
+    switch (op->opc) {
+    case INDEX_op_qemu_st:
+    case INDEX_op_qemu_st_vec:
+        return arg_temp(op->args[1]);
+    case INDEX_op_qemu_st2:
+        return arg_temp(op->args[2]);
+    case INDEX_op_qemu_atomic:
+        return arg_temp(op->args[3]);
+    default:
+        return NULL;
+    }
+}
+
+/*
+ * x-smc=check: whether a TB whose code may be checked ends after the insn at
+ * PC, whose ops are those from OP on: it may store, and not only with one
+ * store that x-smc-store=test tests.  (With several, a later one could hit
+ * the TB after an earlier one has changed what the insn, run again, reads,
+ * or the insn itself.)  With that setting, a TB also ends at a store
+ * when another insn could make its code too long for the emitted check
+ * (SMC_INLINE_MAX), and at an insn whose store was found to hit its TB.
+ */
+#define SMC_STORE_LEN 240
+
+static bool smc_insn_ends_tb(const DisasContextBase *db, vaddr pc, TCGOp *op)
+{
+    int stores = 0;
+
+    if (!smc_ops_may_store(op, NULL)) {
+        return false;
+    }
+    if (!tcg_smc_store_test || db->pc_next - db->pc_first >= SMC_STORE_LEN ||
+        tb_smc_store_known(pc)) {
+        return true;
+    }
+    for (; op; op = QTAILQ_NEXT(op, link)) {
+        if (smc_store_addr(op) ? stores++ :
+            smc_ops_may_store(op, QTAILQ_NEXT(op, link))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * x-smc-store=test: before each store of an insn that isn't the TB's last, a
+ * test of its address against the TB's code after the first such insn.  A
+ * store that hits it leaves the TB with the guest state at the start of its
+ * insn, as if it had faulted, with neg.smc_stale naming the insn
+ * (tb_smc_store_exit): its next TB ends after it, and the TB after that one
+ * finds the changed code when it's translated or checked.
+ *
+ * As an x86 CPU promises, this covers a store by the address the code runs
+ * at: a program that changes code through another mapping of its page
+ * serializes before it runs it, which ends the TB.
+ */
+static void smc_gen_store_tests(DisasContextBase *db, TranslationBlock *tb)
+{
+    TCGContext *s = tcg_ctx;
+    TCGLabel *stub[TCG_MAX_INSNS];
+    vaddr start = 0, len = 0;
+    TCGTemp *diff = NULL;
+    TCGOp *op;
+    int insn = -1, i;
+
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        TCGTemp *addr;
+
+        if (op->opc == INDEX_op_insn_start) {
+            stub[++insn] = NULL;
+            continue;
+        }
+        /* The TB's last insn: what follows starts a TB, which checks. */
+        if (insn < 0 || insn == db->num_insns - 1) {
+            continue;
+        }
+        addr = smc_store_addr(op);
+        if (!addr) {
+            continue;
+        }
+        if (!diff) {
+            start = s->gen_insn_pc[insn + 1] - (SMC_STORE_MAX - 1);
+            len = db->pc_first + tb->size - start;
+            /* Not a temp that another op's value may be in. */
+            diff = addr->base_type == TCG_TYPE_I32
+                   ? tcgv_i32_temp(tcg_temp_new_i32())
+                   : tcgv_i64_temp(tcg_temp_new_i64());
+        }
+        if (!stub[insn]) {
+            stub[insn] = gen_new_label();
+        }
+        s->emit_before_op = op;
+        if (addr->base_type == TCG_TYPE_I32) {
+            tcg_gen_sub_i32(temp_tcgv_i32(diff), temp_tcgv_i32(addr),
+                            tcg_constant_i32(start));
+            tcg_gen_brcondi_i32(TCG_COND_LTU, temp_tcgv_i32(diff), len,
+                                stub[insn]);
+        } else {
+            tcg_gen_sub_i64(temp_tcgv_i64(diff), temp_tcgv_i64(addr),
+                            tcg_constant_i64(start));
+            tcg_gen_brcondi_i64(TCG_COND_LTU, temp_tcgv_i64(diff), len,
+                                stub[insn]);
+        }
+        s->emit_before_op = NULL;
+    }
+    for (i = 0; diff && i < db->num_insns - 1; i++) {
+        if (stub[i]) {
+            gen_set_label(stub[i]);
+            tcg_gen_st16_i32(tcg_constant_i32(SMC_STALE_INSN + i), tcg_env,
+                             offsetof(CPUState, neg.smc_stale) -
+                             sizeof(CPUState));
+            tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
+        }
+    }
+}
+
+/*
  * x-smc=check, a TB whose code may change: the CRC32C of the guest bytes
  * its translation read, and a check of it at the TB's start, after
  * gen_tb_start's ops (MARK, the last of them, or none) and before
@@ -1446,9 +1570,9 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
          * that at the TB's start, as for an exit request there, and
          * cpu_tb_exec_after discards the TB (tb_smc_stale_exit).
          */
-        tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
-                        offsetof(CPUState, neg.smc_stale) -
-                        sizeof(CPUState));
+        tcg_gen_st16_i32(tcg_constant_i32(1), tcg_env,
+                         offsetof(CPUState, neg.smc_stale) -
+                         sizeof(CPUState));
         tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
     } else {
         gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
@@ -1793,7 +1917,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
 #ifdef CONFIG_USER_ONLY
         /* Stop after an insn that may store into the TB's own code.  */
-        if (smc_split && smc_ops_may_store(db->insn_start, NULL)) {
+        if (smc_split && smc_insn_ends_tb(db, insn_pc, db->insn_start)) {
             db->is_jmp = DISAS_TOO_MANY;
             break;
         }
@@ -1904,6 +2028,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
 #ifdef CONFIG_USER_ONLY
     if (tcg_smc_check && smc_needs_check(db, tb)) {
+        if (tcg_smc_store_test) {
+            smc_gen_store_tests(db, tb);
+        }
         /*
          * A TB that loops back to its start (tcg_region) checks at its
          * loop label, so on every iteration as at its entry, unless
