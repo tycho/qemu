@@ -299,6 +299,8 @@ static XtcgOverride xtcg_overrides[] = {
     { "x-cache-smc", "off", "on", &tcg_cache_smc, xtcg_ovr_user,
       "x-cache: TBs of an image's writable pages that check their own code "
       "are kept" },
+    { "x-cache-lz4", "off", "on", &tcg_cache_lz4, xtcg_ovr_user,
+      "x-cache: what the files hold is coded with LZ4" },
     { "x-icache", "each", "batch", NULL, NULL,
       "Windows: code patches synchronized in batches" },
     { "x-pin", "off", "on", &tcg_pin, NULL,
@@ -539,6 +541,11 @@ static void tcg_follow_settings(void)
 
     /* x-cache: TBs that check their own code are kept */
     tcg_cache_smc = tcg_smc_check;
+
+#ifdef CONFIG_WIN32
+    /* x-cache: coded files; Linux programs, shorter, start slower so */
+    tcg_cache_lz4 = true;
+#endif
 
     /* Windows: code patches synchronized in batches, each a system call */
 #if defined(HOST_AARCH64) && defined(CONFIG_WIN32)

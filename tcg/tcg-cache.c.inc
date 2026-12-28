@@ -177,6 +177,7 @@ void tcg_cache_trace_event(const char *what, const TranslationBlock *tb,
 }
 
 bool tcg_cache_smc;
+bool tcg_cache_lz4;
 
 const char *const tcg_cache_x_names[TCG_CACHE_X_MAX] = {
     [TCG_CACHE_X_NONE] = "none",

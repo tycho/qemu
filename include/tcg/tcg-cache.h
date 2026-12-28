@@ -102,6 +102,8 @@ enum {
 
 /* Keep TBs that check their own code, from images' writable pages. */
 extern bool tcg_cache_smc;
+/* x-cache-lz4: entries are written coded; coded ones are always read. */
+extern bool tcg_cache_lz4;
 
 extern const char *const tcg_cache_x_names[TCG_CACHE_X_MAX];
 /* Why the last capture returned NULL. */
