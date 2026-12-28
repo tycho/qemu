@@ -1272,9 +1272,18 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
 
         cache_elig = tb_cache_page(s.pc & TARGET_PAGE_MASK, &cache_img, &smc);
         if (cache_elig) {
+            uint64_t noplace = tcg_cache_stats.inst_fail_reserve
+                               + tcg_cache_stats.inst_fail_reloc;
+
             tb = tb_cache_lookup(cpu, s, phys_pc, &cache_img);
             if (tb) {
                 return tb;
+            }
+            /* One is kept, which only doesn't fit where the buffer is now. */
+            if (tcg_cache_stats.inst_fail_reserve
+                + tcg_cache_stats.inst_fail_reloc != noplace) {
+                tcg_ctx->cap_on = false;
+                cache_outcome = "place";
             }
             gen_t0 = TCG_CACHE_CLOCK();
             gen_counted = true;
