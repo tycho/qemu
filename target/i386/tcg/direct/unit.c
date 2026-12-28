@@ -16800,7 +16800,7 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
         }
         for (int k = 0; k < 2; k++) {
             a = env->regs[k ? R_EDI : R_ESI];
-            if (n > XTD_SCR_SIZE || a < XTD_SCR ||
+            if (n > XTD_SCR_SIZE || a - XTD_SCR >= XTD_SCR_SIZE ||
                 a + (n << sz) > XTD_SCR + XTD_SCR_SIZE - 16) {
                 return RUN_OOB;
             }
@@ -16823,7 +16823,7 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
         if (!n) {
             return RUN_OK;
         }
-        if (n > XTD_SCR_SIZE || a < XTD_SCR ||
+        if (n > XTD_SCR_SIZE || a - XTD_SCR >= XTD_SCR_SIZE ||
             a + (n << in->d.op[1].ot) > XTD_SCR + XTD_SCR_SIZE - 16) {
             return RUN_OOB;
         }
