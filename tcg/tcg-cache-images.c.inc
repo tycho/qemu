@@ -26,6 +26,7 @@ typedef struct Img {
     bool opening;               /* its first snapshot is being made */
     bool late;                  /* a lookup has waited for that in vain */
     bool missed;                /* a lookup found nothing: refresh it */
+    bool noted;                 /* which file it is from (dir_from) */
     bool retiring;              /* an old snapshot waits for its readers */
     void *dir;                  /* the store's, NULL until it is opened */
     int64_t refreshed;
@@ -38,8 +39,8 @@ typedef struct Img {
 static Img *imgs[IMGS];
 
 /*
- * XTCG_CACHE_BUDGET_MB, XTCG_CACHE_FREE_MB and XTCG_CACHE_LOOK_S: the
- * upkeep's limits.
+ * XTCG_CACHE_BUDGET_MB, XTCG_CACHE_FREE_MB, XTCG_CACHE_LOOK_S and
+ * XTCG_CACHE_LEFT_S (for both kinds of leftover): the upkeep's limits.
  * Testing: XTCG_CACHE_HOLD_MS, each of the writer's locks held;
  * XTCG_CACHE_PAUSE_<where>_MS, a pause at a point of the work (CLAIM:
  * the exit's, once it has taken the shutdown);
@@ -251,6 +252,7 @@ static bool img_lost(Img *m)
     }
     dir_ops.dir_close(m->dir);
     qatomic_set(&m->dir, NULL);
+    m->noted = false;
     return true;
 }
 
@@ -942,8 +944,16 @@ static bool dir_upkeep_stop(void)
  */
 static void dir_account(uint64_t bytes, bool exit)
 {
+    uint64_t looks = dir_upkeep.looks, ns = dir_upkeep.look_ns;
+
     dir_look_cut = tcg_upkeep_wrote(&dir_upkeep, bytes) && !exit
                    && !tcg_upkeep_look(&dir_upkeep);
+    if (tcg_cache_debug && dir_upkeep.looks > looks) {
+        fprintf(stderr, "xtcg-cache upkeep: looked in %.1f ms; removed %"
+                PRIu64 ", their file gone %" PRIu64 ", of other versions %"
+                PRIu64 "\n", (dir_upkeep.look_ns - ns) / 1e6,
+                dir_upkeep.removed, dir_upkeep.gone, dir_upkeep.stale);
+    }
 }
 
 /*
@@ -971,7 +981,78 @@ static void dir_used(void)
 
 /* The upkeep's limits, if given (read at start). */
 static uint64_t dir_budget = UINT64_MAX, dir_free_min = UINT64_MAX;
-static int dir_look_s = -1;
+static int dir_look_s = -1, dir_left_s = -1;
+
+/* What tcg_cache_dir_leftover was given. */
+static char dir_version[64];
+static bool (*dir_from)(uint64_t id, TCGUpkeepFile *f);
+static int (*dir_file)(const TCGUpkeepFile *f);
+
+void tcg_cache_dir_leftover(const char *version,
+                            bool (*from)(uint64_t id, TCGUpkeepFile *f),
+                            int (*file)(const TCGUpkeepFile *f))
+{
+    pstrcpy(dir_version, sizeof(dir_version), version);
+    dir_from = from;
+    dir_file = file;
+}
+
+/*
+ * The upkeep's, in the writer.  It may take seconds, where a disk has to
+ * start: dir_wwork is given up meanwhile, so that the process's end needn't
+ * wait for it.  As in the writer's loop, one that has quiesced keeps it.
+ */
+static TCGUpkeepFound dir_file_found(const TCGUpkeepFile *f)
+{
+    TCGUpkeepFound found;
+
+    if (dir_upkeep_stop()) {
+        return TCG_FILE_UNKNOWN;
+    }
+    qatomic_store_release(&dir_writer_state, DIR_WRITER_BLOCKED);
+    qemu_mutex_unlock(&dir_wwork);
+    found = dir_file(f);
+    qemu_mutex_lock(&dir_wwork);
+    qatomic_set(&dir_writer_state, DIR_WRITER_ACTIVE);
+    return found;
+}
+
+/*
+ * Which files the images met are from, noted in their stores, once each,
+ * for @ns: in rounds that had nothing else to do.
+ */
+static void dir_from_step(int64_t ns)
+{
+    static int64_t took;
+    int64_t t0 = get_clock(), t1;
+    int noted = 0;
+
+    if (!dir_tidy || !dir_from || !tcg_upkeep_room(&dir_upkeep)) {
+        return;
+    }
+    for (int i = 0; i < IMGS && !dir_upkeep_stop(); i++) {
+        Img *m = qatomic_load_acquire(&imgs[i]);
+        TCGUpkeepFile f;
+        TCGStoreDir d;
+
+        if (!m || m->noted || qatomic_load_acquire(&m->opening)
+            || !qatomic_load_acquire(&m->dir) || !img_store(m, false, &d)) {
+            continue;
+        }
+        t1 = get_clock();
+        if (t1 - t0 >= ns) {
+            break;
+        }
+        m->noted = !dir_from(m->id, &f)
+                   || tcg_upkeep_from(&dir_upkeep, d.dir, &f);
+        noted += m->noted;
+        took += get_clock() - t1;
+    }
+    if (noted && tcg_cache_debug) {
+        fprintf(stderr, "xtcg-cache from: %d images, %.1f ms in all\n", noted,
+                took / 1e6);
+    }
+}
 
 static void dir_upkeep_start(void *root)
 {
@@ -985,6 +1066,13 @@ static void dir_upkeep_start(void *root)
     }
     if (dir_look_s >= 0) {
         dir_upkeep.again = dir_look_s;
+    }
+    if (dir_left_s >= 0) {
+        dir_upkeep.gone_s = dir_upkeep.stale_s = dir_left_s;
+    }
+    if (dir_tidy && dir_from) {
+        dir_upkeep.version = dir_version;
+        dir_upkeep.file = dir_file_found;
     }
 }
 
@@ -1496,6 +1584,7 @@ static void *dir_writer_main(void *arg)
             dir_used();
             dir_tidy_flush(false);
             if (idle) {
+                dir_from_step(DIR_TIDY_RUN);
                 dir_tidy_step(DIR_TIDY_RUN, false);
             }
         }
@@ -1539,9 +1628,10 @@ void tcg_cache_dir_stats(void)
 
     fprintf(stderr, "xtcg-cache: upkeep: all %.1f MiB, looked at %" PRIu64
             " times (%.3f ms); images removed %" PRIu64 " (%.1f MiB), in use "
-            "%" PRIu64 "; buffers not written, the disk full %" PRIu64 "\n",
+            "%" PRIu64 ", of other versions %" PRIu64 ", their file gone %"
+            PRIu64 "; buffers not written, the disk full %" PRIu64 "\n",
             u->total / 1048576.0, u->looks, u->look_ns / 1e6, u->removed,
-            u->removed_bytes / 1048576.0, u->busy,
+            u->removed_bytes / 1048576.0, u->busy, u->stale, u->gone,
             tcg_cache_stats.publish_no_room);
 }
 
@@ -1556,6 +1646,8 @@ static void dir_start(int64_t t0)
     dir_env_mb("XTCG_CACHE_BUDGET_MB", &dir_budget);
     dir_env_mb("XTCG_CACHE_FREE_MB", &dir_free_min);
     dir_look_s = v ? atoi(v) : -1;
+    v = getenv("XTCG_CACHE_LEFT_S");
+    dir_left_s = v ? atoi(v) : -1;
     dir_store_writer = tcg_store_writer_new();
     dir_writer_lz4(false, 0);
     if (tcg_cache_tidy) {
