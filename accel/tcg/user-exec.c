@@ -840,6 +840,14 @@ void tb_smc_store_exit(CPUState *cpu, TranslationBlock *tb, unsigned insn)
     cpu_loop_exit_noexc(cpu);
 }
 
+void helper_smc_check_hit(CPUArchState *env, uintptr_t retaddr)
+{
+    TranslationBlock *tb = tcg_tb_lookup(retaddr - GETPC_ADJ);
+
+    assert(tb);
+    tb_smc_stale(env_cpu(env), tb);
+}
+
 void helper_smc_store_hit(CPUArchState *env, uintptr_t retaddr)
 {
     CPUState *cpu = env_cpu(env);

@@ -2511,9 +2511,67 @@ static void tcg_out_smc_store_test(TCGContext *s, TCGReg base, TCGReg index,
     tcg_out_ubfm(s, ext, TCG_REG_TMP0, TCG_REG_TMP0, bits,
                  ext == TCG_TYPE_I32 ? 31 : 63);
     lb = new_ldst_label(s);
-    lb->smc_hit = true;
+    lb->smc_hit = helper_smc_store_hit;
     lb->label_ptr[0] = s->code_ptr;
     tcg_out_insn(s, cbz, CBZ, ext, TCG_REG_TMP0, 0);
+    lb->raddr = tcg_splitwx_to_rx(s->code_ptr);
+}
+
+/*
+ * x-smc=check: compare the TB's guest code with what was translated: up to
+ * 16 bytes with their values, more by their CRC32C (tb_code_sum).  It uses
+ * only the scratch registers and leaves NZCV alone, so that the guest's
+ * state is the same throughout, wherever a read faults.
+ */
+static void tcg_out_smc_check(TCGContext *s)
+{
+    static const AArch64Insn ld[4] = {
+        Ildst_imm_LDRB, Ildst_imm_LDRH, Ildst_imm_LDRW, Ildst_imm_LDRX
+    };
+    const TCGReg base = TCG_REG_TMP0, sum = TCG_REG_TMP1, w = TCG_REG_TMP2;
+    uint32_t len = s->smc_ck_len, off;
+    TCGLabelQemuLdst *lb;
+
+    tcg_out_movi(s, TCG_TYPE_I64, base, s->smc_ck_base);
+    if (len <= 16) {
+        int lg = MIN(31 - clz32(len), 3), size = 1 << lg;
+        bool two = len > size;
+
+        /* The second ends at the code's end. */
+        tcg_out_ldst(s, ld[lg], sum, base, 0, lg);
+        if (two) {
+            tcg_out_ldst(s, ld[lg], w, base, len - size, lg);
+        }
+        tcg_out_movi(s, TCG_TYPE_I64, base, ldn_le_p(s->smc_buf, size));
+        tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I64, sum, sum, base);
+        if (two) {
+            tcg_out_movi(s, TCG_TYPE_I64, base,
+                         ldn_le_p(s->smc_buf + len - size, size));
+            tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I64, w, w, base);
+            tcg_out_insn(s, logic_shift, ORR, TCG_TYPE_I64, sum, sum, w);
+        }
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I32, sum, -1);
+        for (off = 0; off + 8 <= len; off += 8) {
+            tcg_out_ldst(s, Ildst_imm_LDRX, w, base, off, 3);
+            tcg_out_insn_rrr(s, Irrr_CRC32CX, 1, sum, sum, w);
+        }
+        if (off < len) {
+            /* base + len - 8 may be out of LDUR's reach. */
+            tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I64, base, base,
+                         len - 8);
+            tcg_out_ldst(s, Ildst_imm_LDRX, w, base, 0, 3);
+            tcg_out_ubfm(s, TCG_TYPE_I64, w, w, 8 * (8 - (len - off)), 63);
+            tcg_out_insn_rrr(s, Irrr_CRC32CX, 1, sum, sum, w);
+        }
+        tcg_out_movi(s, TCG_TYPE_I32, w, (int32_t)s->smc_ck_crc);
+        tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I32, sum, sum, w);
+    }
+    lb = new_ldst_label(s);
+    lb->smc_hit = helper_smc_check_hit;
+    lb->smc_entry = true;
+    lb->label_ptr[0] = s->code_ptr;
+    tcg_out_insn(s, cbz, CBNZ, TCG_TYPE_I64, sum, 0);
     lb->raddr = tcg_splitwx_to_rx(s->code_ptr);
 }
 
@@ -2523,12 +2581,15 @@ static bool tcg_out_smc_hit_path(TCGContext *s, TCGLabelQemuLdst *lb)
     if (!tcg_out_ldst_slow_entry(s, lb)) {
         return false;
     }
+    if (lb->smc_entry) {
+        s->smc_ck_stale = tcg_splitwx_to_rx(s->code_ptr);
+    }
     tcg_out_ldst_writeback(s, lb);
     tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
     tcg_cap_prov(s, TCG_CAP_HOT);
     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_X1, (uintptr_t)lb->raddr);
     tcg_cap_prov(s, TCG_CAP_NONE);
-    tcg_out_call_int(s, (const void *)helper_smc_store_hit);
+    tcg_out_call_int(s, lb->smc_hit);
     return true;
 }
 

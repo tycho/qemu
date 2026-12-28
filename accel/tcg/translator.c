@@ -1569,6 +1569,16 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
         return;
     }
 
+    if (tcg_has_smc_check()) {
+        s->smc_ck_base = (uintptr_t)g2h_untagged_vaddr(db->pc_first);
+        s->smc_ck_len = len;
+        s->smc_ck_crc = tb->smc_crc;
+        tcg_gen_smc_check();
+        s->emit_before_op = NULL;
+        tb->smc_inline = true;
+        return;
+    }
+
     TCGLabel *stale = gen_new_label();
     TCGv_ptr base = tcg_constant_ptr(g2h_untagged_vaddr(db->pc_first));
 

@@ -167,6 +167,9 @@ QEMU_RET_NONNULL TCGTemp *tcg_constant_internal(TCGType type, int64_t val);
 
 /* Whether the backend tests stores' addresses (TCGContext.smc_st_*). */
 bool tcg_has_smc_store_test(void);
+/* Whether it makes the check of a TB's code too (TCGContext.smc_ck_*). */
+bool tcg_has_smc_check(void);
+void tcg_gen_smc_check(void);
 
 static inline TCGArg tcg_ldst_x_arg(MemOpIdx oi, unsigned shift, int ofs)
 {

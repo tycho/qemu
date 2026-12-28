@@ -768,6 +768,15 @@ struct TCGContext {
      * from smc_st_start leaves the TB.  A length of 0: no tests.
      */
     uint64_t smc_st_start;
+    /*
+     * INDEX_op_smc_check: the host address and length of the TB's guest
+     * code (its bytes are in smc_buf) and its tb_code_sum; and, set by the
+     * backend, the check's way out, where a fault of its reads resumes.
+     */
+    uintptr_t smc_ck_base;
+    uint32_t smc_ck_len;
+    uint32_t smc_ck_crc;
+    const void *smc_ck_stale;
     uint32_t smc_st_len;
     int smc_st_last;
     /* Set for a TB's retry with the check as a helper call. */

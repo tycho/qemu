@@ -1470,7 +1470,8 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
 #ifdef CONFIG_USER_ONLY
     if (tb->smc_inline) {
         tb->smc_check_end = tcg_ctx->insn0_off;
-        tb->smc_stale = tcg_ctx->smc_stale->u.value_ptr;
+        tb->smc_stale = tcg_ctx->smc_stale ? tcg_ctx->smc_stale->u.value_ptr
+                                           : tcg_ctx->smc_ck_stale;
     }
     if (tcg_ctx->cap_on) {
         art = tcg_cache_capture(tcg_ctx, tb, search, search_size, &art_len);
