@@ -44,6 +44,7 @@
 #include "backend-ldst.h"
 #include "internal-common.h"
 #include "qemu/crc32c.h"
+#include "qemu/xxhash.h"
 #include "tb-internal.h"
 #include "accel/tcg/host-fp.h"
 #include "tcg/startup.h"
@@ -805,6 +806,38 @@ void HELPER(tb_smc_stale)(CPUArchState *env, void *ptr)
 void tb_smc_stale_exit(CPUState *cpu, TranslationBlock *tb)
 {
     tb_smc_stale(cpu, tb);
+}
+
+/*
+ * x-smc-store=test: the addresses of insns found storing into their own TB,
+ * each plus 1.  A new one takes the place of another with its hash, which
+ * is found again if it stores into its TB again; one that is no longer such
+ * an insn only ends a TB early.
+ */
+#define SMC_STORE_INSNS 4096
+static uint64_t smc_store_insns[SMC_STORE_INSNS];
+
+static uint64_t *smc_store_slot(vaddr pc)
+{
+    return &smc_store_insns[qemu_xxhash2(pc) % SMC_STORE_INSNS];
+}
+
+bool tb_smc_store_known(vaddr pc)
+{
+    return qatomic_read(smc_store_slot(pc)) == (uint64_t)pc + 1;
+}
+
+void tb_smc_store_exit(CPUState *cpu, TranslationBlock *tb, unsigned insn)
+{
+    vaddr pc;
+
+    cpu_restore_state_to_insn(cpu, tb, insn);
+    pc = cpu->cc->get_pc(cpu);
+    qatomic_set(smc_store_slot(pc), (uint64_t)pc + 1);
+    mmap_lock();
+    tb_phys_invalidate(tb, -1);
+    mmap_unlock();
+    cpu_loop_exit_noexc(cpu);
 }
 
 uintptr_t tb_smc_inline_fault(uintptr_t host_pc, uintptr_t host_addr)

@@ -206,6 +206,7 @@ uint32_t tcg_smc_loop;
 static bool tcg_faultflags_auto;
 bool tcg_smc_call;
 bool tcg_smc_lean;
+bool tcg_smc_store_test;
 
 #ifndef CONFIG_USER_ONLY
 static void tcg_vm_change_state(void *opaque, bool running, RunState state)
@@ -292,6 +293,8 @@ static XtcgOverride xtcg_overrides[] = {
       "x-tblookup: return stack entries kept in step with native calls" },
     { "x-smc-entry", "call", "lean", &tcg_smc_lean, xtcg_ovr_user,
       "x-smc=check: a failing check leaves through the TB-start exit" },
+    { "x-smc-store", "end", "test", &tcg_smc_store_test, xtcg_ovr_user,
+      "x-smc=check: a store's address is tested against the TB's code" },
     { "x-icache", "each", "batch", NULL, NULL,
       "Windows: code patches synchronized in batches" },
     { "x-pin", "off", "on", &tcg_pin, NULL,
@@ -527,6 +530,9 @@ static void tcg_follow_settings(void)
     /* x-smc=check: a failing check leaves through the TB-start exit */
     tcg_smc_lean = tcg_smc_check;
 
+    /* x-smc=check: a store's address is tested against the TB's code */
+    tcg_smc_store_test = tcg_smc_check;
+
     /* Windows: code patches synchronized in batches, each a system call */
 #if defined(HOST_AARCH64) && defined(CONFIG_WIN32)
     qemu_icache_batch = true;
@@ -697,10 +703,12 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
 #ifdef CONFIG_USER_ONLY
     /*
-     * x-faultflags=loose: a TB of code that may change ends after each
-     * store that may change it (x-smc=check), so no restart retranslates
-     * changed code at an access that dropped a flag value.  One that
-     * doesn't, on a page x-smc=track tracks, has exact flags.
+     * x-faultflags=loose: a TB of code that may change (x-smc=check) sees
+     * its own stores to its code, by ending after them or by testing their
+     * addresses, so none retranslates changed code at an access that
+     * dropped a flag value; only a signal handler that changes the code
+     * after a faulting access can.  A TB on a page x-smc=track tracks has
+     * exact flags.
      */
     if (tcg_faultflags_auto) {
         tcg_faultflags = tcg_smc_check;

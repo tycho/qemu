@@ -153,6 +153,13 @@ extern bool tcg_smc_call;
 extern bool tcg_smc_lean;
 
 /*
+ * x-smc-store=test (user mode, with x-smc=check): a TB whose code may be
+ * checked goes on past an insn that stores, testing the store's address
+ * against the rest of the TB's code first, rather than ending after it.
+ */
+extern bool tcg_smc_store_test;
+
+/*
  * x-smc=check: the checksum of a TB's guest code bytes, taken when it is
  * translated and again at its entry.  It reads exactly LEN bytes from P,
  * no more (the code may end at an unmapped page), in little-endian words,
@@ -237,6 +244,10 @@ void tb_htable_init(void);
 void tb_reset_jump(TranslationBlock *tb, int n);
 void tb_reset_new_jump(TranslationBlock *tb, int n);
 TranslationBlock *tb_link_page(TranslationBlock *tb, bool defer_pages);
+#ifdef CONFIG_USER_ONLY
+void cpu_restore_state_to_insn(CPUState *cpu, TranslationBlock *tb,
+                               unsigned insn);
+#endif
 void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
                                uintptr_t host_pc);
 
