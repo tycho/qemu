@@ -131,6 +131,9 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-zext32", "on" },
         /* A store-free loop checks its code every 64th iteration. */
         { "x-smc-loop", "64" },
+#ifdef _WIN32
+        { "x-tso-volmeta", "auto" },
+#endif
 #ifndef _WIN32
         /*
          * Self-modifying code found by checksums, and EFLAGS at a guest
