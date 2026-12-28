@@ -4,6 +4,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/timer.h"
 #include "qemu/xxh3.h"
 #include "tcg/tcg-cache-store.h"
@@ -11,6 +12,7 @@
 #define FIND_CHUNK      16              /* entries read at a time by a find */
 #define FIND_MAX        64              /* a generation's of one key's hash */
 #define CHUNK_N         4096            /* entries, for an index's checksum */
+#define DICT_RUN        1024            /* hashed at a time */
 #define RUN_N           64              /* entries read ahead, of a table */
 #define FOUND_GENS      16
 #define FOUND_IDX       32
@@ -56,6 +58,9 @@ static uint64_t end_check_run(uint64_t h, const TCGStoreIdx *t, uint32_t n)
 {
     return hash2(h, qemu_xxh3_64(t, n * sizeof(*t)));
 }
+
+#include "tcg-cache-lz4.c.inc"
+QEMU_BUILD_BUG_ON(LZ4_DICT != TCG_STORE_DICT);
 
 /* Envelopes. */
 
@@ -283,6 +288,48 @@ static bool gen_table(const TCGStoreGen *g, int i, const uint8_t **map,
     return i == g->n_tail && g->idx;
 }
 
+/* As gen_dict takes it, a run at a time. */
+static uint64_t dict_hash(const uint8_t *d)
+{
+    uint64_t h = 0;
+
+    for (uint32_t at = 0; at < TCG_STORE_DICT; at += DICT_RUN) {
+        h = hash2(h, qemu_xxh3_64(d + at, DICT_RUN));
+    }
+    return h;
+}
+
+/*
+ * @g's dictionary in memory of our own: decoding reads it all over, and a
+ * mapped file's bytes can fail to be read at any time.  NULL if they can't
+ * be now, or are no longer those of its hash.
+ */
+static const uint8_t *gen_dict_copy(const TCGStoreOps *ops,
+                                    const TCGStoreGen *cg)
+{
+    TCGStoreGen *g = (TCGStoreGen *)cg;
+    uint8_t *was = qatomic_load_acquire(&g->dict), *d;
+
+    if (was) {
+        return was;
+    }
+    d = g_malloc(TCG_STORE_DICT);
+    if (!map_read(ops, g->map, g->end, 0, d, TCG_STORE_DICT)) {
+        g_free(d);
+        return NULL;
+    }
+    if (dict_hash(d) != g->dict_hash) {
+        g_free(d);
+        return NULL;
+    }
+    was = qatomic_cmpxchg(&g->dict, NULL, d);
+    if (was) {
+        g_free(d);
+        return was;
+    }
+    return d;
+}
+
 /* The envelope of entry @e, copied to @buf and checked: TCG_STORE_R_*. */
 static int env_get(const TCGStoreOps *ops, const TCGStoreGen *g,
                    const TCGStoreIdx *e, const TCGStoreEnv *key,
@@ -290,7 +337,10 @@ static int env_get(const TCGStoreOps *ops, const TCGStoreGen *g,
 {
     uint32_t len = idx_len(e);
     TCGStoreEnv *env = buf;
+    uint8_t method;
     void *stored;
+    size_t n;
+    bool lz4;
 
     if (len < sizeof(*env) || len > size) {
         return TCG_STORE_R_LIMIT;
@@ -304,12 +354,41 @@ static int env_get(const TCGStoreOps *ops, const TCGStoreGen *g,
     if (key && !same_key(env, key)) {
         return TCG_STORE_R_KEY;
     }
-    if (env->dict || env->method > TCG_STORE_PACKED
+    lz4 = env->method & TCG_STORE_LZ4;
+    method = env->method & ~TCG_STORE_LZ4;
+    n = lz4 ? env->coded : env->len - sizeof(*env);
+    if (method > TCG_STORE_PACKED || (env->coded && !lz4)
         || env->full > size - sizeof(*env)
-        || (env->method == TCG_STORE_PACKED
-            ? env->full < env->len - sizeof(*env)
-            : env->full != env->len - sizeof(*env))) {
+        || (method == TCG_STORE_PACKED ? env->full < n : env->full != n)) {
         return TCG_STORE_R_LIMIT;
+    }
+    if (lz4) {
+        /* Read to the end of @buf, past where it is decoded to. */
+        size_t clen = env->len - sizeof(*env);
+
+        const uint8_t *dict;
+
+        if (!g->has_dict
+            || sizeof(*env) + env->full + LZ4_SLACK + clen > size) {
+            return TCG_STORE_R_LIMIT;
+        }
+        stored = buf + size - clen;
+        if (!map_read(ops, g->map, g->end, idx_off(e) + sizeof(*env), stored,
+                      clen)) {
+            return TCG_STORE_R_FAULT;
+        }
+        if (hash2(env_check(env, stored), g->dict_hash) != env->check) {
+            return TCG_STORE_R_CHECK;
+        }
+        dict = gen_dict_copy(ops, g);
+        if (!dict) {
+            return TCG_STORE_R_FAULT;
+        }
+        env->method = method;
+        env->coded = 0;
+        env->len = sizeof(*env) + n;
+        return lz4_decode(tcg_store_stored(env), n, stored, clen, dict)
+               ? TCG_STORE_R_OK : TCG_STORE_R_CHECK;
     }
     stored = tcg_store_stored(env);
     if (!map_read(ops, g->map, g->end, idx_off(e) + sizeof(*env), stored,
@@ -623,11 +702,33 @@ static bool gen_batch(const TCGStoreOps *ops, TCGStoreGen *g)
 }
 
 /*
+ * False if it can't be read now.  What is coded is refused then, and the
+ * snapshot is partial: a reader tries again later, a writer leaves the
+ * files alone.
+ */
+static bool gen_dict(const TCGStoreOps *ops, TCGStoreGen *g)
+{
+    uint8_t b[DICT_RUN];
+    uint64_t h = 0;
+
+    for (uint32_t at = 0; at < TCG_STORE_DICT; at += sizeof(b)) {
+        if (!map_read(ops, g->map, g->end, at, b, sizeof(b))) {
+            return false;
+        }
+        h = hash2(h, qemu_xxh3_64(b, sizeof(b)));
+    }
+    g->dict_hash = h;
+    g->has_dict = true;
+    return true;
+}
+
+/*
  * False if the file, listed, is gone or can't be read now.  One that isn't
  * a generation of ours at all is an empty one, which another follows.
+ * @unread: it is there, but its dictionary can't be read now.
  */
 static bool gen_open(const TCGStoreDir *d, const Found *f, uint64_t gen,
-                     TCGStoreGen *g, bool *gone)
+                     TCGStoreGen *g, bool *gone, bool *unread)
 {
     const TCGStoreOps *ops = d->ops;
     TCGStoreDat h;
@@ -680,6 +781,9 @@ static bool gen_open(const TCGStoreDir *d, const Found *f, uint64_t gen,
     while (g->n_tail < TCG_STORE_TAIL_MAX && gen_batch(ops, g)) {
         /* the next */
     }
+    if (g->end >= TCG_STORE_DICT && !gen_dict(ops, g)) {
+        *unread = true;
+    }
     g->more = g->end < size && g->n_tail == TCG_STORE_TAIL_MAX;
     g->sealed = g->end < size && !g->more;
     return true;
@@ -693,7 +797,8 @@ static void gen_close(const TCGStoreOps *ops, TCGStoreGen *g)
     if (g->idx) {
         ops->unmap(g->idx, g->idx_size);
     }
-    g->map = g->idx = NULL;
+    g_free(g->dict);
+    g->map = g->idx = g->dict = NULL;
 }
 
 void tcg_store_snap_close(TCGStoreSnap *s)
@@ -727,7 +832,7 @@ bool tcg_store_snap_open(TCGStoreSnap *s, const TCGStoreDir *d)
             TCGStoreGen *g = &s->g[s->n];
             bool g_gone;
 
-            if (gen_open(d, &f, f.gen[i], g, &g_gone)) {
+            if (gen_open(d, &f, f.gen[i], g, &g_gone, &s->partial)) {
                 s->n++;
             } else {
                 gen_close(d->ops, g);
@@ -748,12 +853,16 @@ bool tcg_store_snap_same(const TCGStoreSnap *a, const TCGStoreSnap *b)
 
     for (int i = 0; same && i < a->n; i++) {
         same = a->g[i].uid == b->g[i].uid && a->g[i].end == b->g[i].end
-               && a->g[i].last == b->g[i].last;
+               && a->g[i].last == b->g[i].last
+               && a->g[i].has_dict == b->g[i].has_dict;
     }
     return same;
 }
 
 /* The writer. */
+
+/* The longest artifact it codes: a lookup's buffer has it both ways. */
+#define CODE_MAX        (30u << 10)
 
 /* Entries read ahead from one table or index. */
 typedef struct Run {
@@ -776,6 +885,17 @@ struct TCGStoreWriter {
     TCGStoreIdx run[TCG_STORE_TAIL_MAX][RUN_N];
     Run runs[TCG_STORE_TAIL_MAX];
     int heap[TCG_STORE_TAIL_MAX];
+    int lz4_depth;
+    const int *hurry;
+    Lz4Enc *lz4;
+    /* batch_code's: those coded for generation pre_uid, and from where. */
+    uint8_t *coded;
+    uint64_t pre_uid, pre_hash;             /* and its dictionary */
+    int n_pre;
+    struct {
+        uint32_t in, out;                   /* offsets in @buf, in coded */
+    } pre[TCG_STORE_BATCH_N];
+    uint8_t had[sizeof(TCGStoreEnv) + TCG_STORE_ART_MAX] QEMU_ALIGNED(8);
 };
 
 QEMU_BUILD_BUG_ON(TCG_STORE_FILE_MAX > UINT32_MAX);
@@ -788,8 +908,20 @@ TCGStoreWriter *tcg_store_writer_new(void)
     return w;
 }
 
+void tcg_store_writer_lz4(TCGStoreWriter *w, int depth, const int *hurry)
+{
+    if (depth && !w->lz4) {
+        w->lz4 = g_new(Lz4Enc, 1);
+        w->coded = g_malloc(TCG_STORE_BATCH_MAX / 2);
+    }
+    w->lz4_depth = depth;
+    w->hurry = hurry;
+}
+
 void tcg_store_writer_free(TCGStoreWriter *w)
 {
+    g_free(w->lz4);
+    g_free(w->coded);
     g_free(w);
 }
 
@@ -1072,20 +1204,28 @@ static IndexResult index_write(TCGStoreWriter *w, const TCGStoreDir *d,
     return INDEX_OK;
 }
 
-/* The bytes at @off of @g are @env's. */
+/* The @len bytes at @off of @g are an envelope of @env's artifact, whole. */
 static bool gen_has(TCGStoreWriter *w, const TCGStoreOps *ops,
-                    const TCGStoreGen *g, uint64_t off,
+                    const TCGStoreGen *g, uint64_t off, uint32_t len,
                     const TCGStoreEnv *env)
 {
-    for (uint32_t at = 0; at < env->len; at += sizeof(w->chunk)) {
-        uint32_t n = MIN(env->len - at, sizeof(w->chunk));
+    const TCGStoreEnv *e = (void *)w->had;
+    uint64_t check;
 
-        if (!map_read(ops, g->map, g->end, off + at, w->chunk, n)
-            || memcmp(w->chunk, (const uint8_t *)env + at, n)) {
-            return false;
-        }
+    if (len > sizeof(w->had) || !map_read(ops, g->map, g->end, off, w->had,
+                                          sizeof(*e))
+        || !same_key(e, env) || e->full != env->full
+        || e->content != env->content || env_room(e, len) != len
+        || !map_read(ops, g->map, g->end, off + sizeof(*e), w->had + sizeof(*e),
+                     len - sizeof(*e))) {
+        return false;
     }
-    return true;
+    check = env_check(e, e + 1);
+    if (e->method & TCG_STORE_LZ4) {
+        check = hash2(check, g->dict_hash);
+        return g->has_dict && check == e->check;
+    }
+    return check == e->check;
 }
 
 /*
@@ -1106,8 +1246,8 @@ static bool snap_has(TCGStoreWriter *w, const TCGStoreSnap *s, uint64_t kh,
                                    FIND_MAX);
 
             for (int k = 0; k < found; k++) {
-                if (idx_len(&e[k]) == ROUND_UP(env->len, 8)
-                    && gen_has(w, s->ops, &s->g[i], idx_off(&e[k]), env)) {
+                if (gen_has(w, s->ops, &s->g[i], idx_off(&e[k]),
+                            idx_len(&e[k]), env)) {
                     return true;
                 }
             }
@@ -1135,14 +1275,15 @@ static int gen_variants(const TCGStoreSnap *s, uint64_t kh)
 
 /*
  * The envelopes to write: from @pos of @buf on, those of @d's image that
- * @s lacks, as many as a batch holds, in w->tab in the order they are in
- * @buf: each's offset there (in khash, which sorts them), its hash (in
- * at).  Their number, in @bytes their size, and in @end where the next
- * batch's begin.  Negative if @buf is bad.
+ * @s lacks, as many as a batch holds and to about @max bytes, in w->tab in
+ * the order they are in @buf: each's offset there (in khash, which sorts
+ * them), its hash (in at).  Their number, in @bytes their size, and in
+ * @end where the next batch's begin.  Negative if @buf is bad.
  */
 static int pick(TCGStoreWriter *w, const TCGStoreDir *d,
                 const TCGStoreSnap *s, const void *buf, size_t len,
-                size_t pos, size_t *end, size_t *bytes, TCGStoreStats *st)
+                size_t pos, size_t max, size_t *end, size_t *bytes,
+                TCGStoreStats *st)
 {
     uint32_t n = 0, kept = 0;
 
@@ -1157,7 +1298,8 @@ static int pick(TCGStoreWriter *w, const TCGStoreDir *d,
         if (e->id == d->id) {
             uint64_t kh = tcg_store_key_hash(e);
 
-            if (*bytes + room > TCG_STORE_BATCH_MAX / 2) {
+            if (*bytes >= max
+                || *bytes + room > TCG_STORE_BATCH_MAX / 2) {
                 break;
             }
             if (snap_has(w, s, kh, e)) {
@@ -1206,11 +1348,11 @@ static int pick(TCGStoreWriter *w, const TCGStoreDir *d,
 }
 
 /*
- * The @n envelopes of w->tab (pick) as batch @seq, in the order they were
+ * The @n envelopes of w->tab (batch_take) as batch @seq, in the order they were
  * captured, which is about the order they will be wanted in.
  */
 static void batch_put(Out *o, uint64_t uid, uint32_t seq, uint64_t prev,
-                      const void *buf, int n, size_t bytes)
+                      int n, size_t bytes)
 {
     TCGStoreIdx *t = o->w->tab;
     TCGStoreEnd e = { .b = {
@@ -1224,7 +1366,7 @@ static void batch_put(Out *o, uint64_t uid, uint32_t seq, uint64_t prev,
 
     out_put(o, &e.b, sizeof(e.b));
     for (int i = 0; i < n; i++) {
-        const TCGStoreEnv *env = buf + t[i].khash;
+        const TCGStoreEnv *env = (void *)(uintptr_t)t[i].khash;
         size_t room = ROUND_UP(env->len, 8);
 
         out_put(o, env, room);
@@ -1242,6 +1384,90 @@ static void batch_put(Out *o, uint64_t uid, uint32_t seq, uint64_t prev,
     out_flush(o);
     out_put(o, &e, sizeof(e));
     out_flush(o);
+}
+
+/*
+ * What the next batch from @pos of @buf on would hold, coded into w->coded
+ * against the newest generation's dictionary.  It takes the longest by far,
+ * so it is done before the lock is taken, for which others wait only
+ * briefly: batch_take uses what still fits then.
+ */
+static void batch_code(TCGStoreWriter *w, const TCGStoreDir *d,
+                       const void *buf, size_t len, size_t pos)
+{
+    TCGStoreSnap *s = &w->snap;
+    const TCGStoreGen *g = &s->g[0];
+    TCGStoreStats st = { 0 };
+    size_t end, bytes, at = 0;
+    int n = 0;
+
+    w->n_pre = 0;
+    if (!w->lz4_depth || (w->hurry && qatomic_read(w->hurry))) {
+        return;
+    }
+    if (tcg_store_snap_open(s, d) && !s->partial && s->n && g->has_dict
+        && !g->sealed) {
+        n = pick(w, d, s, buf, len, pos, TCG_STORE_BATCH_MAX, &end, &bytes,
+                 &st);
+    }
+    /* The bytes that readers will have, or none. */
+    if (n > 0 && map_read(d->ops, g->map, g->end, 0, w->lz4->win, LZ4_DICT)
+        && dict_hash(w->lz4->win) == g->dict_hash) {
+        w->pre_uid = g->uid;
+        w->pre_hash = g->dict_hash;
+        lz4_enc_dict(w->lz4);
+        for (int i = 0; i < n && !(w->hurry && qatomic_read(w->hurry)); i++) {
+            const TCGStoreEnv *in = buf + w->tab[i].khash;
+            TCGStoreEnv *e = (void *)(w->coded + at);
+            size_t n_in = in->len - sizeof(*in);
+            size_t c = in->full <= CODE_MAX
+                       ? lz4_encode(w->lz4, (uint8_t *)(e + 1), in + 1, n_in,
+                                    w->lz4_depth) : 0;
+
+            if (c) {
+                *e = *in;
+                e->method |= TCG_STORE_LZ4;
+                e->coded = n_in;
+                e->len = sizeof(*e) + c;
+                memset((uint8_t *)(e + 1) + c, 0, ROUND_UP(c, 8) - c);
+                e->check = hash2(env_check(e, e + 1), g->dict_hash);
+                w->pre[w->n_pre].in = w->tab[i].khash;
+                w->pre[w->n_pre++].out = at;
+                at += ROUND_UP(e->len, 8);
+            }
+        }
+    }
+    tcg_store_snap_close(s);
+}
+
+/*
+ * The @n envelopes of w->tab (pick): each as batch_code left it, if it did
+ * and generation @g is the one it did it for (NULL: a new one), or else as
+ * it is in @buf.  Their addresses replace the offsets; their size.
+ */
+static size_t batch_take(TCGStoreWriter *w, const TCGStoreGen *g,
+                         const void *buf, int n)
+{
+    bool same = g && g->has_dict && g->uid == w->pre_uid
+                && g->dict_hash == w->pre_hash;
+    int k = 0, n_pre = same ? w->n_pre : 0;
+    size_t bytes = 0;
+
+    for (int i = 0; i < n; i++) {
+        uint64_t in = w->tab[i].khash;
+        const TCGStoreEnv *e = buf + in;
+
+        /* Both are in the order of @buf. */
+        while (k < n_pre && w->pre[k].in < in) {
+            k++;
+        }
+        if (k < n_pre && w->pre[k].in == in) {
+            e = (void *)(w->coded + w->pre[k].out);
+        }
+        w->tab[i].khash = (uintptr_t)e;
+        bytes += ROUND_UP(e->len, 8);
+    }
+    return bytes;
 }
 
 /* A batch's size with @n envelopes of @bytes. */
@@ -1282,8 +1508,8 @@ static void snap_trim(TCGStoreSnap *s, uint64_t len, uint64_t file_max)
 
 /* Generation @gen, of one batch; then those that aren't in @s removed. */
 static bool gen_new(TCGStoreWriter *w, const TCGStoreDir *d,
-                    const TCGStoreSnap *s, uint64_t gen, const void *buf,
-                    int n, size_t bytes, TCGStoreStats *st)
+                    const TCGStoreSnap *s, uint64_t gen, int n,
+                    size_t bytes, TCGStoreStats *st)
 {
     uint64_t seed[4] = {
         g_get_real_time(), get_clock(), (uintptr_t)w, w->made++
@@ -1302,7 +1528,7 @@ static bool gen_new(TCGStoreWriter *w, const TCGStoreDir *d,
         return false;
     }
     out_put(&o, &h, sizeof(h));
-    batch_put(&o, h.uid, 0, 0, buf, n, bytes);
+    batch_put(&o, h.uid, 0, 0, n, bytes);
     dat_name(name, gen);
     if (!tmp_finish(d, o.fh, o.ok, name)) {
         return false;
@@ -1313,25 +1539,25 @@ static bool gen_new(TCGStoreWriter *w, const TCGStoreDir *d,
     return true;
 }
 
-TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
-                                 const void *buf, size_t len,
-                                 TCGStoreStats *st)
+/*
+ * The next batch from *@posp of @buf on, which is moved past it, or past
+ * what is there already (TCG_STORE_NOTHING).  Under the lock.
+ */
+static TCGStoreResult publish_batch(TCGStoreWriter *w, const TCGStoreDir *d,
+                                    const void *buf, size_t len,
+                                    size_t *posp, TCGStoreStats *st)
 {
     const TCGStoreOps *ops = d->ops;
     TCGStoreSnap *s = &w->snap;
     TCGStoreResult res = TCG_STORE_NOTHING;
-    void *lock = ops->trylock(d->dir);
     bool closed = false;
     int rounds = 0;
-    size_t pos = 0;
+    size_t pos = *posp;
 
-    if (!lock) {
-        return TCG_STORE_BUSY;
-    }
-    while (pos < len) {
+    while (res == TCG_STORE_NOTHING && pos < len) {
         TCGStoreGen *g = &s->g[0];
         uint64_t dups = st->dups;
-        size_t end, bytes;
+        size_t end, bytes, max;
         int n;
 
         /*
@@ -1342,7 +1568,10 @@ TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
             res = TCG_STORE_FAILED;
             break;
         }
-        n = pick(w, d, s, buf, len, pos, &end, &bytes, st);
+        /* A generation begins with a small batch, what others are coded by. */
+        max = w->lz4_depth && (closed || !s->n || g->sealed || !g->has_dict)
+              ? TCG_STORE_DICT : TCG_STORE_BATCH_MAX;
+        n = pick(w, d, s, buf, len, pos, max, &end, &bytes, st);
         if (n < 0) {
             res = TCG_STORE_BAD;
             break;
@@ -1357,6 +1586,11 @@ TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
             uint64_t gen = s->n ? g->gen + 1 : 1;
             int had;
 
+            if (w->lz4_depth && max > TCG_STORE_DICT) {
+                max = TCG_STORE_DICT;
+                st->dups = dups;
+                n = pick(w, d, s, buf, len, pos, max, &end, &bytes, st);
+            }
             /* What is only in a generation that goes isn't there already. */
             do {
                 had = s->n;
@@ -1364,7 +1598,7 @@ TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
                           w->file_max);
                 if (s->n < had) {
                     st->dups = dups;
-                    n = pick(w, d, s, buf, len, pos, &end, &bytes, st);
+                    n = pick(w, d, s, buf, len, pos, max, &end, &bytes, st);
                 }
             } while (s->n < had && n);
             if (!n) {
@@ -1372,7 +1606,8 @@ TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
                 pos = end;
                 continue;
             }
-            if (!gen_new(w, d, s, gen, buf, n, bytes, st)) {
+            bytes = batch_take(w, NULL, buf, n);
+            if (!gen_new(w, d, s, gen, n, bytes, st)) {
                 res = TCG_STORE_FAILED;
                 break;
             }
@@ -1410,10 +1645,11 @@ TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
             uint64_t size;
             bool bad;
 
+            bytes = batch_take(w, g, buf, n);
             dat_name(name, g->gen);
             o.fh = ops->open(d->dir, name, true, &size, &bad);
             if (o.fh && size == g->end) {
-                batch_put(&o, g->uid, g->count, g->last, buf, n, bytes);
+                batch_put(&o, g->uid, g->count, g->last, n, bytes);
             } else {
                 o.ok = false;
             }
@@ -1433,6 +1669,34 @@ TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
         pos = end;
     }
     tcg_store_snap_close(s);
-    ops->unlock(lock);
+    *posp = pos;
+    return res;
+}
+
+TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
+                                 const void *buf, size_t len,
+                                 TCGStoreStats *st)
+{
+    TCGStoreResult res = TCG_STORE_NOTHING;
+    size_t pos = 0;
+
+    do {
+        TCGStoreResult r;
+        void *lock;
+
+        batch_code(w, d, buf, len, pos);
+        lock = d->ops->trylock(d->dir);
+        if (!lock) {
+            return TCG_STORE_BUSY;
+        }
+        r = publish_batch(w, d, buf, len, &pos, st);
+        d->ops->unlock(lock);
+        if (r > TCG_STORE_NOTHING) {
+            return r;
+        }
+        if (r == TCG_STORE_OK) {
+            res = r;
+        }
+    } while (pos < len);
     return res;
 }

@@ -28,7 +28,7 @@
 #ifndef TCG_CACHE_STORE_H
 #define TCG_CACHE_STORE_H
 
-#define TCG_STORE_VERSION       1
+#define TCG_STORE_VERSION       2
 #define TCG_STORE_ENV_MAGIC     0x56455458  /* "XTEV" */
 #define TCG_STORE_DAT_MAGIC     0x54445458  /* "XTDT" */
 #define TCG_STORE_BATCH_MAGIC   0x42425458  /* "XTBB" */
@@ -39,6 +39,7 @@
 enum {
     TCG_STORE_RAW,              /* as it is */
     TCG_STORE_PACKED,           /* in its kind's compact form */
+    TCG_STORE_LZ4 = 0x80,       /* either, coded; a lookup decodes it */
 };
 
 /* An envelope: this header, then the stored artifact, padded to 8 bytes. */
@@ -48,11 +49,12 @@ typedef struct TCGStoreEnv {
     uint32_t full;          /* the artifact's length */
     uint8_t kind;           /* the caller's kind of artifact */
     uint8_t method;         /* TCG_STORE_RAW... */
-    uint16_t dict;          /* the method's dictionary, 0 for none */
+    uint16_t coded;         /* TCG_STORE_LZ4: what is stored, decoded */
     uint64_t id, rva, cs_base;
     uint32_t flags, cflags;
     uint64_t content;       /* XXH3_64 of the artifact */
-    uint64_t check;         /* of the header up to here and what is stored */
+    /* Of the header up to here, what is stored, and its dictionary. */
+    uint64_t check;
 } TCGStoreEnv;
 
 /*
@@ -121,6 +123,7 @@ typedef struct TCGStoreIdxHdr {
 #define TCG_STORE_BATCH_MAX     (8u << 20)
 #define TCG_STORE_BATCH_N       16384   /* envelopes */
 #define TCG_STORE_ART_MAX       (256u << 10)
+#define TCG_STORE_DICT          (64u << 10)
 #define TCG_STORE_GENS          4       /* read by a snapshot */
 #define TCG_STORE_TAIL_MAX      32      /* batches past an index */
 #define TCG_STORE_CANDS         4       /* passed, of an index or a tail */
@@ -216,6 +219,14 @@ typedef struct TCGStoreGen {
     size_t idx_size;
     uint64_t idx_n;
     uint32_t idx_count;     /* the batches it covers */
+    /*
+     * Its first TCG_STORE_DICT bytes, once it has them, are what those
+     * after are coded against (TCG_STORE_LZ4): their hash, and a copy,
+     * which the first lookup that needs one makes.
+     */
+    bool has_dict;
+    uint64_t dict_hash;
+    uint8_t *dict;
     int n_tail;
     struct {
         uint32_t at, n;     /* a table: its offset, its entries */
@@ -233,7 +244,8 @@ typedef struct TCGStoreSnap {
 
 /*
  * Fill in @s, or let it go.  Neither allocates or waits.  False, with an
- * empty snapshot, if the directory couldn't be listed.
+ * empty snapshot, if the directory couldn't be listed.  A snapshot that lookups
+ * were made in has memory that closing it frees.
  */
 bool tcg_store_snap_open(TCGStoreSnap *s, const TCGStoreDir *d);
 void tcg_store_snap_close(TCGStoreSnap *s);
@@ -309,6 +321,13 @@ void tcg_store_writer_free(TCGStoreWriter *w);
  */
 void tcg_store_writer_limits(TCGStoreWriter *w, uint64_t file_max,
                              int tail_min, int tail_div);
+
+/*
+ * Code what is written with LZ4, looking at @depth earlier places for each
+ * match: more is smaller and slower.  0, the default: not at all.  Once
+ * *@hurry isn't 0 (it may be NULL), the rest is written as it is.
+ */
+void tcg_store_writer_lz4(TCGStoreWriter *w, int depth, const int *hurry);
 
 typedef enum TCGStoreResult {
     TCG_STORE_OK,

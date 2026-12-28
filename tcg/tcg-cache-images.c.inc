@@ -128,6 +128,10 @@ static QemuMutex dir_wwork;
 #define DIR_BUSY_TRIES      4
 #define DIR_BUSY_US         3000
 #define DIR_BUSY_MAX        256
+/* x-cache-lz4: the earlier places the coder looks at, see lz4_match. */
+#define DIR_LZ4_DEPTH       8
+/* What a process's end codes, in some ms; more is written as it is. */
+#define DIR_LZ4_EXIT_MAX    (1024 * 1024)
 /* The longest wait for the writer: an image's opening, a publication. */
 #define DIR_OPEN_MS         50
 #define DIR_ASK_MS          250
@@ -989,6 +993,18 @@ static bool dir_open_top(bool create)
 }
 
 /*
+ * x-cache-lz4 for a publication of @len bytes.  The writer's thread stops
+ * coding once the process ends, which waits for it.
+ */
+static void dir_writer_lz4(bool exit, size_t len)
+{
+    bool code = tcg_cache_lz4 && !(exit && len > DIR_LZ4_EXIT_MAX);
+
+    tcg_store_writer_lz4(dir_store_writer, code ? DIR_LZ4_DEPTH : 0,
+                         exit ? NULL : &dir_shutdown);
+}
+
+/*
  * The envelopes at @buf, image by image: what couldn't be published now,
  * as another process holds the lock, tried again a few times.  The exit's
  * (@exit) allocates nothing, as a thread may have ended holding the heap's
@@ -1025,6 +1041,7 @@ static bool dir_publish(void *buf, size_t len, bool exit,
         dir_account(0, exit);
         return true;
     }
+    dir_writer_lz4(exit, len);
     for (int try = 0; try < DIR_BUSY_TRIES && done; try++) {
         int n = 0;
 
@@ -1429,6 +1446,7 @@ static void dir_start(int64_t t0)
     dir_env_mb("XTCG_CACHE_FREE_MB", &dir_free_min);
     dir_look_s = v ? atoi(v) : -1;
     dir_store_writer = tcg_store_writer_new();
+    dir_writer_lz4(false, 0);
     dir_last = g_malloc(TCG_CACHE_BUF_MAX);
     dir_hold_ms = dir_env_ms("XTCG_CACHE_HOLD_MS");
     dir_pause_publish_ms = dir_env_ms("XTCG_CACHE_PAUSE_PUBLISH_MS");
