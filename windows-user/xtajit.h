@@ -883,8 +883,9 @@ void xt_cache_fault(int64_t code);
  * guard page isn't read, and keeps its guard for the guest's own access.
  */
 bool xt_code_read(void *dst, vaddr src, size_t len);
-/* The identity of the process's main program, as any image's; or 0. */
-uint64_t xt_main_image_id(void);
+/* The identity of the process's main program, its path in it; or 0. */
+uint64_t xt_main_program_id(void);
+int xt_image_path(uint64_t id, WCHAR *path, size_t max);
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);
@@ -893,6 +894,9 @@ extern IMAGE_DOS_HEADER __ImageBase;
 extern bool xt_cache_fresh;
 void xt_cache_files_init(CPUState *first);
 void *xt_store_path(const WCHAR *path, size_t len, bool plain);
+struct TCGUpkeepFile;
+void xt_store_file(struct TCGUpkeepFile *f);
+int xt_store_file_found(const struct TCGUpkeepFile *f);
 
 /*
  * direct.c: the direct engine (x-direct, the x64 module).  Routing:

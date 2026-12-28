@@ -2841,7 +2841,7 @@ static bool ucache_on(void)
             xtd_uc_buf = g_malloc(sizeof(TCGStoreEnv) + TCG_CACHE_ART_MAX);
             xtd_uc_hit.room = g_malloc(XTD_UREC_ROOM);
             if (tcg_cache_tidy) {
-                uint64_t main_id = xt_main_image_id();
+                uint64_t main_id = xt_main_program_id();
 
                 xtd_copy_id = tcg_cache_hash64(XTD_COPY_ID, &main_id,
                                                sizeof(main_id));

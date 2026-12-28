@@ -9,6 +9,7 @@
  */
 #include "qemu/osdep.h"
 #include "tcg/tcg-cache.h"
+#include "tcg/tcg-cache-upkeep.h"
 #include "exec/mmap-lock.h"
 #include "accel/tcg/tb-context.h"
 #include "exec/page-protection.h"
@@ -30,8 +31,10 @@ NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG);
  * The catalogue, under cat_lock: the regions queried so far (Windows'
  * runs of pages with one protection), each with the image its allocation
  * is, or none; and the images, one per allocation base.  An image's
- * identity hashes its file's path, upper-cased, and its PE header's
- * TimeDateStamp, SizeOfImage and CheckSum.  The memory notifications
+ * identity hashes its PE headers (image_identity), not where its file is,
+ * so that a DLL that programs bring with them, and a program that is moved,
+ * have one store.  Two files may have one identity: what is found with it
+ * is only used if the guest's bytes are right.  The memory notifications
  * drop what they reach (xt_cache_forget).  Translations query it, in
  * parallel with x-partrans; Windows' queries and the identity's reads run
  * outside the lock.
@@ -73,67 +76,118 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n)
     return h;
 }
 
-/* The identity of the image at BASE and its size; false: unreadable. */
-static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
+/* LEN bytes of guest memory at FROM; false: unreadable. */
+static bool image_read(void *to, uintptr_t from, size_t len)
 {
-    union {
-        UNICODE_STRING us;
-        uint8_t raw[1024];
-    } name;
-    uint8_t dos[64], nt[4 + 20 + 72];
-    uint32_t lfanew, stamp, size, sum;
-    uint64_t h = 0xcbf29ce484222325ull;
-    int64_t r;
+    int64_t r = tcg_cache_gcopy(to, (void *)from, len);
 
-    if (NtQueryVirtualMemory(GetCurrentProcess(), (void *)base,
-                             MEMORY_MAPPED_FILENAME_INFORMATION, &name,
-                             sizeof(name) - sizeof(WCHAR), NULL) < 0) {
-        return false;
-    }
-    for (USHORT i = 0; i < name.us.Length / sizeof(WCHAR); i++) {
-        WCHAR c = name.us.Buffer[i];
-
-        if (c >= 'a' && c <= 'z') {
-            c -= 'a' - 'A';
-        }
-        h = fnv(h, &c, sizeof(c));
-    }
-    r = tcg_cache_gcopy(dos, (void *)base, sizeof(dos));
     if (r) {
         xt_cache_fault(r);
+    }
+    return !r;
+}
+
+/*
+ * The identity of the image at BASE and its size; false: unreadable.  From
+ * the file header, the optional header up to CheckSum but for ImageBase,
+ * which the loader changes, and the section headers in the first page.
+ * The data directories are left out: the loader changes them in an ARM64X
+ * image.
+ */
+static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
+{
+    uint8_t dos[64], nt[24 + 68], sec[8][40];
+    uint32_t lfanew, at;
+    uint16_t nsec, opt;
+    uint64_t h = 0xcbf29ce484222325ull;
+    bool plus;
+
+    if (!image_read(dos, base, sizeof(dos))) {
         return false;
     }
     memcpy(&lfanew, dos + 0x3c, 4);
-    if (dos[0] != 'M' || dos[1] != 'Z' || lfanew > 4096 - sizeof(nt)) {
+    if (dos[0] != 'M' || dos[1] != 'Z' ||
+        lfanew > TARGET_PAGE_SIZE - sizeof(nt) ||
+        !image_read(nt, base + lfanew, sizeof(nt)) ||
+        memcmp(nt, "PE\0\0", 4)) {
         return false;
     }
-    r = tcg_cache_gcopy(nt, (void *)(base + lfanew), sizeof(nt));
-    if (r) {
-        xt_cache_fault(r);
-        return false;
+    memcpy(&nsec, nt + 4 + 2, 2);
+    memcpy(&opt, nt + 4 + 16, 2);
+    memcpy(psize, nt + 24 + 56, 4);     /* SizeOfImage */
+    plus = nt[24] == 0x0b && nt[25] == 0x02;
+    memset(nt + 24 + (plus ? 24 : 28), 0, plus ? 8 : 4);
+    h = fnv(h, nt + 4, sizeof(nt) - 4);
+    at = lfanew + 24 + opt;
+    for (uint32_t n; nsec; nsec -= n, at += n * sizeof(sec[0])) {
+        n = MIN(nsec, ARRAY_SIZE(sec));
+        if (at + n * sizeof(sec[0]) > TARGET_PAGE_SIZE) {
+            break;
+        }
+        if (!image_read(sec, base + at, n * sizeof(sec[0]))) {
+            return false;
+        }
+        h = fnv(h, sec, n * sizeof(sec[0]));
     }
-    if (memcmp(nt, "PE\0\0", 4)) {
-        return false;
-    }
-    /* FileHeader.TimeDateStamp; OptionalHeader.SizeOfImage, CheckSum. */
-    memcpy(&stamp, nt + 4 + 4, 4);
-    memcpy(&size, nt + 24 + 56, 4);
-    memcpy(&sum, nt + 24 + 64, 4);
-    h = fnv(h, &stamp, 4);
-    h = fnv(h, &size, 4);
-    *id = fnv(h, &sum, 4);
-    *psize = size;
+    *id = h;
     return true;
 }
 
-uint64_t xt_main_image_id(void)
+static uintptr_t main_image(void)
 {
     /* Reserved3[1]: ImageBaseAddress */
-    PEB *peb = NtCurrentTeb()->ProcessEnvironmentBlock;
+    return (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock->Reserved3[1];
+}
+
+/*
+ * The path of the file that the image at BASE is from, as the kernel names
+ * it, in upper case (ASCII's): its length in characters, 0 if it can't be
+ * told, or -1 if it is longer than MAX.
+ */
+static int image_path(uintptr_t base, WCHAR *path, size_t max)
+{
+    union {
+        UNICODE_STRING us;
+        uint8_t raw[sizeof(UNICODE_STRING) + TCG_UPKEEP_PATH + 64];
+    } name;
+    NTSTATUS st;
+    size_t n;
+
+    st = NtQueryVirtualMemory(GetCurrentProcess(), (void *)base,
+                              MEMORY_MAPPED_FILENAME_INFORMATION, &name,
+                              sizeof(name), NULL);
+    if (st < 0) {
+        /* STATUS_BUFFER_OVERFLOW, _INFO_LENGTH_MISMATCH, _BUFFER_TOO_SMALL */
+        return st == (NTSTATUS)0x80000005 || st == (NTSTATUS)0xc0000004 ||
+               st == (NTSTATUS)0xc0000023 ? -1 : 0;
+    }
+    n = name.us.Length / sizeof(WCHAR);
+    if (n > max) {
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        WCHAR c = name.us.Buffer[i];
+
+        path[i] = c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
+    }
+    return n;
+}
+
+/*
+ * Of the main program, for what it generates: its identity and its path, as
+ * the same launcher or runtime may come with several programs.
+ */
+uint64_t xt_main_program_id(void)
+{
+    WCHAR path[TCG_UPKEEP_PATH / sizeof(WCHAR)];
+    int n = image_path(main_image(), path, ARRAY_SIZE(path));
     uint32_t size;
     uint64_t id;
 
-    return image_identity((uintptr_t)peb->Reserved3[1], &id, &size) ? id : 0;
+    if (!image_identity(main_image(), &id, &size)) {
+        return 0;
+    }
+    return n > 0 ? fnv(id, path, n * sizeof(path[0])) : id;
 }
 
 /* The image based at BASE, if known.  Under cat_lock. */
@@ -145,6 +199,33 @@ static XtImage *image_find(uintptr_t base)
         }
     }
     return NULL;
+}
+
+/*
+ * The path (image_path) of the file that the image ID is from, or the main
+ * program's for the store of what it generates.
+ */
+int xt_image_path(uint64_t id, WCHAR *path, size_t max)
+{
+    uintptr_t base = 0;
+    uint32_t size;
+    uint64_t is;
+    int n;
+
+    if (tcg_cache_tidy_id && id == qatomic_read(&tcg_cache_tidy_id)) {
+        return image_path(main_image(), path, max);
+    }
+    qemu_spin_lock(&cat_lock);
+    for (size_t i = 0; i < n_images && !base; i++) {
+        base = images[i]->id == id ? images[i]->base : 0;
+    }
+    qemu_spin_unlock(&cat_lock);
+    if (!base) {
+        return 0;
+    }
+    n = image_path(base, path, max);
+    /* Not if another image has taken its place. */
+    return image_identity(base, &is, &size) && is == id ? n : 0;
 }
 
 /*

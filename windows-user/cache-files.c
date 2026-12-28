@@ -161,6 +161,21 @@ static void *under(void *dir, const char *name)
     return d;
 }
 
+/* tcg_cache_dir_leftover */
+static bool image_from(uint64_t id, TCGUpkeepFile *f)
+{
+    int n = xt_image_path(id, (WCHAR *)f->path,
+                          sizeof(f->path) / sizeof(WCHAR));
+
+    if (!n) {
+        return false;
+    }
+    /* One too long is noted as such: xt_store_file_found can't tell. */
+    f->len = MAX(n, 0) * sizeof(WCHAR);
+    xt_store_file(f);
+    return true;
+}
+
 /* After the first CPU: the fingerprint, the directory, the writer. */
 void xt_cache_files_init(CPUState *first)
 {
@@ -202,5 +217,6 @@ void xt_cache_files_init(CPUState *first)
         fprintf(stderr, "xtcg-cache: no directory of ours: files off\n");
         return;
     }
+    tcg_cache_dir_leftover(version, image_from, xt_store_file_found);
     tcg_cache_dir_start(d, v, t0);
 }
