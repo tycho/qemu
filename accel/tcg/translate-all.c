@@ -583,6 +583,23 @@ static const TCGCacheHost *tb_cache_host(void)
     return tcg_cache_host ? tcg_cache_host : &tb_cache_host_user;
 }
 
+/*
+ * Whether @page holds code that is kept, and its image; with *@smc set, only
+ * TBs that check their own code are, since the page can be written.
+ */
+static bool tb_cache_page(vaddr page, TCGCacheImage *img, bool *smc)
+{
+    const TCGCacheHost *host = tb_cache_host();
+
+    *smc = false;
+    if (host->page_image(page, img)) {
+        return true;
+    }
+    *smc = tcg_cache_smc && host->page_image_smc
+           && host->page_image_smc(page, img);
+    return *smc;
+}
+
 #ifdef CONFIG_USER_ONLY
 bool tcg_cache_code_kept(vaddr pc)
 {
@@ -727,11 +744,32 @@ static TranslationBlock *tb_cache_install(CPUState *cpu, TCGTBCPUState s,
         off += e->len;
     }
 
+#ifdef CONFIG_USER_ONLY
+    if (img && !(h->flags & TCG_CACHE_ART_SMC)) {
+        TCGCacheImage img2;
+
+        /* Code that isn't checked, from a page that can change now. */
+        if (!host->page_image(page, &img2)) {
+            st->miss_inel++;
+            return NULL;
+        }
+    } else if (img && tcg_smc_store_test) {
+        /* A store that hit its TB ends the next one: don't go on past it. */
+        for (uint32_t i = 0; i < h->size; i++) {
+            if (tb_smc_store_known(s.pc + i)) {
+                st->miss_inel++;
+                return NULL;
+            }
+        }
+    }
+#endif
     /* Every page the translation read is eligible, in the same image. */
     if (img && (spans || reads_p2)) {
         TCGCacheImage img2;
+        bool smc;
 
-        if (!host->page_image(page + TARGET_PAGE_SIZE, &img2) ||
+        if (!tb_cache_page(page + TARGET_PAGE_SIZE, &img2, &smc) ||
+            (smc && !(h->flags & TCG_CACHE_ART_SMC)) ||
             img2.id != img->id || img2.base != img->base) {
             st->miss_inel++;
             return NULL;
@@ -1230,12 +1268,22 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
     }
 #endif
     if (tcg_ctx->cap_on && tcg_cache_mode == TCG_CACHE_ON) {
-        cache_elig = tb_cache_host()->page_image(s.pc & TARGET_PAGE_MASK,
-                                                 &cache_img);
+        bool smc;
+
+        cache_elig = tb_cache_page(s.pc & TARGET_PAGE_MASK, &cache_img, &smc);
         if (cache_elig) {
+            uint64_t noplace = tcg_cache_stats.inst_fail_reserve
+                               + tcg_cache_stats.inst_fail_reloc;
+
             tb = tb_cache_lookup(cpu, s, phys_pc, &cache_img);
             if (tb) {
                 return tb;
+            }
+            /* One is kept, which only doesn't fit where the buffer is now. */
+            if (tcg_cache_stats.inst_fail_reserve
+                + tcg_cache_stats.inst_fail_reloc != noplace) {
+                tcg_ctx->cap_on = false;
+                cache_outcome = "place";
             }
             gen_t0 = TCG_CACHE_CLOCK();
             gen_counted = true;
@@ -1431,7 +1479,8 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
 #ifdef CONFIG_USER_ONLY
     if (tb->smc_inline) {
         tb->smc_check_end = tcg_ctx->insn0_off;
-        tb->smc_stale = tcg_ctx->smc_stale->u.value_ptr;
+        tb->smc_stale = tcg_ctx->smc_stale ? tcg_ctx->smc_stale->u.value_ptr
+                                           : tcg_ctx->smc_ck_stale;
     }
     if (tcg_ctx->cap_on) {
         art = tcg_cache_capture(tcg_ctx, tb, search, search_size, &art_len);
@@ -1559,6 +1608,7 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
             TCGCacheArtView v;
             vaddr page = s.pc & TARGET_PAGE_MASK;
             bool p2 = ((s.pc + tb->size - 1) & TARGET_PAGE_MASK) != page;
+            bool smc2;
 
             /*
              * The second page, if the TB or the bytes it read reach it, is
@@ -1571,29 +1621,36 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
             }
             if (cache_elig &&
                 (!p2 ||
-                 (tb_cache_host()->page_image(page + TARGET_PAGE_SIZE,
-                                              &img2) &&
+                 (tb_cache_page(page + TARGET_PAGE_SIZE, &img2, &smc2) &&
                   img2.id == cache_img.id && img2.base == cache_img.base))) {
                 bool files = qatomic_read(&tcg_cache_sink_on);
                 bool keep = !tcg_cache_have_files
                             || !tb_cache_host()->files_only;
+                TCGStoreEnv key = {
+                    .kind = TCG_CACHE_KIND_TB, .id = cache_img.id,
+                    .rva = s.pc - cache_img.base, .cs_base = s.cs_base,
+                    .flags = s.flags, .cflags = s.cflags,
+                };
 
                 if (tcg_cache_trace) {
                     cache_ghash = tcg_cache_art_ghash(art, art_len);
                 }
-                cache_outcome = keep ? tcg_cache_store_put(&cache_img, art,
-                                                           art_len) : "file";
-                /* A new artifact, still the store's: to the files too. */
-                if (files && (!keep || !strcmp(cache_outcome, "stored"))) {
-                    TCGStoreEnv key = {
-                        .kind = TCG_CACHE_KIND_TB, .id = cache_img.id,
-                        .rva = s.pc - cache_img.base, .cs_base = s.cs_base,
-                        .flags = s.flags, .cflags = s.cflags,
-                    };
-
-                    tcg_cache_sink_put(&key, art, art_len, get_clock());
+                /* The files have a bound of their own. */
+                if (files && keep && (!tcg_ctx->cap_checked ||
+                                      tcg_cache_store_is_full(art_len))) {
+                    tcg_cache_stats.store_full++;
+                    keep = false;
                 }
-                if (!keep) {
+                /* A new artifact goes to the files too. */
+                if (keep) {
+                    cache_outcome = tcg_cache_store_put(&cache_img, art,
+                                                        art_len,
+                                                        files ? &key : NULL);
+                } else {
+                    cache_outcome = "file";
+                    if (files) {
+                        tcg_cache_sink_put(&key, art, art_len, get_clock());
+                    }
                     g_free(art);
                 }
             } else {

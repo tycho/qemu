@@ -8,6 +8,7 @@
 
 int tcg_cache_mode;
 bool tcg_cache_files;
+bool tcg_cache_sink_on;
 static bool tcg_cache_verify_on;
 unsigned tcg_cache_skew;
 bool tcg_cache_stats_at_exit;
@@ -174,6 +175,8 @@ void tcg_cache_trace_event(const char *what, const TranslationBlock *tb,
     }
     tcg_cache_out(line);
 }
+
+bool tcg_cache_smc;
 
 const char *const tcg_cache_x_names[TCG_CACHE_X_MAX] = {
     [TCG_CACHE_X_NONE] = "none",
@@ -690,6 +693,9 @@ static bool cap_verify_range(TCGContext *s, const CapParts *p,
                 r = &recs[q];
             }
         }
+        if (!r && tcg_cache_insn_plain(w[i])) {
+            continue;
+        }
         if (r) {
             i += (r->form == TCG_CAPF_DATA ? r->aux / 4 : 1) - 1;
             continue;
@@ -825,7 +831,7 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         return NULL;
     }
 #ifdef CONFIG_USER_ONLY
-    if (tb->smc_check || tb->smc_inline) {
+    if (tb->smc_check && !(tcg_cache_smc && tb->smc_inline)) {
         cap_reject(s, TCG_CACHE_X_SMC);
         return NULL;
     }
@@ -965,6 +971,20 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         ext_bytes += s->cap_ext[i].len;
     }
     h.ext_bytes = ext_bytes;
+#ifdef CONFIG_USER_ONLY
+    if (tb->smc_check) {
+        uint32_t stale = (uintptr_t)tb->smc_stale - p.hot_rx;
+
+        h.flags |= TCG_CACHE_ART_SMC;
+        h.smc_crc = tb->smc_crc;
+        h.smc_len = tb->smc_len;
+        h.smc_check_end = tb->smc_check_end;
+        if (!cap_place(&p, stale, &h.smc_stale)) {
+            cap_reject(s, TCG_CACHE_X_PROV);
+            return NULL;
+        }
+    }
+#endif
 
     slots = g_newa(TCGCacheArtSlot, tb->nb_slots + 1);
     for (i = 0; i < tb->nb_slots; i++) {
@@ -1047,7 +1067,10 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         }
     }
     t1 = TCG_CACHE_CLOCK();
-    if (tcg_cache_validate(a->data, a->len)) {
+    /* One for the files alone is validated by their writer (sink_seal). */
+    s->cap_checked = !(qatomic_read(&tcg_cache_sink_on)
+                       && tcg_cache_store_is_full(a->len));
+    if (s->cap_checked && tcg_cache_validate(a->data, a->len)) {
         g_free(a->data);
         cap_reject(s, TCG_CACHE_X_INVALID);
         tcg_cache_stats.capture_val_ns += TCG_CACHE_CLOCK() - t1;
@@ -1292,13 +1315,14 @@ TranslationBlock *tcg_cache_place(TCGContext *s, const TCGCacheArtView *v,
     memset(&tb->itree, 0, sizeof(tb->itree));
     tb->pt_state = TB_PT_ABSENT;
     tb->pt_index = 0;
-    tb->smc_check = false;
+    tb->smc_check = h->flags & TCG_CACHE_ART_SMC;
     tb->smc_reject = false;
-    tb->smc_inline = false;
-    tb->smc_len = 0;
-    tb->smc_check_end = 0;
-    tb->smc_crc = 0;
-    tb->smc_stale = NULL;
+    tb->smc_inline = tb->smc_check;
+    tb->smc_len = h->smc_len;
+    tb->smc_check_end = h->smc_check_end;
+    tb->smc_crc = h->smc_crc;
+    tb->smc_stale = tb->smc_check
+                    ? (void *)(hot_rx + res_off(r, h->smc_stale)) : NULL;
 #else
     tb->page_next[0] = tb->page_next[1] = 0;
     tb->page_addr[0] = tb->page_addr[1] = -1;
@@ -1526,8 +1550,15 @@ static void cache_grow(void)
     g_free(old);
 }
 
+/* Whether an artifact of @len bytes has no room: a hint, without the lock. */
+bool tcg_cache_store_is_full(size_t len)
+{
+    return qatomic_read(&cache_bytes) + len + sizeof(CacheEnt)
+           > tcg_cache_max;
+}
+
 const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
-                                size_t len)
+                                size_t len, const TCGStoreEnv *file_key)
 {
     const TCGCacheArt *h = art;
     uint64_t rva = h->pc - img->base;
@@ -1585,6 +1616,12 @@ const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
             break;
         }
     }
+#ifdef CONFIG_USER_ONLY
+    /* With the lock: later candidates may free it. */
+    if (file_key) {
+        tcg_cache_sink_put(file_key, art, len, get_clock());
+    }
+#endif
     qemu_mutex_unlock(&cache_lock);
     return "stored";
 }
@@ -1780,12 +1817,12 @@ void tcg_cache_print_stats(void)
                 " %.3f ms; captured %" PRIu64 " (not compact %" PRIu64
                 ", dropped %" PRIu64
                 "), published %" PRIu64 " (failed %" PRIu64 ") %.3f ms, %"
-                PRIu64 " bytes\n",
+                PRIu64 " bytes; sealing %.3f ms (invalid %" PRIu64 ")\n",
                 t->snaps, t->snap_files, t->snap_skipped, t->startup_ns / 1e6,
                 t->refresh_ns / 1e6, t->sink_put, t->sink_raw,
                 t->sink_dropped,
                 t->published, t->publish_fail, t->publish_ns / 1e6,
-                t->publish_bytes);
+                t->publish_bytes, t->seal_ns / 1e6, t->sink_invalid);
     }
     if (t->file_lookups) {
         fprintf(stderr, "xtcg-cache: file: lookups %" PRIu64 " hits %"

@@ -515,6 +515,7 @@ static void prepare_update_cc_incdec_lazy(X86DecodedInsn *decode,
                                  : CC_OP_INCLB + (op - CC_OP_INCB);
     TCGv_i32 cc_op = tcg_temp_new_i32();
 
+    gen_flags_use(s);
     if (s->cc_op == CC_OP_DYNAMIC) {
         TCGv_i32 low = tcg_temp_new_i32();
         TCGv_i32 shifted = tcg_temp_new_i32();
@@ -3291,6 +3292,7 @@ static void gen_ADCOX(DisasContext *s, X86DecodedInsn *decode, int cc_op)
     TCGv *carry_out = (cc_op == CC_OP_ADCX ? &decode->cc_dst : &decode->cc_src2);
     TCGv zero;
 
+    gen_flags_use(s);
     decode->cc_op = cc_op;
     *carry_out = tcg_temp_new();
     if (CC_OP_HAS_EFLAGS(s->cc_op)) {
@@ -6134,6 +6136,8 @@ static MemOp gen_shift_count_1(DisasContext *s, X86DecodedInsn *decode,
     *can_be_zero = false;
     switch (unit) {
     case X86_OP_INT:
+        /* A zero count keeps the flags: gen_shift_dynamic_flags reads them. */
+        gen_flags_use(s);
         *count = tcg_temp_new();
         tcg_gen_andi_tl(*count, cpu_regs[R_ECX], mask);
 
@@ -6206,6 +6210,8 @@ static bool gen_eflags_adcox(DisasContext *s, X86DecodedInsn *decode, bool want_
     decode->cc_src = tcg_temp_new();
     decode->cc_src2 = tcg_temp_new();
     decode->cc_op = CC_OP_ADCOX;
+
+    gen_flags_use(s);
 
     /* A lot more cc_ops could be "optimized" to avoid the extracts at
      * the end (INC/DEC, BMILG, MUL), but they are all really unlikely

@@ -254,16 +254,15 @@ static int region_add(uintptr_t start, uintptr_t last, XtImage *img)
  * that is native, and a translation never reads it.  Both of a TB's pages
  * come here, at capture and at install.
  */
-static bool page_image(vaddr page, TCGCacheImage *out)
+static bool page_image_flags(vaddr page, TCGCacheImage *out, int want)
 {
-    int want = PAGE_VALID | PAGE_EXEC | PAGE_FIXED_CODE;
     MEMORY_BASIC_INFORMATION mbi;
     XtImage *img = NULL;
     unsigned gen = 0;
     int i;
 
-    if ((page_get_flags(page) & (want | PAGE_WRITE | PAGE_WRITE_ORG))
-        != want) {
+    if ((page_get_flags(page) & (PAGE_VALID | PAGE_EXEC | PAGE_FIXED_CODE
+                                 | PAGE_WRITE)) != want) {
         return false;
     }
 #ifdef TARGET_X86_64
@@ -309,6 +308,19 @@ static bool page_image(vaddr page, TCGCacheImage *out)
     }
     qemu_spin_unlock(&cat_lock);
     return img != NULL;
+}
+
+static bool page_image(vaddr page, TCGCacheImage *out)
+{
+    return !(page_get_flags(page) & PAGE_WRITE_ORG)
+           && page_image_flags(page, out,
+                               PAGE_VALID | PAGE_EXEC | PAGE_FIXED_CODE);
+}
+
+/* The same for a writable page, whose translations are checked. */
+static bool page_image_smc(vaddr page, TCGCacheImage *out)
+{
+    return page_image_flags(page, out, PAGE_VALID | PAGE_EXEC | PAGE_WRITE);
 }
 
 /* A guarded routine's fault: a guard page's guard goes back. */
@@ -393,6 +405,7 @@ static void inject(vaddr addr, bool before)
 
 static const TCGCacheHost xt_cache_host = {
     .page_image = page_image,
+    .page_image_smc = page_image_smc,
     .copy = tcg_cache_gcopy,
     .compare = tcg_cache_gcmp,
     .fault = xt_cache_fault,
@@ -400,6 +413,7 @@ static const TCGCacheHost xt_cache_host = {
 
 static const TCGCacheHost xt_cache_host_inj = {
     .page_image = page_image,
+    .page_image_smc = page_image_smc,
     .copy = tcg_cache_gcopy,
     .compare = tcg_cache_gcmp,
     .fault = xt_cache_fault,

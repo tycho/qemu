@@ -543,10 +543,10 @@ void tcg_cache_dir_extra_ask(void)
 }
 
 /*
- * The sink: captured artifacts, as envelopes, in a queue of buffers the
- * back end's writer publishes.  A buffer is free, filling (the producer's,
- * at most one), queued (full, or handed over), or being written.  All of
- * it under sink_lock, held to copy and to hash.  With no free buffer,
+ * The sink: captured artifacts in a queue of buffers the back end's writer
+ * makes envelopes of (sink_seal) and publishes.  A buffer is free, filling
+ * (the producer's, at most one), queued (full, or handed over), or being
+ * written.  All of it under sink_lock, held to copy.  With no free buffer,
  * captures are dropped and counted.
  *
  * The buffers' size follows the rate of capture, so that a burst (a
@@ -557,7 +557,7 @@ void tcg_cache_dir_extra_ask(void)
  * writer resizes them (sink_resize), while free.
  */
 #define TCG_CACHE_BUF_MIN   (256 * 1024)
-#define TCG_CACHE_BUF_MAX   (4 * 1024 * 1024)
+#define TCG_CACHE_BUF_MAX   (8 * 1024 * 1024)
 #define TCG_CACHE_BUFS      4
 
 enum { BUF_FREE, BUF_FILLING, BUF_QUEUED, BUF_WRITING };
@@ -570,20 +570,30 @@ typedef struct SinkBuf {
     int state;
 } SinkBuf;
 
-bool tcg_cache_sink_on;
 static unsigned sink_pause_ms;
 static QemuMutex sink_lock;
 static SinkBuf sink[TCG_CACHE_BUFS];
 static int sink_cur = -1;
 static size_t sink_min = TCG_CACHE_BUF_MIN, sink_max = TCG_CACHE_BUF_MAX;
 static size_t sink_want;
-/* Room to unpack what was packed, under sink_lock. */
-static TCGStoreEnv *sink_check;
+
+/* Room for one artifact, as it is and packed, and to unpack it. */
+typedef struct SinkScratch {
+    uint8_t art[TCG_CACHE_ART_MAX];
+    uint8_t packed[TCG_CACHE_ART_MAX];
+    TCGStoreEnv env;
+    uint8_t room[TCG_CACHE_ART_MAX];
+} SinkScratch;
+
+/* The writer's, and the exit's, which may run while the writer does. */
+static SinkScratch *sink_scratch[2];
 
 static void sink_init(void)
 {
     qemu_mutex_init(&sink_lock);
-    sink_check = g_malloc(sizeof(*sink_check) + TCG_CACHE_ART_MAX);
+    for (int i = 0; i < ARRAY_SIZE(sink_scratch); i++) {
+        sink_scratch[i] = g_new(SinkScratch, 1);
+    }
     sink_want = sink_min;
     for (int i = 0; i < TCG_CACHE_BUFS; i++) {
         sink[i] = (SinkBuf){ .data = g_malloc(sink_min), .cap = sink_min };
@@ -603,30 +613,88 @@ static int sink_free_buf(void)
 }
 
 /*
- * An envelope of @art at @out: a TB's in its compact form, if it has one
- * that gives it back.
+ * An artifact waits in the sink as it is, after a header with its key and
+ * length alone, so that the thread that translated it only copies it.
+ * sink_seal makes envelopes of a buffer's.
  */
-static size_t sink_envelope(void *out, const TCGStoreEnv *key,
-                            const void *art, size_t len)
+#define SINK_RAW_MAGIC  0x56455452
+
+static size_t sink_raw(void *out, const TCGStoreEnv *key, const void *art,
+                       size_t len)
+{
+    TCGStoreEnv *e = out;
+
+    *e = *key;
+    e->magic = SINK_RAW_MAGIC;
+    e->len = sizeof(*e) + len;
+    memcpy(e + 1, art, len);
+    return TCG_STORE_ENV_ROOM(len);
+}
+
+/*
+ * An envelope of @x->art at @out: a TB's in its compact form, if it has one
+ * that gives it back.  0 if the artifact isn't valid.
+ */
+static size_t sink_envelope(SinkScratch *x, void *out, const TCGStoreEnv *key,
+                            size_t len)
 {
     if (key->kind == TCG_CACHE_KIND_TB) {
-        void *to = (TCGStoreEnv *)out + 1;
-        size_t n = tcg_cache_pack(to, key, art, len);
+        size_t n;
 
+        if (tcg_cache_validate(x->art, len)) {
+            qatomic_inc(&tcg_cache_stats.sink_invalid);
+            return 0;
+        }
+        n = tcg_cache_pack(x->packed, key, x->art, len);
         if (n) {
-            *sink_check = *key;
-            sink_check->method = TCG_STORE_PACKED;
-            sink_check->len = sizeof(*key) + n;
-            sink_check->full = len;
-            memcpy(tcg_store_stored(sink_check), to, n);
-            if (tcg_cache_unpack(sink_check)
-                && !memcmp(sink_check + 1, art, len)) {
-                return tcg_store_envelope_packed(out, key, n, art, len);
+            x->env = *key;
+            x->env.method = TCG_STORE_PACKED;
+            x->env.len = sizeof(*key) + n;
+            x->env.full = len;
+            memcpy(tcg_store_stored(&x->env), x->packed, n);
+            if (tcg_cache_unpack(&x->env)
+                && !memcmp(&x->env + 1, x->art, len)) {
+                memcpy((TCGStoreEnv *)out + 1, x->packed, n);
+                return tcg_store_envelope_packed(out, key, n, x->art, len);
             }
         }
-        tcg_cache_stats.sink_raw++;
+        qatomic_inc(&tcg_cache_stats.sink_raw);
     }
-    return tcg_store_envelope(out, key, art, len);
+    return tcg_store_envelope(out, key, x->art, len);
+}
+
+/*
+ * Make envelopes of what @buf holds, in place: none is longer than what it
+ * is made from.  Returns their size; what follows them there is no envelope,
+ * so that a buffer sealed before is known to end there.
+ */
+static size_t sink_seal(void *buf, size_t len, bool exit)
+{
+    SinkScratch *x = sink_scratch[exit];
+    size_t in = 0, out = 0;
+    int64_t t0 = get_clock();
+
+    while (len - in >= sizeof(TCGStoreEnv)) {
+        TCGStoreEnv key = *(TCGStoreEnv *)(buf + in);
+        size_t n = key.len - sizeof(key);
+
+        if (key.magic != SINK_RAW_MAGIC) {
+            break;
+        }
+        memcpy(x->art, buf + in + sizeof(key), n);
+        in += TCG_STORE_ENV_ROOM(n);
+        out += sink_envelope(x, buf + out, &key, n);
+    }
+    if (in) {
+        memset(buf + out, 0, MIN(sizeof(TCGStoreEnv), len - out));
+        tcg_cache_stats.seal_ns += get_clock() - t0;
+        return out;
+    }
+    while (len - out >= sizeof(TCGStoreEnv)
+           && ((TCGStoreEnv *)(buf + out))->magic == TCG_STORE_ENV_MAGIC) {
+        out += ROUND_UP(((TCGStoreEnv *)(buf + out))->len, 8);
+    }
+    return out;
 }
 
 void tcg_cache_sink_put(const TCGStoreEnv *key, const void *art, size_t len,
@@ -675,8 +743,8 @@ void tcg_cache_sink_put(const TCGStoreEnv *key, const void *art, size_t len,
         }
         return;
     }
-    sink[sink_cur].len += sink_envelope(sink[sink_cur].data
-                                        + sink[sink_cur].len, key, art, len);
+    sink[sink_cur].len += sink_raw(sink[sink_cur].data + sink[sink_cur].len,
+                                   key, art, len);
     tcg_cache_stats.sink_put++;
     qemu_mutex_unlock(&sink_lock);
     if (queued) {
@@ -928,7 +996,7 @@ static bool dir_open_top(bool create)
  * writer's stops between images once the process ends, and returns false:
  * the rest is the exit's.
  */
-static bool dir_publish(const void *buf, size_t len, bool exit,
+static bool dir_publish(void *buf, size_t len, bool exit,
                         unsigned pause_ms)
 {
     int64_t t0 = get_clock();
@@ -942,6 +1010,10 @@ static bool dir_publish(const void *buf, size_t len, bool exit,
     }
     if (pause_ms) {
         g_usleep(pause_ms * 1000);
+    }
+    len = sink_seal(buf, len, exit);
+    if (!len) {
+        return true;
     }
     if (!dir_top && !(dir_setup && !qatomic_read(&dir_dead)
                       && dir_open_top(true))) {
@@ -1012,8 +1084,11 @@ static bool dir_publish(const void *buf, size_t len, bool exit,
  * A process's last buffers, together as far as they fit: a publication is
  * one an image, and takes about as long for a few entries as for many.
  */
-static void dir_publish_last(void **data, const size_t *lens, int n)
+static void dir_publish_last(void **data, size_t *lens, int n)
 {
+    for (int i = 0; i < n; i++) {
+        lens[i] = sink_seal(data[i], lens[i], true);
+    }
     for (int i = 0, next; i < n; i = next) {
         size_t len = lens[i];
 
