@@ -8,6 +8,7 @@
 
 int tcg_cache_mode;
 bool tcg_cache_files;
+bool tcg_cache_sink_on;
 static bool tcg_cache_verify_on;
 unsigned tcg_cache_skew;
 bool tcg_cache_stats_at_exit;
@@ -1068,7 +1069,9 @@ void *tcg_cache_capture(TCGContext *s, TranslationBlock *tb,
         }
     }
     t1 = TCG_CACHE_CLOCK();
-    if (tcg_cache_validate(a->data, a->len)) {
+    /* One for the files alone is validated by their writer (sink_seal). */
+    if (!(qatomic_read(&tcg_cache_sink_on) && tcg_cache_store_is_full(a->len))
+        && tcg_cache_validate(a->data, a->len)) {
         g_free(a->data);
         cap_reject(s, TCG_CACHE_X_INVALID);
         tcg_cache_stats.capture_val_ns += TCG_CACHE_CLOCK() - t1;
@@ -1809,12 +1812,12 @@ void tcg_cache_print_stats(void)
                 " %.3f ms; captured %" PRIu64 " (not compact %" PRIu64
                 ", dropped %" PRIu64
                 "), published %" PRIu64 " (failed %" PRIu64 ") %.3f ms, %"
-                PRIu64 " bytes\n",
+                PRIu64 " bytes; sealing %.3f ms (invalid %" PRIu64 ")\n",
                 t->snaps, t->snap_files, t->snap_skipped, t->startup_ns / 1e6,
                 t->refresh_ns / 1e6, t->sink_put, t->sink_raw,
                 t->sink_dropped,
                 t->published, t->publish_fail, t->publish_ns / 1e6,
-                t->publish_bytes);
+                t->publish_bytes, t->seal_ns / 1e6, t->sink_invalid);
     }
     if (t->file_lookups) {
         fprintf(stderr, "xtcg-cache: file: lookups %" PRIu64 " hits %"
