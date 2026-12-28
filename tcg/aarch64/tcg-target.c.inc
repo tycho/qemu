@@ -2482,6 +2482,56 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
     return true;
 }
 
+/*
+ * x-smc-store=test: before a store to @base + (@index << @shift) + @ofs, a
+ * branch away if that is in the TB's own code (TCGContext.smc_st_*).  The
+ * code's length is rounded up to a power of two, so that the test leaves
+ * NZCV alone.
+ */
+static void tcg_out_smc_store_test(TCGContext *s, TCGReg base, TCGReg index,
+                                   unsigned shift, int ofs)
+{
+    TCGType ext = s->addr_type;
+    TCGLabelQemuLdst *lb;
+    uint64_t start;
+    int bits;
+
+    if (!s->smc_st_len || s->gen_cur_insn >= s->smc_st_last) {
+        return;
+    }
+    bits = 32 - clz32(s->smc_st_len - 1);
+    start = s->smc_st_start - ofs;
+    tcg_out_movi(s, ext, TCG_REG_TMP0,
+                 ext == TCG_TYPE_I32 ? (int32_t)start : start);
+    tcg_out_insn(s, addsub_shift, SUB, ext, TCG_REG_TMP0, base, TCG_REG_TMP0);
+    if (index != TCG_REG_XZR) {
+        tcg_out_insn(s, addsub_realshift, ADD_LSL, ext, TCG_REG_TMP0,
+                     TCG_REG_TMP0, index, shift);
+    }
+    tcg_out_ubfm(s, ext, TCG_REG_TMP0, TCG_REG_TMP0, bits,
+                 ext == TCG_TYPE_I32 ? 31 : 63);
+    lb = new_ldst_label(s);
+    lb->smc_hit = true;
+    lb->label_ptr[0] = s->code_ptr;
+    tcg_out_insn(s, cbz, CBZ, ext, TCG_REG_TMP0, 0);
+    lb->raddr = tcg_splitwx_to_rx(s->code_ptr);
+}
+
+/* As for a store that faults: the globals to env, and unwind to its insn. */
+static bool tcg_out_smc_hit_path(TCGContext *s, TCGLabelQemuLdst *lb)
+{
+    if (!tcg_out_ldst_slow_entry(s, lb)) {
+        return false;
+    }
+    tcg_out_ldst_writeback(s, lb);
+    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
+    tcg_cap_prov(s, TCG_CAP_HOT);
+    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_X1, (uintptr_t)lb->raddr);
+    tcg_cap_prov(s, TCG_CAP_NONE);
+    tcg_out_call_int(s, (const void *)helper_smc_store_hit);
+    return true;
+}
+
 /* An access that LDAPR or STLR may not do: bigger than a byte, unaligned. */
 static bool acqrel_may_cross(MemOp memop)
 {
@@ -3081,6 +3131,7 @@ static void tgen_qemu_st(TCGContext *s, TCGType data_type, TCGReg data_reg,
     TCGLabelQemuLdst *ldst;
     HostAddress h;
 
+    tcg_out_smc_store_test(s, addr_reg, TCG_REG_XZR, 0, 0);
     ldst = prepare_host_addr(s, &h, addr_reg, oi, false,
                              acqrel_onepath(get_memop(oi)));
     if (acqrel_cross(get_memop(oi))) {
@@ -3235,6 +3286,7 @@ static void tgen_qemu_atomic(TCGContext *s, TCGType type, TCGReg ret,
      * ordering can't be assumed: as with the helpers, which use the same
      * insn, ordering that case is the guest front end's concern.
      */
+    tcg_out_smc_store_test(s, addr_reg, TCG_REG_XZR, 0, 0);
     ldst = prepare_atomic_addr(s, &host, addr_reg, oi);
     switch (aop) {
     case TCG_ATOMIC_CMPXCHG:
@@ -3313,6 +3365,9 @@ static void tcg_out_qemu_ldst_vec(TCGContext *s, TCGReg data,
     TCGLabelQemuLdst *ldst;
     HostAddress h;
 
+    if (!is_ld) {
+        tcg_out_smc_store_test(s, addr_reg, TCG_REG_XZR, 0, 0);
+    }
     ldst = prepare_host_addr(s, &h, addr_reg, oi, is_ld, false);
     if (get_memop(oi) & MO_ACQ_REL) {
         /* FEAT_LRCPC3 LDAPUR / STLUR (SIMD&FP, Q): no barrier. */
@@ -3350,6 +3405,11 @@ static void tcg_out_qemu_ldst_vec_x(TCGContext *s, TCGReg data, TCGReg base,
     TCGLabelQemuLdst *ldst;
     HostAddress h;
 
+    if (!is_ld) {
+        tcg_out_smc_store_test(s, base, index, 0,
+                               shift == TCG_LDST_X_SCALED ? ofs << MO_128
+                                                          : ofs);
+    }
     ldst = prepare_host_addr(s, &h, base, oi, is_ld, false);
     tcg_debug_assert(h.base == base && h.index == TCG_REG_XZR);
     if (get_memop(oi) & MO_ACQ_REL) {
@@ -3506,6 +3566,12 @@ static void tgen_qemu_st_x(TCGContext *s, TCGType type, TCGReg data,
     unsigned shift = tcg_ldst_x_shift(arg);
     int ofs = tcg_ldst_x_ofs(arg);
 
+    if (shift == TCG_LDST_X_SCALED) {
+        tcg_out_smc_store_test(s, base, TCG_REG_XZR, 0,
+                               ofs << (mop & MO_SIZE));
+    } else {
+        tcg_out_smc_store_test(s, base, index, shift, ofs);
+    }
     if ((mop & MO_ACQ_REL) && !(mop & MO_ACQ_REL_CROSS)) {
         static const uint32_t stlur[4] = {
             0x19000000, 0x59000000, 0x99000000, 0xd9000000
@@ -3670,6 +3736,7 @@ static const TCGOutOpQemuLdSt2 outop_qemu_ld2 = {
 static void tgen_qemu_st2(TCGContext *s, TCGType type, TCGReg datalo,
                           TCGReg datahi, TCGReg addr_reg, MemOpIdx oi)
 {
+    tcg_out_smc_store_test(s, addr_reg, TCG_REG_XZR, 0, 0);
     tcg_out_qemu_ldst_i128(s, datalo, datahi, addr_reg, oi, false);
 }
 

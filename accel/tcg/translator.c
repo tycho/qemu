@@ -1293,6 +1293,27 @@ static bool smc_insn_ends_tb(const DisasContextBase *db, vaddr pc, TCGOp *op)
  * at: a program that changes code through another mapping of its page
  * serializes before it runs it, which ends the TB.
  */
+static void smc_note_store_tests(DisasContextBase *db, TranslationBlock *tb)
+{
+    TCGContext *s = tcg_ctx;
+    TCGOp *op;
+    int insn = -1;
+
+    /* The backend makes the tests, and their exits as slow paths. */
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        if (op->opc == INDEX_op_insn_start) {
+            if (++insn == db->num_insns - 1) {
+                return;
+            }
+        } else if (insn >= 0 && smc_store_addr(op)) {
+            s->smc_st_start = s->gen_insn_pc[insn + 1] - (SMC_STORE_MAX - 1);
+            s->smc_st_len = db->pc_first + tb->size - s->smc_st_start;
+            s->smc_st_last = db->num_insns - 1;
+            return;
+        }
+    }
+}
+
 static void smc_gen_store_tests(DisasContextBase *db, TranslationBlock *tb)
 {
     TCGContext *s = tcg_ctx;
@@ -1722,6 +1743,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     tb->smc_check = false;
     tb->smc_inline = false;
     tcg_ctx->smc_stale = NULL;
+    tcg_ctx->smc_st_len = 0;
     if (tcg_ctx->smc_have) {
         memset(tcg_ctx->smc_have, 0, tcg_ctx->smc_len);
     }
@@ -2032,7 +2054,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
 #ifdef CONFIG_USER_ONLY
     if (tcg_smc_check && smc_needs_check(db, tb)) {
-        if (tcg_smc_store_test) {
+        if (tcg_smc_store_test && tcg_has_smc_store_test()) {
+            smc_note_store_tests(db, tb);
+        } else if (tcg_smc_store_test) {
             smc_gen_store_tests(db, tb);
         }
         /*

@@ -85,6 +85,9 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
 static bool tcg_out_qemu_atomic_slow_path(TCGContext *s,
                                           TCGLabelQemuLdst *l);
 #endif
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+static bool tcg_out_smc_hit_path(TCGContext *s, TCGLabelQemuLdst *l);
+#endif
 #ifdef TCG_TARGET_HAS_PINNED_ST_PAIRS
 static void tcg_out_pinned_st_pairs(TCGContext *s);
 static void tcg_out_pinned_st_tail(TCGContext *s);
@@ -144,6 +147,8 @@ struct TCGLabelQemuLdst {
     /* qemu_atomic: its TCGAtomicOp + 1 (else 0), and its compare operand */
     int atomic;
     TCGReg cmp_reg;
+    /* x-smc-store=test: the store would change its TB's code */
+    bool smc_hit;
     /* qemu_ld_vec_x, qemu_st_vec_x: the address is addr_reg + addr_ofs */
     int addr_ofs;
     QSIMPLEQ_ENTRY(TCGLabelQemuLdst) next;
@@ -988,6 +993,15 @@ static void new_pool_l8(TCGContext *s, int rtype, tcg_insn_unit *label,
  * Generate TB finalization at the end of block
  */
 
+bool tcg_has_smc_store_test(void)
+{
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+    return true;
+#else
+    return false;
+#endif
+}
+
 static int tcg_out_ldst_finalize(TCGContext *s)
 {
     TCGLabelQemuLdst *lb;
@@ -1008,6 +1022,13 @@ static int tcg_out_ldst_finalize(TCGContext *s)
 #endif
     /* qemu_ld/st slow paths */
     QSIMPLEQ_FOREACH(lb, &s->ldst_labels, next) {
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+        if (lb->smc_hit) {
+            if (!tcg_out_smc_hit_path(s, lb)) {
+                return -2;
+            }
+        } else
+#endif
 #ifdef TCG_TARGET_HAS_QEMU_ATOMIC
         if (lb->atomic) {
             if (!tcg_out_qemu_atomic_slow_path(s, lb)) {
@@ -6057,12 +6078,33 @@ static void la_fault_insn(TCGContext *s, TCGOp **acc, int nb_acc,
 }
 
 /*
+ * x-smc-store=test in the backend: a store that finds its TB's code changed
+ * leaves it, and what runs then need not write what the old code wrote.
+ */
+static bool la_store_tested(TCGContext *s, const TCGOp *op, bool last_insn)
+{
+    if (!s->smc_st_len || last_insn) {
+        return false;
+    }
+    switch (op->opc) {
+    case INDEX_op_qemu_ld:
+    case INDEX_op_qemu_ld2:
+    case INDEX_op_qemu_ld_vec:
+    case INDEX_op_qemu_ld_x:
+        return false;
+    default:
+        return true;
+    }
+}
+
+/*
  * tcg_faultflags: mark exact the guest accesses whose fault-optional
  * globals a later insn may need from env: those of an insn that reads one
  * before writing it, or holds a flags_use (QEMU may restart an insn at its
  * own access), and those followed by a flags_use, a label or a branch
  * before the globals it names are written again (a restart at the access
- * runs that reader, which then reads them from env).  Liveness
+ * runs that reader, which then reads them from env); and the stores that
+ * may leave for changed code (la_store_tested).  Liveness
  * keeps everything at an exact access; at the others it keeps only what a
  * later op reads in TCG.
  *
@@ -6104,7 +6146,7 @@ static void la_fault_readers(TCGContext *s)
             continue;
         }
         if (op_is_guest_access(op->opc)) {
-            if (need) {
+            if (need || la_store_tested(s, op, !grp_end)) {
                 TCGOP_FLAGS(op) |= TCGOP_LDST_EXACT;
             } else {
                 TCGOP_FLAGS(op) &= ~TCGOP_LDST_EXACT;

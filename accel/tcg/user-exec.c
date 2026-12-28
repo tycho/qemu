@@ -840,6 +840,21 @@ void tb_smc_store_exit(CPUState *cpu, TranslationBlock *tb, unsigned insn)
     cpu_loop_exit_noexc(cpu);
 }
 
+void helper_smc_store_hit(CPUArchState *env, uintptr_t retaddr)
+{
+    CPUState *cpu = env_cpu(env);
+    TranslationBlock *tb = tcg_tb_lookup(retaddr - GETPC_ADJ);
+    vaddr pc;
+
+    assert(tb && cpu_restore_state(cpu, retaddr));
+    pc = cpu->cc->get_pc(cpu);
+    qatomic_set(smc_store_slot(pc), (uint64_t)pc + 1);
+    mmap_lock();
+    tb_phys_invalidate(tb, -1);
+    mmap_unlock();
+    cpu_loop_exit_noexc(cpu);
+}
+
 uintptr_t tb_smc_inline_fault(uintptr_t host_pc, uintptr_t host_addr)
 {
     TranslationBlock *tb;

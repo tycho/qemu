@@ -762,6 +762,14 @@ struct TCGContext {
     uint8_t *smc_fault_snap;
     int smc_fault_seen;
     bool smc_fault_unsafe;
+    /*
+     * x-smc-store=test done by the backend (TCG_TARGET_HAS_SMC_STORE_TEST):
+     * a store of an insn before number smc_st_last to the smc_st_len bytes
+     * from smc_st_start leaves the TB.  A length of 0: no tests.
+     */
+    uint64_t smc_st_start;
+    uint32_t smc_st_len;
+    int smc_st_last;
     /* Set for a TB's retry with the check as a helper call. */
     bool smc_fault_retry;
     uint16_t insn0_off;

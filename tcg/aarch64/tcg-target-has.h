@@ -17,6 +17,8 @@
 
 /* qemu_atomic, with FEAT_LSE (its constraint set says) */
 #define TCG_TARGET_HAS_QEMU_ATOMIC
+/* Tests of stores' addresses against the TB's own code (smc_st_*). */
+#define TCG_TARGET_HAS_SMC_STORE_TEST
 /* INDEX_op_nzcv_*: flag results kept in NZCV for readers in the block. */
 #define TCG_TARGET_HAS_NZCV
 

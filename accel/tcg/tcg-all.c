@@ -705,10 +705,10 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     /*
      * x-faultflags=loose: a TB of code that may change (x-smc=check) sees
      * its own stores to its code, by ending after them or by testing their
-     * addresses, so none retranslates changed code at an access that
-     * dropped a flag value; only a signal handler that changes the code
-     * after a faulting access can.  A TB on a page x-smc=track tracks has
-     * exact flags.
+     * addresses (those keep every flag value), so none retranslates changed
+     * code at an access that dropped a flag value; only a signal handler
+     * that changes the code after a faulting access can. A TB on a page
+     * x-smc=track tracks has exact flags.
      */
     if (tcg_faultflags_auto) {
         tcg_faultflags = tcg_smc_check;
