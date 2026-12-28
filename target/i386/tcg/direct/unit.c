@@ -1369,8 +1369,8 @@ static void flag_effects(XtdInsn *in)
         break;
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
     case XTD_POPCNT:
-    case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR: case XTD_ANDN:
-    case XTD_BLSR: case XTD_BLSMSK: case XTD_BLSI:
+    case XTD_MUL: case XTD_IMUL1: case XTD_BEXTR: case XTD_BZHI:
+    case XTD_ANDN: case XTD_BLSR: case XTD_BLSMSK: case XTD_BLSI:
     case XTD_UCOMI: case XTD_COMI: case XTD_PTEST: case XTD_VTESTP:
     case XTD_PCMPESTRI: case XTD_PCMPISTRI:
         in->fdef = F_ALL;
@@ -4667,8 +4667,7 @@ static bool lower_alu_rmw(XtdUnit *u, XtdInsn *in, int op, MemOp ot,
 
 /*
  * XADD [m], r: ADD's to memory, with LOCK its atomic, and its flags, the old
- * value in T1, then into r.  The other forms (and a byte register) are
- * TCG's.
+ * value in T1, then into r.  The form with two registers is TCG's.
  */
 static bool lower_xadd(XtdUnit *u, XtdInsn *in)
 {
@@ -4676,8 +4675,8 @@ static bool lower_xadd(XtdUnit *u, XtdInsn *in)
     MemOp ot = in->d.op[0].ot;
 
     if ((!(in->ds.prefix & PREFIX_LOCK) && dt_off("xadd")) ||
-        !in->d.op[0].has_ea || ot == MO_8 || r->unit != X86_OP_INT ||
-        r->has_ea) {
+        (ot == MO_8 && dt_off("bxa")) ||
+        !in->d.op[0].has_ea || r->unit != X86_OP_INT || r->has_ea) {
         return NO(u);
     }
     if (!lower_alu_rmw(u, in, XTD_ADD, ot, in->flive & in->fdef)) {
@@ -6196,6 +6195,51 @@ static bool lower_bextr(XtdUnit *u, XtdInsn *in)
         u->c_normal = true;
     } else {
         emit(u, a64_bic(sf, r, XTD_T2, XTD_T0));
+    }
+    if (live & F_P) {
+        emit(u, a64_mov_r(false, XTD_PF, r));
+    }
+    return true;
+}
+
+/*
+ * BZHI: the source without its bits from the index (bits 7:0 of the second
+ * operand) up; an index of the width or more keeps them all, and sets CF.
+ * ZF and SF the result's, OF 0, AF left and PF the result's (undefined; as
+ * TCG's CC_OP_BMILG).
+ */
+static bool lower_bzhi(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64;
+    uint8_t live = in->flive & in->fdef;
+    int r = greg(u, in, in->d.op[0].n, ot), s, c;
+    bool simm;
+    uint64_t sval;
+    uint32_t enc = 0;
+
+    if (ot < MO_32 || r < 0 || in->d.op[0].has_ea ||
+        !operand(u, in, 1, XTD_T1, &s, &simm, &sval) || simm ||
+        !operand(u, in, 2, XTD_T2, &c, &simm, &sval) || simm || c == XTD_T2) {
+        return NO(u);
+    }
+    a64_limm(0xff, false, &enc);
+    emit(u, a64_logic_i(0, false, XTD_T3, c, enc));
+    emit(u, a64_movw(0, sf, XTD_T2, 0, 0));
+    emit(u, a64_shiftv(0, sf, XTD_T2, XTD_T2, XTD_T3));
+    emit(u, a64_addsub_i(3, false, XTD_T3, XTD_T3, sf ? 64 : 32, false));
+    /* T3: the index less the width, negative (and C clear) below it. */
+    emit(u, a64_csel(sf, XTD_T2, XTD_T2, A64_ZR, A64_LO));
+    if (live & F_NZCV) {
+        emit(u, a64_bics(sf, r, s, XTD_T2));
+        u->c_normal = true;
+    } else {
+        emit(u, a64_bic(sf, r, s, XTD_T2));
+    }
+    if (live & F_C) {
+        /* CF: not T3's sign. */
+        emit(u, a64_orn(false, XTD_T3, A64_ZR, XTD_T3));
+        emit(u, a64_rmif(XTD_T3, 30, 2));
     }
     if (live & F_P) {
         emit(u, a64_mov_r(false, XTD_PF, r));
@@ -14316,7 +14360,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_BSWAP] = "bswap", [XTD_MUL] = "muldx",
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
-        [XTD_BEXTR] = "bextr", [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
+        [XTD_BEXTR] = "bextr", [XTD_BZHI] = "bzhi", [XTD_PAUSE] = "pause",
+        [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
         [XTD_BLSR] = "bls", [XTD_BLSMSK] = "bls", [XTD_BLSI] = "bls",
         [XTD_SHLX] = "shx", [XTD_SHRX] = "shx", [XTD_SARX] = "shx",
         [XTD_MULX] = "mulx", [XTD_ADCX] = "adcox", [XTD_ADOX] = "adcox",
@@ -14400,6 +14445,13 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         emit(u, in->op == XTD_LFENCE ? 0xd50339bf
                 : in->op == XTD_SFENCE ? 0xd5033abf : 0xd5033bbf);
         return true;
+    case XTD_PAUSE:
+        /* As TCG's spin hint, where it doesn't leave the run loop. */
+        if (!tcg_pause_hint) {
+            return NO(u);
+        }
+        emit(u, 0xd5033fdf);                    /* ISB */
+        return true;
     case XTD_SHL: case XTD_SHR: case XTD_SAR:
         return lower_shift(u, in);
     case XTD_JCC:
@@ -14450,6 +14502,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_bswap(u, in);
     case XTD_BEXTR:
         return lower_bextr(u, in);
+    case XTD_BZHI:
+        return lower_bzhi(u, in);
     case XTD_RORX:
         return lower_rorx(u, in);
     case XTD_ANDN:
@@ -16396,7 +16450,7 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
     case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST: case XTD_BEXTR:
     case XTD_ANDN:
         return F_A;
-    case XTD_BLSR: case XTD_BLSMSK: case XTD_BLSI:
+    case XTD_BLSR: case XTD_BLSMSK: case XTD_BLSI: case XTD_BZHI:
         return F_A | F_P;
     case XTD_INC: case XTD_DEC:
         return undef & F_C;

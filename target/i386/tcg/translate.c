@@ -5560,6 +5560,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_INC, XTD_INC }, { gen_DEC, XTD_DEC },
         { gen_NEG, XTD_NEG }, { gen_NOT, XTD_NOT },
         { gen_IMUL3, XTD_IMUL3 }, { gen_BEXTR, XTD_BEXTR },
+        { gen_BZHI, XTD_BZHI },
         { gen_RORX, XTD_RORX }, { gen_ANDN, XTD_ANDN },
         { gen_BLSR, XTD_BLSR }, { gen_BLSMSK, XTD_BLSMSK },
         { gen_BLSI, XTD_BLSI }, { gen_SHLX, XTD_SHLX },
@@ -5665,6 +5666,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_XCHG, XTD_XCHG }, { gen_INT, XTD_INT },
         { gen_LFENCE, XTD_LFENCE },
         { gen_SFENCE, XTD_SFENCE }, { gen_MFENCE, XTD_MFENCE },
+        { gen_PAUSE, XTD_PAUSE },
         { gen_STMXCSR, XTD_STMXCSR }, { gen_LDMXCSR, XTD_LDMXCSR },
         { gen_PAVGB, XTD_PAVGB }, { gen_PAVGW, XTD_PAVGW },
         { gen_PSLLW_r, XTD_PSLLW_R }, { gen_PSLLD_r, XTD_PSLLD_R },
@@ -5761,13 +5763,15 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
      * Not with a check the translator makes before emitting (privilege,
      * IOPL, mode) or an intercept: a NOP with one (WBINVD) is no NOP.
      * INT's IOPL check is virtual-8086 mode's alone, which the units'
-     * 64-bit code (lower_int) never runs in.
+     * 64-bit code (lower_int) never runs in; PAUSE's intercept is an SVM
+     * guest's, and units run user-mode emulation's code.
      */
     check = decode->e.check;
     if (decode->e.gen == gen_INT) {
         check &= ~X86_CHECK_vm86_iopl;
     }
-    if (decode->e.is_decode || decode->e.has_intercept ||
+    if (decode->e.is_decode ||
+        (decode->e.has_intercept && decode->e.gen != gen_PAUSE) ||
         (check & (X86_CHECK_cpl0 | X86_CHECK_iopl |
                   X86_CHECK_prot | X86_CHECK_smm))) {
         return XTD_NONE;
