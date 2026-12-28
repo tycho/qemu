@@ -59,6 +59,7 @@ XtTrackStats xt_track_stats;
 /* Nothing queued, where the queue can't be looked at. */
 static const uint32_t no_work;
 const uint32_t *xt_work_head = &no_work;
+bool xt_work_seen;
 
 /*
  * Work queued for this process's emulator, by other processes (a flush of
@@ -661,6 +662,7 @@ static bool track_try(void)
         return false;
     }
     qatomic_set(&xt_work_head, head);
+    qatomic_set(&xt_work_seen, true);
     qatomic_set(&tracking, true);
     return true;
 }

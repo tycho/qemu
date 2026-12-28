@@ -586,7 +586,9 @@ XTEXPORT void WINAPI BTCpuSimulate(void)
 
             xt_publish(t, c);
             notify(t);
-            xt_work_ask();
+            if (!qatomic_read(&xt_work_seen) || xt_work_due()) {
+                xt_work_ask();
+            }
             st = p_Wow64SystemServiceEx(x.nr, (UINT *)(uintptr_t)x.args);
             if (x.nr == nr_query_vm && st >= 0) {
                 fix_query((uint32_t *)(uintptr_t)x.args);

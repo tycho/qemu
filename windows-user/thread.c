@@ -163,19 +163,18 @@ static uint64_t read_cntvct(void)
     return v;
 }
 
-static uint64_t ev_seq;
-
 /*
  * The per-thread event ring: written only by its thread, from any context
  * including the exception handler (no locks, no allocation, no
- * formatting); formatted only at safe points (xt_dump).
+ * formatting); formatted only at safe points (xt_dump).  Threads' events are
+ * put in order by the counter all cores share, so that recording one
+ * writes nothing that another thread's does.
  */
 void xt_event(XtThread *t, XtEv kind, uint64_t a, uint64_t b)
 {
     XtEvent *e = &t->ring[t->ring_pos++ & (t->ring_size - 1)];
 
-    e->seq = qatomic_fetch_inc(&ev_seq);
-    e->cnt = read_cntvct();
+    e->seq = e->cnt = read_cntvct();
     e->kind = kind;
     e->state = t->state;
     e->active = t->active;
@@ -193,8 +192,7 @@ void xt_gevent(XtEv kind, uint64_t a, uint64_t b)
 {
     XtEvent *e = &gring[qatomic_fetch_inc(&gring_pos) % XT_RING];
 
-    e->seq = qatomic_fetch_inc(&ev_seq);
-    e->cnt = read_cntvct();
+    e->seq = e->cnt = read_cntvct();
     e->kind = kind;
     e->state = 0;
     e->active = 0;
@@ -307,8 +305,10 @@ static void unlink_record(XtThread *t)
 /*
  * The CPU leaves the CPU list and is freed (xt_cpu_free), as in
  * linux-user's exit, with an RCU reader of the calling thread's: in the
- * WOW64 module registered for the duration (a thread Windows owns has
- * none), in the x64 module for the thread's life (xt_rcu_ensure).  The
+ * WOW64 module the one it has registered (xt_acquire_begin), else one for
+ * the duration, in the x64 module one for the thread's life
+ * (xt_rcu_ensure).  T's own reader, in its TLS block, which outlives the
+ * record, is unregistered after.  The
  * thread T belonged to no longer runs it; its allocator heap goes back,
  * from whatever thread this is (the loader may have freed T's TLS, or T
  * may have been terminated).
@@ -324,9 +324,23 @@ static void free_record(XtThread *t, bool own_end)
     xt_rcu_ensure();
     xt_cpu_put(cs, t->cpu_image, own_end);
 #else
-    rcu_register_thread();
-    xt_cpu_put(cs, t->cpu_image, own_end);
-    rcu_unregister_thread();
+    {
+        struct rcu_reader_data *mine = get_ptr_rcu_reader();
+        /* By the records: the registry's links are under its lock. */
+        bool had = own_end ? t->rcu_registered :
+                   xt_self && xt_self->rcu_registered;
+
+        if (!had) {
+            rcu_register_thread();
+        }
+        xt_cpu_put(cs, t->cpu_image, own_end);
+        if (t->rcu_registered) {
+            rcu_unregister_reader(t->rcu_reader);
+        }
+        if (!had) {
+            rcu_unregister_reader(mine);
+        }
+    }
 #endif
     if (t->handle) {
         NtClose(t->handle);
@@ -603,11 +617,6 @@ enum {
 uint32_t xt_check(XtThread *t, XtState expect, int where)
 {
     uint32_t bad = 0;
-#ifndef TARGET_X86_64
-    bool engine = expect == XT_ACQUIRING || expect == XT_ENGINE ||
-                  expect == XT_PUBLISHING;
-#endif
-
     if (t->state != expect) {
         bad |= XT_BAD_STATE;
     }
@@ -623,7 +632,6 @@ uint32_t xt_check(XtThread *t, XtState expect, int where)
     if (t->active != XT_ACT_NONE) {
         bad |= XT_BAD_ACTIVE;
     }
-#ifdef TARGET_X86_64
     /*
      * Registered for the thread's life once it first entered: the engine
      * owns it only after that; where Windows owns it, outside any read
@@ -633,18 +641,13 @@ uint32_t xt_check(XtThread *t, XtState expect, int where)
         struct rcu_reader_data *r = get_ptr_rcu_reader();
 
         if (expect == XT_ENGINE &&
-            (xt_emutls_reader_get() != r || !r->node.le_prev)) {
+            (!t->rcu_registered || t->rcu_reader != r)) {
             bad |= XT_BAD_RCU;
         }
         if (expect == XT_WINDOWS && (r->depth || qatomic_read(&r->ctr))) {
             bad |= XT_BAD_RCU;
         }
     }
-#else
-    if (t->rcu_registered != engine) {
-        bad |= XT_BAD_RCU;
-    }
-#endif
     if (t->cpu->running) {
         bad |= XT_BAD_RUNNING;
     }
