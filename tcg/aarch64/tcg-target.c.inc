@@ -1468,12 +1468,22 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
         return;
     }
 
-    /* Look for host pointer values within 4G of the PC.  This happens
-       often when loading pointers to QEMU's own data structures.  */
-    if (type == TCG_TYPE_I64) {
+    /*
+     * Look for host pointer values within 4G of the PC.  This happens
+     * often when loading pointers to QEMU's own data structures.  Not for
+     * a plain value of a captured translation: whether that is in reach
+     * differs where it is installed.
+     */
+    if (type == TCG_TYPE_I64 && (kind > TCG_CAP_ABS || !s->cap_on)) {
         intptr_t src_rx = (intptr_t)tcg_splitwx_to_rx(s->code_ptr);
         tcg_target_long disp = value - src_rx;
-        if (disp == sextract64(disp, 0, 21)) {
+        /*
+         * A captured translation's distances, and how its values are
+         * aligned, differ where it is installed: the form that always does.
+         */
+        const bool any = s->cap_on;
+
+        if (!any && disp == sextract64(disp, 0, 21)) {
             tcg_cap_prov(s, kind > TCG_CAP_ABS ? kind : TCG_CAP_ABS);
             tcg_out_insn(s, pcrel, ADR, rd, disp);
             tcg_cap_prov(s, kind);
@@ -1482,10 +1492,11 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
         disp = (value >> 12) - (src_rx >> 12);
         if (disp == sextract64(disp, 0, 21)) {
             tcg_cap_prov(s, kind > TCG_CAP_ABS ? kind : TCG_CAP_ABS);
-            s->cap_adrp = value & 0xfff ? TCG_CAPF_ADRP_ADD : TCG_CAPF_ADRP;
+            s->cap_adrp = value & 0xfff || any ? TCG_CAPF_ADRP_ADD
+                                               : TCG_CAPF_ADRP;
             tcg_out_insn(s, pcrel, ADRP, rd, disp);
             tcg_cap_prov(s, kind);
-            if (value & 0xfff) {
+            if (value & 0xfff || any) {
                 tcg_out_insn(s, addsub_imm, ADDI, type, rd, rd, value & 0xfff);
             }
             return;
