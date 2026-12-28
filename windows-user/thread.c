@@ -20,6 +20,7 @@
 #include "accel/tcg/helper-retaddr.h"
 #include "xtajit.h"
 
+NTSTATUS NTAPI NtSetInformationObject(HANDLE, int, PVOID, ULONG);
 NTSTATUS NTAPI NtCreateFile(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
                             PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG,
                             ULONG, ULONG, PVOID, ULONG);
@@ -36,6 +37,12 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
 
 __thread XtThread *xt_self;
 uint32_t xt_inject_point;
+
+/* A handle's attribute, and the class to change it with. */
+#ifndef OBJ_PROTECT_CLOSE
+#define OBJ_PROTECT_CLOSE 1
+#endif
+#define OBJECT_HANDLE_FLAGS 4     /* ObjectHandleFlagInformation */
 
 /* The TEB's ThreadLocalStoragePointer (TEB + 0x58); its process id. */
 #define TEB_TLS_POINTER 0x58
@@ -222,6 +229,34 @@ void xt_placement(const char *what, const void *p)
 QEMU_BUILD_BUG_ON(offsetof(XtThread, ec_doorbell) + sizeof(ULONG *) >
                   sizeof(DeviceState));
 
+/*
+ * A handle of the module's own to the thread H names, with H's access,
+ * protected from being closed: Windows itself may close a number twice.  A
+ * thread terminated just as it lets a cooperative suspension through has
+ * closed the event it signalled, and the suspender (wow64.dll's
+ * Wow64SuspendLocalThread) closes it again; by then the number may be that
+ * of a handle made since.  NULL if there is none to be had.
+ */
+HANDLE xt_handle_dup(HANDLE h)
+{
+    HANDLE own = NULL;
+
+    if (NtDuplicateObject(GetCurrentProcess(), h, GetCurrentProcess(), &own,
+                          0, OBJ_PROTECT_CLOSE, DUPLICATE_SAME_ACCESS) < 0) {
+        return NULL;
+    }
+    return own;
+}
+
+void xt_handle_close(HANDLE h)
+{
+    /* OBJECT_HANDLE_FLAG_INFORMATION: inherit, protect from close */
+    BOOLEAN flags[2] = { false, false };
+
+    NtSetInformationObject(h, OBJECT_HANDLE_FLAGS, flags, sizeof(flags));
+    NtClose(h);
+}
+
 XtThread *xt_thread_new(bool wow64)
 {
     /* The record and its events in one block. */
@@ -235,9 +270,7 @@ XtThread *xt_thread_new(bool wow64)
     t->tid = GetCurrentThreadId();
     t->teb = NtCurrentTeb();
     /* Its own: whatever other threads' handles to it allow. */
-    NtDuplicateObject(GetCurrentProcess(), GetCurrentThread(),
-                      GetCurrentProcess(), &t->handle, 0, 0,
-                      DUPLICATE_SAME_ACCESS);
+    t->handle = xt_handle_dup(GetCurrentThread());
     t->wow64 = wow64;
     t->state = XT_WINDOWS;
     t->cpu = xt_cpu_get(&t->cpu_image);
@@ -329,7 +362,7 @@ static void free_record(XtThread *t, bool own_end)
     rcu_unregister_thread();
 #endif
     if (t->handle) {
-        NtClose(t->handle);
+        xt_handle_close(t->handle);
     }
     g_free(t);
     xt_heap_release(heap);
@@ -410,7 +443,7 @@ int xt_reap(void)
             NtFreeVirtualMemory(GetCurrentProcess(), &base, &size,
                                 MEM_RELEASE);
         }
-        NtClose(r->thread);
+        xt_handle_close(r->thread);
         g_free(r);
         n++;
     }
@@ -430,8 +463,7 @@ void xt_thread_free(XtThread *t)
 #ifndef TARGET_X86_64
     HANDLE self = NULL;
 
-    NtDuplicateObject(GetCurrentProcess(), t->handle, GetCurrentProcess(),
-                      &self, 0, 0, DUPLICATE_SAME_ACCESS);
+    self = xt_handle_dup(t->handle);
 #endif
 
     xt_event(t, XT_EV_THREAD_TERM, 0, 0);
@@ -503,8 +535,8 @@ static DWORD thread_by_handle(HANDLE thread, void **teb, HANDLE *own)
             /* Ended, its TEB gone, or not to be waited for. */
             break;
         }
-        if (NtDuplicateObject(GetCurrentProcess(), h, GetCurrentProcess(),
-                              own, 0, 0, DUPLICATE_SAME_ACCESS) >= 0) {
+        *own = xt_handle_dup(h);
+        if (*own) {
             tid = t->tid;
             *teb = t->teb;
         }

@@ -307,9 +307,8 @@ static void bring_out_others(void)
             NtWaitForSingleObject(t->handle, FALSE, &zero) == STATUS_TIMEOUT) {
             XtThreadRef r = { t->tid, t->teb };
 
-            if (NtDuplicateObject(GetCurrentProcess(), t->handle,
-                                  GetCurrentProcess(), &r.h, 0, 0,
-                                  DUPLICATE_SAME_ACCESS) >= 0) {
+            r.h = xt_handle_dup(t->handle);
+            if (r.h) {
                 g_array_append_val(threads, r);
             }
         }
@@ -428,37 +427,55 @@ XTEXPORT NTSTATUS WINAPI BTCpuThreadInit(void)
  * Then retire its record (it is being terminated alone), or leave it
  * suspended there (the whole process is ending).  A context that can't
  * be read is a suspension that may not have taken effect: resumed and
- * tried again, up to 64 times in a row.  A thread that can't be suspended
- * through its record's own handle, or whose context can't be read, is
- * ending already: left as it is, its record kept.
+ * tried again, and so is a suspension that fails, until the thread has
+ * ended: one that runs on must not be terminated where it is.  One that has
+ * ended, or fails XT_BRING_OUT_FAILURES times in a row (some seconds), is
+ * left as it is, its record kept.
  */
+#define XT_BRING_OUT_FAILURES 400
+
+/* The N-th wait for another thread. */
+static void wait_a_little(int n)
+{
+    LARGE_INTEGER tick = { .QuadPart = -10000 };
+
+    /* A sleep lasts a timer tick (15.6 ms): yield first. */
+    if (n < 64) {
+        NtYieldExecution();
+    } else {
+        NtDelayExecution(FALSE, &tick);
+    }
+}
+
 static void bring_out(DWORD tid, void *teb, HANDLE h, bool retire)
 {
     CONTEXT ctx = { .ContextFlags = CONTEXT_CONTROL };
-    LARGE_INTEGER tick = { .QuadPart = -10000 };
+    LARGE_INTEGER zero = { .QuadPart = 0 };
     uint64_t *slot2 = (uint64_t *)((char *)teb + TEB_TLS_SLOTS + 2 * 8);
     uint64_t *slot6 = (uint64_t *)((char *)teb + TEB_TLS_SLOTS + 6 * 8);
     XtThread *t;
-    int tries, unread = 0;
+    int tries, failed = 0;
 
     /* Its TEB is read only once it is suspended: it may have ended. */
     for (tries = 0;; tries++) {
-        if (NtSuspendThread(h, NULL) < 0) {
-            break;
-        }
+        bool suspended = NtSuspendThread(h, NULL) >= 0;
+
         /*
          * The suspension takes effect by the time the context is read:
          * until it has been read, the thread may still be running.
          */
-        if (NtGetContextThread(h, &ctx) < 0) {
-            NtResumeThread(h, NULL);
-            if (++unread == 64) {
+        if (!suspended || NtGetContextThread(h, &ctx) < 0) {
+            if (suspended) {
+                NtResumeThread(h, NULL);
+            }
+            if (NtWaitForSingleObject(h, FALSE, &zero) == STATUS_SUCCESS ||
+                ++failed == XT_BRING_OUT_FAILURES) {
                 break;
             }
-            NtYieldExecution();
+            wait_a_little(failed);
             continue;
         }
-        unread = 0;
+        failed = 0;
         t = thread_of_teb(teb);
         if (!t) {
             /*
@@ -475,7 +492,7 @@ static void bring_out(DWORD tid, void *teb, HANDLE h, bool retire)
             qatomic_set(&t->terminating, 1);
             xt_gevent(XT_EV_THREAD_TERM, tid, 2 | tries << 8 | !retire << 4);
             if (!retire) {
-                NtClose(h);
+                xt_handle_close(h);
                 return;
             }
             /* A scope: the reaper's lock, if this thread is terminated too. */
@@ -488,15 +505,10 @@ static void bring_out(DWORD tid, void *teb, HANDLE h, bool retire)
         qatomic_set(&t->suspend_req, 1);
         cpu_exit(t->cpu);
         NtResumeThread(h, NULL);
-        /* A sleep lasts a timer tick (15.6 ms): yield first. */
-        if (tries < 64) {
-            NtYieldExecution();
-        } else {
-            NtDelayExecution(FALSE, &tick);
-        }
+        wait_a_little(tries);
     }
     xt_gevent(XT_EV_THREAD_TERM, tid, 3);
-    NtClose(h);
+    xt_handle_close(h);
 }
 
 /*
@@ -538,7 +550,7 @@ XTEXPORT void WINAPI BTCpuThreadTerm(HANDLE thread, LONG code)
     if (tid != GetCurrentThreadId()) {
         bring_out(tid, teb, own, true);
     } else if (own) {
-        NtClose(own);
+        xt_handle_close(own);
     }
 }
 

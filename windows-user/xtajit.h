@@ -582,6 +582,8 @@ bool xt_guest_read(XtThread *t, vaddr addr, void *buf, size_t len);
 void xt_record_hold(void);
 void xt_record_release(void);
 void xt_thread_retire(XtThread *t, void *thread_handle);
+HANDLE xt_handle_dup(HANDLE h);
+void xt_handle_close(HANDLE h);
 DWORD xt_terminated_thread(HANDLE thread, void **teb, HANDLE *own);
 void xt_reap_later(void *thread_handle, void *alloc);
 void xt_park(XtThread *t);
