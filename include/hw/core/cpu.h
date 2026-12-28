@@ -409,12 +409,15 @@ typedef struct CPUNegativeOffsetState {
     IcountDecr icount_decr;
     bool can_do_io;
     /*
-     * tcg_smc_lean: set by a TB whose code check failed before it
-     * leaves through its TB-start exit (TB_EXIT_REQUESTED); consumed by
-     * cpu_tb_exec_after.  A byte in what was padding, so that no other
-     * field moves.
+     * x-smc=check: set by a TB that leaves through its TB-start exit
+     * (TB_EXIT_REQUESTED) because its code changed, consumed by
+     * cpu_tb_exec_after: 1 (tcg_smc_lean), its code check failed; from
+     * SMC_STALE_INSN (x-smc-store=test), its insn number (smc_stale -
+     * SMC_STALE_INSN) is about to store into the TB's own code.  Lies in
+     * what was padding, so that no other field moves.
      */
-    uint8_t smc_stale;
+#define SMC_STALE_INSN 2
+    uint16_t smc_stale;
     /*
      * x-smc-loop: counts the back edges of TBs that loop with a periodic
      * check of their code; its value matters only modulo the period.  A

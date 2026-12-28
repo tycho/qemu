@@ -335,6 +335,33 @@ void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
     cpu->cc->tcg_ops->restore_state_to_opc(cpu, tb, data);
 }
 
+#ifdef CONFIG_USER_ONLY
+/*
+ * The cpu state is restored to that before TB's insn number INSN, whose
+ * code left the TB with all globals stored.
+ */
+void cpu_restore_state_to_insn(CPUState *cpu, TranslationBlock *tb,
+                               unsigned insn)
+{
+    uint64_t data[INSN_START_WORDS] = { };
+    const uint8_t *p;
+
+    tcg_debug_assert(insn < tb->icount);
+    tb_unwind_check(tb, TCG_CACHE_UNWIND_RESTORE);
+    p = tb->tc.search;
+    if (!(tb_cflags(tb) & CF_PCREL)) {
+        data[0] = tb->pc;
+    }
+    for (unsigned i = 0; i <= insn; ++i) {
+        for (int j = 0; j < INSN_START_WORDS; ++j) {
+            data[j] += decode_sleb128(&p);
+        }
+        decode_sleb128(&p);
+    }
+    cpu->cc->tcg_ops->restore_state_to_opc(cpu, tb, data);
+}
+#endif
+
 bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc)
 {
     /*

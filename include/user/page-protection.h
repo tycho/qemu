@@ -32,6 +32,17 @@ G_NORETURN void tb_smc_check_fault(CPUState *cpu);
 G_NORETURN void tb_smc_stale_exit(CPUState *cpu, TranslationBlock *tb);
 
 /*
+ * x-smc-store=test: @tb left through its TB-start exit before its insn
+ * number @insn, which would store into the code of a later one: discard it
+ * and resume at that insn, which ends its TB from now on.
+ */
+G_NORETURN void tb_smc_store_exit(CPUState *cpu, TranslationBlock *tb,
+                                  unsigned insn);
+
+/* x-smc-store=test: whether the insn at @pc has stored into its own TB. */
+bool tb_smc_store_known(vaddr pc);
+
+/*
  * A host fault at HOST_PC in generated code, a read of HOST_ADDR: if it is
  * a TB's own check of its guest bytes at entry, emitted in the TB (before
  * any guest insn, reading those bytes), the TB has gone stale: returns

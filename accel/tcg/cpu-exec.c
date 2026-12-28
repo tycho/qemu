@@ -1080,9 +1080,14 @@ TranslationBlock *cpu_tb_exec_after(CPUState *cpu, uintptr_t ret,
         const TCGCPUOps *tcg_ops = cc->tcg_ops;
 
 #ifdef CONFIG_USER_ONLY
-        /* tcg_smc_lean: the TB's code check failed. */
+        /* The TB's code check failed, or it is about to change its code. */
         if (unlikely(cpu->neg.smc_stale)) {
+            unsigned why = cpu->neg.smc_stale;
+
             cpu->neg.smc_stale = 0;
+            if (why >= SMC_STALE_INSN) {
+                tb_smc_store_exit(cpu, last_tb, why - SMC_STALE_INSN);
+            }
             tb_smc_stale_exit(cpu, last_tb);
         }
 #endif

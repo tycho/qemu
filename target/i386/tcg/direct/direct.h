@@ -68,6 +68,7 @@ typedef enum XtdOp {
     XTD_SHLD,       /* SHLD/SHRD r/m, r, imm */
     XTD_SHRD,
     XTD_BEXTR,      /* BEXTR r32/64, r/m, r */
+    XTD_BZHI,       /* BZHI r32/64, r/m, r */
     XTD_RORX,       /* RORX r32/64, r/m, imm8 */
     XTD_ANDN,       /* ANDN r32/64, r, r/m */
     XTD_BLSR,       /* BLSR, BLSMSK, BLSI r32/64, r/m */
@@ -80,13 +81,14 @@ typedef enum XtdOp {
     XTD_ADCX,       /* ADCX, ADOX r32/64, r/m: CF or OF alone */
     XTD_ADOX,
     XTD_CRC32,      /* CRC32 r32/64, r/m8 to 64 */
-    XTD_XADD,       /* LOCK XADD m, r */
+    XTD_XADD,       /* XADD m, r */
     XTD_CMPXCHG,    /* LOCK CMPXCHG m, r */
     XTD_XCHG,       /* XCHG r/m, r (with memory, locked) */
     XTD_INT,        /* INT imm8: INT 0x81 with xtd_build_counter */
     XTD_LFENCE,
     XTD_SFENCE,
     XTD_MFENCE,
+    XTD_PAUSE,
     XTD_STMXCSR,    /* STMXCSR, VSTMXCSR m32 */
     XTD_LDMXCSR,    /* LDMXCSR, VLDMXCSR m32 */
     XTD_STOS,       /* STOS and REP STOS */
