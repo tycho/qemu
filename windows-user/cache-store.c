@@ -638,8 +638,8 @@ static NTSTATUS nt_image(HANDLE *h, const void *path, size_t len, bool dir)
 }
 
 /*
- * The bytes of PATH, which is in upper case (image_path), up to its volume's
- * root directory, or 0: no disk's.
+ * The bytes of PATH, which is in upper case (xt_image_path_at), up to its
+ * volume's root directory, or 0: no disk's.
  */
 static size_t nt_volume(const WCHAR *path, size_t len)
 {

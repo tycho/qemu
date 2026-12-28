@@ -172,11 +172,20 @@ static bool tcg_tso_atom_whole(MemOp memop);
  *     as a whole (a 16-byte atomic may synchronize).  Code that shares
  *     vector data between threads hands it over with a synchronizing
  *     access of its own, which keeps its order.
+ *
+ *   - x-tso-volmeta (Windows modules): stores of instructions that their
+ *     image's volatile metadata covers and doesn't list, with
+ *     x-tso=acqrel.
  */
-static bool tcg_ldst_unordered_class(MemOp memop)
+static bool tcg_ldst_unordered_class(MemOp memop, bool store)
 {
 #ifdef CONFIG_USER_ONLY
     if (tcg_tso_stack && tcg_ctx->ldst_private) {
+        return true;
+    }
+    /* Loads must keep themselves before later stores, as LDAPR does. */
+    if (store && tcg_store_unordered && tcg_tso_mode == TCG_TSO_ACQREL &&
+        tcg_store_unordered(tcg_ctx->insn_pc)) {
         return true;
     }
 #endif
@@ -194,9 +203,9 @@ static bool tcg_ldst_private(void)
  * Bracket the generation of one guest access.  An unordered access neither
  * joins nor ends a run of grouped accesses (tcg_emit_op, tcg_tso_run_end).
  */
-static void ldst_begin(MemOp memop)
+static void ldst_begin(MemOp memop, bool store)
 {
-    tcg_ctx->ldst_unordered = tcg_ldst_unordered_class(memop);
+    tcg_ctx->ldst_unordered = tcg_ldst_unordered_class(memop, store);
 }
 
 static void ldst_end(void)
@@ -543,7 +552,7 @@ void tcg_gen_qemu_ld_chk(TCGType val_type, TCGTemp *val, TCGTemp *addr,
     tcg_debug_assert(memop_size(memop) <= tcg_type_size(val_type));
     tcg_debug_assert(idx < NB_MMU_MODES);
 
-    ldst_begin(memop);
+    ldst_begin(memop, false);
     tcg_gen_qemu_ld_int(val_type, val, addr, idx, memop);
     ldst_end();
 }
@@ -594,7 +603,7 @@ void tcg_gen_qemu_st_chk(TCGType val_type, TCGTemp *val, TCGTemp *addr,
     tcg_debug_assert(memop_size(memop) <= tcg_type_size(val_type));
     tcg_debug_assert(idx < NB_MMU_MODES);
 
-    ldst_begin(memop);
+    ldst_begin(memop, true);
     tcg_gen_qemu_st_int(val_type, val, addr, idx, memop);
     ldst_end();
 }
@@ -917,7 +926,7 @@ void tcg_gen_qemu_ld_chk_i128(TCGv_i128 val, TCGTemp *addr, TCGArg idx,
     tcg_debug_assert(addr_type == tcg_ctx->addr_type);
     tcg_debug_assert((memop & MO_SIZE) == MO_128);
     tcg_debug_assert((memop & MO_SIGN) == 0);
-    ldst_begin(memop);
+    ldst_begin(memop, false);
     tcg_gen_qemu_ld_i128_int(val, addr, idx, memop);
     ldst_end();
 }
@@ -1092,7 +1101,7 @@ static void qemu_st_vec_ordered(TCGv_vec lo, TCGTemp *addr_lo, MemOp memop_lo,
 void tcg_gen_qemu_ld_vec_chk(TCGv_vec val, TCGTemp *addr, TCGArg idx,
                              MemOp memop, TCGType addr_type)
 {
-    ldst_begin(memop);
+    ldst_begin(memop, false);
     qemu_ld_vec_ordered(val, addr, memop, NULL, NULL, 0, idx, addr_type);
     ldst_end();
 }
@@ -1100,7 +1109,7 @@ void tcg_gen_qemu_ld_vec_chk(TCGv_vec val, TCGTemp *addr, TCGArg idx,
 void tcg_gen_qemu_st_vec_chk(TCGv_vec val, TCGTemp *addr, TCGArg idx,
                              MemOp memop, TCGType addr_type)
 {
-    ldst_begin(memop);
+    ldst_begin(memop, true);
     qemu_st_vec_ordered(val, addr, memop, NULL, NULL, 0, idx, addr_type);
     ldst_end();
 }
@@ -1109,7 +1118,7 @@ void tcg_gen_qemu_ld_vec2_chk(TCGv_vec lo, TCGTemp *addr_lo, MemOp memop_lo,
                               TCGv_vec hi, TCGTemp *addr_hi, MemOp memop_hi,
                               TCGArg idx, TCGType addr_type)
 {
-    ldst_begin(memop_lo);
+    ldst_begin(memop_lo, false);
     qemu_ld_vec_ordered(lo, addr_lo, memop_lo, hi, addr_hi, memop_hi, idx,
                         addr_type);
     ldst_end();
@@ -1119,7 +1128,7 @@ void tcg_gen_qemu_st_vec2_chk(TCGv_vec lo, TCGTemp *addr_lo, MemOp memop_lo,
                               TCGv_vec hi, TCGTemp *addr_hi, MemOp memop_hi,
                               TCGArg idx, TCGType addr_type)
 {
-    ldst_begin(memop_lo);
+    ldst_begin(memop_lo, true);
     qemu_st_vec_ordered(lo, addr_lo, memop_lo, hi, addr_hi, memop_hi, idx,
                         addr_type);
     ldst_end();
@@ -1253,7 +1262,7 @@ void tcg_gen_qemu_st_chk_i128(TCGv_i128 val, TCGTemp *addr, TCGArg idx,
     tcg_debug_assert(addr_type == tcg_ctx->addr_type);
     tcg_debug_assert((memop & MO_SIZE) == MO_128);
     tcg_debug_assert((memop & MO_SIGN) == 0);
-    ldst_begin(memop);
+    ldst_begin(memop, true);
     tcg_gen_qemu_st_i128_int(val, addr, idx, memop);
     ldst_end();
 }

@@ -3510,6 +3510,11 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page,
                 return;
             }
         }
+        /* Its stores may be plain, by where it is: no other copy's are. */
+        if (xt_volmeta_followed(v->pc)) {
+            xtd_stats.uc_put_image++;
+            return;
+        }
         copy = true;
     } else {
         return;

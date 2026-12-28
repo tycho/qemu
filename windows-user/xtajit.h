@@ -886,6 +886,15 @@ bool xt_code_read(void *dst, vaddr src, size_t len);
 /* The identity of the process's main program, its path in it; or 0. */
 uint64_t xt_main_program_id(void);
 int xt_image_path(uint64_t id, WCHAR *path, size_t max);
+/* The same of the image at BASE. */
+int xt_image_path_at(uintptr_t base, WCHAR *path, size_t max);
+/* volmeta.c: volatile metadata (x-tso-volmeta) */
+void xt_volmeta_init(void);
+void xt_volmeta_forget(vaddr start, vaddr last);
+/* Whether PC is in an image whose table is followed. */
+bool xt_volmeta_followed(vaddr pc);
+/* Whether the image at BASE, of this major image version, is trusted. */
+bool xt_volmeta_trusted(uintptr_t base, uint32_t image_version);
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);
