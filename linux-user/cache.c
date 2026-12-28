@@ -145,7 +145,8 @@ static bool cache_fingerprint(const char *cpu_model, char *hex)
     object_property_iter_init(&iter, accel);
     while ((prop = object_property_iter_next(&iter))) {
         /* How entries are kept, not what they hold. */
-        if (prop->get && strcmp(prop->name, "x-cache-lz4")) {
+        if (prop->get && strcmp(prop->name, "x-cache-lz4") &&
+            strcmp(prop->name, "x-cache-tidy")) {
             g_autofree char *v = object_property_print(accel, prop->name,
                                                        true, NULL);
 

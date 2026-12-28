@@ -300,6 +300,9 @@ static XtcgOverride xtcg_overrides[] = {
       "are kept" },
     { "x-cache-lz4", "off", "on", &tcg_cache_lz4, xtcg_ovr_user,
       "x-cache: what the files hold is coded with LZ4" },
+    { "x-cache-tidy", "off", "on", &tcg_cache_tidy, xtcg_ovr_user,
+      "x-cache: generated code has a store a program, and what launches no "
+      "longer use goes" },
     { "x-icache", "each", "batch", NULL, NULL,
       "Windows: code patches synchronized in batches" },
     { "x-pin", "off", "on", &tcg_pin, NULL,
@@ -544,6 +547,9 @@ static void tcg_follow_settings(void)
 #ifdef CONFIG_WIN32
     /* x-cache: coded files; Linux programs, shorter, start slower so */
     tcg_cache_lz4 = true;
+
+    /* x-cache: generated code that launches no longer use goes */
+    tcg_cache_tidy = true;
 #endif
 
     /* Windows: code patches synchronized in batches, each a system call */

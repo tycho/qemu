@@ -367,7 +367,7 @@ static uint64_t unit_remove(TCGUpkeep *u, const Unit *m)
     if (n && (n == 3 || !m->at[n][0])) {
         int64_t used = ops->dir_time(d[n]);
         bool all = true;
-        Names l;
+        Names l, left = { 0 };
 
         if (used <= m->used || !m->used) {
             lock = ops->trylock(d[n]);
@@ -378,7 +378,12 @@ static uint64_t unit_remove(TCGUpkeep *u, const Unit *m)
                 for (int i = 0; i < l.n; i++) {
                     all &= ops->remove(d[n], l.v[i]);
                 }
-                size = all ? l.size : 0;
+                size = l.size;
+                if (!all && names_of(u, d[n], file_ok, &left)) {
+                    /* One that is in use may stay. */
+                    size -= MIN(size, left.size);
+                }
+                g_free(left.v);
                 all &= !l.other;
             }
             g_free(l.v);

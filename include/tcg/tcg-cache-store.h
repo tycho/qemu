@@ -351,6 +351,35 @@ typedef struct TCGStoreStats {
 TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
                                  const void *buf, size_t len,
                                  TCGStoreStats *st);
+/*
+ * For moving what is worth keeping to a new generation.
+ *
+ * Each entry of generation @i of @s to @fn, from its tables: nothing of
+ * the entry itself is read.  False if not all of them could be.
+ */
+bool tcg_store_walk(const TCGStoreSnap *s, int i,
+                    void (*fn)(void *opaque, const TCGStoreIdx *e),
+                    void *opaque);
+/*
+ * Entry @e of generation @i of @s at @buf, as an envelope to publish: its
+ * size, or 0 if it is damaged.  *@fault: it couldn't be read.
+ */
+size_t tcg_store_fetch(const TCGStoreSnap *s, int i, const TCGStoreIdx *e,
+                       void *buf, size_t size, bool *fault);
+#define TCG_STORE_FETCH_ROOM    (2 * TCG_STORE_ART_MAX + 4096)
+/*
+ * Publications go to generation @gen or a later one, a new one if there is
+ * none, and only what those hold counts as there.  0, the default: off.
+ */
+void tcg_store_writer_into(TCGStoreWriter *w, uint64_t gen);
+/*
+ * The generations before @gen removed, if they are as in @was.  Without a
+ * generation from @gen on, only if @empty.
+ */
+TCGStoreResult tcg_store_drop(TCGStoreWriter *w, const TCGStoreDir *d,
+                              const TCGStoreSnap *was, uint64_t gen,
+                              bool empty, TCGStoreStats *st);
+
 /* The smallest image ID in @buf that is at least *@id: false if none. */
 bool tcg_store_next_id(const void *buf, size_t len, uint64_t *id);
 

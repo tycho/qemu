@@ -60,6 +60,7 @@
 #include "tcg-internal.h"
 #include "tcg-cache-rec.h"
 #include "tcg/tcg-cache-store.h"
+#include "tcg/tcg-cache-tidy.h"
 #include "tcg/tcg-cache-upkeep.h"
 #include "qemu/xxhash.h"
 
