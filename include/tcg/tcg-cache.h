@@ -696,6 +696,17 @@ bool tcg_cache_files_dir(uint64_t id, TCGStoreDir *d);
 extern uint64_t (*tcg_cache_dir_extra)(bool (*stop)(void));
 void tcg_cache_dir_extra_ask(void);
 /*
+ * With x-cache-tidy, for the stores that updates leave behind
+ * (tcg-cache-upkeep.h): the version's directory's name; @from, which file
+ * the image @id was loaded from, false if it can't be told; @file, whether
+ * one is there still.  The writer calls them.  Before the start.
+ */
+struct TCGUpkeepFile;
+void tcg_cache_dir_leftover(const char *version,
+                            bool (*from)(uint64_t id,
+                                         struct TCGUpkeepFile *f),
+                            int (*file)(const struct TCGUpkeepFile *f));
+/*
  * Testing (XTCG_CACHE_FUZZ=seed): the stored artifacts, at most @arts,
  * damaged in every way their check must catch: the number it didn't.
  * Under mmap_lock.
