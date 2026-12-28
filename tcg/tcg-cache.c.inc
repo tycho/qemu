@@ -216,12 +216,7 @@ static QemuMutex cache_lock;
 static void tcg_cache_init(void)
 {
     const char *m = getenv("XTCG_CACHE");
-    const char *smc = getenv("XTCG_CACHE_SMC");
     const char *k = getenv("XTCG_CACHE_SKEW");
-
-    if (smc && *smc == '1') {
-        tcg_cache_smc = true;
-    }
 
     qemu_mutex_init(&cache_lock);
     if (tcg_cache_mode == TCG_CACHE_OFF && m && !strcmp(m, "capture")) {

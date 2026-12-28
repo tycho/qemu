@@ -1154,10 +1154,6 @@ static void set_settings(Object *accel, const char *settings, bool defaults)
                 tcg_cache_stats_at_exit = true;
                 tcg_cache_timing = true;
                 applied++;
-            } else if (!strcmp(kv[i], "cachesmc")) {
-                /* TBs that check their own code are kept too. */
-                tcg_cache_smc = true;
-                applied++;
             } else if (!strcmp(kv[i], "cachenowrite")) {
                 /* Files read, never written (development). */
                 tcg_cache_no_write = true;
