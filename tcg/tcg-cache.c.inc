@@ -1526,6 +1526,13 @@ static void cache_grow(void)
     g_free(old);
 }
 
+/* Whether an artifact of @len bytes has no room: a hint, without the lock. */
+bool tcg_cache_store_is_full(size_t len)
+{
+    return qatomic_read(&cache_bytes) + len + sizeof(CacheEnt)
+           > tcg_cache_max;
+}
+
 const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
                                 size_t len)
 {

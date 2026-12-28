@@ -1581,6 +1581,11 @@ static TranslationBlock *tb_gen_code_in(CPUState *cpu, TCGTBCPUState s)
                 if (tcg_cache_trace) {
                     cache_ghash = tcg_cache_art_ghash(art, art_len);
                 }
+                /* The files have a bound of their own. */
+                if (files && keep && tcg_cache_store_is_full(art_len)) {
+                    tcg_cache_stats.store_full++;
+                    keep = false;
+                }
                 cache_outcome = keep ? tcg_cache_store_put(&cache_img, art,
                                                            art_len) : "file";
                 /* A new artifact, still the store's: to the files too. */

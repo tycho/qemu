@@ -399,6 +399,7 @@ void tcg_cache_store_unlock(void);
  * "dup" (an identical candidate is kept) or "full".  A fifth candidate
  * for a key replaces the oldest.
  */
+bool tcg_cache_store_is_full(size_t len);
 const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
                                 size_t len);
 /* A hash of the guest bytes an artifact read: offsets, lengths, bytes. */
