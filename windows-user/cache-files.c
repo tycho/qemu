@@ -119,6 +119,7 @@ static bool fingerprint(CPUState *first, char hex[33])
          * RIP, not what is emitted.
          */
         if (prop->get && strcmp(prop->name, "x-cache-lz4") &&
+            strcmp(prop->name, "x-cache-tidy") &&
             strcmp(prop->name, "x-direct-cache") &&
             strcmp(prop->name, "x-direct-image") &&
             strcmp(prop->name, "x-direct-prefault") &&

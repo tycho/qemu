@@ -104,6 +104,13 @@ enum {
 extern bool tcg_cache_smc;
 /* x-cache-lz4: entries are written coded; coded ones are always read. */
 extern bool tcg_cache_lz4;
+/*
+ * x-cache-tidy: the store tcg_cache_tidy_id, a program's generated code,
+ * loses what its launches no longer use (tcg-cache-tidy.h).  The ID is set
+ * by the store's owner before its first lookup; 0: there is none.
+ */
+extern bool tcg_cache_tidy;
+extern uint64_t tcg_cache_tidy_id;
 
 extern const char *const tcg_cache_x_names[TCG_CACHE_X_MAX];
 /* Why the last capture returned NULL. */
