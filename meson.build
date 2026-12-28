@@ -728,12 +728,16 @@ host_arm64ec = host_os == 'windows' and cc.get_define('__arm64ec__') != ''
 # in storage of its own (windows-user/runtime/emutls.c).
 if host_arm64ec and have_windows_user
   qemu_common_flags += ['-femulated-tls']
+  # CodeView describes such a variable by a symbol emulation doesn't make.
+  qemu_common_flags += ['-D__thread=__attribute__((__nodebug__)) __thread']
 endif
 
 # The Windows user-mode module imports from ntdll alone: the linker drops
 # the code that calls other DLLs, function by function.
 if have_windows_user
   qemu_common_flags += ['-ffunction-sections', '-fdata-sections']
+  # Debug information that Windows' debuggers read, in a PDB.
+  qemu_common_flags += ['-gcodeview']
 endif
 
 # Collect warning flags we want to set, sorted alphabetically
@@ -4653,7 +4657,7 @@ foreach target : target_dirs
                   c_args: c_args,
                   dependencies: arch_deps + [target_stubs],
                   objects: lib.extract_all_objects(recursive: true),
-                  link_args: windows_user_link_args,
+                  link_args: windows_user_link_args + ['-Wl,--pdb=' + module_name + '.pdb'],
                   link_depends: windows_user_link_depends)}
     execs = []
   else
