@@ -2732,12 +2732,14 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v)
  * a program wrote and made read-only, such as a copy of an image's code)
  * are kept too if they can be relative, as TCG_CACHE_KIND_UNIT_COPY,
  * keyed by the entry's offset in its page, a hash of the whole page's
- * bytes and hflags, under one ID (XTD_COPY_ID).  The same bytes at
+ * bytes and hflags, under one ID (xtd_copy_id): with x-cache-tidy the
+ * program's own, else XTD_COPY_ID for all.  The same bytes at
  * another page give the same key and record, installed where every page
  * it covers is eligible, image or not, and its guest bytes are what
  * memory holds.
  */
 #define XTD_COPY_ID 0x3159504f43445458ull       /* "XTDCOPY1" */
+static uint64_t xtd_copy_id = XTD_COPY_ID;
 static int xtd_uc_state;                /* 0 unknown, 1 on, 2 off */
 
 /*
@@ -2838,6 +2840,13 @@ static bool ucache_on(void)
         if (on) {
             xtd_uc_buf = g_malloc(sizeof(TCGStoreEnv) + TCG_CACHE_ART_MAX);
             xtd_uc_hit.room = g_malloc(XTD_UREC_ROOM);
+            if (tcg_cache_tidy) {
+                uint64_t main_id = xt_main_image_id();
+
+                xtd_copy_id = tcg_cache_hash64(XTD_COPY_ID, &main_id,
+                                               sizeof(main_id));
+                qatomic_set(&tcg_cache_tidy_id, xtd_copy_id);
+            }
         }
         xtd_uc_state = on ? 1 : 2;
     }
@@ -2863,7 +2872,7 @@ static int ucache_valid(const void *e)
         env->cflags > UINT16_MAX ||
         (env->kind == TCG_CACHE_KIND_UNIT
          ? moves != !env->cs_base
-         : TARGET_LONG_BITS == 32 || !moves || env->id != XTD_COPY_ID ||
+         : TARGET_LONG_BITS == 32 || !moves || env->id != xtd_copy_id ||
            env->rva >= TARGET_PAGE_SIZE)) {
         return TCG_CACHE_V_KEY;
     }
@@ -3435,7 +3444,7 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags,
             return 0;
         }
         kind = TCG_CACHE_KIND_UNIT_COPY;
-        id = XTD_COPY_ID;
+        id = xtd_copy_id;
         rva = pc & ~TARGET_PAGE_MASK;
         cs_base = ucache_copy_hash(page);
         u.img = NULL;
@@ -3512,7 +3521,7 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page,
     }
     if (copy) {
         key = (TCGStoreEnv){
-            .kind = TCG_CACHE_KIND_UNIT_COPY, .id = XTD_COPY_ID,
+            .kind = TCG_CACHE_KIND_UNIT_COPY, .id = xtd_copy_id,
             .rva = v->pc & ~TARGET_PAGE_MASK, .cs_base = ucache_copy_hash(page),
             .flags = v->hflags, .cflags = v->x87,
         };

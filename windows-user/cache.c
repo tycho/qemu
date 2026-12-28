@@ -126,6 +126,16 @@ static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
     return true;
 }
 
+uint64_t xt_main_image_id(void)
+{
+    /* Reserved3[1]: ImageBaseAddress */
+    PEB *peb = NtCurrentTeb()->ProcessEnvironmentBlock;
+    uint32_t size;
+    uint64_t id;
+
+    return image_identity((uintptr_t)peb->Reserved3[1], &id, &size) ? id : 0;
+}
+
 /* The image based at BASE, if known.  Under cat_lock. */
 static XtImage *image_find(uintptr_t base)
 {

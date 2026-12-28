@@ -883,6 +883,8 @@ void xt_cache_fault(int64_t code);
  * guard page isn't read, and keeps its guard for the guest's own access.
  */
 bool xt_code_read(void *dst, vaddr src, size_t len);
+/* The identity of the process's main program, as any image's; or 0. */
+uint64_t xt_main_image_id(void);
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);
