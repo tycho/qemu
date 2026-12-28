@@ -1511,6 +1511,7 @@ enum {
     XTD_STOP_SIZE,          /* XTD_MAX_INSNS */
     XTD_STOP_DECODE,        /* not decoded, or overlapping another */
     XTD_STOP_UNIT,          /* a join of another unit (xtd_unit_join) */
+    XTD_STOP_PAD,           /* padding after a call (call_pad) */
     XTD_STOP__MAX
 };
 
@@ -1763,6 +1764,19 @@ static void mark_fields(const XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * Whether IN, right after a call, is taken for padding: opcode 00, an ADD
+ * of a byte register that compilers don't begin a landing with, while
+ * zeros commonly follow a call that doesn't return, as in a table of
+ * stubs.  Read on, such a table gives each stub a unit as long as a unit
+ * can be, of the next ones misread.  If the call returns after all, its
+ * landing has its own unit, as after any other end of a path.
+ */
+static bool call_pad(const XtdInsn *in)
+{
+    return in->d.b == 0 && !dt_off("callpad");
+}
+
+/*
  * Follow the paths from WORK[0 .. NW), WORK holding XTD_WORK, decoding
  * into U; each ends at a branch out, an instruction already decoded or a
  * stop, and if JOINS, at another unit's join, with at most MAX
@@ -1778,6 +1792,7 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
 
     while (nw > 0) {
         vaddr pc = work[--nw];
+        bool called = false;
 
         for (;;) {
             XtdInsn *in = &u->insn[u->n];
@@ -1830,6 +1845,10 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
                 stop(u, pc, XTD_STOP_DECODE);
                 break;
             }
+            if (called && call_pad(in)) {
+                stop(u, pc, XTD_STOP_PAD);
+                break;
+            }
             in->op = self_test(in, fp_op(in, x86_direct_op(&in->d,
                                                            &in->ext)));
             if (in->op == XTD_NONE ||
@@ -1850,6 +1869,7 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
             flag_effects(in);
             map_insn(u, u->n++);
             pc = xtd_pc(u, pc + in->len);
+            called = in->op == XTD_CALL || in->op == XTD_CALLM;
             if (in->op == XTD_JCC || in->op == XTD_JMP) {
                 in->target_pc = xtd_pc(u, pc + (target_long)in->d.immediate);
                 if (xtd_build_check || xtd_build_slow) {
@@ -15744,7 +15764,7 @@ void xtd_corpus_tool(CPUX86State *env, const char *file)
     bool holds;
     GHashTable *ov_mid = g_hash_table_new(g_str_hash, g_str_equal);
     static const char *const stop_name[XTD_STOP__MAX] = {
-        "op", "declined", "window", "size", "decode", "unit",
+        "op", "declined", "window", "size", "decode", "unit", "pad",
     };
     FILE *f = fopen(file, "rb");
     GHashTable *pages = g_hash_table_new(g_int64_hash, g_int64_equal);
