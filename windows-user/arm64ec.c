@@ -1049,6 +1049,17 @@ static NTSTATUS ec_process_init(void)
         return STATUS_NO_MEMORY;
     }
     ec_tp_publish();
+    /*
+     * get_clock()'s rate, before QEMU's constructor sets it on the thread
+     * that brings the engine up: the process may end meanwhile, and the
+     * exit's deadlines need a clock that doesn't jump.
+     */
+    {
+        LARGE_INTEGER freq;
+
+        QueryPerformanceFrequency(&freq);
+        clock_freq = freq.QuadPart;
+    }
     xt_emutls_init();
     xt_env_init(xt_ec_alloc_direct);
 {
