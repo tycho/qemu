@@ -7,6 +7,9 @@
  * that isn't listed is of data that threads don't synchronize through, and
  * needs no memory order (x-tso-volmeta).
  *
+ * A compiler barrier, which no instruction stands for on x86, leaves a NOP
+ * of one byte.  32-bit code lists it, x64 code doesn't.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -32,6 +35,9 @@ typedef struct VolMeta {
     uint32_t nacc, nrng;    /* no ranges: nothing to follow */
     uint32_t *acc;
     uint32_t (*rng)[2];
+    uint64_t id;            /* of the table and how far it's trusted */
+    bool x64;
+    bool wary;              /* take x64 code's unlisted NOPs for barriers */
 } VolMeta;
 
 /*
@@ -49,6 +55,12 @@ static QemuSpin meta_lock;
 
 /* More than any image has; its load configuration is damaged. */
 #define VOLMETA_MAX (16 * MiB)
+
+typedef enum MetaSays {
+    META_UNKNOWN,           /* no table, or not in its ranges */
+    META_PLAIN,             /* covered and not listed */
+    META_LISTED,
+} MetaSays;
 
 /* BYTES at RVA of the image M: a copy, or NULL. */
 static void *table_read(const VolMeta *m, uint32_t rva, uint32_t bytes)
@@ -118,8 +130,9 @@ static void find_windows_dir(void)
 }
 
 /*
- * The images whose tables x-tso-volmeta=auto trusts, by where Windows keeps
- * them, so that a file of the same name beside a program isn't one of them:
+ * The images whose tables x-tso-volmeta=auto trusts fully, by where Windows
+ * keeps them, so that a file of the same name beside a program isn't one of
+ * them:
  *
  *   - the user-mode graphics drivers of NVIDIA and Qualcomm, in the driver
  *     store;
@@ -154,7 +167,7 @@ static bool trusted_file(const WCHAR *path, size_t n, uint32_t image_version)
             skip(&path, &n, "WINSXS\\"));
 }
 
-bool xt_volmeta_trusted(uintptr_t base, uint32_t image_version)
+static bool volmeta_trusted(uintptr_t base, uint32_t image_version)
 {
     WCHAR path[TCG_UPKEEP_PATH / sizeof(WCHAR)];
     int n;
@@ -187,10 +200,11 @@ static void meta_read(VolMeta *m)
     m->size = MIN(m->size, ldl_le_p(nt + 24 + 56));
     plus = lduw_le_p(nt + 24) == 0x20b;
     /* x86 or x64 code: an Arm image's isn't in the table's terms. */
-    if (lduw_le_p(nt + 4) != (plus ? 0x8664 : 0x14c) ||
-        !xt_volmeta_trusted(m->base, lduw_le_p(nt + 24 + 44))) {
+    if (lduw_le_p(nt + 4) != (plus ? 0x8664 : 0x14c)) {
         return;
     }
+    m->x64 = plus;
+    m->wary = !volmeta_trusted(m->base, lduw_le_p(nt + 24 + 44));
     /* The load configuration (data directory 10), whose size it holds. */
     if (ldl_le_p(nt + 24 + (plus ? 108 : 92)) <= 10) {
         return;
@@ -214,6 +228,9 @@ static void meta_read(VolMeta *m)
         return;
     }
     bytes = ldl_le_p(tab + 12);
+    if (bytes % 4 || ldl_le_p(tab + 20) % 8) {
+        return;
+    }
     if (bytes) {
         m->acc = table_read(m, ldl_le_p(tab + 8), bytes);
         if (!m->acc) {
@@ -237,10 +254,17 @@ static void meta_read(VolMeta *m)
         }
     }
     m->nrng = bytes / 8;
+    m->id = m->wary;
+    for (uint32_t i = 0; i < m->nacc; i++) {
+        m->id = (m->id ^ m->acc[i]) * 0x100000001b3ull;
+    }
+    for (uint32_t i = 0; i < m->nrng * 2; i++) {
+        m->id = (m->id ^ m->rng[i / 2][i % 2]) * 0x100000001b3ull;
+    }
 }
 
-/* Whether M's table says that the store of the instruction at RVA is plain. */
-static bool meta_plain(const VolMeta *m, uint32_t rva)
+/* What M's table says of the instruction at RVA. */
+static MetaSays meta_says(const VolMeta *m, uint32_t rva)
 {
     uint32_t lo = 0, hi = m->nrng;
 
@@ -254,7 +278,7 @@ static bool meta_plain(const VolMeta *m, uint32_t rva)
         }
     }
     if (!lo || rva - m->rng[lo - 1][0] >= m->rng[lo - 1][1]) {
-        return false;
+        return META_UNKNOWN;
     }
     lo = 0;
     hi = m->nacc;
@@ -267,7 +291,7 @@ static bool meta_plain(const VolMeta *m, uint32_t rva)
             hi = mid;
         }
     }
-    return lo == m->nacc || m->acc[lo] != rva;
+    return lo < m->nacc && m->acc[lo] == rva ? META_LISTED : META_PLAIN;
 }
 
 /* How many of the allocations start at or below PC.  Under meta_lock. */
@@ -343,35 +367,45 @@ static void meta_drop(uintptr_t start, uintptr_t last)
 }
 
 /*
- * Whether the stores of the instruction at PC are plain; in FOLLOWED,
- * whether PC's image has a table that is followed, or may have one.
+ * What the table of PC's image says of the instruction there; M is a copy of
+ * what is known of the image, whose table isn't the caller's to read.  False
+ * if it can't be told.
  */
-static bool meta_ask(uintptr_t pc, bool *followed)
+static bool meta_ask(uintptr_t pc, MetaSays *says, VolMeta *m)
 {
     /* Again if memory changed while it was read, perhaps elsewhere. */
     for (int tries = 0; tries < 4; tries++) {
         VolMeta add = {};
-        bool plain, made;
         unsigned seen;
         size_t i;
 
         qemu_spin_lock(&meta_lock);
         i = meta_index(pc);
         if (i && pc - metas[i - 1].base < metas[i - 1].size) {
-            VolMeta *m = &metas[i - 1];
-
-            *followed = m->nrng;
-            plain = m->nrng && meta_plain(m, pc - m->base);
+            *says = meta_says(&metas[i - 1], pc - metas[i - 1].base);
+            *m = metas[i - 1];
             qemu_spin_unlock(&meta_lock);
-            return plain;
+            return true;
         }
         seen = changes;
         qemu_spin_unlock(&meta_lock);
 
-        made = meta_make(&add, pc);
+        if (!meta_make(&add, pc)) {
+            meta_free(&add);
+            return false;
+        }
         qemu_spin_lock(&meta_lock);
-        if (made && changes == seen) {
-            /* What another thread added meanwhile, or is out of date. */
+        i = meta_index(pc);
+        if (i && pc - metas[i - 1].base < metas[i - 1].size) {
+            /* Another thread was first: one answer for all. */
+            *says = meta_says(&metas[i - 1], pc - metas[i - 1].base);
+            *m = metas[i - 1];
+            qemu_spin_unlock(&meta_lock);
+            meta_free(&add);
+            return true;
+        }
+        if (changes == seen) {
+            /* What overlaps it is out of date. */
             meta_drop(add.base, add.base + add.size - 1);
             if (n_metas == max_metas) {
                 max_metas = max_metas ? max_metas * 2 : 64;
@@ -381,36 +415,58 @@ static bool meta_ask(uintptr_t pc, bool *followed)
             memmove(&metas[i + 1], &metas[i], (n_metas - i) * sizeof(add));
             metas[i] = add;
             n_metas++;
-            *followed = add.nrng;
-            plain = add.nrng && meta_plain(&add, pc - add.base);
+            *says = meta_says(&add, pc - add.base);
+            *m = add;
             qemu_spin_unlock(&meta_lock);
-            return plain;
+            return true;
         }
         qemu_spin_unlock(&meta_lock);
         meta_free(&add);
-        if (!made) {
-            break;
-        }
     }
-    *followed = true;
     return false;
 }
 
 static bool volmeta_plain(vaddr pc)
 {
-    bool followed;
+    MetaSays says;
+    VolMeta m;
 
-    return meta_ask(pc, &followed);
+    return meta_ask(pc, &says, &m) && says == META_PLAIN;
+}
+
+/*
+ * Whether the one-byte NOP at PC stands for a compiler barrier: listed, or
+ * in x64 code of an image that isn't fully trusted, any that the table
+ * covers.  Some only pad, or end an exception handler's range after a CALL.
+ */
+static bool volmeta_barrier(vaddr pc)
+{
+    MetaSays says;
+    VolMeta m;
+
+    if (!meta_ask(pc, &says, &m)) {
+        return true;
+    }
+    return says == META_LISTED ||
+           (says == META_PLAIN && m.x64 && m.wary);
+}
+
+uint64_t xt_volmeta_id(uintptr_t base)
+{
+    MetaSays says;
+    VolMeta m;
+
+    return tcg_tso_volmeta != TCG_VOLMETA_OFF && meta_ask(base, &says, &m) &&
+           m.nrng ? m.id : 0;
 }
 
 bool xt_volmeta_followed(vaddr pc)
 {
-    bool followed = false;
+    MetaSays says;
+    VolMeta m;
 
-    if (tcg_tso_volmeta != TCG_VOLMETA_OFF) {
-        meta_ask(pc, &followed);
-    }
-    return followed;
+    return tcg_tso_volmeta != TCG_VOLMETA_OFF &&
+           (!meta_ask(pc, &says, &m) || m.nrng);
 }
 
 /* What is mapped in [START, LAST] changes, or has changed. */
@@ -430,5 +486,6 @@ void xt_volmeta_init(void)
     if (tcg_tso_volmeta != TCG_VOLMETA_OFF) {
         find_windows_dir();
         tcg_store_unordered = volmeta_plain;
+        tcg_nop_barrier = volmeta_barrier;
     }
 }
