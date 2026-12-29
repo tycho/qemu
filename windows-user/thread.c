@@ -824,17 +824,15 @@ NTSTATUS xt_log_status = -1;
 
 void xt_log_open(void)
 {
-    WCHAR dir[260], path[300];
-    SIZE_T n = 0;
+    WCHAR path[300];
     UNICODE_STRING us;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK io;
+    const WCHAR *dir = xt_env_find(L"XTAJIT_LOG");
     char name[64];
     int k;
 
-    xt_log_status = RtlQueryEnvironmentVariable(NULL, L"XTAJIT_LOG", 10, dir,
-                                                ARRAY_SIZE(dir) - 1, &n);
-    if (xt_log_status < 0 || !n) {
+    if (!dir || !*dir) {
         return;
     }
     snprintf(name, sizeof(name), "\\xtajit-%lu.log", GetCurrentProcessId());
@@ -842,7 +840,7 @@ void xt_log_open(void)
     for (const char *p = "\\??\\"; *p; p++) {
         path[k++] = *p;
     }
-    for (SIZE_T i = 0; i < n && k < (int)ARRAY_SIZE(path) - 64; i++) {
+    for (size_t i = 0; dir[i] && k < (int)ARRAY_SIZE(path) - 64; i++) {
         path[k++] = dir[i];
     }
     for (int i = 0; name[i]; i++) {

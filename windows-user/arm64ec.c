@@ -1050,6 +1050,7 @@ static NTSTATUS ec_process_init(void)
     }
     ec_tp_publish();
     xt_emutls_init();
+    xt_env_init(xt_ec_alloc_direct);
 {
         void *p = NULL;
         SIZE_T size = 0x1000;

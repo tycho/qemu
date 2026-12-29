@@ -2803,39 +2803,25 @@ static bool ucache_on(void)
                   tcg_direct_cache && tcg_cache_files &&
                   tcg_cache_mode == TCG_CACHE_ON;
         /*
-         * The process's environment block, under the PEB's lock: Environment
-         * and EnvironmentSize (bytes) at 0x80 and 0x3f0 of the 64-bit
-         * RTL_USER_PROCESS_PARAMETERS.  Each NAME=VALUE, its name in ASCII
+         * The process's environment: each NAME=VALUE, its name in ASCII
          * (others aren't ours).
          */
         if (on) {
-            RTL_USER_PROCESS_PARAMETERS *pp =
-                NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters;
             const WCHAR *w;
-            size_t n, k = 0;
 
-            RtlAcquirePebLock();
-            w = *(const WCHAR **)((char *)pp + 0x80);
-            n = *(SIZE_T *)((char *)pp + 0x3f0) / sizeof(WCHAR);
-            while (w && k < n && w[k]) {
+            for (w = xt_env_block(); *w; w += wcslen(w) + 1) {
                 char name[64];
                 int i = 0;
 
-                while (k + i < n && w[k + i] && w[k + i] != '=' &&
-                       i < sizeof(name) - 1) {
-                    name[i] = w[k + i] < 0x80 ? (char)w[k + i] : '?';
+                while (w[i] && w[i] != '=' && i < sizeof(name) - 1) {
+                    name[i] = w[i] < 0x80 ? (char)w[i] : '?';
                     i++;
                 }
                 name[i] = 0;
                 if (i && !ucache_env_ok(name)) {
                     on = false;
                 }
-                while (k < n && w[k]) {
-                    k++;
-                }
-                k++;
             }
-            RtlReleasePebLock();
         }
         if (on) {
             xtd_uc_buf = g_malloc(sizeof(TCGStoreEnv) + TCG_CACHE_ART_MAX);
