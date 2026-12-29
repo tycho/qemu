@@ -2934,27 +2934,19 @@ void xt_ec_direct_depart(XtThread *t, uintptr_t sp)
     __builtin_unreachable();
 }
 
-static G_NORETURN void leave_syscall(XtThread *t)
-{
-    XtKiFrame k;
-
-    memset(&k.rec, 0, sizeof(k.rec));
-    leave(t, &k.ctx, true);
-    xt_work_ask();
-    k.rec.ExceptionCode = STATUS_EMULATION_SYSCALL;
-    xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
-    /* K is ntdll's from here: the engine's last access is behind. */
-    xt_adm_exit(xt_gate_self());
-    xt_ec_jump_set_stack(ki_exception_dispatcher, (uintptr_t)&k);
-}
-
 /*
  * The debug registers in the packed context, where ntdll's conversions
  * between the two contexts have them: DR0-DR3 in Bvr[0] to Bvr[3], DR6's
- * bits in Bvr[4], and an execute breakpoint's enable bit in its Bcr.
+ * bits in Bvr[4], and an execute breakpoint's enable bit in its Bcr.  The
+ * x64 context converted from it says it has the debug registers whether
+ * or not the packed one does, and the thread continues with them: without
+ * these the guest would lose its breakpoints.
  */
 static void pack_debug(XtThread *t, ARM64_NT_CONTEXT *n, uint32_t dr6)
 {
+    if (!dr6 && !t->dr7 && !(t->dr[0] | t->dr[1] | t->dr[2] | t->dr[3])) {
+        return;
+    }
     n->ContextFlags |= CONTEXT_ARM64_DEBUG_REGISTERS;
     for (int i = 0; i < 4; i++) {
         n->Bvr[i] = t->dr[i];
@@ -2962,6 +2954,21 @@ static void pack_debug(XtThread *t, ARM64_NT_CONTEXT *n, uint32_t dr6)
                     0x1e0 | extract64(t->dr7, 2 * i, 1);
     }
     n->Bvr[4] = dr6;
+}
+
+static G_NORETURN void leave_syscall(XtThread *t)
+{
+    XtKiFrame k;
+
+    memset(&k.rec, 0, sizeof(k.rec));
+    leave(t, &k.ctx, true);
+    pack_debug(t, &k.ctx, 0);
+    xt_work_ask();
+    k.rec.ExceptionCode = STATUS_EMULATION_SYSCALL;
+    xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
+    /* K is ntdll's from here: the engine's last access is behind. */
+    xt_adm_exit(xt_gate_self());
+    xt_ec_jump_set_stack(ki_exception_dispatcher, (uintptr_t)&k);
 }
 
 /*
@@ -3016,9 +3023,7 @@ static G_NORETURN void leave_exception(XtThread *t, XtExit *x)
                                               (x->vector == EXCP03_INT3));
     t->int3_rip = x->vector == EXCP03_INT3 ? t->env->eip : 0;
     leave(t, &n, true);
-    if (dr6) {
-        pack_debug(t, &n, dr6);
-    }
+    pack_debug(t, &n, dr6);
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
     xt_adm_exit(xt_gate_self());
     xt_syscall((uintptr_t)r, (uintptr_t)&n, first, 0, 0, 0, nr_raise);
