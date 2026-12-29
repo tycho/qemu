@@ -21,6 +21,7 @@
 #include "tcg/startup.h"
 #include "qemu/cutils.h"
 #include "exec/log.h"
+#include "exec/tb-flush.h"
 #include "system/tcg.h"
 #include "qemu/plugin.h"
 #include "qemu/main-loop.h"
@@ -46,6 +47,17 @@ void tcg_cflags_set(CPUState *cpu, uint32_t flags)
 {
     assert((flags & CF_DERIVED) == 0);
     cpu->tcg_cflags |= flags;
+}
+
+void tcg_breakpoints_changed(CPUState *cpu)
+{
+    if (QTAILQ_EMPTY(&cpu->breakpoints)) {
+        cpu->tcg_cflags &= ~CF_BP_CHECK;
+    } else {
+        cpu->tcg_cflags |= CF_BP_CHECK;
+    }
+    /* Generated code's own lookup doesn't check: no TB from before. */
+    tcg_flush_jmp_cache(cpu);
 }
 
 void tcg_update_cflags(CPUState *cpu)

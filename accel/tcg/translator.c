@@ -541,15 +541,16 @@ void translator_region_reset(void)
  * page makes the TB one insn (check_for_breakpoints), and setting one
  * invalidates nothing, so nothing stops a region's code on the next page
  * at a breakpoint set there, before or after the region was translated.
- * In user mode, the next page is used only without a gdbstub, which could
- * set one at any time; in system mode, only while none is set there.
+ * In user mode, the next page is used only where none can be set while the
+ * region may run: without a gdbstub, and not by a CPU that has breakpoints
+ * (CF_BP_CHECK); in system mode, only while none is set there.
  */
 static bool region_page_has_breakpoint(CPUState *cpu, vaddr page)
 {
     CPUBreakpoint *bp;
 
 #ifdef CONFIG_USER_ONLY
-    if (gdb_may_set_breakpoints()) {
+    if (gdb_may_set_breakpoints() || tcg_cflags_has(cpu, CF_BP_CHECK)) {
         return true;
     }
 #endif
@@ -806,15 +807,18 @@ bool translator_is_same_page(const DisasContextBase *db, vaddr addr)
  * without a TB lookup, and so without check_for_breakpoints(), which is what
  * makes a breakpoint set after a block was translated take effect.  Nothing
  * invalidates on breakpoint insertion, so a link established beforehand would
- * jump straight over it.  In user-only mode breakpoints only ever come from
- * gdb -- BP_CPU is g_assert_not_reached() there and the guest has no way to
- * ask for one -- and gdb has to be requested with -g before the first block
- * is translated, so a run that has no gdbstub can never acquire a breakpoint.
+ * jump straight over it.  In user-only mode breakpoints come from gdb, which
+ * has to be requested with -g before the first block is translated, or from
+ * the guest itself (x86 debug registers, where windows-user provides them).
+ * A CPU that has any of the latter runs TBs of its own, with CF_BP_CHECK
+ * (tcg_breakpoints_changed()), which only they link to; the TBs of the other
+ * CPUs never meet a breakpoint.
  */
-static bool use_cross_page_goto_tb(void)
+static bool use_cross_page_goto_tb(const DisasContextBase *db)
 {
 #ifdef CONFIG_USER_ONLY
-    return !gdb_may_set_breakpoints();
+    return !gdb_may_set_breakpoints() &&
+           !(tb_cflags(db->tb) & CF_BP_CHECK);
 #else
     return false;
 #endif
@@ -828,7 +832,7 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
     }
 
     /* Check for the dest on the same page as the start of the TB.  */
-    return use_cross_page_goto_tb() || translator_is_same_page(db, dest);
+    return use_cross_page_goto_tb(db) || translator_is_same_page(db, dest);
 }
 
 bool translator_use_foreign_call(DisasContextBase *db, vaddr dest)

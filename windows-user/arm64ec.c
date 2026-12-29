@@ -2475,7 +2475,7 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
      */
     if (native->Pc == (uintptr_t)xt_ec_exit_suspend_point) {
         ((XtEcFrame *)area->EmulatorData[1])->inj_armed = 1;
-        qatomic_set(area->SuspendDoorbell, 0);
+        qatomic_and(area->SuspendDoorbell, ~XT_EC_DOORBELL_SUSPEND);
         native->Pc = (uintptr_t)xt_ec_exit_resume_point;
         ec_continue_level(NULL, native);
     }
@@ -2746,7 +2746,7 @@ static void ec_ring_doorbells(void)
         XtThread *t = qatomic_read(&ec_threads[i]);
 
         if (t && qatomic_read(&t->state) == XT_ENGINE &&
-            qatomic_read(t->ec_doorbell) &&
+            (qatomic_read(t->ec_doorbell) & XT_EC_DOORBELL_SUSPEND) &&
             !qatomic_read(&t->suspend_req)) {
             qatomic_set(&t->suspend_req, 1);
             cpu_exit(t->cpu);
@@ -2934,34 +2934,41 @@ void xt_ec_direct_depart(XtThread *t, uintptr_t sp)
     __builtin_unreachable();
 }
 
+/*
+ * The debug registers in the packed context, where ntdll's conversions
+ * between the two contexts have them: DR0-DR3 in Bvr[0] to Bvr[3], DR6's
+ * bits in Bvr[4], and an execute breakpoint's enable bit in its Bcr.  The
+ * x64 context converted from it says it has the debug registers whether
+ * or not the packed one does, and the thread continues with them: without
+ * these the guest would lose its breakpoints.
+ */
+static void pack_debug(XtThread *t, ARM64_NT_CONTEXT *n, uint32_t dr6)
+{
+    if (!dr6 && !t->dr7 && !(t->dr[0] | t->dr[1] | t->dr[2] | t->dr[3])) {
+        return;
+    }
+    n->ContextFlags |= CONTEXT_ARM64_DEBUG_REGISTERS;
+    for (int i = 0; i < 4; i++) {
+        n->Bvr[i] = t->dr[i];
+        n->Bcr[i] = extract64(t->dr7, 16 + 4 * i, 2) ? 0 :
+                    0x1e0 | !!extract64(t->dr7, 2 * i, 2);
+    }
+    n->Bvr[4] = dr6;
+}
+
 static G_NORETURN void leave_syscall(XtThread *t)
 {
     XtKiFrame k;
 
     memset(&k.rec, 0, sizeof(k.rec));
     leave(t, &k.ctx, true);
+    pack_debug(t, &k.ctx, 0);
     xt_work_ask();
     k.rec.ExceptionCode = STATUS_EMULATION_SYSCALL;
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
     /* K is ntdll's from here: the engine's last access is behind. */
     xt_adm_exit(xt_gate_self());
     xt_ec_jump_set_stack(ki_exception_dispatcher, (uintptr_t)&k);
-}
-
-/*
- * The debug registers in the packed context, where ntdll's conversions
- * between the two contexts have them: DR0-DR3 in Bvr[0] to Bvr[3], DR6's
- * bits in Bvr[4], and an execute breakpoint's enable bit in its Bcr.
- */
-static void pack_debug(XtThread *t, ARM64_NT_CONTEXT *n, uint32_t dr6)
-{
-    n->ContextFlags |= CONTEXT_ARM64_DEBUG_REGISTERS;
-    for (int i = 0; i < 4; i++) {
-        n->Bvr[i] = t->dr[i];
-        n->Bcr[i] = extract64(t->dr7, 16 + 4 * i, 2) ? 0 :
-                    0x1e0 | extract64(t->dr7, 2 * i, 1);
-    }
-    n->Bvr[4] = dr6;
 }
 
 /*
@@ -3010,15 +3017,14 @@ static G_NORETURN void leave_exception(XtThread *t, XtExit *x)
         r->ExceptionCode = STATUS_SINGLE_STEP;
         if (dr6 & 0xf) {
             t->bp_raised = t->env->eip;
+            t->bp_raised_rsp = t->env->regs[R_ESP];
         }
     }
     r->ExceptionAddress = (void *)(uintptr_t)(t->env->eip -
                                               (x->vector == EXCP03_INT3));
     t->int3_rip = x->vector == EXCP03_INT3 ? t->env->eip : 0;
     leave(t, &n, true);
-    if (dr6) {
-        pack_debug(t, &n, dr6);
-    }
+    pack_debug(t, &n, dr6);
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
     xt_adm_exit(xt_gate_self());
     xt_syscall((uintptr_t)r, (uintptr_t)&n, first, 0, 0, 0, nr_raise);
@@ -3036,7 +3042,7 @@ static G_NORETURN void leave_suspend(XtThread *t, XtEcFrame *f)
     ARM64_NT_CONTEXT n;
 
     leave(t, &n, true);
-    qatomic_set(&f->doorbell, 0);
+    qatomic_and(&f->doorbell, ~XT_EC_DOORBELL_SUSPEND);
     f->inj_armed = 1;
     t->ec_suspended = true;
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
@@ -3170,6 +3176,7 @@ static inline QEMU_ALWAYS_INLINE bool ec_dispatch_ready(XtThread *t,
     CPUX86State *env = t->env;
 
     return likely(f->saved_to_env && t->rcu_reader &&
+                  !(qatomic_read(&f->doorbell) & XT_EC_DOORBELL_DEBUG) &&
                   !qatomic_read(&t->terminating) &&
                   !qatomic_read(&t->suspend_req) &&
                   !(env->eflags & RF_MASK) &&
@@ -3834,6 +3841,7 @@ static inline QEMU_ALWAYS_INLINE bool ec_fast_resume_ready(XtThread *t,
            !qatomic_read(&cs->neg.icount_decr.u16.high) &&
            cs->cflags_next_tb == -1 && cs->exception_index < 0 &&
            !cpu_single_stepping(cs) && QTAILQ_EMPTY(&cs->breakpoints) &&
+           !(qatomic_read(&f->doorbell) & XT_EC_DOORBELL_DEBUG) &&
            qatomic_read(&tb_ctx.tb_flush_count) == t->co_flush;
 }
 
@@ -3933,6 +3941,29 @@ static inline QEMU_ALWAYS_INLINE void ec_cache_selftest(void)
 }
 
 /*
+ * Debug registers Windows changed while the thread was in native code
+ * (SetThreadContext from another thread, a handler's continuation there):
+ * taken from the CPU area before any x64 code runs.
+ */
+static void ec_take_debug(XtThread *t, XtEcFrame *f)
+{
+    const uint8_t *area = (const uint8_t *)xt_cpu_area(NtCurrentTeb());
+    uint64_t dr[4], dr7 = 0x400;
+
+    if (likely(!(qatomic_read(&f->doorbell) & XT_EC_DOORBELL_DEBUG))) {
+        return;
+    }
+    qatomic_and(&f->doorbell, ~XT_EC_DOORBELL_DEBUG);
+    memcpy(dr, area + XT_EC_AREA_BVR, sizeof(dr));
+    for (int i = 0; i < 4; i++) {
+        uint32_t bcr = ldl_le_p(area + XT_EC_AREA_BCR + 4 * i);
+
+        dr7 |= (uint64_t)(bcr & 1) << (2 * i);
+    }
+    xt_set_breakpoints(t, dr, dr7);
+}
+
+/*
  * A call, jump or return into x64 code (ExitToX64, DispatchJump,
  * RetToEntryThunk in arm64ec.S), with F's record of it: the x64 registers
  * are in the CPU state already, or, where the frame had none to name (a
@@ -3952,6 +3983,7 @@ static G_NORETURN void ec_enter(XtThread *t, XtEcFrame *f)
     } else {
         xt_ec_import_call(t, &f->ctx, f->pc, f->nzcv);
     }
+    ec_take_debug(t, f);
     xt_acquire_end(t);
     ec_cache_selftest();
     if (tcg_retalign) {
@@ -4115,15 +4147,18 @@ void xt_ec_begin(void)
     area->InSimulation = 1;
     xt_acquire_begin(t);
     xt_import(t, &c);
+    ec_take_debug(t, area->EmulatorData[1]);
     /*
      * A handler continues past an execute breakpoint with RF, which the
      * packed context can't carry: going on at the last one raised steps
      * past it.  Without RF x86 would raise it again for ever, so nothing
-     * continues there without meaning to go on.
+     * continues there without meaning to go on.  One that goes on
+     * elsewhere, with the stack back where it was, has handled it: the next
+     * time there is a new one.  Below that, a handler is still running.
      */
-    if (t->bp_raised && c.Rip == t->bp_raised) {
+    if (t->bp_raised && c.Rsp >= t->bp_raised_rsp) {
+        t->bp_skip |= c.Rip == t->bp_raised;
         t->bp_raised = 0;
-        t->bp_skip = true;
     }
     if (xt_ec_ymm(t)) {
         xt_ec_import_ymm(t, w);

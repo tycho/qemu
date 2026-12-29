@@ -40,6 +40,7 @@ static inline QEMU_ALWAYS_INLINE bool xt_run_preamble(XtThread *t,
     *stepping = t->bp_skip;
     if (unlikely(*stepping)) {
         t->bp_skip = false;
+        t->bp_hit = 0;
         cpu_single_step(cs, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
     }
     return false;
@@ -111,6 +112,14 @@ static inline QEMU_ALWAYS_INLINE bool xt_run_complete(XtThread *t,
         cpu_single_step(cs, 0);
         if (trapnr == EXCP_DEBUG) {
             return false;
+        }
+        /*
+         * Ended before the instruction: still to be stepped past, by the
+         * next run or, after a suspension, the next import.
+         */
+        if (trapnr == EXCP_INTERRUPT) {
+            t->bp_skip = true;
+            t->bp_hit = t->env->eip;
         }
     }
     /*
