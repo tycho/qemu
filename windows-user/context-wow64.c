@@ -9,6 +9,7 @@
 #include "hw/core/cpu.h"
 #include "cpu.h"
 #include "xtajit.h"
+#include "exec/translation-block.h"
 
 /*
  * The WOW64 context and CPUX86State.  The import honours ContextFlags:
@@ -64,6 +65,7 @@ static void load_seg(XtThread *t, X86Seg r, int sel)
 static void set_breakpoints(XtThread *t, const WOW64_CONTEXT *c)
 {
     const DWORD dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
+    bool changed = false;
 
     for (int i = 0; i < 4; i++) {
         bool on = ((c->Dr7 >> (2 * i)) & 3) &&
@@ -72,12 +74,17 @@ static void set_breakpoints(XtThread *t, const WOW64_CONTEXT *c)
         if (t->bp_on[i] && (!on || t->bp[i] != dr[i])) {
             cpu_breakpoint_remove(t->cpu, t->bp[i], BP_GDB);
             t->bp_on[i] = false;
+            changed = true;
         }
         if (on && !t->bp_on[i]) {
             cpu_breakpoint_insert(t->cpu, dr[i], BP_GDB, NULL);
             t->bp[i] = dr[i];
             t->bp_on[i] = true;
+            changed = true;
         }
+    }
+    if (changed) {
+        tcg_breakpoints_changed(t->cpu);
     }
 }
 

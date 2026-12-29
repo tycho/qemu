@@ -86,6 +86,7 @@ struct TranslationBlock {
 #define CF_PCREL         0x00020000 /* Opcodes in TB are PC-relative */
 #define CF_BP_PAGE       0x00040000 /* Breakpoint present in code page */
 #define CF_STEP_ATOMIC   0x00080000 /* Running in cpu_exec_step_atomic */
+#define CF_BP_CHECK      0x00100000 /* User mode: enter each page by a lookup */
 #define CF_CLUSTER_MASK  0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
 
@@ -276,6 +277,17 @@ static inline uint32_t tb_cflags(const TranslationBlock *tb)
 
 bool tcg_cflags_has(CPUState *cpu, uint32_t flags);
 void tcg_cflags_set(CPUState *cpu, uint32_t flags);
+
+/*
+ * tcg_breakpoints_changed() - @cpu's breakpoints were inserted or removed
+ *
+ * For user mode where the guest sets breakpoints itself
+ * (gdb_may_set_breakpoints() is false).  Called by @cpu's own thread,
+ * outside generated code.  While @cpu has any, it runs translations of its
+ * own (CF_BP_CHECK), which enter each page through a TB lookup, and so
+ * check_for_breakpoints(); CPUs without breakpoints aren't affected.
+ */
+void tcg_breakpoints_changed(CPUState *cpu);
 
 #ifdef CONFIG_USER_ONLY
 /* TranslationBlock.pt_state */

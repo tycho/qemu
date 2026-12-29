@@ -12,6 +12,7 @@
 #include "hw/core/cpu.h"
 #include "cpu.h"
 #include "xtajit.h"
+#include "exec/translation-block.h"
 #include "tcg/debug-assert.h"
 #include "tcg/host-fpenv.h"
 
@@ -45,6 +46,8 @@ static void load_seg(XtThread *t, X86Seg r, int sel)
 
 void xt_set_breakpoints(XtThread *t, const uint64_t dr[4], uint64_t dr7)
 {
+    bool changed = false;
+
     memcpy(t->dr, dr, sizeof(t->dr));
     t->dr7 = dr7;
     for (int i = 0; i < 4; i++) {
@@ -54,12 +57,17 @@ void xt_set_breakpoints(XtThread *t, const uint64_t dr[4], uint64_t dr7)
         if (t->bp_on[i] && (!on || t->bp[i] != dr[i])) {
             cpu_breakpoint_remove(t->cpu, t->bp[i], BP_GDB);
             t->bp_on[i] = false;
+            changed = true;
         }
         if (on && !t->bp_on[i]) {
             cpu_breakpoint_insert(t->cpu, dr[i], BP_GDB, NULL);
             t->bp[i] = dr[i];
             t->bp_on[i] = true;
+            changed = true;
         }
+    }
+    if (changed) {
+        tcg_breakpoints_changed(t->cpu);
     }
 }
 
