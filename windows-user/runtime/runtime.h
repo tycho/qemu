@@ -137,6 +137,19 @@ bool xt_tls_ready(void);
 bool xt_heap_own_op(void);
 bool xt_heap_own_op_set(bool on);
 
+/*
+ * The process's environment as it was at the process's start (libc.c),
+ * read without a lock: xt_env_init copies it, before another thread can
+ * end the process, into memory from @alloc, or the heap's if it is NULL.
+ * The copy is in Windows' form, and xt_env_find gives a variable's value
+ * in it, or NULL.
+ */
+typedef NTSTATUS XtEnvAlloc(void **base, SIZE_T *size, ULONG type,
+                            ULONG prot);
+void xt_env_init(XtEnvAlloc *alloc);
+const WCHAR *xt_env_block(void);
+const WCHAR *xt_env_find(const WCHAR *name);
+
 /* Random numbers (random.c): false without a key from Windows. */
 bool xt_random_init(void);
 bool xt_random_bytes(void *buf, size_t len);

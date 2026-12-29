@@ -750,16 +750,26 @@ int xt_cross_probe(bool fault_test, char *desc, size_t len)
     };
     static uint8_t buf[64] __attribute__((aligned(16)));
     int bad = 0, pos = 0;
-    PVOID h;
+    bool veh = true;
+    PVOID h = NULL;
 
     if (!(cpuinfo & CPUINFO_LRCPC)) {
         snprintf(desc, len, "untried: no FEAT_LRCPC");
         return -1;
     }
-    h = RtlAddVectoredExceptionHandler(1, xprobe_veh);
-    if (!h) {
-        snprintf(desc, len, "untried: no vectored handler");
-        return -1;
+#ifdef TARGET_X86_64
+    /*
+     * Registering a handler takes the process heap's lock, which a thread
+     * ending the process holds while it waits for this one.
+     */
+    veh = xt_native_harness;
+#endif
+    if (veh) {
+        h = RtlAddVectoredExceptionHandler(1, xprobe_veh);
+        if (!h) {
+            snprintf(desc, len, "untried: no vectored handler");
+            return -1;
+        }
     }
     xprobe_here = true;
     for (int i = 0; i < ARRAY_SIZE(forms); i++) {
@@ -833,7 +843,9 @@ int xt_cross_probe(bool fault_test, char *desc, size_t len)
         }
     }
     xprobe_here = false;
-    RtlRemoveVectoredExceptionHandler(h);
+    if (h) {
+        RtlRemoveVectoredExceptionHandler(h);
+    }
     if (!bad) {
         snprintf(desc, len, "every crossing performed");
     } else if (pos >= 2) {

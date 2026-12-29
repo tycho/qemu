@@ -114,7 +114,7 @@ static bool skip(const WCHAR **s, size_t *n, const char *head)
 
 /*
  * Windows' own directory as the kernel names it, up to "SYSTEM32\\"; empty
- * if not known.  Found once, at the start: it takes the loader's lock.
+ * if not known.  Found once, at the start.
  */
 static WCHAR windows_dir[TCG_UPKEEP_PATH / sizeof(WCHAR)];
 static size_t windows_dir_len;
@@ -122,8 +122,12 @@ static size_t windows_dir_len;
 static void find_windows_dir(void)
 {
     static const char tail[] = "SYSTEM32\\NTDLL.DLL";
-    int n = xt_image_path_at((uintptr_t)GetModuleHandleW(L"ntdll.dll"),
-                             windows_dir, ARRAY_SIZE(windows_dir));
+#ifdef TARGET_X86_64
+    uintptr_t ntdll = xt_ntdll_base;
+#else
+    uintptr_t ntdll = (uintptr_t)GetModuleHandleW(L"ntdll.dll");
+#endif
+    int n = xt_image_path_at(ntdll, windows_dir, ARRAY_SIZE(windows_dir));
 
     windows_dir_len = n > 0 && ends_with(windows_dir, n, tail) ?
                       n - strlen(tail) : 0;

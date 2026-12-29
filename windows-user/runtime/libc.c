@@ -290,11 +290,79 @@ bool fd_is_socket(int fd)
 }
 
 /*
- * The environment, from the process's: each variable read once, its value
- * kept for the life of the process, as getenv's result must stay valid.
- * A variable read is pushed onto its bucket's list without a lock, and
- * allocated before that: the heap's growth must never wait for a lock
- * that its caller's other work may hold, such as a translation's.
+ * The process's environment, as it was when the process started: a copy
+ * (xt_env_init), so that reading a variable takes no lock.  ntdll reads
+ * the block under the PEB's lock, which a thread ending the process
+ * (RtlExitUserProcess) holds while it stops the others: one reading a
+ * variable, maybe with a translation's locks held, would never stop.
+ */
+static WCHAR *env_copy;
+
+void xt_env_init(XtEnvAlloc *alloc)
+{
+    /* Environment, at 0x80 of the 64-bit RTL_USER_PROCESS_PARAMETERS. */
+    char *pp = (char *)NtCurrentTeb()->ProcessEnvironmentBlock
+                       ->ProcessParameters;
+    const WCHAR *env = *(const WCHAR **)(pp + 0x80);
+    size_t n = 0;
+    void *copy = NULL;
+    SIZE_T size;
+
+    if (qatomic_load_acquire(&env_copy)) {
+        return;
+    }
+    while (env && env[n]) {
+        n += wcslen(env + n) + 1;
+    }
+    size = (n + 1) * sizeof(WCHAR);
+    if (!alloc) {
+        copy = malloc(size);
+    } else if (alloc(&copy, &size, MEM_RESERVE | MEM_COMMIT,
+                     PAGE_READWRITE) < 0) {
+        return;
+    }
+    memcpy(copy, env, n * sizeof(WCHAR));
+    ((WCHAR *)copy)[n] = 0;
+    /* A thread that lost the race leaves its copy: it happens once. */
+    qatomic_cmpxchg(&env_copy, NULL, copy);
+}
+
+const WCHAR *xt_env_block(void)
+{
+    if (!qatomic_load_acquire(&env_copy)) {
+        xt_env_init(NULL);
+    }
+    return qatomic_load_acquire(&env_copy);
+}
+
+static WCHAR env_upper(WCHAR c)
+{
+    return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
+}
+
+const WCHAR *xt_env_find(const WCHAR *name)
+{
+    const WCHAR *e;
+
+    for (e = xt_env_block(); *e; e += wcslen(e) + 1) {
+        size_t i = 0;
+
+        while (name[i] && env_upper(e[i]) == env_upper(name[i])) {
+            i++;
+        }
+        if (i && !name[i] && e[i] == '=') {
+            return e + i + 1;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * getenv's result must stay valid: each variable is converted once, and
+ * its value kept for the life of the process.  A variable read is pushed
+ * onto its bucket's list without a lock, and allocated before that: the
+ * heap's growth must never wait for a lock that its caller's other work
+ * may hold, such as a translation's.
  */
 typedef struct EnvVar {
     struct EnvVar *next;    /* fixed once the variable is in its list */
@@ -308,19 +376,20 @@ static EnvVar *env_vars[ENV_BUCKETS];
 
 static char *env_read(const char *name)
 {
-    WCHAR wname[256], wval[1024];
-    SIZE_T len = 0;
+    WCHAR wname[256];
+    const WCHAR *wval;
+    size_t i, len;
     char *val;
-    size_t i;
 
     for (i = 0; name[i] && i < G_N_ELEMENTS(wname) - 1; i++) {
         wname[i] = (unsigned char)name[i];
     }
     wname[i] = 0;
-    if (RtlQueryEnvironmentVariable(NULL, wname, i, wval,
-                                    G_N_ELEMENTS(wval) - 1, &len) < 0) {
+    wval = xt_env_find(wname);
+    if (!wval) {
         return NULL;
     }
+    len = wcslen(wval);
     val = malloc(len + 1);
     for (i = 0; i < len; i++) {
         val[i] = wval[i] < 0x80 ? (char)wval[i] : '?';
