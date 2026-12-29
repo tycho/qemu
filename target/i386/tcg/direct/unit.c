@@ -258,7 +258,8 @@ typedef struct XtdUnit {
     const char *end_why;
     vaddr end_pc;
 
-    uint32_t code[XTD_MAX_CODE];
+    /* The last word is for what is filled in later where the code is full. */
+    uint32_t code[XTD_MAX_CODE + 1];
     int nc;
     XtdFix fix[XTD_MAX_CODE];
     int nfix;
@@ -632,7 +633,7 @@ static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
         }
     }
     if (u->nlit + 2 > XTD_MAX_LIT) {
-        u->vfail = true;
+        u->vfail = u->overflow = true;
         return 0;
     }
     u->lit[u->nlit] = lo;
@@ -15020,7 +15021,7 @@ static void compile(XtdUnit *u, vaddr entry)
         } else if (fusable(u, i)) {
             in->code_end = u->nc;
             continue;
-        } else if (!lower(u, in, i)) {
+        } else if (!lower(u, in, i) && !u->overflow) {
             /* Not lowered: an exit from now on; compile again without it. */
             u->decline = "not lowered";
             u->decline_at = i;
@@ -15033,6 +15034,9 @@ static void compile(XtdUnit *u, vaddr entry)
                 u->overflow = true;
             }
             return;
+        }
+        if (u->overflow) {
+            return;             /* unusable: no need to go on */
         }
         if (unlikely(xtd_check_reads) && u->records == records && !folded &&
             in->op != XTD_LEA && in->op != XTD_NOP &&
