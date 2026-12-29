@@ -240,6 +240,7 @@ typedef struct XtThread {
     vaddr direct_seen;      /* ec_foreign_pc: a RIP the engine routes */
 #ifdef TARGET_X86_64
     vaddr bp_raised;        /* the last breakpoint raised (xt_ec_begin) */
+    vaddr bp_raised_rsp;    /* RSP there */
     uint64_t dr[4], dr7;    /* DR0-DR3 and DR7 as last set */
 #endif
     XtEvent *ring;          /* RING_SIZE of them, a power of two */
@@ -619,6 +620,8 @@ static inline uint32_t xt_ec_eflags(CPUX86State *env)
 }
 
 void xt_ec_pack(XtThread *t, ARM64_NT_CONTEXT *n);
+/* DR0-DR3 and DR7: the execute breakpoints they enable, set. */
+void xt_set_breakpoints(XtThread *t, const uint64_t dr[4], uint64_t dr7);
 void xt_ec_import_entry(XtThread *t, uint64_t pc, uint32_t nzcv);
 void xt_ec_import_engine(XtThread *t, uint64_t pc, uint32_t nzcv);
 

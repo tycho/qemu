@@ -844,7 +844,11 @@ ExitToX64:
 xt_ec_entry_tail:
     entry_tail 0
 
-/* Writes by the kernel to tell the engine of first (xt_ec_enter): declined. */
+/*
+ * Writes by the kernel to tell the engine of first (xt_ec_enter), or debug
+ * registers it changed (XT_EC_DOORBELL_DEBUG, bit 31 of the frame's first
+ * word): declined.
+ */
 .macro fr_work
     adrp    x10, xt_work_head
     ldr     x10, [x10, :lo12:xt_work_head]
@@ -852,6 +856,8 @@ xt_ec_entry_tail:
     adrp    x11, xt_work_busy
     ldr     w11, [x11, :lo12:xt_work_busy]
     orr     w10, w10, w11
+    ldr     w11, [x16]
+    orr     w10, w10, w11, lsr #31
     cbnz    w10, .Lfr_decline
 .endm
 
@@ -1497,7 +1503,7 @@ xt_ec_fast_depart:
     ldr     x17, [x17, #AREA_DOORBELL]
     cbz     x17, .Lew_out\@
     ldr     w17, [x17]
-    cbnz    w17, xt_ec_exit_suspend_point
+    tbnz    w17, #0, xt_ec_exit_suspend_point
 .Lew_out\@:
 .endm
 
@@ -2103,7 +2109,7 @@ xt_ec_adm_nogate:
     ldr     x17, [x17, #AREA_DOORBELL]
     cbz     x17, 4f
     ldr     w17, [x17]
-    cbnz    w17, xt_ec_exit_suspend_point
+    tbnz    w17, #0, xt_ec_exit_suspend_point
 4:
     inj_point 6, 16, 17
     b       xt_ec_exit_resume_point
