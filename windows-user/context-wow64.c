@@ -36,6 +36,12 @@ static void load_seg(XtThread *t, X86Seg r, int sel)
     uint32_t base, limit;
 
     sel &= 0xffff;
+    /* Loaded already, as nearly always: its base is all that may differ. */
+    if (sel > 3 && env->segs[r].selector == sel &&
+        (env->segs[r].flags & DESC_P_MASK) &&
+        env->segs[r].base == seg_base(t, sel)) {
+        return;
+    }
     if ((sel & ~7) == 0 || (sel | 7) > env->gdt.limit || (sel & 4)) {
         cpu_x86_load_seg_cache(env, r, sel, 0, 0, 0);
         return;
@@ -72,6 +78,50 @@ static void set_breakpoints(XtThread *t, const WOW64_CONTEXT *c)
             t->bp[i] = dr[i];
             t->bp_on[i] = true;
         }
+    }
+}
+
+/*
+ * The x87 and SSE state as FXSAVE stores it, in FX, and as FSAVE does, in
+ * FS: cpu_x86_fxsave and cpu_x86_fsave_noinit, which write field by field
+ * as the instructions do, for each system call too slow.
+ */
+static void save_fp(CPUX86State *env, uint8_t *fx, uint8_t *fs)
+{
+    X86LegacyXSaveArea *a = (void *)fx;
+    uint16_t fsw = (env->fpus & ~0x3800) | (env->fpstt & 7) << 11;
+    uint8_t empty = 0;
+
+    update_mxcsr_from_sse_status(env);
+    memset(fx, 0, 512);
+    a->fcw = env->fpuc;
+    a->fsw = fsw;
+    a->mxcsr = env->mxcsr;
+    a->mxcsr_mask = 0xffff;
+    for (int i = 0; i < 8; i++) {
+        const floatx80 *v = &env->fpregs[(env->fpstt + i) & 7].d;
+
+        empty |= env->fptags[i] << i;
+        stq_le_p(&a->fpregs[i], v->low);
+        stw_le_p((uint8_t *)&a->fpregs[i] + 8, v->high);
+        memcpy(a->xmm_regs[i], &env->xmm_regs[i], 16);
+    }
+    a->ftw = (uint8_t)~empty;
+    if (empty != 0xff) {
+        /* The full tags look at the values. */
+        memset(fs, 0, 108);
+        cpu_x86_fsave_noinit(env, fs, 108);
+        return;
+    }
+    stl_le_p(fs, env->fpuc);
+    stl_le_p(fs + 4, fsw);
+    stl_le_p(fs + 8, 0xffff);
+    stl_le_p(fs + 12, env->fpip);
+    stl_le_p(fs + 16, env->fpcs);
+    stl_le_p(fs + 20, env->fpdp);
+    stl_le_p(fs + 24, env->fpds);
+    for (int i = 0; i < 8; i++) {
+        memcpy(fs + 28 + 10 * i, &a->fpregs[i], 10);
     }
 }
 
@@ -121,6 +171,9 @@ void xt_import(XtThread *t, const WOW64_CONTEXT *c)
 
     if ((c->ContextFlags & WOW64_CONTEXT_EXTENDED_REGISTERS) ==
         WOW64_CONTEXT_EXTENDED_REGISTERS) {
+        if (t->fx_valid && !memcmp(c->ExtendedRegisters, t->fx, sizeof(fx))) {
+            return;
+        }
         memcpy(fx, c->ExtendedRegisters, sizeof(fx));
         /* MXCSR's reserved bits would make the restore fault. */
         *(uint32_t *)(fx + 24) &= 0xffff;
@@ -130,12 +183,12 @@ void xt_import(XtThread *t, const WOW64_CONTEXT *c)
         memcpy(fx, &c->FloatSave, 108);
         cpu_x86_frstor(env, fx, 108);
     }
+    t->fx_valid = false;
 }
 
 void xt_export(XtThread *t, WOW64_CONTEXT *c)
 {
     CPUX86State *env = t->env;
-    uint8_t fx[512] QEMU_ALIGNED(16);
 
     c->ContextFlags |= WOW64_CONTEXT_FULL | WOW64_CONTEXT_FLOATING_POINT |
                        WOW64_CONTEXT_EXTENDED_REGISTERS;
@@ -161,11 +214,19 @@ void xt_export(XtThread *t, WOW64_CONTEXT *c)
     c->SegFs = env->segs[R_FS].selector;
     c->SegGs = env->segs[R_GS].selector;
 
-    memset(fx, 0, sizeof(fx));
-    cpu_x86_fxsave(env, fx, sizeof(fx));
-    memcpy(c->ExtendedRegisters, fx, sizeof(fx));
-    memset(fx, 0, 108);
-    cpu_x86_fsave_noinit(env, fx, 108);
-    memcpy(&c->FloatSave, fx, 108);
+    save_fp(env, t->fx, (uint8_t *)&c->FloatSave);
+    t->fx_valid = true;
+    memcpy(c->ExtendedRegisters, t->fx, sizeof(t->fx));
+    if (unlikely(xt_diag)) {
+        uint8_t fx[512] QEMU_ALIGNED(16) = {}, fs[108] = {};
+
+        cpu_x86_fxsave(env, fx, sizeof(fx));
+        cpu_x86_fsave_noinit(env, fs, sizeof(fs));
+        if (memcmp(fx, t->fx, sizeof(fx)) ||
+            memcmp(fs, &c->FloatSave, sizeof(fs))) {
+            t->violations++;
+            xt_event(t, XT_EV_CHECK, 1 << 8, 5);
+        }
+    }
     c->FloatSave.Cr0NpxState = 0;
 }

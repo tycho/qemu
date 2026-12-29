@@ -181,7 +181,7 @@ typedef struct XtThread {
      */
     CPUState *cpu;
     CPUX86State *env;
-    /* The x64 module's: the thread's reader, once registered (its TLS's) */
+    /* The thread's RCU reader, once registered (its TLS's) */
     struct rcu_reader_data *rcu_reader;
     void *teb;
     XtState state;
@@ -245,6 +245,15 @@ typedef struct XtThread {
     XtEvent *ring;          /* RING_SIZE of them, a power of two */
     unsigned ring_size;
     void *cpu_image;        /* the CPU as it was built (xt_cpu_get) */
+#ifndef TARGET_X86_64
+    /*
+     * The FXSAVE image last published, if FX_VALID: the CPU's own x87 and
+     * SSE state while Windows owns the thread, so that an import finding it
+     * unchanged in the context has nothing to restore.
+     */
+    bool fx_valid;
+    uint8_t fx[512] QEMU_ALIGNED(16);
+#endif
 } XtThread;
 
 extern __thread XtThread *xt_self;
@@ -698,6 +707,8 @@ void xt_track_flushed(vaddr start, vaddr last);
 bool xt_touch_take(EXCEPTION_RECORD *er, uint64_t *pc);
 /* 0 while nothing is queued for this process's emulator. */
 extern const uint32_t *xt_work_head;
+/* Whether that is known: xt_work_head is the queue's own. */
+extern bool xt_work_seen;
 /* The delivery of what is, through the notifications; or NULL. */
 extern void (*xt_work)(void);
 extern uint32_t xt_work_busy;
@@ -784,9 +795,11 @@ static inline void xt_set_slot2(XtThread *t, bool running)
 /*
  * WINDOWS -> ACQUIRING -> ENGINE.  Slot 2 bit 0 is set before the import,
  * so a suspension from here on takes the cooperative path and waits for
- * this thread's next notification.  The WOW64 module registers the RCU
- * reader here, for as long as the engine owns the thread; the x64 module
- * registers it once, for the thread's life (xt_rcu_ensure).
+ * this thread's next notification.  The thread's RCU reader is registered
+ * at its first acquire, once: the registry has one lock for all threads,
+ * and a reader outside a read section, as wherever Windows owns the thread,
+ * holds up no grace period.  The x64 module's retirer unregisters it
+ * (xt_rcu_ensure); the WOW64 module's goes with the record (free_record).
  * xt_acquire_begin and xt_acquire_end are the two
  * halves, for a caller that imports the state itself in between.
  */
@@ -798,16 +811,15 @@ static inline void xt_acquire_begin(XtThread *t)
     }
     t->state = XT_ACQUIRING;
     xt_set_slot2(t, true);
-#ifdef TARGET_X86_64
     if (unlikely(!t->rcu_registered)) {
+#ifdef TARGET_X86_64
         xt_rcu_ensure();
+#else
+        rcu_register_thread();
+#endif
         t->rcu_reader = get_ptr_rcu_reader();
         t->rcu_registered = true;
     }
-#else
-    rcu_register_thread();
-    t->rcu_registered = true;
-#endif
     xt_inject(t, XT_INJ_ACQUIRE);
 }
 
@@ -823,9 +835,8 @@ static inline void xt_acquire_end(XtThread *t)
 /*
  * ENGINE -> PUBLISHING -> WINDOWS: the exit's architectural effect is
  * complete; export (into C, unless it is NULL: a caller that takes the
- * state from the CPU itself), then end the RCU reader (the WOW64 module;
- * the x64 module's stays registered, outside any read section), then
- * clear bit 0.
+ * state from the CPU itself), then clear bit 0.  The RCU reader stays
+ * registered, outside any read section.
  * The caller notifies (Wow64NotifyUnsimulateComplete) after.
  */
 static inline void xt_publish(XtThread *t, XtGuestContext *c)
@@ -838,10 +849,6 @@ static inline void xt_publish(XtThread *t, XtGuestContext *c)
         xt_export(t, c);
     }
     xt_inject(t, XT_INJ_PUBLISH);
-#ifndef TARGET_X86_64
-    rcu_unregister_thread();
-    t->rcu_registered = false;
-#endif
     t->state = XT_WINDOWS;
     xt_set_slot2(t, false);
     if (unlikely(xt_diag)) {
