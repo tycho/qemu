@@ -218,15 +218,16 @@ static PageFlagsNode *pageflags_next(PageFlagsNode *p, vaddr start, vaddr last)
     return n ? container_of(n, PageFlagsNode, itree) : NULL;
 }
 
-int walk_memory_regions(void *priv, walk_memory_regions_fn fn)
+int walk_memory_regions_in(void *priv, walk_memory_regions_fn fn,
+                           vaddr start, vaddr last)
 {
     IntervalTreeNode *n;
     int rc = 0;
 
     mmap_lock();
-    for (n = interval_tree_iter_first(&pageflags_root, 0, -1);
+    for (n = interval_tree_iter_first(&pageflags_root, start, last);
          n != NULL;
-         n = interval_tree_iter_next(n, 0, -1)) {
+         n = interval_tree_iter_next(n, start, last)) {
         PageFlagsNode *p = container_of(n, PageFlagsNode, itree);
 
         rc = fn(priv, n->start, n->last + 1, p->flags);
@@ -237,6 +238,11 @@ int walk_memory_regions(void *priv, walk_memory_regions_fn fn)
     mmap_unlock();
 
     return rc;
+}
+
+int walk_memory_regions(void *priv, walk_memory_regions_fn fn)
+{
+    return walk_memory_regions_in(priv, fn, 0, -1);
 }
 
 static int dump_region(void *opaque, vaddr start, vaddr end, int prot)

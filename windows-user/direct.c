@@ -1784,6 +1784,33 @@ static bool page_checkable(vaddr page)
 #define XTD_CK_HOT_BITS 16
 static uint32_t xtd_ck_hot[1 << XTD_CK_HOT_BITS];   /* tag << 8 | asks */
 
+/*
+ * Code on PAGE is hot: if the page is an image's and can be tracked, its
+ * translations, which check their code, go, and unchecked units take their
+ * place.  Under the mmap lock.
+ */
+static void page_hot(vaddr page)
+{
+    /* page_checkable() is for pages that aren't eligible. */
+    if (tcg_smc_track && !page_eligible(page) && page_checkable(page) &&
+        xt_page_image(page) && xt_track_ask(page)) {
+        xt_invalidate(page, TARGET_PAGE_SIZE);
+        if (page_admit(page)) {
+            /* unit_due needn't count asks for the page's other code. */
+            qatomic_set(ck_slot(page), 0);
+        }
+    }
+}
+
+void xt_direct_page_hot(vaddr page)
+{
+    if (tcg_direct && tcg_direct_checked && !page_eligible(page)) {
+        WITH_MMAP_LOCK_GUARD() {
+            page_hot(page);
+        }
+    }
+}
+
 /* An ask for RIP: true each xtd_ck_hot_min-th time. */
 static bool checked_ask(vaddr rip)
 {
@@ -1820,7 +1847,7 @@ static bool unit_due(vaddr rip, vaddr page)
             (known || checked_ask(rip))) {
             return true;
         }
-        /* An image's pages can't be: page_admit would only find that out. */
+        /* An image's page is tracked only once hot (page_hot). */
         return tcg_direct_checked == TCG_DIRECT_CHECKED_ALL &&
                page_trackable(page);
     }
@@ -3974,6 +4001,7 @@ static uintptr_t route(XtThread *t, vaddr rip, int *why, bool tcg)
              * changed since the check above would miss that change's
              * invalidation.
              */
+            page_hot(pc & TARGET_PAGE_MASK);
             ok = page_admit(pc & TARGET_PAGE_MASK);
             if (ok || page_checkable(pc & TARGET_PAGE_MASK)) {
 #ifndef TARGET_X86_64

@@ -902,7 +902,8 @@ static void fix_query(uint32_t *args)
     began = xt_adapter_begin();
     mmap_lock();
     u = (XtUnprotect){ m->base, m->base + m->size - 1 };
-    if ((walk_memory_regions(&u, xt_find_protected) || xt_guest_prot(page)) &&
+    if ((walk_memory_regions_in(&u, xt_find_protected, u.start, u.last) ||
+         xt_guest_prot(page)) &&
         page_view(page, &q)) {
         start = page;
         for (int i = 0; i < 0x10000 && start > q.alloc_base; i++) {

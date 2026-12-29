@@ -256,6 +256,7 @@ typedef struct XtThread {
     bool fx_valid;
     uint8_t fx[512] QEMU_ALIGNED(16);
 #endif
+    unsigned sample_seen;   /* track.c: the ask it was last sampled for */
 } XtThread;
 
 extern __thread XtThread *xt_self;
@@ -692,6 +693,7 @@ typedef struct XtTrackStats {
     uint64_t own;               /* blocks of the engine's own code buffers */
     uint64_t notes;             /* writes by the kernel, reported after */
     uint64_t paused, resumed;   /* pages sent back to checks, and ended */
+    uint64_t sampled, hot;      /* samples; images' pages found hot */
 } XtTrackStats;
 extern XtTrackStats xt_track_stats;
 /* Labels in touch()'s code. */
@@ -709,6 +711,12 @@ void xt_track_own_thread(void);
 /* A note of a write by the kernel: true if it was the start-up test's. */
 bool xt_track_note(uintptr_t addr);
 void xt_track_noted(vaddr start, vaddr last);
+bool xt_track_ask(vaddr page);
+/* T, asked out of generated code, was at PC; while xt_track_sampling. */
+extern bool xt_track_sampling;
+void xt_track_sample(XtThread *t, vaddr pc);
+/* direct.c: code on PAGE runs much, TCG's. */
+void xt_direct_page_hot(vaddr page);
 void xt_track_flushed(vaddr start, vaddr last);
 /*
  * A fault of track.c's own guarded store: *PC moved past it.  Before any
