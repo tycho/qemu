@@ -244,6 +244,7 @@ int xt_process_init(bool wow64)
      */
     xt_tls_attach();
     xt_crt_process_init();
+    xt_env_init(NULL);
     settings = settings_string();
     xt_log_open();
     xt_direct_init();
