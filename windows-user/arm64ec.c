@@ -114,7 +114,8 @@ QEMU_BUILD_BUG_ON(offsetof(CPUState, neg.can_do_io) != 0x4344);
 QEMU_BUILD_BUG_ON(sizeof(((CPUState *)0)->neg.can_do_io) != 1);
 QEMU_BUILD_BUG_ON(offsetof(CPUState, singlestep_flags) != 0xe4);
 QEMU_BUILD_BUG_ON(SSTEP_ENABLE != 1);
-QEMU_BUILD_BUG_ON(offsetof(CPUState, breakpoints) != 0x280);
+QEMU_BUILD_BUG_ON(offsetof(CPUState, tcg_cflags) != 0x2f8);
+QEMU_BUILD_BUG_ON(CF_BP_CHECK != 0x100000);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, mxcsr) != 0x3c0);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, dr[6]) != 0x34d8);
 QEMU_BUILD_BUG_ON(sizeof(((CPUX86State *)0)->dr[6]) != 8);
@@ -3176,7 +3177,7 @@ static void ec_retstack_entry(XtThread *t, const XtEcFrame *f)
  * the run's preamble or cpu_exec's first steps to do: its registers in
  * the CPU state, the thread's reader registered, no termination or
  * suspension request, no breakpoint to step past (xt_ec_import_entry's
- * RF and bp_hit), no single step or breakpoints, no one-shot cflags or
+ * RF and bp_hit), no single step or CF_BP_CHECK, no one-shot cflags or
  * pending exception, the selectors loaded, no diagnostics or execution
  * log.  It fails before anything is written, and the entry is
  * xt_ec_enter's as before.
@@ -3194,7 +3195,7 @@ static inline QEMU_ALWAYS_INLINE bool ec_dispatch_ready(XtThread *t,
                   !(env->eflags & RF_MASK) &&
                   (!t->bp_hit || t->bp_hit != f->pc) &&
                   !cpu_single_stepping(cs) &&
-                  QTAILQ_EMPTY(&cs->breakpoints) &&
+                  !(cs->tcg_cflags & CF_BP_CHECK) &&
                   cs->cflags_next_tb == -1 && cs->exception_index < 0 &&
                   !xt_diag &&
                   !qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC) &&
@@ -3496,7 +3497,7 @@ static bool ec_fast_asm_ok(void)
  * tcg_ecfast's departure: what the resume in assembly needs, if it can take
  * the return (else fr_key 0, and the C resume does): the return stack's
  * top entry with its landing (the return's key, as the C resume's
- * tcg_retstack_take_landing takes it), and no single step or breakpoint,
+ * tcg_retstack_take_landing takes it), and no single step or CF_BP_CHECK,
  * which the C resume handles.
  */
 static inline QEMU_ALWAYS_INLINE void ec_fast_frame(XtThread *t,
@@ -3508,7 +3509,7 @@ static inline QEMU_ALWAYS_INLINE void ec_fast_frame(XtThread *t,
 
     f->fr_key = 0;
     if (!xt_ec_fast_asm || cpu_single_stepping(cs) ||
-        !QTAILQ_EMPTY(&cs->breakpoints)) {
+        (cs->tcg_cflags & CF_BP_CHECK)) {
         return;
     }
     f->fr_land = tcg_retstack_peek_landing(cs, &f->fr_key, &f->fr_slot,
@@ -3833,7 +3834,7 @@ static uintptr_t ec_resume_owned(XtThread *t, XtEcFrame *f)
  * (a return, RSP past the return address), no single step coming in, the
  * host FP state still the guest's default (native code may have changed
  * the control), and none of what can change while native code runs: the
- * remote requests, a flush, single stepping or a breakpoint set, the
+ * remote requests, a flush, single stepping or CF_BP_CHECK set, the
  * one-shot cflags or a pending exception.  The selectors were as an
  * entry loads them at the departure (ec_callout's tcg_ecfast branch); what
  * else ec_dispatch_ready asks of a fresh entry (RF, bp_hit, the reader,
@@ -3852,7 +3853,7 @@ static inline QEMU_ALWAYS_INLINE bool ec_fast_resume_ready(XtThread *t,
            !qatomic_read(&cs->exit_request) &&
            !qatomic_read(&cs->neg.icount_decr.u16.high) &&
            cs->cflags_next_tb == -1 && cs->exception_index < 0 &&
-           !cpu_single_stepping(cs) && QTAILQ_EMPTY(&cs->breakpoints) &&
+           !cpu_single_stepping(cs) && !(cs->tcg_cflags & CF_BP_CHECK) &&
            !(qatomic_read(&f->doorbell) & XT_EC_DOORBELL_DEBUG) &&
            qatomic_read(&tb_ctx.tb_flush_count) == t->co_flush;
 }

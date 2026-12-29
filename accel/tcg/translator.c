@@ -538,19 +538,21 @@ void translator_region_reset(void)
 
 /*
  * Whether a breakpoint may stop code on @page.  A breakpoint on a TB's own
- * page makes the TB one insn (check_for_breakpoints), and setting one
- * invalidates nothing, so nothing stops a region's code on the next page
- * at a breakpoint set there, before or after the region was translated.
- * In user mode, the next page is used only where none can be set while the
- * region may run: without a gdbstub, and not by a CPU that has breakpoints
- * (CF_BP_CHECK); in system mode, only while none is set there.
+ * page makes the TB one insn (check_for_breakpoints), but nothing stops a
+ * region's code on the next page at a breakpoint there.  So in user mode
+ * the next page isn't used with a gdbstub, whose breakpoints invalidate
+ * nothing, nor by a CPU with CF_BP_CHECK, nor if it is one of the guest's
+ * breakpoint pages: a page's first breakpoint invalidates the TBs with code
+ * there (tcg_breakpoints_changed()).  In system mode, it is used only while
+ * none is set there.
  */
 static bool region_page_has_breakpoint(CPUState *cpu, vaddr page)
 {
     CPUBreakpoint *bp;
 
 #ifdef CONFIG_USER_ONLY
-    if (gdb_may_set_breakpoints() || tcg_cflags_has(cpu, CF_BP_CHECK)) {
+    if (gdb_may_set_breakpoints() || tcg_cflags_has(cpu, CF_BP_CHECK) ||
+        tcg_breakpoint_page(page)) {
         return true;
     }
 #endif
@@ -805,20 +807,20 @@ bool translator_is_same_page(const DisasContextBase *db, vaddr addr)
  *
  * What the same-page rule also provides is that execution cannot enter a page
  * without a TB lookup, and so without check_for_breakpoints(), which is what
- * makes a breakpoint set after a block was translated take effect.  Nothing
- * invalidates on breakpoint insertion, so a link established beforehand would
- * jump straight over it.  In user-only mode breakpoints come from gdb, which
- * has to be requested with -g before the first block is translated, or from
- * the guest itself (x86 debug registers, where windows-user provides them).
- * A CPU that has any of the latter runs TBs of its own, with CF_BP_CHECK
- * (tcg_breakpoints_changed()), which only they link to; the TBs of the other
- * CPUs never meet a breakpoint.
+ * makes a breakpoint set after a block was translated take effect: a link
+ * established beforehand would jump straight over it.  In user-only mode
+ * breakpoints come from gdb, which has to be requested with -g before the
+ * first block is translated, or from the guest itself (x86 debug registers,
+ * where windows-user provides them).  A page's first breakpoint of the
+ * latter kind breaks the links to the page, and from then on every other page
+ * enters it by a lookup (tcg_breakpoint_page()); or a CPU runs TBs of its own
+ * that enter all pages so (CF_BP_CHECK).
  */
-static bool use_cross_page_goto_tb(const DisasContextBase *db)
+static bool use_cross_page_goto_tb(const DisasContextBase *db, vaddr dest)
 {
 #ifdef CONFIG_USER_ONLY
     return !gdb_may_set_breakpoints() &&
-           !(tb_cflags(db->tb) & CF_BP_CHECK);
+           !(tb_cflags(db->tb) & CF_BP_CHECK) && !tcg_breakpoint_page(dest);
 #else
     return false;
 #endif
@@ -832,7 +834,8 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
     }
 
     /* Check for the dest on the same page as the start of the TB.  */
-    return use_cross_page_goto_tb(db) || translator_is_same_page(db, dest);
+    return use_cross_page_goto_tb(db, dest) ||
+           translator_is_same_page(db, dest);
 }
 
 bool translator_use_foreign_call(DisasContextBase *db, vaddr dest)

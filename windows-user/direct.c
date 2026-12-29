@@ -1682,13 +1682,14 @@ static bool page_tracked(vaddr page)
 
 /*
  * Executable, mapped, and never writable, so that the guest's stores can't
- * change it, or tracked.
+ * change it, or tracked.  Not one with a breakpoint, which TCG looks for.
  */
 static bool page_eligible(vaddr page)
 {
     int f;
 
-    if (page > guest_addr_max || xt_is_ec_code(page)) {
+    if (page > guest_addr_max || xt_is_ec_code(page) ||
+        tcg_breakpoint_page(page)) {
         return false;
     }
     f = page_get_flags(page);
@@ -1703,6 +1704,7 @@ static bool page_trackable(vaddr page)
     const int rwx = PAGE_VALID | PAGE_EXEC | PAGE_READ | PAGE_WRITE;
 
     return tcg_smc_track && page <= guest_addr_max && !xt_is_ec_code(page) &&
+           !tcg_breakpoint_page(page) &&
            (page_get_flags(page) & rwx) == rwx && tcg_smc_tracker->wants(page);
 }
 
@@ -1752,6 +1754,7 @@ static bool page_checkable(vaddr page)
 
     /* The flags last: a page without any is looked up under the mmap lock. */
     if (!tcg_direct_checked || page > guest_addr_max || xt_is_ec_code(page) ||
+        tcg_breakpoint_page(page) ||
         (page_get_flags(page) & (PAGE_VALID | PAGE_EXEC | PAGE_READ)) !=
         (PAGE_VALID | PAGE_EXEC | PAGE_READ)) {
         return false;
@@ -3899,7 +3902,7 @@ static bool route_mode(XtThread *t)
 
     return tcg_direct && mode &&
            !(env->eflags & (TF_MASK | RF_MASK)) && !cpu_single_stepping(cs) &&
-           QTAILQ_EMPTY(&cs->breakpoints);
+           !(cs->tcg_cflags & CF_BP_CHECK);
 }
 
 /*
@@ -4683,7 +4686,7 @@ static uintptr_t ring_pop_fresh(XtDirectThread *d, vaddr pc)
 /*
  * An activation that ends at native code leaves for it as cpu_exec would
  * (ec_foreign_pc's XT_EXCP_NATIVE), without a run of cpu_exec to find
- * that out.  Route's mode checks have passed (no single step, breakpoint,
+ * that out.  Route's mode checks have passed (no single step, CF_BP_CHECK,
  * TF or RF) and the loop's poll found no request; a one-shot cflags is
  * cpu_exec's to consume.
  */
@@ -4762,7 +4765,7 @@ static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
         cs->cflags_next_tb != -1 || cs->exception_index != -1 ||
         !cs->neg.can_do_io || !cs->host_fp_guest || cs->host_fp_suspended ||
         xtd_mx_off || cpu_single_stepping(cs) ||
-        !QTAILQ_EMPTY(&cs->breakpoints) || (env->dr[6] & 0x400f) ||
+        (cs->tcg_cflags & CF_BP_CHECK) || (env->dr[6] & 0x400f) ||
         !xt_ec_segs_loaded(t) || t->ec_suspended || t->after_suspend ||
         t->bp_skip || t->bp_hit || t->gfault.code) {
         return 0;

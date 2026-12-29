@@ -20,6 +20,7 @@
 #include "accel/tcg/cpu-ops.h"
 #include "disas/disas.h"
 #include "exec/vaddr.h"
+#include "exec/tb-flush.h"
 #include "exec/tlb-flags.h"
 #include "tcg/tcg.h"
 #include "qemu/bitops.h"
@@ -697,6 +698,63 @@ vaddr page_find_range_empty(vaddr min, vaddr max, vaddr len, vaddr align)
         /* Skip across existing allocation. */
         min = p->itree.last + 1;
     }
+}
+
+/*
+ * Pages with breakpoints the guest set itself: added to under the mmap lock,
+ * read without it.  Never removed, so that what a TB was translated or
+ * linked by holds while it lives.
+ */
+static vaddr bp_pages[64];
+static unsigned bp_npages;
+
+bool tcg_breakpoint_page(vaddr addr)
+{
+    unsigned n = qatomic_load_acquire(&bp_npages);
+
+    for (unsigned i = 0; i < n; i++) {
+        if (bp_pages[i] == (addr & TARGET_PAGE_MASK)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void tcg_breakpoints_changed(CPUState *cpu)
+{
+    CPUBreakpoint *bp;
+    bool check = false;
+
+    WITH_MMAP_LOCK_GUARD() {
+        QTAILQ_FOREACH(bp, &cpu->breakpoints, entry) {
+            vaddr page = bp->pc & TARGET_PAGE_MASK;
+
+            if (tcg_breakpoint_page(page)) {
+                continue;
+            }
+            if (bp_npages == ARRAY_SIZE(bp_pages)) {
+                check = true;
+                continue;
+            }
+            bp_pages[bp_npages] = page;
+            qatomic_store_release(&bp_npages, bp_npages + 1);
+            /*
+             * With the TBs go the links to them, and those that go on to
+             * the page; tb_add_jump() makes no new ones.
+             */
+            if (page <= guest_addr_max) {
+                tb_invalidate_phys_range(cpu, page,
+                                         page | ~TARGET_PAGE_MASK);
+            }
+        }
+    }
+    if (check) {
+        cpu->tcg_cflags |= CF_BP_CHECK;
+    } else {
+        cpu->tcg_cflags &= ~CF_BP_CHECK;
+    }
+    /* Generated code's own lookup doesn't check: no TB from before. */
+    tcg_flush_jmp_cache(cpu);
 }
 
 void tb_lock_page0(tb_page_addr_t address)
