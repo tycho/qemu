@@ -2951,7 +2951,7 @@ static void pack_debug(XtThread *t, ARM64_NT_CONTEXT *n, uint32_t dr6)
     for (int i = 0; i < 4; i++) {
         n->Bvr[i] = t->dr[i];
         n->Bcr[i] = extract64(t->dr7, 16 + 4 * i, 2) ? 0 :
-                    0x1e0 | extract64(t->dr7, 2 * i, 1);
+                    0x1e0 | !!extract64(t->dr7, 2 * i, 2);
     }
     n->Bvr[4] = dr6;
 }
