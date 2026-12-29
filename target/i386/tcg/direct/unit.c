@@ -29,6 +29,7 @@
 #include "direct.h"
 #include "a64.h"
 #include "x87-fast.h"
+#include "host/counter.h"
 #include "host/cpuinfo.h"
 #include "disas/disas.h"
 #include "fpu/softfloat-helpers.h"
@@ -2199,7 +2200,7 @@ static uint16_t implicit_writes(const XtdInsn *in)
             return 1u << R_EAX;     /* AL the quotient, AH the remainder */
         }
         return 1u << R_EAX | 1u << R_EDX;
-    case XTD_MUL: case XTD_IMUL1:
+    case XTD_MUL: case XTD_IMUL1: case XTD_RDTSC:
         return 1u << R_EAX | 1u << R_EDX;
     case XTD_MULX:
         return 1u << in->ds.vex_v;
@@ -4903,6 +4904,58 @@ static bool lower_int(XtdUnit *u, XtdInsn *in)
         return NO(u);
     }
     emit(u, a64_mrs_cntvct(xtd_gpr[R_EAX]));
+    return true;
+}
+
+/*
+ * RDTSC as TCG's inline form (gen_tsc_counter): the host's counter scaled to
+ * the guest's TSC, no less than one above the vCPU's last read, which it
+ * then is; rDX:rAX its halves, the flags kept.  Right after LFENCE or MFENCE
+ * the counter isn't read before earlier instructions complete.
+ */
+static bool lower_rdtsc(XtdUnit *u, XtdInsn *in)
+{
+    uint32_t last = offsetof(CPUX86State, tsc_counter_last);
+
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, tsc_counter_last) % 8 ||
+                      offsetof(CPUX86State, tsc_counter_last) >= 4096 * 8);
+    if (!tcg_tsc_counter) {
+        return NO(u);
+    }
+    if (in > u->insn && in[-1].pc + in[-1].len == in->pc &&
+        (in[-1].op == XTD_LFENCE || in[-1].op == XTD_MFENCE)) {
+        emit(u, 0xd5033fdf);                    /* ISB */
+    }
+    emit(u, a64_mrs_cntvct(XTD_T1));
+    if (host_counter_shift || host_counter_mult != 1) {
+        movi(u, XTD_T2, host_counter_mult);
+        if (host_counter_shift) {
+            emit(u, a64_umulh(XTD_T3, XTD_T1, XTD_T2));
+        }
+        emit(u, a64_madd(true, XTD_T1, XTD_T1, XTD_T2, A64_ZR));
+        if (host_counter_shift) {
+            emit(u, a64_lsr_i(true, XTD_T1, XTD_T1, host_counter_shift));
+            emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T3, A64_LSL,
+                                 64 - host_counter_shift));
+        }
+    }
+    /*
+     * The greater of it and the last plus one, without the flags.  Both are
+     * counts since the host started, far below 2^63, so the difference's
+     * sign tells which.
+     */
+    emit(u, a64_ldst_u(3, true, XTD_T2, XTD_ENV, last));
+    emit(u, a64_addsub_i(0, true, XTD_T2, XTD_T2, 1, false));
+    if ((cpuinfo & CPUINFO_CSSC) && !dt_off("cssc")) {
+        emit(u, a64_umax(XTD_T1, XTD_T1, XTD_T2));
+    } else {
+        emit(u, a64_addsub_r(2, true, XTD_T3, XTD_T1, XTD_T2, A64_LSL, 0));
+        emit(u, a64_logic_rs(0, true, XTD_T3, XTD_T3, XTD_T3, A64_ASR, 63));
+        emit(u, a64_addsub_r(2, true, XTD_T1, XTD_T1, XTD_T3, A64_LSL, 0));
+    }
+    emit(u, a64_ldst_u(3, false, XTD_T1, XTD_ENV, last));
+    emit(u, a64_mov_r(false, xtd_gpr[R_EAX], XTD_T1));
+    emit(u, a64_lsr_i(true, xtd_gpr[R_EDX], XTD_T1, 32));
     return true;
 }
 
@@ -14482,6 +14535,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
         [XTD_BEXTR] = "bextr", [XTD_BZHI] = "bzhi", [XTD_PAUSE] = "pause",
+        [XTD_RDTSC] = "rdtsc",
         [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
         [XTD_BLSR] = "bls", [XTD_BLSMSK] = "bls", [XTD_BLSI] = "bls",
         [XTD_SHLX] = "shx", [XTD_SHRX] = "shx", [XTD_SARX] = "shx",
@@ -14565,6 +14619,11 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         /* As TCG's barriers on the host: DMB ISHLD, ISHST, ISH. */
         emit(u, in->op == XTD_LFENCE ? 0xd50339bf
                 : in->op == XTD_SFENCE ? 0xd5033abf : 0xd5033bbf);
+        if (in->op != XTD_SFENCE &&
+            (i + 1 >= u->n || in[1].pc != in->pc + in->len)) {
+            /* What comes next, elsewhere, may be RDTSC: lower_rdtsc. */
+            emit(u, 0xd5033fdf);                /* ISB */
+        }
         return true;
     case XTD_PAUSE:
         /* As TCG's spin hint, where it doesn't leave the run loop. */
@@ -14573,6 +14632,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         }
         emit(u, 0xd5033fdf);                    /* ISB */
         return true;
+    case XTD_RDTSC:
+        return lower_rdtsc(u, in);
     case XTD_SHL: case XTD_SHR: case XTD_SAR:
         return lower_shift(u, in);
     case XTD_JCC:
@@ -17065,8 +17126,8 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         return;     /* the pointers still what they were; nothing loaded */
     }
     if (in->op == XTD_X87 || in->op == XTD_WAIT || in->op == XTD_LAHF ||
-        in->op == XTD_SAHF) {
-        /* AH or AX written from the flags or the x87 state alone. */
+        in->op == XTD_SAHF || in->op == XTD_RDTSC) {
+        /* Written from the flags, the x87 state or the time alone. */
         return;
     }
 
@@ -19403,6 +19464,8 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     xtd_build_check = getenv("XTCG_DT_CHECK") != NULL;
     xtd_check_reads = true;
     xtd_build_slow = getenv("XTCG_DT_SLOW") != NULL;
+    /* Two runs never read the same time: regions end at RDTSC. */
+    tcg_tsc_counter = false;
     /* The mode native code is given, as x-ncfpcr has it in the module. */
     if (getenv("XTCG_DT_NCFPCR")) {
         tcg_ncfpcr = atoi(getenv("XTCG_DT_NCFPCR"));

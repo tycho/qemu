@@ -89,6 +89,7 @@ typedef enum XtdOp {
     XTD_SFENCE,
     XTD_MFENCE,
     XTD_PAUSE,
+    XTD_RDTSC,
     XTD_STMXCSR,    /* STMXCSR, VSTMXCSR m32 */
     XTD_LDMXCSR,    /* LDMXCSR, VLDMXCSR m32 */
     XTD_STOS,       /* STOS and REP STOS */
