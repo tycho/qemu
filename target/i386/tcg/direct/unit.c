@@ -3556,14 +3556,21 @@ static bool load_sx(XtdUnit *u, const XtdInsn *in, int size, int rt, bool sf)
     return true;
 }
 
+/* The stores of IN need no order, by its image's metadata (x-tso-volmeta). */
+static bool store_plain(const XtdInsn *in)
+{
+    return tcg_store_unordered && tcg_store_unordered(in->pc);
+}
+
 static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
 {
     int base, off;
-    bool ordered;
+    bool ordered, plain = store_plain(in);
 
-    if (!address_s(u, in, &base, &off, &ordered, size, false)) {
+    if (!address_s(u, in, &base, &off, &ordered, size, plain)) {
         return NO(u);
     }
+    ordered &= !plain;
     record(u);
     if (!ordered) {
         emit(u, ldst(size, false, rt, base, off));
@@ -6863,12 +6870,13 @@ static bool x87_access(XtdUnit *u, const XtdInsn *in, int size, bool ld,
 {
     int seg = in->ds.override >= 0 ? in->ds.override : in->d.mem.def_seg;
     int base, off;
-    bool ordered;
+    bool ordered, plain = !ld && store_plain(in);
 
     if (seg == R_FS || seg == R_GS ||
-        !address_s(u, in, &base, &off, &ordered, sx ? -1 : size, false)) {
+        !address_s(u, in, &base, &off, &ordered, sx ? -1 : size, plain)) {
         return NO(u);
     }
+    ordered &= !plain;
     if (sx) {
         /* LDURSH / LDAPURSH (FEAT_LRCPC2) into W */
         record(u);
@@ -6898,6 +6906,7 @@ static bool x87_access80(XtdUnit *u, const XtdInsn *in, bool ld)
         !address_s(u, in, &base, &off, &ordered, -1, false)) {
         return NO(u);
     }
+    ordered &= ld || !store_plain(in);
     if (off + 8 > 255 || !ld) {
         /* The whole address in x10, which no later access finds. */
         emit(u, a64_addsub_i(off < 0 ? 2 : 0, true, XTD_T0, base,

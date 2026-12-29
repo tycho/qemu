@@ -294,6 +294,8 @@ bool tcg_iopl_runtime;
 TCGTsoMode tcg_tso_mode;
 bool tcg_reserial;
 bool tcg_tso_stack;
+int tcg_tso_volmeta;
+bool (*tcg_store_unordered)(vaddr pc);
 bool tcg_tso_chain;
 bool tcg_tso_vec_group;
 bool tcg_tso_vec_none;

@@ -130,6 +130,9 @@ void xt_mem_forget(int kind, ULONG prot, vaddr start, vaddr len)
     began = xt_adapter_begin();
     mmap_lock();
     xt_cache_forget(kind, from, last);
+    if (kind != 2) {
+        xt_volmeta_forget(from, last);
+    }
     while (keep && from <= last) {
         XtUnprotect u = { from, last };
         vaddr page;

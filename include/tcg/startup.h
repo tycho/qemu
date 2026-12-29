@@ -89,6 +89,15 @@ extern bool tcg_tso_vec_atomic;
 extern bool tcg_tso_stack;
 
 /*
+ * Windows modules: which images' volatile metadata is followed (accel
+ * property x-tso-volmeta).  tcg_store_unordered, if set, says whether the
+ * stores of the guest instruction at PC get no memory-order constraint.
+ */
+enum { TCG_VOLMETA_OFF, TCG_VOLMETA_ON, TCG_VOLMETA_AUTO };
+extern int tcg_tso_volmeta;
+extern bool (*tcg_store_unordered)(vaddr pc);
+
+/*
  * With TCG_TSO_ACQREL, a promoted load (MO_ACQ_REL_CROSS) is a plain load
  * ordered before the next ordered load by an address dependency, and the
  * barrier a load-acquire stands for is shared by a chain of them
