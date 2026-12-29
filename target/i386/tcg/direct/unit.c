@@ -258,7 +258,8 @@ typedef struct XtdUnit {
     const char *end_why;
     vaddr end_pc;
 
-    uint32_t code[XTD_MAX_CODE];
+    /* The last word is for what is filled in later where the code is full. */
+    uint32_t code[XTD_MAX_CODE + 1];
     int nc;
     XtdFix fix[XTD_MAX_CODE];
     int nfix;
@@ -423,6 +424,7 @@ typedef struct XtdUnit {
     int flt_at[XTD_MAX_REC];        /* recovery stubs' fault-exit branches */
     int nflt;
     bool overflow;          /* code, stubs, fixes or records past a limit */
+    int max_insns;          /* at most, as this compile has it */
 } XtdUnit;
 
 /* Stubs: one per exit (a target RIP, the flags' conversion). */
@@ -632,7 +634,7 @@ static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
         }
     }
     if (u->nlit + 2 > XTD_MAX_LIT) {
-        u->vfail = true;
+        u->vfail = u->overflow = true;
         return 0;
     }
     u->lit[u->nlit] = lo;
@@ -1992,7 +1994,7 @@ static void keep_past(XtdUnit *u, vaddr head)
 
     work[0] = head;
     walk(u, work, 1, u->entry, false, NULL, NULL,
-         MIN(XTD_MAX_INSNS, n0 + XTD_PAST_MAX));
+         MIN(u->max_insns, n0 + XTD_PAST_MAX));
     for (int i = 0; i < u->n; i++) {
         u->insn[i].past = i >= n0;
     }
@@ -2063,7 +2065,7 @@ static void discover(XtdUnit *u, vaddr entry)
     u->win_hi = u->win_lo + XTD_WIN;
     memset(u->at, 0, sizeof(u->at));
     work[0] = entry;
-    walk(u, work, 1, entry, true, head, &nhead, XTD_MAX_INSNS);
+    walk(u, work, 1, entry, true, head, &nhead, u->max_insns);
     if (dt_off("loops")) {
         nhead = 0;
     }
@@ -15020,7 +15022,7 @@ static void compile(XtdUnit *u, vaddr entry)
         } else if (fusable(u, i)) {
             in->code_end = u->nc;
             continue;
-        } else if (!lower(u, in, i)) {
+        } else if (!lower(u, in, i) && !u->overflow) {
             /* Not lowered: an exit from now on; compile again without it. */
             u->decline = "not lowered";
             u->decline_at = i;
@@ -15033,6 +15035,9 @@ static void compile(XtdUnit *u, vaddr entry)
                 u->overflow = true;
             }
             return;
+        }
+        if (u->overflow) {
+            return;             /* compile_fit takes fewer instructions */
         }
         if (unlikely(xtd_check_reads) && u->records == records && !folded &&
             in->op != XTD_LEA && in->op != XTD_NOP &&
@@ -15213,14 +15218,31 @@ static void unit_reset(XtdUnit *u)
 }
 #endif
 
-/* Compile, excluding each instruction that isn't lowered, until none is. */
+/*
+ * Compile, excluding each instruction that isn't lowered, until none is.
+ * Some instructions take many words (x87's above all), so that far fewer
+ * than XTD_MAX_INSNS of them can go over one of the other limits: then
+ * compile half as many, until they fit.  The rest gets units of its own.
+ */
+static void compile_fit(XtdUnit *u, vaddr entry)
+{
+    u->max_insns = XTD_MAX_INSNS;
+    for (;;) {
+        u->njst = u->jiter = 0;
+        do {
+            compile(u, entry);
+        } while (u->redo);
+        if (!u->overflow || u->n < 2) {
+            break;
+        }
+        u->max_insns = MIN(u->max_insns, u->n) / 2;
+    }
+}
+
 static void compile_unit(XtdUnit *u, vaddr entry)
 {
     u->nexcl = 0;
-    u->njst = u->jiter = 0;
-    do {
-        compile(u, entry);
-    } while (u->redo);
+    compile_fit(u, entry);
 }
 
 #ifdef CONFIG_USER_ONLY
@@ -15248,9 +15270,7 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
     u->nexcl = MIN(nexcl, (int)ARRAY_SIZE(u->excl));
     memcpy(u->excl, excl, u->nexcl * sizeof(vaddr));
     xtd_unit_join = is_join;
-    do {
-        compile(u, entry);
-    } while (u->redo);
+    compile_fit(u, entry);
     xtd_unit_join = NULL;
     memset(b, 0, sizeof(*b));
     b->why = u->entry_idx < 0 ? "entry" : u->overflow ? "size"
