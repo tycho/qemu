@@ -3017,6 +3017,7 @@ static G_NORETURN void leave_exception(XtThread *t, XtExit *x)
         r->ExceptionCode = STATUS_SINGLE_STEP;
         if (dr6 & 0xf) {
             t->bp_raised = t->env->eip;
+            t->bp_raised_rsp = t->env->regs[R_ESP];
         }
     }
     r->ExceptionAddress = (void *)(uintptr_t)(t->env->eip -
@@ -4151,11 +4152,13 @@ void xt_ec_begin(void)
      * A handler continues past an execute breakpoint with RF, which the
      * packed context can't carry: going on at the last one raised steps
      * past it.  Without RF x86 would raise it again for ever, so nothing
-     * continues there without meaning to go on.
+     * continues there without meaning to go on.  One that goes on
+     * elsewhere, with the stack back where it was, has handled it: the next
+     * time there is a new one.  Below that, a handler is still running.
      */
-    if (t->bp_raised && c.Rip == t->bp_raised) {
+    if (t->bp_raised && c.Rsp >= t->bp_raised_rsp) {
+        t->bp_skip |= c.Rip == t->bp_raised;
         t->bp_raised = 0;
-        t->bp_skip = true;
     }
     if (xt_ec_ymm(t)) {
         xt_ec_import_ymm(t, w);

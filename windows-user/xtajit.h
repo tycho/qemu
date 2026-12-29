@@ -240,6 +240,7 @@ typedef struct XtThread {
     vaddr direct_seen;      /* ec_foreign_pc: a RIP the engine routes */
 #ifdef TARGET_X86_64
     vaddr bp_raised;        /* the last breakpoint raised (xt_ec_begin) */
+    vaddr bp_raised_rsp;    /* RSP there */
     uint64_t dr[4], dr7;    /* DR0-DR3 and DR7 as last set */
 #endif
     XtEvent *ring;          /* RING_SIZE of them, a power of two */
