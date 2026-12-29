@@ -375,6 +375,12 @@ static inline uint32_t a64_ldst_u(int size, bool load, int rt, int rn,
            ((off >> size) << 10) | (rn << 5) | rt;
 }
 
+/* UMAX Xd, Xn, Xm (CSSC) */
+static inline uint32_t a64_umax(int rd, int rn, int rm)
+{
+    return 0x9ac06400 | (rm << 16) | (rn << 5) | rd;
+}
+
 /* MRS Xt, CNTVCT_EL0 */
 static inline uint32_t a64_mrs_cntvct(int rt)
 {
