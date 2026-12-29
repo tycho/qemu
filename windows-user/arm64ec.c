@@ -1970,12 +1970,12 @@ static NTSTATUS ec_thread_term(HANDLE thread, LONG code, XtGate *me,
         tid = ec_thread_id(own);
     }
     if (tid == GetCurrentThreadId()) {
-        NtClose(own);
+        xt_handle_close(own);
         goto self;
     }
     ec_term_other(own, tid, me, level, popped);
     /* A suspension, if any is left, outlives the handle. */
-    NtClose(own);
+    xt_handle_close(own);
     return STATUS_SUCCESS;
 
 self:

@@ -139,7 +139,7 @@ XTEXPORT void xt_test_state(XtTestState *s)
     s->helper_retaddr = helper_retaddr;
     s->state = t->state;
     s->active = t->active;
-    s->rcu = t->rcu_registered;
+    s->rcu = qatomic_read(&get_ptr_rcu_reader()->ctr) != 0;
     s->busy = t->fault.busy;
     s->flushes = qatomic_read(&tb_ctx.tb_flush_count);
     s->suspensions = t->suspensions;

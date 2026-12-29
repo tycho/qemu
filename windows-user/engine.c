@@ -1481,6 +1481,7 @@ int xt_engine_init(const char *defaults, const char *settings,
         refuse_settings("partrans: not with cacheinj or the duplicate test");
     }
     log_settings(OBJECT(accel));
+    xt_volmeta_init();
     if (tcg_cache_mode) {
         xt_cache_init();
     }

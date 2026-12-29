@@ -3510,6 +3510,11 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page,
                 return;
             }
         }
+        /* Its stores may be plain, by where it is: no other copy's are. */
+        if (xt_volmeta_followed(v->pc)) {
+            xtd_stats.uc_put_image++;
+            return;
+        }
         copy = true;
     } else {
         return;
@@ -5147,16 +5152,10 @@ bool xt_direct_in_exec(CPUState *cs)
     act_inc(&xtd_stats.activations);
     act_inc(&xtd_stats.exec_activations);
     /*
-     * The x64 module's readers stay registered for the thread's life
-     * (t->rcu_reader); the WOW64 module's are registered per acquire.
+     * The readers stay registered for the thread's life (t->rcu_reader).
      */
-#ifdef TARGET_X86_64
     direct_activation(t, cs, env, d, t->rcu_reader,
                       ring_pop_fresh(d, env->eip), true);
-#else
-    direct_activation(t, cs, env, d, get_ptr_rcu_reader(),
-                      ring_pop_fresh(d, env->eip), true);
-#endif
     direct_exec_out(t, env);
     return true;
 }

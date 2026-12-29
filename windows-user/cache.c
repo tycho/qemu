@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "tcg/startup.h"
 #include "tcg/tcg-cache.h"
 #include "tcg/tcg-cache-upkeep.h"
 #include "exec/mmap-lock.h"
@@ -92,13 +93,13 @@ static bool image_read(void *to, uintptr_t from, size_t len)
  * the file header, the optional header up to CheckSum but for ImageBase,
  * which the loader changes, and the section headers in the first page.
  * The data directories are left out: the loader changes them in an ARM64X
- * image.
+ * image.  With x-tso-volmeta=auto, also whether its metadata is trusted.
  */
 static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
 {
     uint8_t dos[64], nt[24 + 68], sec[8][40];
     uint32_t lfanew, at;
-    uint16_t nsec, opt;
+    uint16_t nsec, opt, version;
     uint64_t h = 0xcbf29ce484222325ull;
     bool plus;
 
@@ -114,6 +115,7 @@ static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
     }
     memcpy(&nsec, nt + 4 + 2, 2);
     memcpy(&opt, nt + 4 + 16, 2);
+    memcpy(&version, nt + 24 + 44, 2);  /* MajorImageVersion */
     memcpy(psize, nt + 24 + 56, 4);     /* SizeOfImage */
     plus = nt[24] == 0x0b && nt[25] == 0x02;
     memset(nt + 24 + (plus ? 24 : 28), 0, plus ? 8 : 4);
@@ -128,6 +130,11 @@ static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
             return false;
         }
         h = fnv(h, sec, n * sizeof(sec[0]));
+    }
+    /* What is translated from a trusted file isn't another file's. */
+    if (tcg_tso_volmeta == TCG_VOLMETA_AUTO &&
+        xt_volmeta_trusted(base, version)) {
+        h = fnv(h, "volmeta", 7);
     }
     *id = h;
     return true;
@@ -144,7 +151,7 @@ static uintptr_t main_image(void)
  * it, in upper case (ASCII's): its length in characters, 0 if it can't be
  * told, or -1 if it is longer than MAX.
  */
-static int image_path(uintptr_t base, WCHAR *path, size_t max)
+int xt_image_path_at(uintptr_t base, WCHAR *path, size_t max)
 {
     union {
         UNICODE_STRING us;
@@ -180,7 +187,7 @@ static int image_path(uintptr_t base, WCHAR *path, size_t max)
 uint64_t xt_main_program_id(void)
 {
     WCHAR path[TCG_UPKEEP_PATH / sizeof(WCHAR)];
-    int n = image_path(main_image(), path, ARRAY_SIZE(path));
+    int n = xt_image_path_at(main_image(), path, ARRAY_SIZE(path));
     uint32_t size;
     uint64_t id;
 
@@ -202,7 +209,7 @@ static XtImage *image_find(uintptr_t base)
 }
 
 /*
- * The path (image_path) of the file that the image ID is from, or the main
+ * The path (xt_image_path_at) of the file that the image ID is from, or the main
  * program's for the store of what it generates.
  */
 int xt_image_path(uint64_t id, WCHAR *path, size_t max)
@@ -213,7 +220,7 @@ int xt_image_path(uint64_t id, WCHAR *path, size_t max)
     int n;
 
     if (tcg_cache_tidy_id && id == qatomic_read(&tcg_cache_tidy_id)) {
-        return image_path(main_image(), path, max);
+        return xt_image_path_at(main_image(), path, max);
     }
     qemu_spin_lock(&cat_lock);
     for (size_t i = 0; i < n_images && !base; i++) {
@@ -223,7 +230,7 @@ int xt_image_path(uint64_t id, WCHAR *path, size_t max)
     if (!base) {
         return 0;
     }
-    n = image_path(base, path, max);
+    n = xt_image_path_at(base, path, max);
     /* Not if another image has taken its place. */
     return image_identity(base, &is, &size) && is == id ? n : 0;
 }
@@ -526,7 +533,8 @@ void xt_cache_init(void)
 
 /*
  * A memory notification reached [START, LAST]: the regions it overlaps
- * go, and on a free or an unmap (kinds 3 and 5) the images based there
+ * go, and before a free or an unmap (kinds 3 and 5) and after a map (4),
+ * since another thread may have asked in between, the images based there
  * with all their regions.  Called with mmap_lock held.
  */
 void xt_cache_forget(int kind, vaddr start, vaddr last)
@@ -537,7 +545,7 @@ void xt_cache_forget(int kind, vaddr start, vaddr last)
         return;
     }
     regions_drop(start, last, NULL);
-    if (kind != 3 && kind != 5) {
+    if (kind != 3 && kind != 4 && kind != 5) {
         qemu_spin_unlock(&cat_lock);
         return;
     }

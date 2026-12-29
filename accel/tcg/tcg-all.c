@@ -132,6 +132,9 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-zext32", "on" },
         /* A store-free loop checks its code every 64th iteration. */
         { "x-smc-loop", "64" },
+#ifdef _WIN32
+        { "x-tso-volmeta", "auto" },
+#endif
 #ifndef _WIN32
         /*
          * Self-modifying code found by checksums, and EFLAGS at a guest
@@ -1122,6 +1125,30 @@ static void tcg_set_tso_stack(Object *obj, bool value, Error **errp)
     tcg_tso_stack = value;
 }
 
+static char *tcg_get_tso_volmeta(Object *obj, Error **errp)
+{
+    static const char *const names[] = { "off", "on", "auto" };
+
+    return g_strdup(names[tcg_tso_volmeta]);
+}
+
+static void tcg_set_tso_volmeta(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "off")) {
+        tcg_tso_volmeta = TCG_VOLMETA_OFF;
+        return;
+    }
+    if (strcmp(value, "on") && strcmp(value, "auto")) {
+        error_setg(errp, "Invalid 'x-tso-volmeta' value: %s", value);
+        return;
+    }
+#if defined(CONFIG_USER_ONLY) && defined(_WIN32)
+    tcg_tso_volmeta = *value == 'o' ? TCG_VOLMETA_ON : TCG_VOLMETA_AUTO;
+#else
+    error_setg(errp, "x-tso-volmeta is for Windows guests' modules");
+#endif
+}
+
 static char *tcg_get_tso_vec(Object *obj, Error **errp)
 {
     return g_strdup(tcg_tso_vec_atomic ? "atomic" :
@@ -1979,6 +2006,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-tso-stack",
         "qemu-user: guest accesses to the thread's own stack (x86: RSP-based, "
         "push/pop/call/ret) get no memory-order constraint");
+
+    object_class_property_add_str(oc, "x-tso-volmeta", tcg_get_tso_volmeta,
+                                  tcg_set_tso_volmeta);
+    object_class_property_set_description(oc, "x-tso-volmeta",
+        "Windows modules: stores that an image's volatile metadata covers and "
+        "doesn't list get no memory-order constraint: off, on (every image "
+        "that has it), auto (graphics drivers' and Windows' own DLLs)");
 
     object_class_property_add_bool(oc, "x-simd", tcg_get_simd, tcg_set_simd);
     object_class_property_set_description(oc, "x-simd",
