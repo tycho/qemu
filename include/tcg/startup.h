@@ -91,11 +91,14 @@ extern bool tcg_tso_stack;
 /*
  * Windows modules: which images' volatile metadata is followed (accel
  * property x-tso-volmeta).  tcg_store_unordered, if set, says whether the
- * stores of the guest instruction at PC get no memory-order constraint.
+ * stores of the guest instruction at PC get no memory-order constraint;
+ * tcg_nop_barrier, whether the one-byte NOP at PC stands for a compiler
+ * barrier, across which stores keep their order.
  */
 enum { TCG_VOLMETA_OFF, TCG_VOLMETA_ON, TCG_VOLMETA_AUTO };
 extern int tcg_tso_volmeta;
 extern bool (*tcg_store_unordered)(vaddr pc);
+extern bool (*tcg_nop_barrier)(vaddr pc);
 
 /*
  * With TCG_TSO_ACQREL, a promoted load (MO_ACQ_REL_CROSS) is a plain load

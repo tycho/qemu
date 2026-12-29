@@ -906,8 +906,8 @@ void xt_volmeta_init(void);
 void xt_volmeta_forget(vaddr start, vaddr last);
 /* Whether PC is in an image whose table is followed. */
 bool xt_volmeta_followed(vaddr pc);
-/* Whether the image at BASE, of this major image version, is trusted. */
-bool xt_volmeta_trusted(uintptr_t base, uint32_t image_version);
+/* Identifies the table followed for the image at BASE; 0 if none is. */
+uint64_t xt_volmeta_id(uintptr_t base);
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);

@@ -5087,6 +5087,18 @@ static void gen_MOV(DisasContext *s, X86DecodedInsn *decode)
 }
 #define gen_NOP gen_MOV
 
+/* What a compiler barrier leaves: with x-tso-volmeta, stores may need it. */
+static void gen_NOP90(DisasContext *s, X86DecodedInsn *decode)
+{
+#ifdef CONFIG_USER_ONLY
+    if (tcg_nop_barrier && tcg_tso_mode == TCG_TSO_ACQREL &&
+        s->pc == s->base.pc_next + 1 &&
+        tcg_nop_barrier(tcg_ctx->insn_pc)) {
+        tcg_gen_mb(TCG_MO_ST_ST | TCG_BAR_SC);
+    }
+#endif
+}
+
 static void gen_MASKMOV(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_lea_v_seg(s, cpu_regs[R_EDI], R_DS, s->override);
@@ -9074,7 +9086,8 @@ static void gen_XSAVES(DisasContext *s, X86DecodedInsn *decode)
  */
 static bool cox_keeps(X86GenFunc gen)
 {
-    return gen == gen_MOV || gen == gen_LEA || gen == gen_PUSH ||
+    return gen == gen_MOV || gen == gen_NOP90 ||
+           gen == gen_LEA || gen == gen_PUSH ||
            gen == gen_POP || gen == gen_XCHG || gen == gen_CBW ||
            gen == gen_CWD || gen == gen_NOT || gen == gen_NEG ||
            gen == gen_ADD || gen == gen_ADC || gen == gen_SUB ||

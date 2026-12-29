@@ -93,14 +93,14 @@ static bool image_read(void *to, uintptr_t from, size_t len)
  * the file header, the optional header up to CheckSum but for ImageBase,
  * which the loader changes, and the section headers in the first page.
  * The data directories are left out: the loader changes them in an ARM64X
- * image.  With x-tso-volmeta=auto, also whether its metadata is trusted.
+ * image.  Also from the volatile metadata, if that is followed.
  */
 static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
 {
     uint8_t dos[64], nt[24 + 68], sec[8][40];
     uint32_t lfanew, at;
-    uint16_t nsec, opt, version;
-    uint64_t h = 0xcbf29ce484222325ull;
+    uint16_t nsec, opt;
+    uint64_t h = 0xcbf29ce484222325ull, meta;
     bool plus;
 
     if (!image_read(dos, base, sizeof(dos))) {
@@ -115,7 +115,6 @@ static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
     }
     memcpy(&nsec, nt + 4 + 2, 2);
     memcpy(&opt, nt + 4 + 16, 2);
-    memcpy(&version, nt + 24 + 44, 2);  /* MajorImageVersion */
     memcpy(psize, nt + 24 + 56, 4);     /* SizeOfImage */
     plus = nt[24] == 0x0b && nt[25] == 0x02;
     memset(nt + 24 + (plus ? 24 : 28), 0, plus ? 8 : 4);
@@ -131,10 +130,10 @@ static bool image_identity(uintptr_t base, uint64_t *id, uint32_t *psize)
         }
         h = fnv(h, sec, n * sizeof(sec[0]));
     }
-    /* What is translated from a trusted file isn't another file's. */
-    if (tcg_tso_volmeta == TCG_VOLMETA_AUTO &&
-        xt_volmeta_trusted(base, version)) {
-        h = fnv(h, "volmeta", 7);
+    /* Which of its stores are plain. */
+    meta = xt_volmeta_id(base);
+    if (meta) {
+        h = fnv(h, &meta, sizeof(meta));
     }
     *id = h;
     return true;

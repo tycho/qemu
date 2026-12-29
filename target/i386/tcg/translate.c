@@ -5666,6 +5666,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_XCHG, XTD_XCHG }, { gen_INT, XTD_INT },
         { gen_LFENCE, XTD_LFENCE },
         { gen_SFENCE, XTD_SFENCE }, { gen_MFENCE, XTD_MFENCE },
+        { gen_NOP90, XTD_NOP },
         { gen_PAUSE, XTD_PAUSE },
         { gen_STMXCSR, XTD_STMXCSR }, { gen_LDMXCSR, XTD_LDMXCSR },
         { gen_PAVGB, XTD_PAVGB }, { gen_PAVGW, XTD_PAVGW },

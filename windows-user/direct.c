@@ -3505,15 +3505,11 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page,
     } else if (v->moves && tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
         for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi;
              p += TARGET_PAGE_SIZE) {
-            if (!page_eligible(p)) {
+            /* Stores may be plain by where they are: no other copy's are. */
+            if (!page_eligible(p) || xt_volmeta_followed(p)) {
                 xtd_stats.uc_put_image++;
                 return;
             }
-        }
-        /* Its stores may be plain, by where it is: no other copy's are. */
-        if (xt_volmeta_followed(v->pc)) {
-            xtd_stats.uc_put_image++;
-            return;
         }
         copy = true;
     } else {

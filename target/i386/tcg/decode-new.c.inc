@@ -1764,7 +1764,7 @@ static void decode_group11(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
 static void decode_90(DisasContext *s, CPUX86State *env, X86OpEntry *entry, uint8_t *b)
 {
     static X86OpEntry pause = X86_OP_ENTRY0(PAUSE, svm(PAUSE));
-    static X86OpEntry nop = X86_OP_ENTRY0(NOP);
+    static X86OpEntry nop = X86_OP_ENTRY0(NOP90);
     static X86OpEntry xchg_ax = X86_OP_ENTRY2(XCHG, 0,v, LoBits,v);
 
     if (REX_B(s)) {
