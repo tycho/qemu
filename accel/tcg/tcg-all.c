@@ -2001,7 +2001,9 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-tso-volmeta",
         "Windows modules: stores that an image's volatile metadata covers and "
         "doesn't list get no memory-order constraint: off, on (every image "
-        "that has it), auto (graphics drivers' and Windows' own DLLs)");
+        "that has it), auto (every image; fully for graphics drivers' and "
+        "Windows' own DLLs, others' stores also stay in order across what "
+        "may be a compiler barrier)");
 
     object_class_property_add_bool(oc, "x-simd", tcg_get_simd, tcg_set_simd);
     object_class_property_set_description(oc, "x-simd",

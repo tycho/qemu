@@ -14410,6 +14410,15 @@ static bool lower_nop(XtdUnit *u, XtdInsn *in)
     int reg = (in->ds.modrm >> 3) & 7, base, off, prfop;
     bool ordered;
 
+    if (in->len == 1 && tcg_nop_barrier && tcg_nop_barrier(in->pc)) {
+        /*
+         * A compiler barrier: every store before it stays before every one
+         * after it, which a store-release for the next would do for that
+         * one alone.  Loads are ordered as they are.
+         */
+        emit(u, 0xd5033abf);                    /* DMB ISHST */
+        return true;
+    }
     if (!in->d.op[0].has_ea || dt_off("prfm") || in->ds.aflag != MO_64 ||
         (in->ds.override >= 0 && in->ds.override != R_GS)) {
         return true;
