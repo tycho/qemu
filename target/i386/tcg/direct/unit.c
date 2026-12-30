@@ -3571,6 +3571,29 @@ static void record_replay(XtdUnit *u)
     }
 }
 
+/*
+ * A guest load or store that keeps its place among the thread's others:
+ * LDAPR or STLR, or their forms with an offset; plain with x-tso=none.
+ */
+static uint32_t ordered_ldst(int size, bool ld, int rt, int base, int off)
+{
+    if (tcg_tso_mode == TCG_TSO_NONE) {
+        return a64_ldur(size, ld, rt, base, off);
+    }
+    if (off) {
+        return a64_ldapur(size, ld, rt, base, off);
+    }
+    return ld ? a64_ldapr(size, rt, base) : a64_stlr(size, rt, base);
+}
+
+/* A barrier (DMB) for the same order, which x-tso=none leaves out. */
+static void order_barrier(XtdUnit *u, uint32_t dmb)
+{
+    if (tcg_tso_mode != TCG_TSO_NONE) {
+        emit(u, dmb);
+    }
+}
+
 /* A guest load of SIZE (log2) into RT, zero-extended. */
 static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
 {
@@ -3581,13 +3604,8 @@ static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
         return NO(u);
     }
     record(u);
-    if (!ordered) {
-        emit(u, ldst(size, true, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, true, rt, base, off));
-    } else {
-        emit(u, a64_ldapr(size, rt, base));
-    }
+    emit(u, ordered ? ordered_ldst(size, true, rt, base, off)
+                    : ldst(size, true, rt, base, off));
     return true;
 }
 
@@ -3601,6 +3619,7 @@ static bool load_sx(XtdUnit *u, const XtdInsn *in, int size, int rt, bool sf)
     if (!address(u, in, &base, &off, &ordered)) {
         return NO(u);
     }
+    ordered &= tcg_tso_mode != TCG_TSO_NONE;
     record(u);
     /* LDURS* / LDAPURS* (FEAT_LRCPC2; LDAPR has no signed form) */
     emit(u, (ordered ? 0x19000000 : 0x38000000) | ((uint32_t)size << 30) |
@@ -3624,13 +3643,8 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
     }
     ordered &= !plain;
     record(u);
-    if (!ordered) {
-        emit(u, ldst(size, false, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, false, rt, base, off));
-    } else {
-        emit(u, a64_stlr(size, rt, base));
-    }
+    emit(u, ordered ? ordered_ldst(size, false, rt, base, off)
+                    : ldst(size, false, rt, base, off));
     return true;
 }
 
@@ -5819,7 +5833,7 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
     }
     if (bt) {
         record(u);
-        emit(u, a64_ldapr(ot, XTD_T3, base));
+        emit(u, ordered_ldst(ot, true, XTD_T3, base, 0));
     } else {
         if (bimm) {
             emit(u, a64_movw(2, sf, XTD_T2, 1u << (bit & 15), bit >> 4));
@@ -5831,12 +5845,12 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
         if (in->ds.prefix & PREFIX_LOCK) {
             emit(u, a64_ldopal(ot, lse[in->op], XTD_T2, XTD_T3, base));
         } else {
-            emit(u, a64_ldapr(ot, XTD_T3, base));
+            emit(u, ordered_ldst(ot, true, XTD_T3, base, 0));
             emit(u, in->op == XTD_BTR
                     ? a64_bic(sf, XTD_T2, XTD_T3, XTD_T2)
                     : a64_logic_r(lop, sf, XTD_T2, XTD_T3, XTD_T2));
             record(u);
-            emit(u, a64_stlr(ot, XTD_T2, base));
+            emit(u, ordered_ldst(ot, false, XTD_T2, base, 0));
         }
     }
     if (in->flive & F_C) {
@@ -7168,13 +7182,8 @@ static void x87_ldst(XtdUnit *u, int size, bool ld, int rt, int base, int off,
                      bool ordered)
 {
     record(u);
-    if (!ordered) {
-        emit(u, ldst(size, ld, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, ld, rt, base, off));
-    } else {
-        emit(u, ld ? a64_ldapr(size, rt, base) : a64_stlr(size, rt, base));
-    }
+    emit(u, ordered ? ordered_ldst(size, ld, rt, base, off)
+                    : ldst(size, ld, rt, base, off));
 }
 
 /*
@@ -7199,6 +7208,7 @@ static bool x87_access(XtdUnit *u, const XtdInsn *in, int size, bool ld,
     if (sx) {
         /* LDURSH / LDAPURSH (FEAT_LRCPC2) into W */
         record(u);
+        ordered &= tcg_tso_mode != TCG_TSO_NONE;
         emit(u, (ordered ? 0x19000000 : 0x38000000) | (1u << 30) |
                 (3u << 22) | ((off & 0x1ff) << 12) | (base << 5) | XTD_T2);
     } else {
@@ -8425,13 +8435,13 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
     if (!is_rep(in)) {
         record(u);
-        emit(u, a64_stlr(size, ax, di));
+        emit(u, ordered_ldst(size, false, ax, di, 0));
         emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
         return true;
     }
     done = u->nc;
     emit(u, a64_cb(false, true, cx, 0));
-    emit(u, 0xd5033abf);                        /* DMB ISHST */
+    order_barrier(u, 0xd5033abf);               /* DMB ISHST */
     top = u->nc;
     s = add_stub(in->pc, u->c_normal, true);
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
@@ -8499,7 +8509,7 @@ static int movs_bulk(XtdUnit *u, XtdInsn *in, int size)
     emit(u, a64_lsr_i(sf, XTD_T2, XTD_T2, 7));
     apart = u->nc;
     emit(u, 0);
-    emit(u, 0xd5033bbf);                        /* DMB ISH */
+    order_barrier(u, 0xd5033bbf);               /* DMB ISH */
     top = u->nc;
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
                      (int)(offsetof(CPUState, neg.icount_decr.u32) -
@@ -8518,7 +8528,7 @@ static int movs_bulk(XtdUnit *u, XtdInsn *in, int size)
     emit(u, a64_lsr_i(sf, XTD_T2, cx, 6 - size));
     emit(u, a64_cb(true, sf, XTD_T2, 4 * (top - u->nc)));
     u->code[poll] = a64_tbnz(XTD_T1, 31, 4 * (u->nc - poll));
-    emit(u, 0xd50339bf);                        /* DMB ISHLD */
+    order_barrier(u, 0xd50339bf);               /* DMB ISHLD */
     done = u->nc;
     emit(u, 0);
     u->code[few] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - few));
@@ -8563,9 +8573,9 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
     if (!is_rep(in)) {
         record(u);
-        emit(u, a64_ldapr(size, XTD_T2, si));
+        emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
         record(u);
-        emit(u, a64_stlr(size, XTD_T2, di));
+        emit(u, ordered_ldst(size, false, XTD_T2, di, 0));
         emit(u, a64_addsub_i(0, sf, si, si, 1 << size, false));
         emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
         return true;
@@ -8583,9 +8593,9 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     add_fix(u, 2, -1, s, -1);
     emit(u, a64_tbnz(XTD_T1, 31, 0));
     record(u);
-    emit(u, a64_ldapr(size, XTD_T2, si));
+    emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
     record(u);
-    emit(u, a64_stlr(size, XTD_T2, di));
+    emit(u, ordered_ldst(size, false, XTD_T2, di, 0));
     emit(u, a64_addsub_i(0, sf, si, si, 1 << size, false));
     emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
     emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
@@ -8612,7 +8622,7 @@ static bool lower_xlat(XtdUnit *u, XtdInsn *in)
     emit(u, a64_addsub_x(0, !u->c32, XTD_T0, xtd_gpr[R_EBX], xtd_gpr[R_EAX],
                          0 /* UXTB */));
     record(u);
-    emit(u, a64_ldapr(MO_8, XTD_T2, XTD_T0));
+    emit(u, ordered_ldst(MO_8, true, XTD_T2, XTD_T0, 0));
     return write_reg(u, in, R_EAX, MO_8, XTD_T2);
 }
 
@@ -8633,7 +8643,7 @@ static bool lower_lods(XtdUnit *u, XtdInsn *in)
                        offsetof(CPUX86State, df)));
     self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
     record(u);
-    emit(u, a64_ldapr(size, XTD_T2, si));
+    emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
     emit(u, a64_addsub_i(0, !u->c32, si, si, 1 << size, false));
     return write_reg(u, in, R_EAX, size, XTD_T2);
 }
@@ -14998,7 +15008,7 @@ static bool lower_nop(XtdUnit *u, XtdInsn *in)
          * after it, which a store-release for the next would do for that
          * one alone.  Loads are ordered as they are.
          */
-        emit(u, 0xd5033abf);                    /* DMB ISHST */
+        order_barrier(u, 0xd5033abf);           /* DMB ISHST */
         return true;
     }
     if (!in->d.op[0].has_ea || dt_off("prfm") || in->ds.aflag != MO_64 ||
