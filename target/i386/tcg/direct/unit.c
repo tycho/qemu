@@ -1428,6 +1428,12 @@ static void flag_effects(XtdInsn *in)
     case XTD_SAHF:
         in->fdef = F_ALL & ~F_O;
         break;
+    case XTD_CLC: case XTD_STC:
+        in->fdef = F_C;
+        break;
+    case XTD_CMC:
+        in->fdef = in->fuse = F_C;
+        break;
     case XTD_CMPXCHG8B:
         in->fdef = F_Z;
         break;
@@ -2140,7 +2146,8 @@ static bool may_leave(const XtdInsn *in)
     return in->op == XTD_DIV || in->op == XTD_IDIV ||
            in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ ||
            in->op == XTD_LDMXCSR || in->op == XTD_STOS || in->op == XTD_WAIT ||
-           in->op == XTD_MOVS || (in->op == XTD_X87 && x87_leaves(in));
+           in->op == XTD_MOVS || in->op == XTD_LODS ||
+           (in->op == XTD_X87 && x87_leaves(in));
 }
 
 /* The code xtd_may_leave_at decodes. */
@@ -2216,6 +2223,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return 1u << R_ECX;
     case XTD_LAHF:
         return 1u << R_EAX;
+    case XTD_LODS:
+        return 1u << R_EAX | 1u << R_ESI;
     case XTD_MOVS:
         return 1u << R_ESI | 1u << R_EDI | (is_rep(in) ? 1u << R_ECX : 0);
     case XTD_CMPXCHG8B:
@@ -2296,7 +2305,7 @@ static bool may_fault(const XtdInsn *in)
         return false;
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_STOS: case XTD_LEAVE: case XTD_MOVS:
-    case XTD_XLAT:
+    case XTD_XLAT: case XTD_LODS:
         return true;
     default:
         for (int k = 0; k < 3; k++) {
@@ -2429,7 +2438,7 @@ static bool vroot(const XtdInsn *in)
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_JMPM: case XTD_DIV: case XTD_IDIV:
     case XTD_STOS: case XTD_LEAVE: case XTD_WAIT: case XTD_MOVS:
-    case XTD_XLAT:
+    case XTD_XLAT: case XTD_LODS:
         return true;
     case XTD_X87:       /* its helpers' calls */
         return true;
@@ -8252,6 +8261,48 @@ static bool lower_xlat(XtdUnit *u, XtdInsn *in)
     record(u);
     emit(u, a64_ldapr(MO_8, XTD_T2, XTD_T0));
     return write_reg(u, in, R_EAX, MO_8, XTD_T2);
+}
+
+/*
+ * LODS: rAX's low bytes from [RSI], then RSI advanced, as a lone MOVS (its
+ * ordered load, its addressing, DF set left to TCG).  REP LODS is TCG's.
+ */
+static bool lower_lods(XtdUnit *u, XtdInsn *in)
+{
+    int size = in->d.b & 1 ? in->ds.dflag : MO_8, si = xtd_gpr[R_ESI];
+
+    if (in->ds.aflag != (u->c32 ? MO_32 : MO_64) ||
+        in->ds.override == R_FS || in->ds.override == R_GS ||
+        (in->ds.prefix & (PREFIX_REPZ | PREFIX_REPNZ)) || dt_off("lods")) {
+        return NO(u);
+    }
+    emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, df)));
+    self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
+    record(u);
+    emit(u, a64_ldapr(size, XTD_T2, si));
+    emit(u, a64_addsub_i(0, !u->c32, si, si, 1 << size, false));
+    return write_reg(u, in, R_EAX, size, XTD_T2);
+}
+
+/*
+ * CLC, STC and CMC: the host's carry cleared, in the polarity that makes it
+ * CF 0 or 1, or its polarity turned; any recipe materialized first, for the
+ * other flags.  Nothing if CF is dead after it.
+ */
+static bool lower_carry(XtdUnit *u, XtdInsn *in)
+{
+    if (!(in->flive & F_C)) {
+        return true;
+    }
+    materialize(u);
+    if (in->op == XTD_CMC) {
+        u->c_normal = !u->c_normal;
+        return true;
+    }
+    emit(u, a64_rmif(A64_ZR, 63, 2));
+    u->c_normal = in->op == XTD_CLC;
+    return true;
 }
 
 /*
@@ -14554,7 +14605,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_BLSR] = "bls", [XTD_BLSMSK] = "bls", [XTD_BLSI] = "bls",
         [XTD_SHLX] = "shx", [XTD_SHRX] = "shx", [XTD_SARX] = "shx",
         [XTD_MULX] = "mulx", [XTD_ADCX] = "adcox", [XTD_ADOX] = "adcox",
-        [XTD_CRC32] = "crc32",
+        [XTD_CRC32] = "crc32", [XTD_CLC] = "cmc",
+        [XTD_STC] = "cmc", [XTD_CMC] = "cmc",
     };
 
     if (in->op < ARRAY_SIZE(off_name) && off_name[in->op] &&
@@ -14745,6 +14797,10 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_movs(u, in);
     case XTD_XLAT:
         return lower_xlat(u, in);
+    case XTD_LODS:
+        return lower_lods(u, in);
+    case XTD_CLC: case XTD_STC: case XTD_CMC:
+        return lower_carry(u, in);
     case XTD_SAHF:
         return lower_sahf(u, in);
     case XTD_WAIT:
@@ -16661,6 +16717,8 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
         return cnt ? undef & ~(F_C | F_O) : undef;
     case XTD_RCL: case XTD_RCR:
         return undef & ~(F_C | F_O);
+    case XTD_CLC: case XTD_STC: case XTD_CMC:
+        return undef & ~F_C;
     case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST: case XTD_BEXTR:
     case XTD_ANDN:
         return F_A;
@@ -16944,6 +17002,14 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
                ? RUN_CROSS : RUN_OK;
     }
 
+    if (in->op == XTD_LODS) {
+        a = env->regs[R_ESI];
+        if (a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16) {
+            return RUN_OOB;
+        }
+        return (a & 15) + (1u << (in->d.b & 1 ? in->ds.dflag : MO_8)) > 16
+               ? RUN_CROSS : RUN_OK;
+    }
     if (in->op == XTD_XLAT) {
         a = xlat_ea(env);
         return a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16 ? RUN_OOB
@@ -17145,6 +17211,11 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         return;
     }
 
+    if (in->op == XTD_LODS) {
+        src_mem(&xtd_src[R_EAX], env->regs[R_ESI],
+                1 << (in->d.b & 1 ? in->ds.dflag : MO_8));
+        return;     /* the pointer still what it was */
+    }
     if (in->op == XTD_XLAT) {
         src_mem(&xtd_src[R_EAX], xlat_ea(env), 1);
         return;
@@ -17265,6 +17336,10 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
 
         base = esi - XTD_SCR >= XTD_SCR_SIZE - 4096 ||
                (esi & ((1u << sz) - 1)) ? R_ESI : R_EDI;
+        index = -1;
+    }
+    if (in->op == XTD_LODS) {
+        base = R_ESI;
         index = -1;
     }
     if (in->op == XTD_XLAT) {
