@@ -191,7 +191,7 @@ xt_check_call:
 #define T_CO_FLUSH      0x6d8
 #define CS_HOST_FP      0x208   /* host_fp_guest, then host_fp_suspended */
 #define CS_SSTEP        0xe4
-#define CS_BREAKPOINTS  0x280
+#define CS_TCG_CFLAGS   0x2f8
 #define CS_CAN_DO_IO    0x4344
 #define R_WAITING       0x04
 #define AREA_RECORD     0x30    /* EmulatorData[0] */
@@ -854,7 +854,8 @@ xt_ec_entry_tail:
     ldr     x10, [x10, :lo12:xt_work_head]
     ldar    w10, [x10]
     adrp    x11, xt_work_busy
-    ldr     w11, [x11, :lo12:xt_work_busy]
+    add     x11, x11, :lo12:xt_work_busy
+    ldar    w11, [x11]
     orr     w10, w10, w11
     ldr     w11, [x16]
     orr     w10, w10, w11, lsr #31
@@ -1260,7 +1261,7 @@ xt_ec_fast_resume:
  * fault continuation, one-shot cflags, a request), the FP state not the
  * default (held, MXCSR's control default, native code's mode QEMU's
  * too: env->host_fpcr_native), the segments not as an
- * entry loads them, single stepping or a breakpoint, or no landing on
+ * entry loads them, single stepping or CF_BP_CHECK, or no landing on
  * the return stack's top (x28, in the ring the C departure found, fr_lo
  * and fr_hi: 0 before).  Scratch: x0-x7, x16, x17 and x30.  Then
  * ec_callout's bookkeeping and ec_fast_frame's, the release (the RCU read
@@ -1319,7 +1320,8 @@ xt_ec_fast_depart:
     ldr     w17, [x5, #CS_SSTEP]
     and     w17, w17, #1                /* SSTEP_ENABLE */
     orr     x16, x16, x17
-    ldr     x17, [x5, #CS_BREAKPOINTS]
+    ldr     w17, [x5, #CS_TCG_CFLAGS]
+    and     w17, w17, #0x100000         /* CF_BP_CHECK */
     orr     x16, x16, x17
     /* The segments as an entry loads them (xt_ec_segs_loaded). */
     add     x2, x19, #E_SEGS
@@ -1582,7 +1584,8 @@ xt_ec_fast_depart:
     ldr     w11, [x15, #CS_SSTEP]
     and     w11, w11, #1                /* SSTEP_ENABLE */
     orr     x16, x16, x11
-    ldr     x11, [x15, #CS_BREAKPOINTS]
+    ldr     w11, [x15, #CS_TCG_CFLAGS]
+    and     w11, w11, #0x100000         /* CF_BP_CHECK */
     orr     x16, x16, x11
     /* The segments as an entry loads them (xt_ec_segs_loaded). */
     add     x12, x28, #E_SEGS
@@ -1628,7 +1631,7 @@ xt_ec_fast_depart:
  * isn't read); xtd_out_fast (xtd_fast and xt_ec_fast_asm, no test
  * injection); none of ec_callout's declines (a frame kept, a fault
  * continuation, a one-shot cflags, a request); the host FP state held;
- * no single step or breakpoint; the segments as an entry loads them; the
+ * no single step or CF_BP_CHECK; the segments as an entry loads them; the
  * thread's RCU reader registered; the ring's top a call's entry (a key).
  * Else
  * xtd_mod_exit, nothing changed: the checks leave NZCV, x9 and x24 alone,

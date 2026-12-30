@@ -283,11 +283,22 @@ void tcg_cflags_set(CPUState *cpu, uint32_t flags);
  *
  * For user mode where the guest sets breakpoints itself
  * (gdb_may_set_breakpoints() is false).  Called by @cpu's own thread,
- * outside generated code.  While @cpu has any, it runs translations of its
- * own (CF_BP_CHECK), which enter each page through a TB lookup, and so
- * check_for_breakpoints(); CPUs without breakpoints aren't affected.
+ * outside generated code.  The pages of @cpu's breakpoints join those that
+ * code on other pages enters only through a TB lookup, and so
+ * check_for_breakpoints() (tcg_breakpoint_page()).  Once there is no room
+ * for more, a CPU with a breakpoint elsewhere runs translations of its own
+ * (CF_BP_CHECK), which enter every page so.
  */
 void tcg_breakpoints_changed(CPUState *cpu);
+#ifdef CONFIG_USER_ONLY
+/*
+ * tcg_breakpoint_page() - whether a CPU set a breakpoint in @addr's page
+ *
+ * Once a page is one, it stays one, for all CPUs.  No TB on another page
+ * links to one there or contains code of the page.
+ */
+bool tcg_breakpoint_page(vaddr addr);
+#endif
 
 #ifdef CONFIG_USER_ONLY
 /* TranslationBlock.pt_state */

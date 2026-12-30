@@ -378,6 +378,9 @@ bool xt_run_handled(XtThread *t, int trapnr)
 
     switch (trapnr) {
     case EXCP_INTERRUPT:
+        if (qatomic_read(&xt_track_sampling)) {
+            xt_track_sample(t, env->eip);
+        }
         return true;
     case EXCP_ATOMIC:
         xt_event(t, XT_EV_ATOMIC, 0, env->eip);

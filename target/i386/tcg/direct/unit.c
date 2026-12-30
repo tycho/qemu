@@ -6002,7 +6002,7 @@ static bool lower_adc(XtdUnit *u, XtdInsn *in)
 }
 
 /*
- * ROL/ROR of an 8- or 16-bit register by an immediate, as TCG does it: the
+ * ROL/ROR of an 8- or 16-bit operand by an immediate, as TCG does it: the
  * value replicated to 32 bits and rotated there; CF and OF as lower_rot's.
  */
 static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
@@ -6011,16 +6011,16 @@ static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
     unsigned w = 8 << ot;
     unsigned cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
                    : in->d.immediate & 31;
-    bool rol = in->op == XTD_ROL;
+    bool rol = in->op == XTD_ROL, mem = in->d.op[0].has_ea;
     uint8_t live = in->flive & in->fdef;
     int r;
     uint32_t enc = 0;
 
-    if (cnt == 0) {
-        return true;
-    }
     if (!rmw_src(u, in, ot, &r)) {
         return false;
+    }
+    if (cnt == 0) {
+        return !mem || store(u, in, ot, r);
     }
     if (r != XTD_T1) {
         a64_limm(w == 8 ? 0xff : 0xffff, false, &enc);
@@ -6031,6 +6031,9 @@ static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
         emit(u, a64_logic_rs(1, false, XTD_T1, XTD_T1, XTD_T1, A64_LSL, 16));
     }
     emit(u, a64_ror_i(false, XTD_T2, XTD_T1, rol ? (32 - cnt) & 31 : cnt));
+    if (mem && !store(u, in, ot, XTD_T2)) {
+        return false;
+    }
     if (live & F_C) {
         emit(u, a64_rmif(XTD_T2, rol ? 63 : 30, 2));
         u->c_normal = true;
@@ -6039,15 +6042,17 @@ static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
         emit(u, a64_logic_r(2, false, XTD_T3, XTD_T1, XTD_T2));
         emit(u, a64_rmif(XTD_T3, w - 1, 1));
     }
-    return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
+    return mem || write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
 }
 
 /*
- * ROL/ROR, 32 and 64 bits, of a register: the result into T2, then CF and
- * OF by RMIF as TCG computes them for any nonzero count (CF ROL's bit 0 or
- * ROR's MSB, OF the MSB of the source XOR the result); SF, ZF, PF and AF
- * kept.  By CL, a zero count changes no flag: they are computed past a CBZ
- * on the masked count, in the carry's polarity there.
+ * ROL/ROR, 32 and 64 bits: the result into T2, then CF and OF by RMIF as
+ * TCG computes them for any nonzero count (CF ROL's bit 0 or ROR's MSB, OF
+ * the MSB of the source XOR the result); SF, ZF, PF and AF kept.  By CL, a
+ * zero count changes no flag: they are computed past a CBZ on the masked
+ * count, in the carry's polarity there.  A memory operand's result is
+ * stored before any flag is written, as lower_incdec's; by a zero count too,
+ * as x86 does.
  */
 static bool lower_rot(XtdUnit *u, XtdInsn *in)
 {
@@ -6058,31 +6063,39 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
     unsigned cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
                    : in->d.immediate & (w - 1);
     uint8_t live = in->flive & in->fdef;
-    bool pol = u->c_normal;
+    bool pol = u->c_normal, mem = in->d.op[0].has_ea;
     int r, res, cx = xtd_gpr[R_ECX], skip = -1;
 
-    if (ot < MO_32 && !var && !in->d.op[0].has_ea) {
+    if (mem && dt_off("rotmem")) {
+        return NO(u);
+    }
+    if (ot < MO_32 && !var) {
         return lower_rot_narrow(u, in);
     }
-    if (in->d.op[0].has_ea || ot < MO_32 ||
+    if (ot < MO_32 ||
         (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8))) {
         return NO(u);
     }
-    r = greg(u, in, in->d.op[0].n, ot);
+    if (!rmw_src(u, in, ot, &r)) {
+        return false;
+    }
     /* OF compares the result with the source; else into the register. */
-    res = (live & F_O) || dt_off("shreg") ? XTD_T2 : r;
+    res = (live & F_O) || mem || dt_off("shreg") ? XTD_T2 : r;
     if (var && rol) {
-        emit(u, a64_addsub_r(2, false, XTD_T1, A64_ZR, cx, A64_LSL, 0));
-        emit(u, a64_rorv(sf, res, r, XTD_T1));
+        emit(u, a64_addsub_r(2, false, XTD_T3, A64_ZR, cx, A64_LSL, 0));
+        emit(u, a64_rorv(sf, res, r, XTD_T3));
     } else if (var) {
         emit(u, a64_rorv(sf, res, r, cx));
     } else if (cnt == 0) {
-        if (!sf) {
+        if (!sf && !mem) {
             emit(u, a64_mov_r(false, r, r));
         }
-        return true;
+        return !mem || store(u, in, ot, r);
     } else {
         emit(u, a64_ror_i(sf, res, r, rol ? w - cnt : cnt));
+    }
+    if (mem && !store(u, in, ot, XTD_T2)) {
+        return false;
     }
     if (live & (F_C | F_O)) {
         if (var) {
@@ -6110,7 +6123,7 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
             u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
         }
     }
-    if (res != r) {
+    if (res != r && !mem) {
         emit(u, a64_mov_r(sf, r, XTD_T2));
     }
     return true;
@@ -8497,7 +8510,8 @@ static bool lower_shd_cl(XtdUnit *u, XtdInsn *in, int r)
  * SHLD/SHRD of a 32- or 64-bit register or memory operand by an immediate:
  * EXTR.  The flags
  * as SHL's and SHR's (CF the last bit out, OF the sign's change against
- * the operand shifted one less), AF left; a count of 0 changes nothing.
+ * the operand shifted one less), AF left; a count of 0 changes nothing,
+ * but memory is still written.
  */
 static bool lower_shd(XtdUnit *u, XtdInsn *in)
 {
@@ -8524,7 +8538,7 @@ static bool lower_shd(XtdUnit *u, XtdInsn *in)
         if (!sf && !mem) {
             emit(u, a64_mov_r(false, r, r));
         }
-        return true;
+        return !mem || store(u, in, ot, r);
     }
     if (!live && !mem && !dt_off("shreg")) {
         emit(u, shl ? a64_extr(sf, r, r, s, w - cnt)
@@ -8599,11 +8613,11 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
         cx = xtd_gpr[R_ECX];
         emit(u, a64_shiftv(kind, sf, res, src, cx));
     } else if (cnt == 0) {
-        /* Nothing changes (but a 32-bit register is zero-extended). */
+        /* A 32-bit register is zero-extended; memory is written, as on x86. */
         if (!mem && ot == MO_32) {
             emit(u, a64_mov_r(false, a, a));
         }
-        return true;
+        return !mem || store(u, in, ot, a);
     } else {
         emit(u, kind == 0 ? a64_lsl_i(sf, res, src, cnt)
              : kind == 1 ? a64_lsr_i(sf, res, src, cnt)

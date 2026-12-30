@@ -775,6 +775,13 @@ static TranslationBlock *tb_cache_install(CPUState *cpu, TCGTBCPUState s,
             return NULL;
         }
     }
+#ifdef CONFIG_USER_ONLY
+    /* Kept from before the guest set a breakpoint there, or another run. */
+    if (spans && tcg_breakpoint_page(page + TARGET_PAGE_SIZE)) {
+        st->miss_inel++;
+        return NULL;
+    }
+#endif
     if (spans) {
         /* No longjmp out of here: the caller may be in an RCU section. */
         phys_p2 = get_page_addr_code_probe(env, page + TARGET_PAGE_SIZE);
