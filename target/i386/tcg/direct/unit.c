@@ -1442,6 +1442,12 @@ static void flag_effects(XtdInsn *in)
     case XTD_SAHF:
         in->fdef = F_ALL & ~F_O;
         break;
+    case XTD_PUSHF:
+        in->fuse = F_ALL;
+        break;
+    case XTD_POPF:
+        in->fdef = F_ALL;
+        break;
     case XTD_CLC: case XTD_STC:
         in->fdef = F_C;
         break;
@@ -1728,7 +1734,8 @@ static bool check_ends(const XtdInsn *in)
 {
     switch (in->op) {
     case XTD_JCC: case XTD_JMP: case XTD_CALL: case XTD_CALLM:
-    case XTD_PUSH: case XTD_INT: case XTD_XADD: case XTD_CMPXCHG:
+    case XTD_PUSH: case XTD_PUSHF: case XTD_INT: case XTD_XADD:
+    case XTD_CMPXCHG:
     case XTD_CMPXCHG8B: case XTD_XCHG: case XTD_STMXCSR: case XTD_STOS:
     case XTD_MOVS: case XTD_MASKMOV_ST:
         return true;
@@ -2161,7 +2168,7 @@ static bool may_leave(const XtdInsn *in)
            in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ ||
            in->op == XTD_LDMXCSR || in->op == XTD_STOS || in->op == XTD_WAIT ||
            in->op == XTD_MOVS || in->op == XTD_LODS ||
-           (in->op == XTD_X87 && x87_leaves(in));
+           in->op == XTD_POPF || (in->op == XTD_X87 && x87_leaves(in));
 }
 
 /* The code xtd_may_leave_at decodes. */
@@ -2319,7 +2326,7 @@ static bool may_fault(const XtdInsn *in)
         return false;
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_STOS: case XTD_LEAVE: case XTD_MOVS:
-    case XTD_XLAT: case XTD_LODS:
+    case XTD_XLAT: case XTD_LODS: case XTD_PUSHF: case XTD_POPF:
         return true;
     default:
         for (int k = 0; k < 3; k++) {
@@ -2377,9 +2384,13 @@ static void liveness_pass(XtdUnit *u, bool exports)
             if (in->landing) {
                 li |= r[PFR_LAND];      /* an entry */
             }
-            if (may_leave(in) || (u->x87d && (in->join ||
-                                              in->op == XTD_X87))) {
-                li |= root;     /* its exit may leave before it */
+            if ((may_leave(in) && in->op != XTD_POPF) ||
+                (u->x87d && (in->join || in->op == XTD_X87))) {
+                /*
+                 * Its exit may leave before it.  POPF, run again there,
+                 * needs none of the flags it replaces.
+                 */
+                li |= root;
             }
             if (xtd_build_fault_flags && may_fault(in)) {
                 li |= root;     /* its record recovers every flag */
@@ -2452,7 +2463,7 @@ static bool vroot(const XtdInsn *in)
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_JMPM: case XTD_DIV: case XTD_IDIV:
     case XTD_STOS: case XTD_LEAVE: case XTD_WAIT: case XTD_MOVS:
-    case XTD_XLAT: case XTD_LODS:
+    case XTD_XLAT: case XTD_LODS: case XTD_PUSHF: case XTD_POPF:
         return true;
     case XTD_X87:       /* its helpers' calls */
         return true;
@@ -4148,7 +4159,7 @@ static bool writes_rsp(const XtdInsn *in)
 {
     switch (in->op) {
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM: case XTD_RET:
-    case XTD_LEAVE:
+    case XTD_LEAVE: case XTD_PUSHF: case XTD_POPF:
         return true;
     default:
         return false;
@@ -5321,6 +5332,34 @@ static void lea32(XtdUnit *u, const XtdInsn *in, int r)
     }
 }
 
+/*
+ * LEA of a 16-bit register: the sum's low 16 bits, whatever the address's
+ * width.  A constant that moves with its image is TCG's.
+ */
+static bool lea16(XtdUnit *u, const XtdInsn *in)
+{
+    const AddressParts *m = &in->d.mem;
+    int a = A64_ZR;
+
+    if (m->base == -2 || in->disp_mv || dt_off("lea16")) {
+        return NO(u);
+    }
+    if ((uint16_t)m->disp || (m->base < 0 && m->index < 0)) {
+        movi(u, XTD_T2, (uint16_t)m->disp);
+        a = XTD_T2;
+    }
+    if (m->base >= 0) {
+        emit(u, a64_addsub_r(0, false, XTD_T2, xtd_gpr[m->base], a, A64_LSL,
+                             0));
+        a = XTD_T2;
+    }
+    if (m->index >= 0) {
+        emit(u, a64_addsub_r(0, false, XTD_T2, a, xtd_gpr[m->index], A64_LSL,
+                             m->scale));
+    }
+    return write_reg(u, in, in->d.op[0].n, MO_16, XTD_T2);
+}
+
 static bool lower_lea(XtdUnit *u, XtdInsn *in)
 {
     const AddressParts *m = &in->d.mem;
@@ -5338,9 +5377,12 @@ static bool lower_lea(XtdUnit *u, XtdInsn *in)
      * whose base address() would add, which LEA doesn't (32-bit code's
      * address32 leaves a LEA's segment out).
      */
-    if (r < 0 || in->d.op[0].ot < MO_32 || in->ds.aflag == MO_16 ||
+    if (r < 0 || in->ds.aflag == MO_16 ||
         (in->ds.override >= 0 && !u->c32)) {
         return NO(u);
+    }
+    if (in->d.op[0].ot < MO_32) {
+        return lea16(u, in);
     }
     if (m->base >= 0 && m->index >= 0 && m->disp == 0) {
         emit(u, a64_addsub_r(0, ot == MO_64, r, xtd_gpr[m->base],
@@ -7847,19 +7889,16 @@ static bool lahf_ok(const XtdUnit *u)
 }
 
 /*
- * LAHF: AH = SF:ZF:0:AF:0:PF:1:CF, from NZCV (the carry in
+ * EFLAGS' low byte into T0, SF:ZF:0:AF:0:PF:1:CF, from NZCV (the carry in
  * its current polarity), PF's source and AF's (PF the even parity of x9's
- * low byte, AF bit 4 of x24 ^ x9), any recipe materialized first;
- * the flags unchanged, EAX's other bits kept.
+ * low byte, AF bit 4 of x24 ^ x9), any recipe materialized first.  T1 to T3
+ * are written; the flags are not.
  */
-static bool lower_lahf(XtdUnit *u, XtdInsn *in)
+static void eflags_low(XtdUnit *u)
 {
     uint32_t c0, c6, c10;
     int odd;
 
-    if (!lahf_ok(u) || dt_off("lahf")) {
-        return NO(u);
-    }
     a64_limm(0xc0, false, &c0);
     a64_limm(6, false, &c6);
     a64_limm(0x10, false, &c10);
@@ -7876,29 +7915,31 @@ static bool lower_lahf(XtdUnit *u, XtdInsn *in)
     emit(u, a64_logic_r(2, false, XTD_T3, XTD_AF, XTD_PF));
     emit(u, a64_logic_i(0, false, XTD_T3, XTD_T3, c10));       /* AF */
     emit(u, a64_logic_r(1, false, XTD_T0, XTD_T0, XTD_T3));
+}
+
+/* LAHF: AH the flags' low byte; the flags unchanged, EAX's other bits kept. */
+static bool lower_lahf(XtdUnit *u, XtdInsn *in)
+{
+    if (!lahf_ok(u) || dt_off("lahf")) {
+        return NO(u);
+    }
+    eflags_low(u);
     emit(u, a64_bitfield(1, !u->c32, xtd_gpr[R_EAX], XTD_T0,
                          u->c32 ? 24 : 56, 7));
     return true;
 }
 
 /*
- * SAHF: SF, ZF and CF from AH into NZCV (the carry
- * normal), OF kept; PF's and AF's sources as an import makes them (x9 =
- * PF ? 0 : 1, x24 = (AF << 4) ^ x9).  The flags dead after it aren't
- * written.
+ * The flags L from their places in T0's low byte: SF, ZF and CF into NZCV
+ * (the carry normal), PF's and AF's sources as an import makes them (x9 =
+ * PF ? 0 : 1, x24 = (AF << 4) ^ x9).
  */
-static bool lower_sahf(XtdUnit *u, XtdInsn *in)
+static void eflags_from_low(XtdUnit *u, uint8_t l)
 {
-    uint8_t l = in->flive;
     uint32_t one, c10;
 
-    if (!lahf_ok(u) || dt_off("lahf")) {
-        return NO(u);
-    }
     a64_limm(1, false, &one);
     a64_limm(0x10, false, &c10);
-    materialize(u);
-    emit(u, a64_bitfield(2, false, XTD_T0, xtd_gpr[R_EAX], 8, 15));
     if (l & (F_S | F_Z)) {
         emit(u, a64_rmif(XTD_T0, 4, (l & F_S ? 8 : 0) | (l & F_Z ? 4 : 0)));
     }
@@ -7914,6 +7955,118 @@ static bool lower_sahf(XtdUnit *u, XtdInsn *in)
         emit(u, a64_logic_i(0, false, XTD_AF, XTD_T0, c10));
         emit(u, a64_logic_r(2, false, XTD_AF, XTD_AF, XTD_PF));
     }
+}
+
+/* SAHF: the flags but OF from AH; those dead after it aren't written. */
+static bool lower_sahf(XtdUnit *u, XtdInsn *in)
+{
+    if (!lahf_ok(u) || dt_off("lahf")) {
+        return NO(u);
+    }
+    materialize(u);
+    emit(u, a64_bitfield(2, false, XTD_T0, xtd_gpr[R_EAX], 8, 15));
+    eflags_from_low(u, in->flive);
+    return true;
+}
+
+#define XTD_LONG_SIZE   (TARGET_LONG_BITS == 64 ? MO_64 : MO_32)
+
+/* Load or store env->eflags, from or to T1. */
+static void eflags_ldst(XtdUnit *u, bool load)
+{
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eflags) % sizeof(target_ulong) ||
+                      offsetof(CPUX86State, eflags) >=
+                      4096 * sizeof(target_ulong));
+    emit(u, a64_ldst_u(XTD_LONG_SIZE, load, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, eflags)));
+}
+
+/*
+ * CLD and STD.  DF has two places while a unit runs, which agree: env->df,
+ * 1 or -1, and its bit in env->eflags, which is EFLAGS as a whole between
+ * units (the arithmetic flags there are stale inside one).
+ */
+static bool lower_df(XtdUnit *u, XtdInsn *in)
+{
+    uint32_t enc = 0;
+
+    if (dt_off("pushf")) {
+        return NO(u);
+    }
+    eflags_ldst(u, true);
+    a64_limm(in->op == XTD_CLD ? ~(uint32_t)DF_MASK : DF_MASK, false, &enc);
+    emit(u, a64_logic_i(in->op == XTD_CLD ? 0 : 1, false, XTD_T1, XTD_T1,
+                        enc));
+    eflags_ldst(u, false);
+    movi(u, XTD_T1, in->op == XTD_CLD ? 1 : UINT32_MAX);
+    emit(u, a64_ldst_u(2, false, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, df)));
+    return true;
+}
+
+/*
+ * PUSHF: the arithmetic flags, and the rest from env->eflags without VM and
+ * RF, as TCG's helper has it; the flags unchanged.
+ */
+static bool lower_pushf(XtdUnit *u, XtdInsn *in)
+{
+    int size = u->c32 ? MO_32 : MO_64;
+
+    if ((in->ds.prefix & PREFIX_DATA) || dt_off("pushf") ||
+        (u->hflags & VM_MASK)) {
+        return NO(u);
+    }
+    eflags_low(u);
+    emit(u, a64_csinc(false, XTD_T1, A64_ZR, A64_ZR, A64_VC));  /* OF */
+    emit(u, a64_logic_rs(1, false, XTD_T0, XTD_T0, XTD_T1, A64_LSL, 11));
+    eflags_ldst(u, true);
+    movi(u, XTD_T2, CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C | VM_MASK |
+                    RF_MASK);
+    emit(u, a64_bic(false, XTD_T1, XTD_T1, XTD_T2));
+    emit(u, a64_logic_r(1, false, XTD_T0, XTD_T0, XTD_T1));
+    record(u);
+    emit(u, a64_ldur(size, false, XTD_T0, XTD_RSP, -(1 << size)));
+    emit(u, a64_addsub_i(2, !u->c32, XTD_RSP, XTD_RSP, 1 << size, false));
+    return true;
+}
+
+/*
+ * POPF at CPL 3 with IOPL below it: the arithmetic flags and DF.  A value
+ * that changes another flag it may (TF, NT, AC, ID) leaves for TCG to run
+ * the instruction (XTD_RIP_TCG); the rest of it is ignored, as x86 does.
+ */
+static bool lower_popf(XtdUnit *u, XtdInsn *in)
+{
+    int size = u->c32 ? MO_32 : MO_64;
+    uint32_t enc = 0;
+
+    if ((in->ds.prefix & PREFIX_DATA) || dt_off("pushf") ||
+        (u->hflags & VM_MASK) || (u->hflags & HF_CPL_MASK) != 3 ||
+        (u->hflags & IOPL_MASK) == IOPL_MASK) {
+        return NO(u);
+    }
+    materialize(u);
+    record(u);
+    emit(u, a64_ldst_u(size, true, XTD_T0, XTD_RSP, 0));
+    eflags_ldst(u, true);
+    emit(u, a64_logic_r(2, false, XTD_T3, XTD_T1, XTD_T0));
+    movi(u, XTD_T2, TF_MASK | NT_MASK | AC_MASK | ID_MASK);
+    emit(u, a64_logic_r(0, false, XTD_T3, XTD_T3, XTD_T2));
+    self_exit(u, in, 1, a64_cb(true, false, XTD_T3, 0));
+    /* DF, in both places (lower_df); env->df is 0 or -1, then 1 or -1. */
+    emit(u, a64_bitfield(2, false, XTD_T3, XTD_T0, 10, 10));
+    emit(u, a64_bitfield(1, false, XTD_T1, XTD_T3, 22, 0));
+    eflags_ldst(u, false);
+    emit(u, a64_bitfield(0, false, XTD_T1, XTD_T0, 10, 10));
+    a64_limm(1, false, &enc);
+    emit(u, a64_logic_i(1, false, XTD_T1, XTD_T1, enc));
+    emit(u, a64_ldst_u(2, false, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, df)));
+    if (in->flive & F_O) {
+        emit(u, a64_rmif(XTD_T0, 11, 1));
+    }
+    eflags_from_low(u, in->flive);
+    emit(u, a64_addsub_i(0, !u->c32, XTD_RSP, XTD_RSP, 1 << size, false));
     return true;
 }
 
@@ -9859,8 +10012,27 @@ static bool lower_cmov(XtdUnit *u, XtdInsn *in)
     uint64_t bv;
 
     if (r < 0 || in->d.op[0].has_ea ||
-        !operand(u, in, 2, XTD_T2, &b, &bimm, &bv) || bimm ||
-        !a64_cond(u, in->d.b & 0xf, &cond)) {
+        !operand(u, in, 2, XTD_T2, &b, &bimm, &bv) || bimm) {
+        return NO(u);
+    }
+    if ((in->d.b & 0xe) == 10) {
+        /*
+         * CMOVP, CMOVNP: no condition of the host's.  All ones in T1 for an
+         * odd parity, which keeps the destination (CMOVP) or takes the
+         * source (CMOVNP).
+         */
+        int from = in->d.b & 1 ? r : b, to = in->d.b & 1 ? b : r;
+
+        if (dt_off("cmovp")) {
+            return NO(u);
+        }
+        emit(u, a64_bitfield(0, true, XTD_T1, pf_odd(u, XTD_T1), 0, 0));
+        emit(u, a64_logic_r(2, true, XTD_T3, from, to));
+        emit(u, a64_logic_r(0, true, XTD_T3, XTD_T3, XTD_T1));
+        emit(u, a64_logic_r(2, true, XTD_T2, from, XTD_T3));
+        return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
+    }
+    if (!a64_cond(u, in->d.b & 0xf, &cond)) {
         return NO(u);
     }
     if (ot < MO_32) {
@@ -15006,6 +15178,12 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_lods(u, in);
     case XTD_CLC: case XTD_STC: case XTD_CMC:
         return lower_carry(u, in);
+    case XTD_CLD: case XTD_STD:
+        return lower_df(u, in);
+    case XTD_PUSHF:
+        return lower_pushf(u, in);
+    case XTD_POPF:
+        return lower_popf(u, in);
     case XTD_SAHF:
         return lower_sahf(u, in);
     case XTD_WAIT:
@@ -15396,7 +15574,8 @@ static void compile(XtdUnit *u, vaddr entry)
         u->vres = 0;
         if (in->fdef & F_P) {
             u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
-                         in->op == XTD_SAHF || in->op == XTD_X87 ||
+                         in->op == XTD_SAHF || in->op == XTD_POPF ||
+                         in->op == XTD_X87 ||
                          in->op == XTD_POPCNT ||
                          in->op == XTD_PTEST || in->op == XTD_VTESTP ||
                          in->op == XTD_PCMPESTRI ||
@@ -16997,13 +17176,13 @@ static int stack_size(const XtdInsn *in)
 static bool stack_ea(CPUX86State *env, const XtdInsn *in, uint64_t *a)
 {
     switch (in->op) {
-    case XTD_PUSH: case XTD_CALL: case XTD_CALLM:
+    case XTD_PUSH: case XTD_PUSHF: case XTD_CALL: case XTD_CALLM:
         *a = env->regs[R_ESP] - stack_size(in);
         if (xtd_rt32) {
             *a = (uint32_t)*a;
         }
         return true;
-    case XTD_POP: case XTD_RET:
+    case XTD_POP: case XTD_POPF: case XTD_RET:
         *a = env->regs[R_ESP];
         return true;
     case XTD_LEAVE:
@@ -17292,8 +17471,13 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
         }
         return false;
     }
-    if (in->op == XTD_STOS || in->op == XTD_MOVS) {
+    if (in->op == XTD_STOS || in->op == XTD_MOVS || in->op == XTD_LODS) {
         return env->df < 0;     /* DF set (lower_stos, lower_movs) */
+    }
+    if (in->op == XTD_POPF) {
+        /* A change of TF, NT, AC or ID (lower_popf). */
+        return (ldl_le_p(g2h_untagged(env->regs[R_ESP])) ^ env->eflags) &
+               (TF_MASK | NT_MASK | AC_MASK | ID_MASK);
     }
     if (in->op == XTD_LDMXCSR) {
         /* A change of the masks or the reserved bits (lower_mxcsr). */
@@ -17437,7 +17621,8 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         return;
     }
 
-    if (in->op == XTD_PUSH || in->op == XTD_CALL || in->op == XTD_CALLM) {
+    if (in->op == XTD_PUSH || in->op == XTD_PUSHF || in->op == XTD_CALL ||
+        in->op == XTD_CALLM) {
         int k = xtd_nstored < ARRAY_SIZE(xtd_stored) ? xtd_nstored++
                 : ARRAY_SIZE(xtd_stored) - 1;
 
@@ -17447,6 +17632,9 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
             !in->d.op[1].has_ea) {
             xtd_stored[k].src = xtd_src[in->d.op[1].n];
         }
+        return;
+    }
+    if (in->op == XTD_POPF || in->op == XTD_CLD || in->op == XTD_STD) {
         return;
     }
     if (in->op == XTD_POP) {
@@ -18629,7 +18817,8 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
     env_cpu((CPUX86State *)(fenv + XTD_FENV_AT))->host_fp_guest = true;
     for (int i = 0; i < u->n; i++) {
         fp |= u->insn[i].op >= XTD_FPMOV_FIRST;
-        stos |= u->insn[i].op == XTD_STOS || u->insn[i].op == XTD_MOVS;
+        stos |= u->insn[i].op == XTD_STOS || u->insn[i].op == XTD_MOVS ||
+                (u->insn[i].op >= XTD_LODS && u->insn[i].op <= XTD_POPF);
         mmx |= is_mm(&u->insn[i]);
         x87 |= u->insn[i].op == XTD_X87 || u->insn[i].op == XTD_WAIT ||
                is_mm(&u->insn[i]);
@@ -18778,6 +18967,8 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             cpu_env(cs)->eflags = (cpu_env(cs)->eflags & ~DF_MASK) |
                                   (df < 0 ? DF_MASK : 0);
             ((CPUX86State *)(fenv + XTD_FENV_AT))->df = df;
+            ((CPUX86State *)(fenv + XTD_FENV_AT))->eflags =
+                cpu_env(cs)->eflags;
         }
 
         if (poll_all()) {

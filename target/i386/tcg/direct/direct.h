@@ -104,6 +104,10 @@ typedef enum XtdOp {
     XTD_CLC,        /* CLC */
     XTD_STC,        /* STC */
     XTD_CMC,        /* CMC */
+    XTD_CLD,        /* CLD */
+    XTD_STD,        /* STD */
+    XTD_PUSHF,      /* PUSHF (not 16 bits) */
+    XTD_POPF,       /* POPF (not 16 bits) */
     XTD_CMPXCHG8B,  /* LOCK CMPXCHG8B m64, in 32-bit code */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
