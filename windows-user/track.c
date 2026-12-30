@@ -15,6 +15,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bitmap.h"
 #include "qemu/timer.h"
 #include "exec/mmap-lock.h"
 #include "exec/page-protection.h"
@@ -204,11 +205,13 @@ static bool pages_clean(uintptr_t start, size_t size)
  * do checked.  A page written XT_TRACK_WRITES times within XT_TRACK_MS goes
  * back to checks for XT_TRACK_PAUSE_MS, twice as long each time after, up
  * to XT_TRACK_LEVELS doublings: a page written to for hours loses its units
- * ever more rarely, whose space isn't used again.  By hash, a page a slot;
- * under the mmap lock, but for wants(), which reads it under a
- * translation's hold.
+ * ever more rarely, whose space isn't used again.  By hash, a page in one
+ * of its set's slots: a program may have ten thousand such pages, and each
+ * needs its own record, or it is tracked again after every store.  Under
+ * the mmap lock, but for wants(), whose answer is a hint.
  */
-#define XT_TRACK_BITS       12
+#define XT_TRACK_BITS       14
+#define XT_TRACK_WAYS       4
 #define XT_TRACK_LEVELS     14
 
 typedef struct {
@@ -217,23 +220,91 @@ typedef struct {
     unsigned writes;
     unsigned level;
     bool declined;              /* it can't be tracked, by what it is */
+    bool noted;                 /* paused for a note (xt_track_noted) */
 } TrackPage;
 
-static TrackPage pages[1 << XT_TRACK_BITS];
+static TrackPage pages[XT_TRACK_WAYS << XT_TRACK_BITS];
+static DECLARE_BITMAP(pages_paused, XT_TRACK_WAYS << XT_TRACK_BITS);
 static uint64_t ns_window, ns_pause;
 static unsigned writes_max;
 
-static TrackPage *page_slot(vaddr page)
+/* PAGE's set. */
+static TrackPage *page_set(vaddr page)
 {
-    return &pages[(uint32_t)((page >> TARGET_PAGE_BITS) * 0x9e3779b1u) >>
-                  (32 - XT_TRACK_BITS)];
+    return &pages[XT_TRACK_WAYS *
+                  ((uint32_t)((page >> TARGET_PAGE_BITS) * 0x9e3779b1u) >>
+                   (32 - XT_TRACK_BITS))];
+}
+
+/* PAGE's record, or NULL. */
+static TrackPage *page_find(vaddr page)
+{
+    TrackPage *s = page_set(page);
+
+    for (int i = 0; i < XT_TRACK_WAYS; i++) {
+        if (s[i].page == page) {
+            return &s[i];
+        }
+    }
+    return NULL;
+}
+
+/* The pause of S, which has one, is over. */
+static void pause_end(TrackPage *s)
+{
+    s->until = 0;
+    s->noted = false;
+    clear_bit(s - pages, pages_paused);
+    qatomic_set(&xt_track_stats.resumed, xt_track_stats.resumed + 1);
+}
+
+/* How much S is needed, the least first: see page_get. */
+static int page_rank(const TrackPage *s)
+{
+    return !s->until ? 0 : s->declined ? 1 : !s->noted ? 2 : 3;
+}
+
+/*
+ * PAGE's record, a new one if it has none, in place of the least needed of
+ * the set's: one that isn't paused, of these the one whose count started
+ * first; then a page's that couldn't be tracked; then one paused for its
+ * stores; the pause that ends first of either.  A page that loses its pause
+ * is only slower (its checked translations stay), but not one paused for a
+ * note, which must stay checked: its record gives way to another note's
+ * alone (NOTED), and otherwise NULL is returned.
+ */
+static TrackPage *page_get(vaddr page, uint64_t now, bool noted)
+{
+    TrackPage *set = page_set(page), *s = page_find(page);
+
+    if (s) {
+        return s;
+    }
+    s = set;
+    for (int i = 1; i < XT_TRACK_WAYS; i++) {
+        TrackPage *o = &set[i];
+        int d = page_rank(o) - page_rank(s);
+
+        if (d < 0 || (!d && (o->until ? o->until < s->until
+                                      : o->since < s->since))) {
+            s = o;
+        }
+    }
+    if (s->noted && !noted) {
+        return NULL;
+    }
+    if (s->until) {
+        pause_end(s);
+    }
+    *s = (TrackPage) { .page = page, .since = now };
+    return s;
 }
 
 static bool track_wants(vaddr page)
 {
-    const TrackPage *s = page_slot(page);
+    const TrackPage *s = page_find(page);
 
-    return s->page != page || !s->until;
+    return !s || !s->until;
 }
 
 /*
@@ -247,7 +318,7 @@ static bool track_wants(vaddr page)
  * pages, and for longer: written XT_IMAGE_WRITES times within XT_IMAGE_NS,
  * for that long at first.
  */
-#define XT_HOT_BITS         14
+#define XT_HOT_BITS         16
 #define XT_IMAGE_WRITES     2
 #define XT_IMAGE_NS         NANOSECONDS_PER_SECOND
 
@@ -266,6 +337,7 @@ static void page_pause(TrackPage *s, uint64_t now)
     uint64_t pause = *hot_slot(s->page) == s->page ? XT_IMAGE_NS : ns_pause;
 
     s->until = now + (pause << s->level);
+    set_bit(s - pages, pages_paused);
     s->level = MIN(s->level + 1, XT_TRACK_LEVELS);
     s->writes = 0;
     xt_track_stats.paused++;
@@ -273,21 +345,11 @@ static void page_pause(TrackPage *s, uint64_t now)
 
 static void page_written(vaddr page)
 {
-    TrackPage *s = page_slot(page);
     uint64_t now = get_clock();
+    TrackPage *s = page_get(page, now, false);
     bool image = *hot_slot(page) == page;
 
-    if (s->page != page) {
-        if (s->until && !s->declined) {
-            /* Another's, still paused: this one is simply not counted. */
-            return;
-        }
-        if (s->until) {
-            qatomic_set(&xt_track_stats.resumed, xt_track_stats.resumed + 1);
-        }
-        *s = (TrackPage) { .page = page, .since = now };
-    }
-    if (s->until) {
+    if (!s || s->until) {
         return;
     }
     if (now - s->since > (image ? XT_IMAGE_NS : ns_window)) {
@@ -329,22 +391,20 @@ static bool tick_due(uint64_t *now)
 static void tick_pages(uint64_t now)
 {
     WITH_MMAP_LOCK_GUARD() {
-        uint64_t ended = xt_track_stats.resumed;
-
-        for (int i = 0; i < ARRAY_SIZE(pages); i++) {
+        for (long i = find_first_bit(pages_paused, ARRAY_SIZE(pages));
+             i < ARRAY_SIZE(pages);
+             i = find_next_bit(pages_paused, ARRAY_SIZE(pages), i + 1)) {
             TrackPage *s = &pages[i];
 
-            if (s->until && now >= s->until) {
-                s->until = 0;
+            if (now >= s->until) {
+                pause_end(s);
                 s->since = now;
                 if (!s->declined) {
                     xt_invalidate(s->page, TARGET_PAGE_SIZE);
                 }
-                ended++;
             }
         }
-        qatomic_set(&xt_track_stats.resumed, ended);
-        tick_seen = ended;
+        tick_seen = xt_track_stats.resumed;
     }
 }
 
@@ -490,19 +550,18 @@ static bool page_own(vaddr page)
  */
 bool xt_track_ask(vaddr page)
 {
-    TrackPage *s = page_slot(page);
+    TrackPage *s = page_find(page);
 
     if (!track_images || !tcg_smc_track || !qatomic_read(&tracking) ||
         !page_own(page)) {
         return false;
     }
-    if (s->page == page && s->until) {
+    if (s && s->until) {
         if (!s->declined || *hot_slot(page) == page) {
             return false;
         }
         /* Declined before it was hot. */
-        s->until = 0;
-        qatomic_set(&xt_track_stats.resumed, xt_track_stats.resumed + 1);
+        pause_end(s);
     }
     *hot_slot(page) = page;
     xt_track_stats.hot++;
@@ -521,7 +580,8 @@ static bool page_private(vaddr page)
 
 static bool track_page(vaddr page)
 {
-    TrackPage *s = page_slot(page);
+    TrackPage *s = page_find(page);
+    uint64_t now;
     bool image;
 
     if (!track_wants(page)) {
@@ -532,7 +592,7 @@ static bool track_page(vaddr page)
     if ((image ? *hot_slot(page) == page && page_own(page)
                : page_private(page)) &&
         pages_clean(page, TARGET_PAGE_SIZE)) {
-        if (s->page == page && s->declined) {
+        if (s && s->declined) {
             /* Refusals don't count towards the pauses for writes. */
             *s = (TrackPage) { .page = page };
         }
@@ -543,9 +603,11 @@ static bool track_page(vaddr page)
         qatomic_set(&xt_track_sampling, true);
     }
     /* Such as a view, which may be written to through another: later. */
-    if (!s->until) {
-        *s = (TrackPage) { .page = page, .declined = true };
-        page_pause(s, get_clock() + NANOSECONDS_PER_SECOND);
+    now = get_clock();
+    s = page_get(page, now, false);
+    if (s) {
+        *s = (TrackPage) { .page = page, .since = now, .declined = true };
+        page_pause(s, now + NANOSECONDS_PER_SECOND);
     }
     return false;
 }
@@ -586,18 +648,19 @@ void xt_track_noted(vaddr start, vaddr last)
 {
     for (vaddr p = start & TARGET_PAGE_MASK; p <= last;
          p += TARGET_PAGE_SIZE) {
-        TrackPage *s = page_slot(p);
+        uint64_t now = get_clock();
+        TrackPage *s = page_get(p, now, true);
 
-        if (s->page != p || s->declined) {
+        if (s->declined) {
             if (s->until) {
-                qatomic_set(&xt_track_stats.resumed,
-                            xt_track_stats.resumed + 1);
+                pause_end(s);
             }
-            *s = (TrackPage) { .page = p };
+            *s = (TrackPage) { .page = p, .since = now };
         }
         if (!s->until) {
-            page_pause(s, get_clock());
+            page_pause(s, now);
         }
+        s->noted = true;
         if (p + TARGET_PAGE_SIZE < p) {
             break;
         }
