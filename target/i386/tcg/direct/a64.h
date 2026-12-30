@@ -1232,6 +1232,21 @@ static inline uint32_t a64_fcvtl(bool two, int rd, int rn)
     return 0x0e617800 | ((uint32_t)two << 30) | (rn << 5) | rd;
 }
 
+/* FCVTL Vd.4s, Vn.4h; TWO: FCVTL2, from Vn's upper half (.8h) */
+static inline uint32_t a64_fcvtl_h(bool two, int rd, int rn)
+{
+    return 0x0e217800 | ((uint32_t)two << 30) | (rn << 5) | rd;
+}
+
+/*
+ * FCVTN Vd.4h, Vn.4s: the upper half zeroed; TWO: FCVTN2, into the upper
+ * half (.8h), the lower kept
+ */
+static inline uint32_t a64_fcvtn_h(bool two, int rd, int rn)
+{
+    return 0x0e216800 | ((uint32_t)two << 30) | (rn << 5) | rd;
+}
+
 /*
  * RSHRN Vd.4h, Vn.4s, #SH (1-16): each word (x + 2^(SH-1)) >> SH, its low
  * half; TWO: RSHRN2, into the upper half (the lower kept), else the lower

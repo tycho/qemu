@@ -5724,6 +5724,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VBLENDPD, XTD_BLENDPD },
         { gen_VPDPBUSD, XTD_PDPBUSD }, { gen_VPDPBUSDS, XTD_PDPBUSDS },
         { gen_VCVTPS2PD, XTD_CVTPS2PD }, { gen_VCVTPD2PS, XTD_CVTPD2PS },
+        { gen_VCVTPH2PS, XTD_CVTPH2PS }, { gen_VCVTPS2PH, XTD_CVTPS2PH },
         { gen_VPTEST, XTD_PTEST },
         { gen_PCMPESTRI, XTD_PCMPESTRI }, { gen_PCMPISTRI, XTD_PCMPISTRI },
         { gen_VINSERTPS_r, XTD_INSERTPS }, { gen_VINSERTPS_m, XTD_INSERTPS },

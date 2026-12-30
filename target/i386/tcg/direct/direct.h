@@ -342,6 +342,8 @@ typedef enum XtdOp {
     XTD_HADDP,      /* HADDPS, HADDPD */
     XTD_HSUBP,      /* HSUBPS, HSUBPD */
     XTD_ADDSUBP,    /* ADDSUBPS, ADDSUBPD */
+    XTD_CVTPH2PS,
+    XTD_CVTPS2PH,
     /*
      * The FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB), by kind then form: 231,
      * 213, 132; scalar (SS/SD) by an odd opcode, else packed (PS/PD).

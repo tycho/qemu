@@ -1636,6 +1636,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
     if (op == XTD_CVTPD2PS && dt_off("pd2ps")) {
         return XTD_NONE;
     }
+    if ((op == XTD_CVTPH2PS || op == XTD_CVTPS2PH) && dt_off("f16c")) {
+        return XTD_NONE;
+    }
     if (op == XTD_HADDP && dt_off("hadd")) {
         return XTD_NONE;
     }
@@ -2157,6 +2160,12 @@ static bool x87_leaves(const XtdInsn *in)
     return in->d.b == 0xd9 && in->ds.modrm == 0xd0;
 }
 
+/* A VCVTPS2PH whose immediate gives the rounding mode (avx_f16c). */
+static bool ph_leaves(const XtdInsn *in)
+{
+    return in->op == XTD_CVTPS2PH && !(in->d.immediate & 4);
+}
+
 /*
  * Whether IN may leave the unit before it executes, to its own RIP, with
  * the state before it: DIV/IDIV off their fast path.
@@ -2168,7 +2177,8 @@ static bool may_leave(const XtdInsn *in)
            in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ ||
            in->op == XTD_LDMXCSR || in->op == XTD_STOS || in->op == XTD_WAIT ||
            in->op == XTD_MOVS || in->op == XTD_LODS ||
-           in->op == XTD_POPF || (in->op == XTD_X87 && x87_leaves(in));
+           in->op == XTD_POPF || ph_leaves(in) ||
+           (in->op == XTD_X87 && x87_leaves(in));
 }
 
 /* The code xtd_may_leave_at decodes. */
@@ -2468,7 +2478,7 @@ static bool vroot(const XtdInsn *in)
     case XTD_X87:       /* its helpers' calls */
         return true;
     default:
-        return false;
+        return may_leave(in);
     }
 }
 
@@ -2638,8 +2648,13 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
     case XTD_CVTDQ2PS ... XTD_CVTPS2PD: case XTD_CVTPD2PS:
+    case XTD_CVTPH2PS:
         *def = xbit(d);
         *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_CVTPS2PH:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[1]));
         break;
     case XTD_MOVSS_LD: case XTD_MOVSD_LD:
         *def = xbit(d);
@@ -14127,6 +14142,76 @@ static bool avx_cvtpd(XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * VCVTPH2PS and VCVTPS2PH, of 128 and 256 bits, as TCG's native forms: a
+ * half denormal is neither flushed nor reported, as x86 ignores DAZ and FTZ
+ * for it.  A rounding mode in VCVTPS2PH's immediate that isn't MXCSR's,
+ * which the host's is, leaves for TCG to run the instruction (XTD_RIP_TCG).
+ */
+static bool avx_f16c(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l, st = in->op == XTD_CVTPS2PH && o[0].has_ea;
+    int k = in->op == XTD_CVTPS2PH ? 1 : 2, ms = y ? 4 : 3, imm, l, r, dh;
+    int d = xreg(&o[0]), a = xreg(&o[k]), base, off;
+
+    if ((d < 0 && !st) || (a < 0 && (k == 1 || !o[k].has_ea))) {
+        return NO(u);
+    }
+    if (k == 2) {
+        l = vsrc(u, in, 2, ms);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        if (y) {
+            dh = yw(u, d, XTD_VT1);
+            emit(u, a64_fcvtl_h(true, dh, l));
+        }
+        r = vdest(u, d);
+        emit(u, a64_fcvtl_h(false, r, l));
+        vwrite(u, d, r, VF_X);
+        if (y) {
+            ydone(u, d, dh);
+        } else {
+            yzero(u, d);
+        }
+        return !u->vfail;
+    }
+
+    if (ph_leaves(in)) {
+        imm = in->d.immediate & 3;
+        emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV,
+                           offsetof(CPUX86State, mxcsr)));
+        emit(u, a64_bitfield(2, false, XTD_T1, XTD_T1, 13, 14));
+        if (imm) {
+            emit(u, a64_addsub_i(2, false, XTD_T1, XTD_T1, imm, false));
+        }
+        self_exit(u, in, 1, a64_cb(true, false, XTD_T1, 0));
+    }
+    vconv(u, a, VF_X);
+    if (u->vfail) {
+        return NO(u);
+    }
+    l = u->vs.x[a].loc;
+    dh = y ? yr(u, a, XTD_VT1) : -1;
+    if (st && !vaddress(u, in, ms, &base, &off)) {
+        return NO(u);
+    }
+    r = st ? XTD_VT0 : vdest(u, d);
+    emit(u, a64_fcvtn_h(false, r, l));
+    if (y) {
+        emit(u, a64_fcvtn_h(true, r, dh));
+    }
+    if (st) {
+        record(u);
+        emit(u, vldst(ms, false, r, base, off));
+        return !u->vfail;
+    }
+    vwrite(u, d, r, VF_X);
+    yzero(u, d);
+    return !u->vfail;
+}
+
+/*
  * The gathers (VPGATHERDD/DQ/QD/QQ, VGATHERDPS/DPD/QPS/QPD) when every
  * mask element's sign bit is set, as after VPCMPEQD of the mask with
  * itself; any other mask leaves for TCG to run the instruction
@@ -14512,6 +14597,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
             return avx_cvtpd(u, in);
         }
         break;
+    case XTD_CVTPH2PS: case XTD_CVTPS2PH:
+        return avx_f16c(u, in);
     case XTD_PMOVSXBW ... XTD_PMOVZXDQ:
         return avx_pmovx(u, in, true);
     case XTD_PINSRW ... XTD_PINSR:
@@ -17479,6 +17566,10 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
         return (ldl_le_p(g2h_untagged(env->regs[R_ESP])) ^ env->eflags) &
                (TF_MASK | NT_MASK | AC_MASK | ID_MASK);
     }
+    if (ph_leaves(in)) {
+        /* Another rounding mode than MXCSR's (avx_f16c). */
+        return extract32(env->mxcsr, 13, 2) != (in->d.immediate & 3);
+    }
     if (in->op == XTD_LDMXCSR) {
         /* A change of the masks or the reserved bits (lower_mxcsr). */
         int rnd, ftz, daz;
@@ -19211,6 +19302,17 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
 
                 e[0] = d.rip;
                 e[1] = landing_for(d.rip);
+            }
+            if (mode == 3 && find_insn(u, d.rip) >= 0 &&
+                u->insn[find_insn(u, d.rip)].op == XTD_CVTPS2PH) {
+                /*
+                 * Its store faulted after its conversion, which TCG's code
+                 * runs first too: the flags it raised, a run of it again
+                 * raises again.
+                 */
+                if (!(fx_mxcsr(fx_t) & ~fx_mxcsr(fx_d))) {
+                    fx_d = fx_t;
+                }
             }
             if (mode == 3) {
                 /* As linked: XTCG_DT_MUTATE's change kept. */
