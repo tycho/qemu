@@ -2032,6 +2032,13 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 #endif /* CONFIG_USER_ONLY */
 
 /*
+ * The room above the top of an empty return stack, in bytes: for returns
+ * without a call, of which there are few.  tcg_retstack_settle() looks at
+ * everything above the top.
+ */
+#define RETSTACK_SPARE (64 * 2 * sizeof(uint64_t))
+
+/*
  * Called by generic code at e.g. cpu reset after cpu creation,
  * therefore we must be prepared to allocate the jump cache.
  */
@@ -2042,7 +2049,7 @@ void tcg_retstack_reset(CPUState *cpu)
     if (jc && jc->retring) {
         memset(jc->retring, 0, TCG_RETSTACK_SIZE);
         *(uintptr_t *)((char *)cpu_env(cpu) + tcg_retsp_off) =
-            (uintptr_t)jc->retring + TCG_RETSTACK_SIZE / 2;
+            (uintptr_t)jc->retring + TCG_RETSTACK_SIZE - RETSTACK_SPARE;
     }
 }
 
