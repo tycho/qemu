@@ -24,6 +24,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include <winternl.h>
 #include "runtime.h"
 #define RPMALLOC_FIRST_CLASS_HEAPS 1
@@ -65,6 +66,32 @@ bool xt_heap_own_op_set(bool on)
     return was;
 }
 
+#ifdef __arm64ec__
+/* From the headers of the program's image, which are there before we are. */
+ULONG_PTR xt_own_base(void)
+{
+    static ULONG_PTR cached = 1;
+    ULONG_PTR v = qatomic_read(&cached);
+
+    if (unlikely(v == 1)) {
+        /* Reserved3[1]: ImageBaseAddress */
+        const char *img = NtCurrentTeb()->ProcessEnvironmentBlock->Reserved3[1];
+        const IMAGE_DOS_HEADER *dos = (const void *)img;
+        const IMAGE_NT_HEADERS64 *nt = (const void *)(img + dos->e_lfanew);
+
+        v = nt->OptionalHeader.DllCharacteristics &
+            IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA ? 0 : XT_FIXED_OWN_BASE;
+        qatomic_set(&cached, v);
+    }
+    return v;
+}
+#else
+ULONG_PTR xt_own_base(void)
+{
+    return 0;
+}
+#endif
+
 static void *high_map(size_t size, size_t align, size_t *offset,
                       size_t *mapped_size)
 {
@@ -79,7 +106,7 @@ static void *high_map(size_t size, size_t align, size_t *offset,
                                  NULL) < 0) {
         return NULL;
     }
-    req.LowestStartingAddress = (void *)HIGH_BASE;
+    req.LowestStartingAddress = (void *)MAX(HIGH_BASE, xt_own_base());
     req.HighestEndingAddress = (void *)sbi.MaximumUserModeAddress;
     /* Any power of two from the allocation granule up. */
     req.Alignment = align > sbi.AllocationGranularity ? align : 0;

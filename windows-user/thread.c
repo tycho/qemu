@@ -72,7 +72,7 @@ void *xt_alloc_high(size_t len)
                                  NULL) < 0) {
         return NULL;
     }
-    req.LowestStartingAddress = (void *)0x100000000ull;
+    req.LowestStartingAddress = (void *)MAX(0x100000000ull, xt_own_base());
     req.HighestEndingAddress = (void *)sbi.MaximumUserModeAddress;
     ext.Type = MemExtendedParameterAddressRequirements;
     ext.Pointer = &req;

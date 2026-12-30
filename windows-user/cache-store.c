@@ -16,6 +16,7 @@
 #include <winternl.h>
 #include "qemu/xxh3.h"
 #include "tcg/tcg-cache-upkeep.h"
+#include "runtime/runtime.h"
 
 void *xt_store_path(const WCHAR *path, size_t len, bool plain);
 void xt_store_file(TCGUpkeepFile *f);
@@ -583,7 +584,7 @@ static const void *nt_map(void *fh, size_t size)
 {
     LARGE_INTEGER max = { .QuadPart = size }, off = { 0 };
     MEM_ADDRESS_REQUIREMENTS req = {
-        .LowestStartingAddress = (void *)XT_HIGH_BASE,
+        .LowestStartingAddress = (void *)MAX(XT_HIGH_BASE, xt_own_base()),
         .HighestEndingAddress = user_max,
     };
     MEM_EXTENDED_PARAMETER ext = {

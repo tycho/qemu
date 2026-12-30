@@ -373,10 +373,18 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
     PVOID base = addr;
     SIZE_T size = len;
+    MEM_ADDRESS_REQUIREMENTS req = {
+        .LowestStartingAddress = (void *)xt_own_base(),
+    };
+    MEM_EXTENDED_PARAMETER ext = {
+        .Type = MemExtendedParameterAddressRequirements, .Pointer = &req,
+    };
+    ULONG n = !addr && req.LowestStartingAddress;
 
-    if (fd != -1 || NtAllocateVirtualMemory(GetCurrentProcess(), &base, 0,
-                                            &size, MEM_RESERVE | MEM_COMMIT,
-                                            nt_prot(prot)) < 0) {
+    if (fd != -1 ||
+        NtAllocateVirtualMemoryEx(GetCurrentProcess(), &base, &size,
+                                  MEM_RESERVE | MEM_COMMIT, nt_prot(prot),
+                                  n ? &ext : NULL, n) < 0) {
         errno = ENOMEM;
         return MAP_FAILED;
     }
