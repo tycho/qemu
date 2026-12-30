@@ -103,6 +103,17 @@ extern CrtFn __CTOR_LIST__[];
 #define XT_HIGH_ALLOC_BASE 0x400000000ull
 
 /*
+ * The lowest address for the x64 module's own memory in a program without
+ * high-entropy addresses (IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA), or 0
+ * where Windows may choose.  Windows gives such a program its lowest free
+ * addresses, some of which it may have plans for: Cygwin's programs map
+ * their shared memory, their heap and their DLLs at addresses of their
+ * own, all below this one.
+ */
+#define XT_FIXED_OWN_BASE 0x700000000000ull
+ULONG_PTR xt_own_base(void);
+
+/*
  * SYSTEM_BASIC_INFORMATION as Windows has it (winternl.h's leaves its
  * fields reserved).
  */
