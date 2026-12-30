@@ -262,6 +262,13 @@ extern const char xt_ec_fast_depart[];
 void xt_ec_fast_depart_tail(struct XtThread *t, unsigned tails);
 #define XT_EC_TAIL_RCU      1   /* a writer waits for the reader */
 #define XT_EC_TAIL_EXCL     2   /* an exclusive section is pending */
+
+/*
+ * The top six bits of AArch64's branches to a register and exception
+ * calls (BLR, SVC): before a target in native code, the mark of a return
+ * into it (xt_ec_exit_dispatch).
+ */
+#define XT_EC_RETURN_OP     0x35
 void xt_ec_begin(void);
 
 /* arm64ec.S: transfers out of the engine; neither returns */
