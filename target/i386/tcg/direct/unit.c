@@ -3571,6 +3571,29 @@ static void record_replay(XtdUnit *u)
     }
 }
 
+/*
+ * A guest load or store that keeps its place among the thread's others:
+ * LDAPR or STLR, or their forms with an offset; plain with x-tso=none.
+ */
+static uint32_t ordered_ldst(int size, bool ld, int rt, int base, int off)
+{
+    if (tcg_tso_mode == TCG_TSO_NONE) {
+        return a64_ldur(size, ld, rt, base, off);
+    }
+    if (off) {
+        return a64_ldapur(size, ld, rt, base, off);
+    }
+    return ld ? a64_ldapr(size, rt, base) : a64_stlr(size, rt, base);
+}
+
+/* A barrier (DMB) for the same order, which x-tso=none leaves out. */
+static void order_barrier(XtdUnit *u, uint32_t dmb)
+{
+    if (tcg_tso_mode != TCG_TSO_NONE) {
+        emit(u, dmb);
+    }
+}
+
 /* A guest load of SIZE (log2) into RT, zero-extended. */
 static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
 {
@@ -3581,13 +3604,8 @@ static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
         return NO(u);
     }
     record(u);
-    if (!ordered) {
-        emit(u, ldst(size, true, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, true, rt, base, off));
-    } else {
-        emit(u, a64_ldapr(size, rt, base));
-    }
+    emit(u, ordered ? ordered_ldst(size, true, rt, base, off)
+                    : ldst(size, true, rt, base, off));
     return true;
 }
 
@@ -3601,6 +3619,7 @@ static bool load_sx(XtdUnit *u, const XtdInsn *in, int size, int rt, bool sf)
     if (!address(u, in, &base, &off, &ordered)) {
         return NO(u);
     }
+    ordered &= tcg_tso_mode != TCG_TSO_NONE;
     record(u);
     /* LDURS* / LDAPURS* (FEAT_LRCPC2; LDAPR has no signed form) */
     emit(u, (ordered ? 0x19000000 : 0x38000000) | ((uint32_t)size << 30) |
@@ -3624,13 +3643,8 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
     }
     ordered &= !plain;
     record(u);
-    if (!ordered) {
-        emit(u, ldst(size, false, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, false, rt, base, off));
-    } else {
-        emit(u, a64_stlr(size, rt, base));
-    }
+    emit(u, ordered ? ordered_ldst(size, false, rt, base, off)
+                    : ldst(size, false, rt, base, off));
     return true;
 }
 
@@ -5819,7 +5833,7 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
     }
     if (bt) {
         record(u);
-        emit(u, a64_ldapr(ot, XTD_T3, base));
+        emit(u, ordered_ldst(ot, true, XTD_T3, base, 0));
     } else {
         if (bimm) {
             emit(u, a64_movw(2, sf, XTD_T2, 1u << (bit & 15), bit >> 4));
@@ -5831,12 +5845,12 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
         if (in->ds.prefix & PREFIX_LOCK) {
             emit(u, a64_ldopal(ot, lse[in->op], XTD_T2, XTD_T3, base));
         } else {
-            emit(u, a64_ldapr(ot, XTD_T3, base));
+            emit(u, ordered_ldst(ot, true, XTD_T3, base, 0));
             emit(u, in->op == XTD_BTR
                     ? a64_bic(sf, XTD_T2, XTD_T3, XTD_T2)
                     : a64_logic_r(lop, sf, XTD_T2, XTD_T3, XTD_T2));
             record(u);
-            emit(u, a64_stlr(ot, XTD_T2, base));
+            emit(u, ordered_ldst(ot, false, XTD_T2, base, 0));
         }
     }
     if (in->flive & F_C) {
@@ -7168,13 +7182,8 @@ static void x87_ldst(XtdUnit *u, int size, bool ld, int rt, int base, int off,
                      bool ordered)
 {
     record(u);
-    if (!ordered) {
-        emit(u, ldst(size, ld, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, ld, rt, base, off));
-    } else {
-        emit(u, ld ? a64_ldapr(size, rt, base) : a64_stlr(size, rt, base));
-    }
+    emit(u, ordered ? ordered_ldst(size, ld, rt, base, off)
+                    : ldst(size, ld, rt, base, off));
 }
 
 /*
@@ -7199,6 +7208,7 @@ static bool x87_access(XtdUnit *u, const XtdInsn *in, int size, bool ld,
     if (sx) {
         /* LDURSH / LDAPURSH (FEAT_LRCPC2) into W */
         record(u);
+        ordered &= tcg_tso_mode != TCG_TSO_NONE;
         emit(u, (ordered ? 0x19000000 : 0x38000000) | (1u << 30) |
                 (3u << 22) | ((off & 0x1ff) << 12) | (base << 5) | XTD_T2);
     } else {
@@ -8389,6 +8399,53 @@ static void mxcsr_modes(XtdUnit *u, int rnd, int ftz, int daz)
 }
 
 /*
+ * The bulk of a REP STOS, RCX not 0: 64 bytes at a time while as many are
+ * left.
+ *   lsr x12, x0, #(6 - size); cbz x12, elements
+ *   dup v16, rAX
+ *   bulk: ldr w11, [x28, #poll]; tbnz w11, #31, out
+ *         stp q16, q16, [x26]; stp q16, q16, [x26, #32]
+ *         add x26, x26, #64; sub x0, x0, #(64 >> size)
+ *         lsr x12, x0, #(6 - size); cbnz x12, bulk
+ *   out: cbz x0, <done, returned>
+ *   elements:
+ * A poll that fires leaves by the elements' own.  A chunk that faults has
+ * changed no register: TCG runs the instruction from there, element by
+ * element where it must (XTD_REC_REPLAY).
+ */
+#define XTD_STOS_BULK_LOG 6
+
+static int stos_bulk(XtdUnit *u, int size)
+{
+    int cx = xtd_gpr[R_ECX], di = xtd_gpr[R_EDI], few, top, poll, done;
+    bool sf = !u->c32;
+
+    emit(u, a64_lsr_i(sf, XTD_T2, cx, XTD_STOS_BULK_LOG - size));
+    few = u->nc;
+    emit(u, 0);
+    emit(u, a64_dupg(size, XTD_VT0, xtd_gpr[R_EAX]));
+    top = u->nc;
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                     (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                           sizeof(CPUState))));
+    poll = u->nc;
+    emit(u, 0);
+    for (int off = 0; off < 64; off += 32) {
+        record_replay(u);
+        emit(u, a64_stp_q(XTD_VT0, XTD_VT0, di, off));
+    }
+    emit(u, a64_addsub_i(0, sf, di, di, 64, false));
+    emit(u, a64_addsub_i(2, sf, cx, cx, 64 >> size, false));
+    emit(u, a64_lsr_i(sf, XTD_T2, cx, XTD_STOS_BULK_LOG - size));
+    emit(u, a64_cb(true, sf, XTD_T2, 4 * (top - u->nc)));
+    u->code[poll] = a64_tbnz(XTD_T1, 31, 4 * (u->nc - poll));
+    done = u->nc;
+    emit(u, 0);
+    u->code[few] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - few));
+    return done;
+}
+
+/*
  * STOS and REP STOS (REP and REPNZ alike), 64-bit addressing, or 32-bit
  * in 32-bit code: rAX's low bytes to [RDI], RDI advanced; under REP, RCX
  * times, RCX counted down.  In 32-bit code EDI and ECX change in W form
@@ -8397,6 +8454,7 @@ static void mxcsr_modes(XtdUnit *u, int rnd, int ftz, int daz)
  * STOS is an ordered store, as a MOV's.  REP:
  *   ldr w11, [x28, #df]; tbnz w11, #31, <TCG>
  *   cbz x0, done; dmb ishst
+ *   <the bulk, 64 bytes at a time: stos_bulk>
  *   loop: <poll: RIP the instruction>
  *         <record> str rAX, [x26], #n; sub x0, x0, #1; cbnz x0, loop
  *   done:
@@ -8411,7 +8469,7 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
 {
     int size = in->d.op[1].ot;          /* rAX, read: operand 1 */
     int ax = xtd_gpr[R_EAX], cx = xtd_gpr[R_ECX], di = xtd_gpr[R_EDI];
-    int top, done, s;
+    int top, done, bulk = -1, s;
     bool sf = !u->c32;              /* EDI and ECX wrap at 2^32 */
 
     QEMU_BUILD_BUG_ON(offsetof(CPUX86State, df) % 4 ||
@@ -8425,13 +8483,16 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
     if (!is_rep(in)) {
         record(u);
-        emit(u, a64_stlr(size, ax, di));
+        emit(u, ordered_ldst(size, false, ax, di, 0));
         emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
         return true;
     }
     done = u->nc;
     emit(u, a64_cb(false, true, cx, 0));
-    emit(u, 0xd5033abf);                        /* DMB ISHST */
+    order_barrier(u, 0xd5033abf);               /* DMB ISHST */
+    if (!dt_off("stosbulk")) {
+        bulk = stos_bulk(u, size);
+    }
     top = u->nc;
     s = add_stub(in->pc, u->c_normal, true);
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
@@ -8449,6 +8510,9 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
     emit(u, a64_cb(true, sf, cx, 4 * (top - u->nc)));
     u->code[done] = a64_cb(false, true, cx, 4 * (u->nc - done));
+    if (bulk >= 0) {
+        u->code[bulk] = a64_cb(false, sf, cx, 4 * (u->nc - bulk));
+    }
     return true;
 }
 
@@ -8499,7 +8563,7 @@ static int movs_bulk(XtdUnit *u, XtdInsn *in, int size)
     emit(u, a64_lsr_i(sf, XTD_T2, XTD_T2, 7));
     apart = u->nc;
     emit(u, 0);
-    emit(u, 0xd5033bbf);                        /* DMB ISH */
+    order_barrier(u, 0xd5033bbf);               /* DMB ISH */
     top = u->nc;
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
                      (int)(offsetof(CPUState, neg.icount_decr.u32) -
@@ -8518,7 +8582,7 @@ static int movs_bulk(XtdUnit *u, XtdInsn *in, int size)
     emit(u, a64_lsr_i(sf, XTD_T2, cx, 6 - size));
     emit(u, a64_cb(true, sf, XTD_T2, 4 * (top - u->nc)));
     u->code[poll] = a64_tbnz(XTD_T1, 31, 4 * (u->nc - poll));
-    emit(u, 0xd50339bf);                        /* DMB ISHLD */
+    order_barrier(u, 0xd50339bf);               /* DMB ISHLD */
     done = u->nc;
     emit(u, 0);
     u->code[few] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - few));
@@ -8563,9 +8627,9 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
     if (!is_rep(in)) {
         record(u);
-        emit(u, a64_ldapr(size, XTD_T2, si));
+        emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
         record(u);
-        emit(u, a64_stlr(size, XTD_T2, di));
+        emit(u, ordered_ldst(size, false, XTD_T2, di, 0));
         emit(u, a64_addsub_i(0, sf, si, si, 1 << size, false));
         emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
         return true;
@@ -8583,9 +8647,9 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     add_fix(u, 2, -1, s, -1);
     emit(u, a64_tbnz(XTD_T1, 31, 0));
     record(u);
-    emit(u, a64_ldapr(size, XTD_T2, si));
+    emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
     record(u);
-    emit(u, a64_stlr(size, XTD_T2, di));
+    emit(u, ordered_ldst(size, false, XTD_T2, di, 0));
     emit(u, a64_addsub_i(0, sf, si, si, 1 << size, false));
     emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
     emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
@@ -8612,7 +8676,7 @@ static bool lower_xlat(XtdUnit *u, XtdInsn *in)
     emit(u, a64_addsub_x(0, !u->c32, XTD_T0, xtd_gpr[R_EBX], xtd_gpr[R_EAX],
                          0 /* UXTB */));
     record(u);
-    emit(u, a64_ldapr(MO_8, XTD_T2, XTD_T0));
+    emit(u, ordered_ldst(MO_8, true, XTD_T2, XTD_T0, 0));
     return write_reg(u, in, R_EAX, MO_8, XTD_T2);
 }
 
@@ -8633,7 +8697,7 @@ static bool lower_lods(XtdUnit *u, XtdInsn *in)
                        offsetof(CPUX86State, df)));
     self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
     record(u);
-    emit(u, a64_ldapr(size, XTD_T2, si));
+    emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
     emit(u, a64_addsub_i(0, !u->c32, si, si, 1 << size, false));
     return write_reg(u, in, R_EAX, size, XTD_T2);
 }
@@ -14998,7 +15062,7 @@ static bool lower_nop(XtdUnit *u, XtdInsn *in)
          * after it, which a store-release for the next would do for that
          * one alone.  Loads are ordered as they are.
          */
-        emit(u, 0xd5033abf);                    /* DMB ISHST */
+        order_barrier(u, 0xd5033abf);           /* DMB ISHST */
         return true;
     }
     if (!in->d.op[0].has_ea || dt_off("prfm") || in->ds.aflag != MO_64 ||
@@ -18717,12 +18781,13 @@ static bool stores_two(const XtdUnit *u, vaddr pc)
 }
 
 /*
- * A REP MOVS with registers R, about to iterate: whether record K is its
- * first load (*STORE false) or its first store (true), in bulk or by
- * element (movs_bulk).  The others are reached with some of it done, which
- * TCG's state, stopped at the instruction, doesn't have.
+ * A REP MOVS or REP STOS with registers R, about to iterate: whether record
+ * K is its first load (*STORE false) or its first store (true), in bulk or
+ * by element (movs_bulk, stos_bulk).  The others are reached with some of
+ * it done, which TCG's state, stopped at the instruction, doesn't have.
  */
-static bool movs_first(const XtdUnit *u, int k, const uint64_t *r, bool *store)
+static bool string_first(const XtdUnit *u, int k, const uint64_t *r,
+                         bool *store)
 {
     const XtdInsn *in = &u->insn[u->rec_insn[k]];
     int size = in->d.b & 1 ? in->ds.dflag : MO_8, n = 0, at;
@@ -18731,6 +18796,12 @@ static bool movs_first(const XtdUnit *u, int k, const uint64_t *r, bool *store)
 
     while (n < k && u->rec_insn[k - n - 1] == u->rec_insn[k]) {
         n++;
+    }
+    if (in->op == XTD_STOS) {
+        bulk = !dt_off("stosbulk") &&
+               ((r[R_ECX] & mask) >> (XTD_STOS_BULK_LOG - size));
+        *store = true;
+        return n == (bulk || dt_off("stosbulk") ? 0 : 2);
     }
     bulk = !dt_off("movsbulk") &&
            ((r[R_ECX] & mask) >> (XTD_MOVS_BULK_LOG - size)) &&
@@ -19170,9 +19241,10 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                 bool store, first = true;
 
                 alone = rnd() % 2 && !stores_two(u, stop_pc);
-                if (u->insn[u->rec_insn[rk]].op == XTD_MOVS &&
+                if ((u->insn[u->rec_insn[rk]].op == XTD_MOVS ||
+                     u->insn[u->rec_insn[rk]].op == XTD_STOS) &&
                     is_rep(&u->insn[u->rec_insn[rk]])) {
-                    first = movs_first(u, rk, t.r, &store);
+                    first = string_first(u, rk, t.r, &store);
                     alone = first && store;
                 }
                 if (getenv("XTCG_DT_VERBOSE")) {

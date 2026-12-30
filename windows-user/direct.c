@@ -4756,6 +4756,13 @@ static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
     if (!xtd_calls || cs->cflags_next_tb != -1 || !xt_is_ec_code(pc)) {
         return false;
     }
+    /*
+     * A return to a native caller: units take no entry off TCG's return
+     * stack, where the native code's call put one (ec_retstack_entry).
+     */
+    if (tcg_retalign) {
+        tcg_retstack_pop_key(cs, pc);
+    }
     t->native_target = pc;
     act_inc(&xtd_stats.natives);
     return true;

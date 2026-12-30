@@ -131,6 +131,7 @@ QEMU_BUILD_BUG_ON(offsetof(struct rcu_reader_data, waiting) != 4);
 QEMU_BUILD_BUG_ON(sizeof(((struct rcu_reader_data *)0)->waiting) != 1);
 QEMU_BUILD_BUG_ON(HOST_FPSR_FLAGS != 0x9f);
 QEMU_BUILD_BUG_ON(XT_EC_TAIL_RCU != 1 || XT_EC_TAIL_EXCL != 2);
+QEMU_BUILD_BUG_ON(XT_EC_RETURN_OP != 0x35);
 QEMU_BUILD_BUG_ON(offsetof(XtThread, teb) != 0x18);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, segs) != 0x138);
 QEMU_BUILD_BUG_ON(sizeof(SegmentCache) != 0x18);
@@ -473,13 +474,14 @@ static bool ec_foreign_code(vaddr pc)
 /*
  * tcg_foreign_goto (x-ecinline): an indirect exit to native code leaves
  * through the call-out (ec_callout), unless it returns to a native caller
- * (a return address past a "blr x16", the call through the dispatch or an
- * exit thunk), which never comes back to the TB's frame.  The word before
- * the target is read guarded (xt_code_read): EC code needn't be
- * readable, and a fault here would be the engine's.  Unread, it is taken
- * for a call.  The answer for the thread's last target is kept: it only
- * chooses between two correct exits (a call-out whose frame the next
- * entry discards, or the exit through the epilogue).
+ * (an address past a "blr x16", the call through the dispatch or an exit
+ * thunk, or past an "svc": xt_ec_exit_dispatch), which never comes back to
+ * the TB's frame.  The word before the target is read guarded
+ * (xt_code_read): EC code needn't be readable, and a fault here would be
+ * the engine's.  Unread, it is taken for a call.  The answer for the
+ * thread's last target is kept: it only chooses between two correct exits
+ * (a call-out whose frame the next entry discards, or the exit through the
+ * epilogue).
  */
 static const void *ec_foreign_goto(CPUState *cs)
 {
@@ -493,7 +495,8 @@ static const void *ec_foreign_goto(CPUState *cs)
     }
     if (pc != t->fg_pc) {
         t->fg_pc = pc;
-        t->fg_ret = xt_code_read(&insn, pc - 4, 4) && insn == 0xd63f0200;
+        t->fg_ret = xt_code_read(&insn, pc - 4, 4) &&
+                    insn >> 26 == XT_EC_RETURN_OP;
     }
     return t->fg_ret ? NULL : tcg_ec_callout_entry;
 }
