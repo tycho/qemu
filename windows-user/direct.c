@@ -847,8 +847,10 @@ static int xtd_poll_off(void)
  *
  * - the files of each image units are looked up in (the first lookup in
  *   an image queues it), in the order of their pages, the index first;
- * - the code buffer's XTD_PF_WINDOW past what is used, moved on by
- *   publish each XTD_PF_STEP.
+ * - the code buffer past what is used, as much again but at least
+ *   XTD_PF_STEP_MIN and at most XTD_PF_WINDOW, moved on by publish each
+ *   time a quarter of that is used: a process that runs little code
+ *   touches little.
  *
  * Not the hash tables: a program touches the pages of them its pages of
  * code have their entries in (probe_init), which are few.
@@ -881,6 +883,7 @@ static int xtd_poll_off(void)
 #define XTD_PF_IMGS         64
 #define XTD_PF_WINDOW       (8 * MiB)
 #define XTD_PF_STEP         (2 * MiB)
+#define XTD_PF_STEP_MIN     (256 * KiB)
 #define XTD_PF_CHUNK        256
 #define XTD_PF_IDLE_MS      50
 #define XTD_PF_FILES_BASE   (8 * MiB)
@@ -1038,8 +1041,8 @@ void xt_direct_prefault_start(void)
 /* The code buffer's window moved on past what is used: under the lock. */
 static void prefault_code(void)
 {
-    size_t end = MIN(ROUND_UP(xtd_code_used + XTD_PF_WINDOW, 4096),
-                     XTD_CODE_SIZE);
+    size_t window = MIN(MAX(xtd_code_used, XTD_PF_STEP_MIN), XTD_PF_WINDOW);
+    size_t end = MIN(ROUND_UP(xtd_code_used + window, 4096), XTD_CODE_SIZE);
 
     if (!prefault_ready()) {
         return;
@@ -1047,8 +1050,9 @@ static void prefault_code(void)
     if (!code_room(end)) {
         end = xtd_code_grow.committed;
     }
-    /* At the step's boundaries, where the files' allowance grows too. */
-    xtd_pf_code_next = ROUND_UP(xtd_code_used + 1, XTD_PF_STEP);
+    /* No later than a step's boundary, where the files' allowance grows. */
+    xtd_pf_code_next = MIN(xtd_code_used + window / 4,
+                           ROUND_UP(xtd_code_used + 1, XTD_PF_STEP));
     qatomic_store_release(&xtd_pf_code_end, end);
     NtAlertThread(xtd_pf_thread);
 }
