@@ -212,6 +212,7 @@ xt_check_call:
 #define XT_EC_FAST_CLEAR 2
 #define XT_EC_TAIL_RCU  1
 #define XT_EC_TAIL_EXCL 2
+#define XT_EC_RETURN_OP 0x35
 #define XT_EC_KEPT_DIRECT_FAST 3
 #define XT_EC_KEPT_DIRECT_LEAN 4
 #define XT_ACT_DIRECT   5
@@ -1547,15 +1548,12 @@ xt_ec_fast_depart:
     cbz     x11, 9f
 .if \keep
     ldursw  x6, [x10, #-4]
-    mov     w12, #0x0200
-    movk    w12, #0xd63f, lsl #16       /* blr x16 */
-    eor     w11, w6, w12
+    ubfx    w11, w6, #26, #6
 .else
     ldur    w11, [x10, #-4]
-    mov     w12, #0x0200
-    movk    w12, #0xd63f, lsl #16       /* blr x16 */
-    eor     w11, w11, w12
+    lsr     w11, w11, #26
 .endif
+    sub     w11, w11, #XT_EC_RETURN_OP  /* not a call: xt_ec_exit_dispatch */
     cbz     w11, 9f
 .endm
 
@@ -2014,12 +2012,19 @@ xt_ec_inj_begin:
  * Native code reached from x64 code, the x64 state in its ARM64EC places
  * and the target in x9: out of simulation, then, if the doorbell rang,
  * a trap that ResetToConsistentState continues at the resume point (the
- * thread is consistent there, so the suspension completes).  Then, as
- * FEX's ARM64EC module does: a target right after a "blr x16" is a return
- * into an exit thunk; anything else is a call, through the entry thunk
- * whose offset precedes the function, with the return address in lr (or
- * on the stack, where popping it would misalign sp, with lr a ret) and
- * x4 the x64 stack pointer (R10, which the x64 ABI doesn't preserve).
+ * thread is consistent there, so the suspension completes).  Then: a
+ * target right after an instruction that leaves its function and comes
+ * back is a return.  After a "blr x16" it is one into an exit thunk; after
+ * an "svc", into a function that was interrupted in a system call: x64
+ * code that suspends a thread and sends it to a handler (Cygwin's
+ * signals) has the handler return to where the thread was, which goes on
+ * from the registers an x64 context keeps.  All of these instructions
+ * have XT_EC_RETURN_OP in their top six bits, which would be an entry
+ * thunk some 700 MB away.  Anything else is a call, through the entry
+ * thunk whose offset precedes the function, with the return address in
+ * lr (or on the stack, where popping it would misalign sp, with lr a
+ * ret) and x4 the x64 stack pointer (R10, which the x64 ABI doesn't
+ * preserve).
  */
     .globl xt_ec_exit_dispatch
 xt_ec_exit_dispatch:
@@ -2029,9 +2034,8 @@ xt_ec_exit_withdrawn:
     .globl xt_ec_exit_resume_point
 xt_ec_exit_resume_point:
     ldursw  x16, [x9, #-4]
-    mov     w17, #0x0200
-    movk    w17, #0xd63f, lsl #16       /* blr x16 */
-    cmp     w16, w17
+    ubfx    w17, w16, #26, #6
+    cmp     w17, #XT_EC_RETURN_OP
     mov     x17, x9
     b.eq    6f
     and     x16, x16, #-4
