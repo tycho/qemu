@@ -736,7 +736,7 @@ void xt_work_ask(void);
 static inline bool xt_work_due(void)
 {
     return unlikely(qatomic_load_acquire(xt_work_head) ||
-                    qatomic_read(&xt_work_busy));
+                    qatomic_load_acquire(&xt_work_busy));
 }
 #ifndef TARGET_X86_64
 void xt_track_late(void);

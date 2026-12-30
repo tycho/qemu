@@ -854,7 +854,8 @@ xt_ec_entry_tail:
     ldr     x10, [x10, :lo12:xt_work_head]
     ldar    w10, [x10]
     adrp    x11, xt_work_busy
-    ldr     w11, [x11, :lo12:xt_work_busy]
+    add     x11, x11, :lo12:xt_work_busy
+    ldar    w11, [x11]
     orr     w10, w10, w11
     ldr     w11, [x16]
     orr     w10, w10, w11, lsr #31

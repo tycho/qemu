@@ -28,6 +28,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
                                     PSIZE_T);
 NTSTATUS NTAPI NtSetInformationVirtualMemory(HANDLE, int, ULONG_PTR, PVOID,
                                              PVOID, ULONG);
+NTSTATUS NTAPI NtYieldExecution(void);
 NTSTATUS NTAPI NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG);
 NTSTATUS NTAPI NtSetInformationThread(HANDLE, THREADINFOCLASS, PVOID, ULONG);
 NTSTATUS NTAPI NtReadVirtualMemory(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
@@ -74,20 +75,39 @@ bool xt_work_seen;
 void (*xt_work)(void);
 
 /*
- * The threads asking for it now.  Windows empties the queue first, and then
+ * The threads being told now.  Windows empties the queue first, and then
  * delivers what it held, under its lock all the while: a thread that finds
- * the queue empty has yet to wait for what another is being told, which
- * asking does (xt_work_due).
+ * the queue empty has yet to wait for what another is being told
+ * (xt_work_due).  It waits for that without being counted itself: counted,
+ * it would have every thread that comes meanwhile ask too, and enough
+ * threads would keep each other at the lock for good.
  */
 uint32_t xt_work_busy;
 
 void xt_work_ask(void)
 {
-    if (xt_work) {
-        qatomic_inc(&xt_work_busy);
-        xt_work();
-        qatomic_dec(&xt_work_busy);
+    if (!xt_work) {
+        return;
     }
+    if (qatomic_read(&xt_work_seen) && !qatomic_load_acquire(xt_work_head)) {
+        for (int i = 0; i < 116; i++) {
+            if (!qatomic_load_acquire(&xt_work_busy)) {
+                return;
+            }
+            if (i < 100) {
+                cpu_relax();
+            } else {
+                NtYieldExecution();
+            }
+        }
+        /*
+         * It takes long, or a thread was terminated while counted, which
+         * leaves the count up for good: wait at the lock.
+         */
+    }
+    qatomic_inc(&xt_work_busy);
+    xt_work();
+    qatomic_dec(&xt_work_busy);
 }
 
 /*
