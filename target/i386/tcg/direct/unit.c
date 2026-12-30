@@ -8510,7 +8510,8 @@ static bool lower_shd_cl(XtdUnit *u, XtdInsn *in, int r)
  * SHLD/SHRD of a 32- or 64-bit register or memory operand by an immediate:
  * EXTR.  The flags
  * as SHL's and SHR's (CF the last bit out, OF the sign's change against
- * the operand shifted one less), AF left; a count of 0 changes nothing.
+ * the operand shifted one less), AF left; a count of 0 changes nothing,
+ * but memory is still written.
  */
 static bool lower_shd(XtdUnit *u, XtdInsn *in)
 {
@@ -8537,7 +8538,7 @@ static bool lower_shd(XtdUnit *u, XtdInsn *in)
         if (!sf && !mem) {
             emit(u, a64_mov_r(false, r, r));
         }
-        return true;
+        return !mem || store(u, in, ot, r);
     }
     if (!live && !mem && !dt_off("shreg")) {
         emit(u, shl ? a64_extr(sf, r, r, s, w - cnt)
@@ -8612,11 +8613,11 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
         cx = xtd_gpr[R_ECX];
         emit(u, a64_shiftv(kind, sf, res, src, cx));
     } else if (cnt == 0) {
-        /* Nothing changes (but a 32-bit register is zero-extended). */
+        /* A 32-bit register is zero-extended; memory is written, as on x86. */
         if (!mem && ot == MO_32) {
             emit(u, a64_mov_r(false, a, a));
         }
-        return true;
+        return !mem || store(u, in, ot, a);
     } else {
         emit(u, kind == 0 ? a64_lsl_i(sf, res, src, cnt)
              : kind == 1 ? a64_lsr_i(sf, res, src, cnt)
