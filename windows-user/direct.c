@@ -4002,6 +4002,15 @@ static uintptr_t route(XtThread *t, vaddr rip, int *why, bool tcg)
              * invalidation.
              */
             page_hot(pc & TARGET_PAGE_MASK);
+            if ((pc & ~TARGET_PAGE_MASK) >
+                TARGET_PAGE_SIZE - 15) {
+                /*
+                 * The first instruction may go on into the next page, whose
+                 * code would be read only if it is eligible too: without
+                 * it, there would be no unit here for good.
+                 */
+                page_hot((pc & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE);
+            }
             ok = page_admit(pc & TARGET_PAGE_MASK);
             if (ok || page_checkable(pc & TARGET_PAGE_MASK)) {
 #ifndef TARGET_X86_64

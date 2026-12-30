@@ -100,6 +100,14 @@ typedef enum XtdOp {
     XTD_SAHF,       /* SAHF */
     XTD_MOVS,       /* MOVS and REP MOVS */
     XTD_XLAT,       /* XLAT */
+    XTD_LODS,       /* LODS (not REP) */
+    XTD_CLC,        /* CLC */
+    XTD_STC,        /* STC */
+    XTD_CMC,        /* CMC */
+    XTD_CLD,        /* CLD */
+    XTD_STD,        /* STD */
+    XTD_PUSHF,      /* PUSHF (not 16 bits) */
+    XTD_POPF,       /* POPF (not 16 bits) */
     XTD_CMPXCHG8B,  /* LOCK CMPXCHG8B m64, in 32-bit code */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
@@ -334,6 +342,8 @@ typedef enum XtdOp {
     XTD_HADDP,      /* HADDPS, HADDPD */
     XTD_HSUBP,      /* HSUBPS, HSUBPD */
     XTD_ADDSUBP,    /* ADDSUBPS, ADDSUBPD */
+    XTD_CVTPH2PS,
+    XTD_CVTPS2PH,
     /*
      * The FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB), by kind then form: 231,
      * 213, 132; scalar (SS/SD) by an odd opcode, else packed (PS/PD).
