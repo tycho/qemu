@@ -1341,6 +1341,19 @@ static bool xtd_load(void *opaque, CPUX86State *env, vaddr pc, int len,
 
 static const X86FetchOps xtd_fetch = { .load = xtd_load };
 
+/*
+ * RCL's and RCR's immediate count (one without), as it turns the operand
+ * and CF: a multiple of the two's width does nothing.
+ */
+static unsigned rc_count(const XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+
+    return in->d.op[2].unit == X86_OP_SKIP ? 1
+           : ot == MO_64 ? in->d.immediate & 63
+           : (in->d.immediate & 31) % ((8 << ot) + 1);
+}
+
 /* What each covered operation does to the flags. */
 static void flag_effects(XtdInsn *in)
 {
@@ -1391,9 +1404,10 @@ static void flag_effects(XtdInsn *in)
         }
         break;
     case XTD_RCL: case XTD_RCR:
-        /* Lowered by one alone: another count's flags are of no use. */
-        in->fuse = F_C;
-        in->fdef = F_C | F_O;
+        /* A zero count, by CL too, keeps both: CF goes into the result. */
+        in->fdef = in->d.op[2].unit == X86_OP_INT || rc_count(in)
+                   ? F_C | F_O : 0;
+        in->fuse = in->d.op[2].unit == X86_OP_INT ? F_C | F_O : F_C;
         break;
     case XTD_SHLD: case XTD_SHRD:
         if (in->d.e.op3 != X86_TYPE_I) {
@@ -6011,8 +6025,9 @@ static bool lower_adc(XtdUnit *u, XtdInsn *in)
 }
 
 /*
- * ROL/ROR of an 8- or 16-bit operand by an immediate, as TCG does it: the
- * value replicated to 32 bits and rotated there; CF and OF as lower_rot's.
+ * ROL/ROR of an 8- or 16-bit operand, as TCG does it: the value replicated
+ * to 32 bits and rotated there; CF and OF as lower_rot's, by CL past a CBZ
+ * on the masked count, in the carry's polarity there.
  */
 static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
 {
@@ -6020,15 +6035,16 @@ static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
     unsigned w = 8 << ot;
     unsigned cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
                    : in->d.immediate & 31;
+    bool var = in->d.op[2].unit == X86_OP_INT, pol = u->c_normal;
     bool rol = in->op == XTD_ROL, mem = in->d.op[0].has_ea;
     uint8_t live = in->flive & in->fdef;
-    int r;
+    int r, cx = xtd_gpr[R_ECX], skip = -1;
     uint32_t enc = 0;
 
     if (!rmw_src(u, in, ot, &r)) {
         return false;
     }
-    if (cnt == 0) {
+    if (cnt == 0 && !var) {
         return !mem || store(u, in, ot, r);
     }
     if (r != XTD_T1) {
@@ -6039,17 +6055,37 @@ static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
     if (w == 8) {
         emit(u, a64_logic_rs(1, false, XTD_T1, XTD_T1, XTD_T1, A64_LSL, 16));
     }
-    emit(u, a64_ror_i(false, XTD_T2, XTD_T1, rol ? (32 - cnt) & 31 : cnt));
+    if (var) {
+        if (rol) {
+            emit(u, a64_addsub_r(2, false, XTD_T3, A64_ZR, cx, A64_LSL, 0));
+        }
+        emit(u, a64_rorv(false, XTD_T2, XTD_T1, rol ? XTD_T3 : cx));
+    } else {
+        emit(u, a64_ror_i(false, XTD_T2, XTD_T1,
+                          rol ? (32 - cnt) & 31 : cnt));
+    }
     if (mem && !store(u, in, ot, XTD_T2)) {
         return false;
     }
+    if (var && (live & (F_C | F_O))) {
+        a64_limm(31, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
+        skip = u->nc;
+        emit(u, a64_cb(false, false, XTD_T3, 0));
+    }
     if (live & F_C) {
         emit(u, a64_rmif(XTD_T2, rol ? 63 : 30, 2));
-        u->c_normal = true;
+        if (var && !pol) {
+            cfinv(u, CF_SHIFT);
+        }
+        u->c_normal = var ? pol : true;
     }
     if (live & F_O) {
         emit(u, a64_logic_r(2, false, XTD_T3, XTD_T1, XTD_T2));
         emit(u, a64_rmif(XTD_T3, w - 1, 1));
+    }
+    if (skip >= 0) {
+        u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
     }
     return mem || write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
 }
@@ -6078,12 +6114,11 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
     if (mem && dt_off("rotmem")) {
         return NO(u);
     }
-    if (ot < MO_32 && !var) {
-        return lower_rot_narrow(u, in);
-    }
-    if (ot < MO_32 ||
-        (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8))) {
+    if (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8)) {
         return NO(u);
+    }
+    if (ot < MO_32) {
+        return var && dt_off("nrcl") ? NO(u) : lower_rot_narrow(u, in);
     }
     if (!rmw_src(u, in, ot, &r)) {
         return false;
@@ -6175,6 +6210,156 @@ static bool lower_rc1(XtdUnit *u, XtdInsn *in)
         emit(u, a64_rmif(XTD_T3, w - 1, 1));
     }
     emit(u, a64_mov_r(sf, r, XTD_T2));
+    return true;
+}
+
+/*
+ * RCL/RCR of an 8- or 16-bit register by CNT or CL (VAR): CF above the
+ * operand, and the W + 1 bits repeated often enough in 64 for any count to
+ * leave them whole after one shift right.  CF is the result's bit W; OF the
+ * change of the operand's top bit, as TCG computes it for any count, not
+ * by a multiple of W + 1, which changes nothing.
+ */
+static bool lower_rc_narrow(XtdUnit *u, XtdInsn *in, unsigned cnt, bool var)
+{
+    MemOp ot = in->d.op[0].ot;
+    unsigned w = 8 << ot, all = ot == MO_8 ? 36 : 34;
+    bool left = in->op == XTD_RCL;
+    uint8_t live = in->flive & in->fdef;
+    int r, cx = xtd_gpr[R_ECX], skip;
+    uint32_t enc = 0;
+
+    if (!rmw_src(u, in, ot, &r)) {
+        return false;
+    }
+    if (r != XTD_T1) {
+        emit(u, a64_bitfield(2, false, XTD_T1, r, 0, w - 1));
+    }
+    emit(u, a64_csinc(false, XTD_T2, A64_ZR, A64_ZR,
+                      u->c_normal ? A64_LO : A64_HS));
+    emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T2, A64_LSL, w));
+    emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T1, A64_LSL, w + 1));
+    if (ot == MO_8) {
+        emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T1, A64_LSL, 18));
+    }
+    emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T1, A64_LSL, w + 1));
+    if (var) {
+        a64_limm(31, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
+        if (left) {
+            movi(u, XTD_T2, all);
+            emit(u, a64_addsub_r(2, false, XTD_T3, XTD_T2, XTD_T3, A64_LSL,
+                                 0));
+        }
+        emit(u, a64_shiftv(1, true, XTD_T2, XTD_T1, XTD_T3));
+    } else {
+        emit(u, a64_lsr_i(true, XTD_T2, XTD_T1, left ? all - cnt : cnt));
+    }
+    if (live & F_C) {
+        emit(u, a64_rmif(XTD_T2, w - 1, 2));
+        u->c_normal = true;
+    }
+    if (live & F_O) {
+        skip = -1;
+        emit(u, a64_logic_r(2, false, XTD_T1, XTD_T1, XTD_T2));
+        if (var) {
+            /* Bit N set: a count of N changes nothing. */
+            movi(u, XTD_T3, ot == MO_8 ? 0x08040201 : 0x00020001);
+            emit(u, a64_shiftv(1, false, XTD_T3, XTD_T3, cx));
+            skip = u->nc;
+            emit(u, 0);
+        }
+        emit(u, a64_rmif(XTD_T1, w - 1, 1));
+        if (skip >= 0) {
+            u->code[skip] = a64_tb(true, XTD_T3, 0, 4 * (u->nc - skip));
+        }
+    }
+    return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
+}
+
+/*
+ * RCL/RCR of a register, any width, by any count: 32 and 64 bits from two
+ * parts, the operand shifted by the count, and the operand and CF next to
+ * it shifted the other way by the width less the count.  CF is the last bit
+ * shifted out, OF as lower_rc_narrow's; by CL all of it past a CBZ on the
+ * masked count, in the carry's polarity there.
+ */
+static bool lower_rc(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, left = in->op == XTD_RCL;
+    bool var = in->d.op[2].unit == X86_OP_INT, pol = u->c_normal;
+    unsigned w = 8 << ot, cnt = rc_count(in);
+    uint8_t live = in->flive & in->fdef;
+    int r, cx = xtd_gpr[R_ECX], skip = -1;
+    uint32_t enc = 0;
+
+    if (ot >= MO_32 && in->d.op[2].unit == X86_OP_SKIP) {
+        return lower_rc1(u, in);
+    }
+    if (in->d.op[0].has_ea || dt_off("rcany") ||
+        (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8))) {
+        return NO(u);
+    }
+    if (ot < MO_32) {
+        return !var && !cnt ? true : lower_rc_narrow(u, in, cnt, var);
+    }
+    r = greg(u, in, in->d.op[0].n, ot);
+    if (!sf && (var || !cnt)) {
+        /* A 32-bit result is zero-extended, one by a zero count too. */
+        emit(u, a64_mov_r(false, r, r));
+    }
+    if (!var && !cnt) {
+        return true;
+    }
+    if (var) {
+        a64_limm(w - 1, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
+        skip = u->nc;
+        emit(u, a64_cb(false, false, XTD_T3, 0));
+    }
+    /* The operand and CF: CF below it for RCR, above it for RCL. */
+    emit(u, a64_csinc(sf, XTD_T1, A64_ZR, A64_ZR,
+                      u->c_normal ? A64_LO : A64_HS));
+    if (left) {
+        emit(u, a64_extr(sf, XTD_T1, XTD_T1, r, 1));
+    } else {
+        emit(u, a64_logic_rs(1, sf, XTD_T1, XTD_T1, r, A64_LSL, 1));
+    }
+    if (var) {
+        emit(u, a64_addsub_r(2, false, XTD_T2, A64_ZR, XTD_T3, A64_LSL, 0));
+        emit(u, a64_shiftv(left ? 1 : 0, sf, XTD_T1, XTD_T1, XTD_T2));
+        emit(u, a64_shiftv(left ? 0 : 1, sf, XTD_T2, r, XTD_T3));
+        emit(u, a64_logic_r(1, sf, XTD_T2, XTD_T1, XTD_T2));
+    } else {
+        emit(u, left ? a64_lsr_i(sf, XTD_T1, XTD_T1, w - cnt)
+                     : a64_lsl_i(sf, XTD_T1, XTD_T1, w - cnt));
+        emit(u, a64_logic_rs(1, sf, XTD_T2, XTD_T1, r,
+                             left ? A64_LSL : A64_LSR, cnt));
+    }
+    if (live & F_C) {
+        if (var) {
+            emit(u, left ? a64_addsub_r(2, false, XTD_T3, A64_ZR, XTD_T3,
+                                        A64_LSL, 0)
+                         : a64_addsub_i(2, false, XTD_T3, XTD_T3, 1, false));
+            emit(u, a64_shiftv(1, sf, XTD_T3, r, XTD_T3));
+            emit(u, a64_rmif(XTD_T3, 63, 2));
+            if (!pol) {
+                cfinv(u, CF_SHIFT);
+            }
+        } else {
+            emit(u, a64_rmif(r, ((left ? w - cnt : cnt - 1) - 1) & 63, 2));
+        }
+        u->c_normal = var ? pol : true;
+    }
+    if (live & F_O) {
+        emit(u, a64_logic_r(2, sf, XTD_T1, r, XTD_T2));
+        emit(u, a64_rmif(XTD_T1, w - 1, 1));
+    }
+    emit(u, a64_mov_r(sf, r, XTD_T2));
+    if (skip >= 0) {
+        u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
+    }
     return true;
 }
 
@@ -9465,6 +9650,26 @@ static int stack_pair(XtdUnit *u, const XtdInsn *in, int i, int r)
     return r2;
 }
 
+/* PUSH and POP of a 16-bit register other than SP: two bytes. */
+static bool lower_stack16(XtdUnit *u, XtdInsn *in)
+{
+    bool push = in->op == XTD_PUSH;
+    const X86DecodedOp *o = &in->d.op[push ? 1 : 0];
+
+    if ((!push && in->op != XTD_POP) || o->unit != X86_OP_INT || o->has_ea ||
+        o->ot != MO_16 || o->n == R_ESP || dt_off("push16")) {
+        return NO(u);
+    }
+    record(u);
+    if (push) {
+        emit(u, a64_ldur(1, false, xtd_gpr[o->n], XTD_RSP, -2));
+    } else {
+        emit(u, a64_ldst_u(1, true, XTD_T1, XTD_RSP, 0));
+    }
+    emit(u, a64_addsub_i(push ? 2 : 0, !u->c32, XTD_RSP, XTD_RSP, 2, false));
+    return push || write_reg(u, in, o->n, MO_16, XTD_T1);
+}
+
 static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
 {
     const X86DecodedOp *o;
@@ -9473,7 +9678,7 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
     uint64_t imm;
 
     if (in->ds.prefix & PREFIX_DATA) {
-        return NO(u);       /* 16-bit forms */
+        return lower_stack16(u, in);
     }
     switch (in->op) {
     case XTD_PUSH:
@@ -14741,7 +14946,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
     case XTD_ROL: case XTD_ROR:
         return lower_rot(u, in);
     case XTD_RCL: case XTD_RCR:
-        return lower_rc1(u, in);
+        return lower_rc(u, in);
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
         return lower_bitscan(u, in);
     case XTD_POPCNT:
@@ -16716,7 +16921,10 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
                 (ot == MO_64 ? 63 : 31);
         return cnt ? undef & ~(F_C | F_O) : undef;
     case XTD_RCL: case XTD_RCR:
-        return undef & ~(F_C | F_O);
+        cnt = in->d.op[2].unit == X86_OP_INT
+              ? (ot == MO_64 ? rcx & 63 : (rcx & 31) % ((8 << ot) + 1))
+              : rc_count(in);
+        return cnt ? undef & ~(F_C | F_O) : undef;
     case XTD_CLC: case XTD_STC: case XTD_CMC:
         return undef & ~F_C;
     case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST: case XTD_BEXTR:
@@ -16779,13 +16987,21 @@ static bool in_xpage(uint64_t a, unsigned size)
     return false;
 }
 
+/* The bytes PUSH, POP or CALL moves RSP by. */
+static int stack_size(const XtdInsn *in)
+{
+    return in->ds.prefix & PREFIX_DATA ? 2 : xtd_rt32 ? 4 : 8;
+}
+
 /* The implicit stack access of a stack operation: its address, or false. */
 static bool stack_ea(CPUX86State *env, const XtdInsn *in, uint64_t *a)
 {
     switch (in->op) {
     case XTD_PUSH: case XTD_CALL: case XTD_CALLM:
-        *a = xtd_rt32 ? (uint32_t)(env->regs[R_ESP] - 4)
-                      : env->regs[R_ESP] - 8;
+        *a = env->regs[R_ESP] - stack_size(in);
+        if (xtd_rt32) {
+            *a = (uint32_t)*a;
+        }
         return true;
     case XTD_POP: case XTD_RET:
         *a = env->regs[R_ESP];
@@ -17225,7 +17441,7 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         int k = xtd_nstored < ARRAY_SIZE(xtd_stored) ? xtd_nstored++
                 : ARRAY_SIZE(xtd_stored) - 1;
 
-        xtd_stored[k].addr = env->regs[R_ESP] - (xtd_rt32 ? 4 : 8);
+        xtd_stored[k].addr = env->regs[R_ESP] - stack_size(in);
         xtd_stored[k].src.n = 0;
         if (in->op == XTD_PUSH && in->d.op[1].unit == X86_OP_INT &&
             !in->d.op[1].has_ea) {
@@ -17237,7 +17453,7 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         if (o0->unit == X86_OP_INT && !o0->has_ea && o0->n != R_ESP) {
             XtdSrc pacc = { 0 };
 
-            src_mem(&pacc, env->regs[R_ESP], xtd_rt32 ? 4 : 8);
+            src_mem(&pacc, env->regs[R_ESP], stack_size(in));
             xtd_src[o0->n] = pacc;
         }
         return;
