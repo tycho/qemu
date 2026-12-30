@@ -5663,6 +5663,9 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_SHLD, XTD_SHLD }, { gen_SHRD, XTD_SHRD },
         { gen_XADD, XTD_XADD }, { gen_CMPXCHG, XTD_CMPXCHG },
         { gen_STOS, XTD_STOS }, { gen_XLAT, XTD_XLAT },
+        { gen_LODS, XTD_LODS }, { gen_CLC, XTD_CLC }, { gen_STC, XTD_STC },
+        { gen_CMC, XTD_CMC }, { gen_CLD, XTD_CLD }, { gen_STD, XTD_STD },
+        { gen_PUSHF, XTD_PUSHF }, { gen_POPF, XTD_POPF },
         { gen_XCHG, XTD_XCHG }, { gen_INT, XTD_INT },
         { gen_LFENCE, XTD_LFENCE },
         { gen_SFENCE, XTD_SFENCE }, { gen_MFENCE, XTD_MFENCE },
@@ -5721,6 +5724,7 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
         { gen_VBLENDPD, XTD_BLENDPD },
         { gen_VPDPBUSD, XTD_PDPBUSD }, { gen_VPDPBUSDS, XTD_PDPBUSDS },
         { gen_VCVTPS2PD, XTD_CVTPS2PD }, { gen_VCVTPD2PS, XTD_CVTPD2PS },
+        { gen_VCVTPH2PS, XTD_CVTPH2PS }, { gen_VCVTPS2PH, XTD_CVTPS2PH },
         { gen_VPTEST, XTD_PTEST },
         { gen_PCMPESTRI, XTD_PCMPESTRI }, { gen_PCMPISTRI, XTD_PCMPISTRI },
         { gen_VINSERTPS_r, XTD_INSERTPS }, { gen_VINSERTPS_m, XTD_INSERTPS },
@@ -5764,15 +5768,18 @@ XtdOp x86_direct_op(const X86DecodedInsn *decode, XtdExt *ext)
      * Not with a check the translator makes before emitting (privilege,
      * IOPL, mode) or an intercept: a NOP with one (WBINVD) is no NOP.
      * INT's IOPL check is virtual-8086 mode's alone, which the units'
-     * 64-bit code (lower_int) never runs in; PAUSE's intercept is an SVM
-     * guest's, and units run user-mode emulation's code.
+     * 64-bit code (lower_int) never runs in, and PUSHF's and POPF's, whose
+     * lowerings decline there; the intercepts of these two and PAUSE are an
+     * SVM guest's, and units run user-mode emulation's code.
      */
     check = decode->e.check;
-    if (decode->e.gen == gen_INT) {
+    if (decode->e.gen == gen_INT || decode->e.gen == gen_PUSHF ||
+        decode->e.gen == gen_POPF) {
         check &= ~X86_CHECK_vm86_iopl;
     }
     if (decode->e.is_decode ||
-        (decode->e.has_intercept && decode->e.gen != gen_PAUSE) ||
+        (decode->e.has_intercept && decode->e.gen != gen_PAUSE &&
+         decode->e.gen != gen_PUSHF && decode->e.gen != gen_POPF) ||
         (check & (X86_CHECK_cpl0 | X86_CHECK_iopl |
                   X86_CHECK_prot | X86_CHECK_smm))) {
         return XTD_NONE;
