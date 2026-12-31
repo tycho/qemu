@@ -459,6 +459,7 @@ void xt_track_sample(XtThread *t, vaddr pc)
     }
     t->sample_seen = asks;
     qatomic_inc(&xt_track_stats.sampled);
+    xt_wc_sample(t, pc);
     v = (v & TARGET_PAGE_MASK) == page ? v + 1 : page | 1;
     if ((v & ~TARGET_PAGE_MASK) >= XT_HOT_SAMPLES) {
         xt_direct_page_hot(page);

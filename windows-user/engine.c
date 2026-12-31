@@ -1482,6 +1482,7 @@ int xt_engine_init(const char *defaults, const char *settings,
     }
     log_settings(OBJECT(accel));
     xt_volmeta_init();
+    xt_wc_init();
     if (tcg_cache_mode) {
         xt_cache_init();
     }
