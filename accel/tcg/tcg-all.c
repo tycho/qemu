@@ -133,6 +133,8 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-smc-loop", "64" },
 #ifdef _WIN32
         { "x-tso-volmeta", "auto" },
+        { "x-tso-wc", "on" },
+        { "x-copyloop", "on" },
 #endif
 #ifndef _WIN32
         /*
