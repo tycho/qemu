@@ -155,14 +155,14 @@ xt_check_call:
 #define E_EIP       0x100
 #define E_CC_SRC    0x118
 #define E_CC_OP     0x128
-#define E_EFLAGS_IN_TCG 0x3c70  /* X86CPU's, from env */
+#define E_EFLAGS_IN_TCG 0x3c60  /* X86CPU's, from env */
 #define E_MXCSR     0x3c0
 #define E_SSE_FLAGS 0x3b4       /* sse_status's exception flags */
 #define E_DR6       0x34d8
-#define E_RETSP     0x3c38
-#define E_FPCR_GUEST    0x3c48  /* host_fpcr_guest */
-#define E_FPCR_NATIVE   0x3c4c  /* host_fpcr_native */
-#define E_FPCR_HELD     0x3c50  /* host_fpcr_held */
+#define E_RETSP     0x3c48
+#define E_FPCR_GUEST    0x3be4  /* host_fpcr_guest */
+#define E_FPCR_NATIVE   0x3be8  /* host_fpcr_native */
+#define E_FPCR_HELD     0x3bec  /* host_fpcr_held */
 #define E_SEGS      0x138       /* ES-GS: selector, then base at 8 */
 #define E_SEG       0x18
 
