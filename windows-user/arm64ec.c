@@ -2383,6 +2383,7 @@ static void ec_process_term(HANDLE h, BOOL after, NTSTATUS status)
         }
         if (getenv("XTCG_DIRECT_STATS")) {
             xt_track_report();
+            xt_wc_report();
         }
         if (xt_exit_report && tcg_ecfast) {
             char line[160];

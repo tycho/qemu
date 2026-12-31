@@ -183,6 +183,22 @@ enum {
     XTD_VLAST = 31,
 };
 
+/* The sum of K[n] times register n as a loop's turn begins, and C. */
+typedef struct XtdSumOf {
+    int8_t k[16];
+    int64_t c;
+    bool bad;
+} XtdSumOf;
+
+/* A loop that copies bytes (copy_loop): from insn HEAD, its own end TAIL. */
+typedef struct XtdCopy {
+    int head, tail, store, byte;    /* insns; the register it goes through */
+    int rec, nrec;                  /* the records of its copies of several */
+    XtdSumOf src, dst, left;        /* addresses, and turns left */
+    int8_t step[16];                /* each register's a turn */
+    int8_t past[16];                /* ... and in the turn so far at TAIL */
+} XtdCopy;
+
 typedef struct XtdInsn {
     vaddr pc;
     int len;
@@ -427,6 +443,8 @@ typedef struct XtdUnit {
     int nflt;
     bool overflow;          /* code, stubs, fixes or records past a limit */
     int max_insns;          /* at most, as this compile has it */
+    int ncopy;              /* byte copy loops (copy_loop) */
+    XtdCopy copy[4];
 } XtdUnit;
 
 /* Stubs: one per exit (a target RIP, the flags' conversion). */
@@ -2082,6 +2100,333 @@ static int count_stops(XtdUnit *u, int kind)
 }
 #endif
 
+static bool hbyte(const XtdInsn *in, const X86DecodedOp *o);
+
+static bool sum_add(XtdSumOf *d, const XtdSumOf *a, int k)
+{
+    d->bad |= a->bad;
+    for (int r = 0; r < 16; r++) {
+        int v = d->k[r] + a->k[r] * k;
+
+        if (v < -8 || v > 8) {
+            d->bad = true;
+            return false;
+        }
+        d->k[r] = v;
+    }
+    d->c += a->c * k;
+    return !d->bad;
+}
+
+static XtdSumOf sum_ea(const XtdInsn *in, const XtdSumOf *e)
+{
+    const AddressParts *m = &in->d.mem;
+    XtdSumOf v = { .c = m->disp };
+
+    v.bad = m->base < -1 || in->ds.aflag != MO_64 || in->ds.override >= 0 ||
+            in->disp_mv;
+    if (m->base >= 0) {
+        sum_add(&v, &e[m->base], 1);
+    }
+    if (m->index >= 0) {
+        sum_add(&v, &e[m->index], 1 << m->scale);
+    }
+    return v;
+}
+
+/* What V changes by a turn; false if it isn't of registers with a step. */
+static bool sum_step(const XtdSumOf *v, uint16_t temps, const int8_t *step,
+                     int *by)
+{
+    *by = 0;
+    for (int r = 0; r < 16; r++) {
+        if (v->k[r] && (temps >> r & 1)) {
+            return false;
+        }
+        *by += v->k[r] * step[r];
+    }
+    return !v->bad;
+}
+
+/* Whether V takes few instructions (sum_emit). */
+static bool sum_ok(const XtdSumOf *v)
+{
+    int n = 0;
+
+    for (int r = 0; r < 16; r++) {
+        if (v->k[r] < -1 || v->k[r] > 1) {
+            return false;
+        }
+        n += v->k[r] != 0;
+    }
+    return n && n <= 4 && v->c > -4096 && v->c < 4096;
+}
+
+/*
+ * Whether the tail of CP, up to insn END, reads one of TEMPS before it makes
+ * it: a value of the turn before, which a copy of several doesn't have.  The
+ * byte itself it does.
+ */
+static bool tail_stale(const XtdUnit *u, const XtdCopy *cp, int end,
+                       uint16_t temps)
+{
+    temps &= ~(1u << cp->byte);
+    for (int j = cp->tail; j < end; j++) {
+        const XtdInsn *in = &u->insn[j];
+        const X86DecodedOp *o = in->d.op;
+        const AddressParts *m = &in->d.mem;
+        uint16_t use = 0;
+
+        if (in->op == XTD_LEA) {
+            use |= m->base >= 0 ? 1u << m->base : 0;
+            use |= m->index >= 0 ? 1u << m->index : 0;
+        } else if (in->op == XTD_INC || in->op == XTD_DEC) {
+            use |= 1u << o[0].n;
+        } else {
+            use |= 1u << o[1].n;
+            if (in->op != XTD_MOV && o[2].unit == X86_OP_INT) {
+                use |= 1u << o[2].n;
+            }
+        }
+        if (use & temps) {
+            return true;
+        }
+        if (in->op != XTD_CMP) {
+            temps &= ~(1u << o[0].n);
+        }
+    }
+    return false;
+}
+
+/*
+ * Whether the loop from insn H to a JNE back to it copies bytes, one a turn:
+ * one load (MOVZX), one store of the register it loaded, and otherwise
+ * only 64-bit LEA, ADD, SUB, INC, DEC, MOV and a last CMP between registers
+ * that either change by a constant each turn or are made anew from such.
+ * Each of these is followed as a sum of the registers' values as the turn
+ * begins.  What comes after the store (TAIL on) computes nothing from the
+ * byte, so it can end a turn that copied several.
+ */
+static bool copy_loop(XtdUnit *u, int h, XtdCopy *cp)
+{
+    XtdSumOf e[16] = {}, at_tail[16], end = {};
+    uint16_t temps = 0, wrote = 0;
+    uint8_t flags = 0;      /* written before the store */
+    int load = -1, test = -1, j, by;
+
+    memset(cp, 0, sizeof(*cp));
+    cp->head = h;
+    cp->store = -1;
+    for (int r = 0; r < 16; r++) {
+        e[r].k[r] = 1;
+    }
+    for (j = h; ; j++) {
+        const XtdInsn *in = &u->insn[j];
+        const X86DecodedOp *d = &in->d.op[0], *a = &in->d.op[1];
+        const X86DecodedOp *b = &in->d.op[2];
+        XtdSumOf v = {};
+        bool sub = in->op == XTD_SUB || in->op == XTD_CMP;
+
+        if (in->op == XTD_JCC) {
+            if ((in->d.b & 0xf) != 5 || in->target != h) {
+                return false;
+            }
+            break;
+        }
+        if (j - h > 10 || j + 1 >= u->n || in->ft != j + 1 ||
+            (j > h && in->join) || in->landing || in->imm_mv ||
+            (in->ds.prefix & (PREFIX_LOCK | PREFIX_REPZ | PREFIX_REPNZ))) {
+            return false;
+        }
+        if (cp->store < 0) {
+            flags |= in->fdef;
+        }
+        switch (in->op) {
+        case XTD_LEA:
+            if (d->ot != MO_64) {
+                return false;
+            }
+            v = sum_ea(in, e);
+            break;
+        case XTD_MOV:
+            if (a->has_ea) {
+                if (load >= 0 || a->ot != MO_8 || d->ot < MO_32 ||
+                    in->ext != XTD_EXT_ZERO) {
+                    return false;
+                }
+                load = j;
+                cp->byte = d->n;
+                cp->src = sum_ea(in, e);
+                v.bad = true;
+                break;
+            }
+            if (d->has_ea) {
+                if (load < 0 || cp->store >= 0 || d->ot != MO_8 ||
+                    a->unit != X86_OP_INT || hbyte(in, a) ||
+                    a->n != cp->byte || !e[a->n].bad) {
+                    return false;
+                }
+                cp->store = j;
+                cp->dst = sum_ea(in, e);
+                memcpy(at_tail, e, sizeof(e));
+                continue;
+            }
+            if (d->ot != MO_64 || a->unit != X86_OP_INT || a->ot != MO_64) {
+                return false;
+            }
+            v = e[a->n];
+            break;
+        case XTD_INC:
+        case XTD_DEC:
+            if (d->has_ea || d->ot != MO_64) {
+                return false;
+            }
+            v = e[d->n];
+            v.c += in->op == XTD_INC ? 1 : -1;
+            end = v;
+            test = j;
+            break;
+        case XTD_ADD:
+        case XTD_SUB:
+        case XTD_CMP:
+            if (d->has_ea || a->has_ea || b->has_ea || a->ot != MO_64 ||
+                a->unit != X86_OP_INT ||
+                (b->unit != X86_OP_INT && b->unit != X86_OP_IMM)) {
+                return false;
+            }
+            v = e[a->n];
+            if (b->unit == X86_OP_IMM) {
+                v.c += sub ? -b->imm : b->imm;
+            } else {
+                sum_add(&v, &e[b->n], sub ? -1 : 1);
+            }
+            end = v;
+            test = j;
+            if (in->op == XTD_CMP) {
+                continue;
+            }
+            break;
+        default:
+            return false;
+        }
+        if (d->n == cp->byte && load >= 0 && load != j && cp->store < 0) {
+            return false;       /* not the byte loaded that is stored */
+        }
+        e[d->n] = v;
+        wrote |= 1u << d->n;
+    }
+    if (cp->store < 0 || test <= cp->store ||
+        (flags & ~u->insn[test].fdef)) {
+        return false;       /* no end, or its flags are partly the turn's */
+    }
+    cp->tail = cp->store + 1;
+    for (int r = 0; r < 16; r++) {
+        XtdSumOf self = {};
+
+        self.k[r] = 1;
+        if (!(wrote >> r & 1)) {
+            continue;
+        }
+        if (e[r].bad || memcmp(e[r].k, self.k, sizeof(self.k)) ||
+            e[r].c < -64 || e[r].c > 64) {
+            temps |= 1u << r;
+        } else {
+            cp->step[r] = e[r].c;
+        }
+    }
+    for (int r = 0; r < 16; r++) {
+        XtdSumOf self = {};
+
+        self.k[r] = 1;
+        if (r == cp->byte || !(wrote >> r & 1)) {
+            continue;
+        }
+        /* One made anew must be so in the tail; it isn't known before. */
+        if (temps >> r & 1 ? !sum_step(&e[r], temps, cp->step, &by) ||
+                             memcmp(at_tail[r].k, self.k, sizeof(self.k)) ||
+                             at_tail[r].c || at_tail[r].bad
+            : at_tail[r].bad ||
+              memcmp(at_tail[r].k, self.k, sizeof(self.k)) ||
+              at_tail[r].c < -64 || at_tail[r].c > 64) {
+            return false;
+        }
+        cp->past[r] = at_tail[r].c;
+    }
+    if (tail_stale(u, cp, j, temps)) {
+        return false;
+    }
+    if (!(temps >> cp->byte & 1) ||
+        !sum_step(&cp->src, temps, cp->step, &by) || by != 1 ||
+        !sum_step(&cp->dst, temps, cp->step, &by) || by != 1 ||
+        !sum_step(&end, temps, cp->step, &by) || (by != 1 && by != -1)) {
+        return false;
+    }
+    /* The turn that finds 0 is the last: 1 more than the turns until it. */
+    cp->left.c = 1;
+    return sum_add(&cp->left, &end, -by) && sum_ok(&cp->left) &&
+           sum_ok(&cp->src) && sum_ok(&cp->dst);
+}
+
+/*
+ * Heads of loops whose copies of several bytes faulted for the memory's
+ * type, which their own accesses don't (xtd_copy_refuse), and how often.
+ */
+static struct {
+    vaddr pc;
+    int faults;
+} copy_no[64];
+static unsigned copy_nno;
+
+bool xtd_copy_refused(vaddr lo, vaddr hi)
+{
+    for (unsigned i = 0; i < copy_nno; i++) {
+        if (copy_no[i].pc >= lo && copy_no[i].pc < hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool xtd_copy_refuse(vaddr pc)
+{
+    unsigned i = 0;
+
+    if (!tcg_copyloop) {
+        return false;
+    }
+    while (i < copy_nno && copy_no[i].pc != pc) {
+        i++;
+    }
+    if (i == ARRAY_SIZE(copy_no)) {
+        return false;
+    }
+    if (i == copy_nno) {
+        copy_no[copy_nno++].pc = pc;
+    }
+    /*
+     * Threads still in the unit that had the copies may fault once more
+     * each; a fault that goes on has another cause.
+     */
+    return ++copy_no[i].faults <= 64;
+}
+
+static void copy_loops(XtdUnit *u)
+{
+    u->ncopy = 0;
+    if (!tcg_copyloop || u->c32 || xtd_build_check ||
+        tcg_tso_mode != TCG_TSO_ACQREL || dt_off("copyloop")) {
+        return;
+    }
+    for (int i = 0; i < u->n && u->ncopy < ARRAY_SIZE(u->copy); i++) {
+        vaddr pc = u->insn[i].pc;
+
+        if (u->insn[i].join && !xtd_copy_refused(pc, pc + 1) &&
+            copy_loop(u, i, &u->copy[u->ncopy])) {
+            u->insn[u->copy[u->ncopy++].tail].join = true;
+        }
+    }
+}
+
 static void discover(XtdUnit *u, vaddr entry)
 {
     vaddr work[XTD_WORK], head[XTD_WORK];
@@ -2140,6 +2485,7 @@ static void discover(XtdUnit *u, vaddr entry)
             u->insn[in->ft].join = u->insn[in->ft].landing = true;
         }
     }
+    copy_loops(u);
 }
 
 /*
@@ -3690,6 +4036,86 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
     record(u);
     emit(u, ordered ? ordered_ldst(size, false, rt, base, off)
                     : ldst(size, false, rt, base, off));
+    return true;
+}
+
+/* See direct.h. */
+uint64_t xtd_wc_table[XTD_WC_SLOTS];
+int (*xtd_store_wc)(vaddr pc);
+
+/*
+ * RT to the address in BASE: plain if xtd_wc_table has its page, else as an
+ * ordered store, or with WC XTD_WC_UNALIGNED behind a barrier.  x12 and x13
+ * are temporaries.
+ */
+static void store_lookup(XtdUnit *u, int wc, int size, int rt, int base)
+{
+    int miss, done;
+
+    QEMU_BUILD_BUG_ON(XTD_WC_SLOTS & (XTD_WC_SLOTS - 1));
+    /* UBFX */
+    emit(u, a64_bitfield(2, true, XTD_T2, base, XTD_WC_SHIFT,
+                         XTD_WC_SHIFT + ctz32(XTD_WC_SLOTS) - 1));
+    add_fix(u, 3, -1, -1, add_host_lit(u, xtd_wc_table));
+    emit(u, a64_ldr_lit(XTD_T3, 0));
+    emit(u, a64_ldst_rr(3, true, XTD_T3, XTD_T3, XTD_T2, true));
+    /* EOR with the address, LSR #XTD_WC_SHIFT: 0 if it is there */
+    emit(u, a64_logic_rs(2, true, XTD_T3, XTD_T3, base, 1,
+                         XTD_WC_SHIFT));
+    miss = u->nc;
+    emit(u, a64_cb(true, true, XTD_T3, 0));
+    record(u);
+    emit(u, ldst(size, false, rt, base, 0));
+    done = u->nc;
+    emit(u, a64_b(0));
+    if (!u->overflow) {
+        u->code[miss] = a64_cb(true, true, XTD_T3, 4 * (u->nc - miss));
+    }
+    if (wc == XTD_WC_UNALIGNED) {
+        order_barrier(u, 0xd5033bbf);           /* DMB ISH */
+    }
+    record(u);
+    emit(u, wc == XTD_WC_UNALIGNED ? ldst(size, false, rt, base, 0)
+                                   : ordered_ldst(size, false, rt, base, 0));
+    if (!u->overflow) {
+        u->code[done] = a64_b(4 * (u->nc - done));
+    }
+}
+
+/*
+ * A MOV's store.  One that may go to write-combining memory
+ * (xtd_store_wc): a plain store if the table has its address, else the
+ * ordered one.  An address with an offset goes to x7, which units leave
+ * free; x12 and x13 are temporaries, and the flags stay.
+ */
+static bool store_mov(XtdUnit *u, const XtdInsn *in, int size, int rt)
+{
+    int base, off, wc;
+    bool ordered;
+
+    if (!xtd_store_wc || u->c32 || tcg_tso_mode != TCG_TSO_ACQREL ||
+        store_plain(in)) {
+        return store(u, in, size, rt);
+    }
+    wc = xtd_store_wc(in->pc);
+    if (wc == XTD_WC_NOT) {
+        return store(u, in, size, rt);
+    }
+    if (!address(u, in, &base, &off, &ordered)) {
+        return NO(u);
+    }
+    if (!ordered || off <= -4096 || off >= 4096) {
+        record(u);
+        emit(u, ordered ? ordered_ldst(size, false, rt, base, off)
+                        : ldst(size, false, rt, base, off));
+        return true;
+    }
+    if (off) {
+        emit(u, a64_addsub_i(off < 0 ? 2 : 0, true, XTD_ADDR, base,
+                             off < 0 ? -off : off, false));
+        base = XTD_ADDR;
+    }
+    store_lookup(u, wc, size, rt, base);
     return true;
 }
 
@@ -5307,7 +5733,7 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
                 src = XTD_T1;
             }
         }
-        return store(u, in, d->ot, src);
+        return store_mov(u, in, d->ot, src);
     }
     r = greg(u, in, d->n, d->ot);
     if (r < 0) {
@@ -15628,6 +16054,196 @@ static void stubs_out(XtdUnit *u, int from)
     }
 }
 
+/* V into RD, or the register that holds it already.  Leaves the flags. */
+static int sum_emit(XtdUnit *u, int rd, const XtdSumOf *v)
+{
+    int at = -1;
+
+    for (int pass = 1; pass >= -1; pass -= 2) {
+        for (int r = 0; r < 16; r++) {
+            if (v->k[r] != pass) {
+                continue;
+            }
+            if (at < 0 && pass > 0) {
+                at = xtd_gpr[r];
+                continue;
+            }
+            emit(u, a64_addsub_r(pass > 0 ? 0 : 2, true, rd,
+                                 at < 0 ? A64_ZR : at, xtd_gpr[r],
+                                 A64_LSL, 0));
+            at = rd;
+        }
+    }
+    if (v->c) {
+        emit(u, a64_addsub_i(v->c < 0 ? 2 : 0, true, rd, at,
+                             v->c < 0 ? -v->c : v->c, false));
+        at = rd;
+    }
+    return at;
+}
+
+/* A branch, whose word it returns, if the 1 << SIZE bytes at R cross 16. */
+static int copy_crosses(XtdUnit *u, int r, int size)
+{
+    emit(u, a64_bitfield(2, true, XTD_T3, r, 0, 3));
+    emit(u, a64_addsub_i(0, true, XTD_T3, XTD_T3, (1 << size) - 1, false));
+    emit(u, 0);
+    return u->nc - 1;
+}
+
+/* The branch at word AT, a TBNZ of bit BIT of R, to here. */
+static void copy_tbnz(XtdUnit *u, int at, int r, int bit)
+{
+    u->code[at] = a64_tbnz(r, bit, 4 * (u->nc - at));
+}
+
+/*
+ * The rest of N turns at once, the N bytes loaded in x11: to DST, and the
+ * registers as the last of these turns leaves them at the tail.
+ */
+static void copy_finish(XtdUnit *u, const XtdCopy *cp, int size, int wc,
+                        int dst)
+{
+    int n = 1 << size;
+
+    if (wc != XTD_WC_NOT) {
+        store_lookup(u, XTD_WC_UNALIGNED, size, XTD_T1, dst);
+    } else {
+        record(u);
+        emit(u, ordered_ldst(size, false, XTD_T1, dst, 0));
+    }
+    for (int r = 0; r < 16; r++) {
+        int by = (n - 1) * cp->step[r] + cp->past[r];
+
+        if (by) {
+            emit(u, a64_addsub_i(by < 0 ? 2 : 0, true, xtd_gpr[r],
+                                 xtd_gpr[r], by < 0 ? -by : by, false));
+        }
+    }
+    emit(u, a64_lsr_i(size == MO_64, xtd_gpr[cp->byte], XTD_T1, 8 * (n - 1)));
+    add_fix(u, 0, cp->tail, -1, -1);
+    emit(u, a64_b(0));
+}
+
+/*
+ * At the start of a turn of the byte copy loop CP: 8 turns at once, or 4, if
+ * so many are left, and on to the loop's own end, whose test and branch
+ * bring it back here.  Each access is a single one: as x86 may show 8 stores
+ * in a row, and the loads likewise.  To other than write-back memory, as the
+ * loop's bytes may go, an ordered access that isn't aligned faults: so the
+ * store is aligned, and a load of 8 that isn't is two that are, in order.  A
+ * load of 4 that isn't may fault, if the program reads such memory: then the
+ * loop is to have no copies (xtd_copy_refuse).  Not if a byte stored is one
+ * that a later of these turns loads:
+ *   <x7: to>; tbnz x7, #0, turn; tbnz x7, #1, turn
+ *   <x12: turns left>; lsr x13, x12, #2; cbz x13, turn
+ *   <x10: from>; sub x13, x7, x10; sub x13, x13, #1
+ *   lsr x13, x13, #3; cbz x13, turn
+ *   lsr x13, x12, #3; cbz x13, four; tbnz x7, #2, four
+ *   ubfx x13, x10, #0, #3; cbnz x13, two
+ *   ldapr x11, [x10]
+ *   store: stlr x11, [x7]; <the registers>; b tail
+ *   four: <x10 crosses 16: turn>
+ *         ldapr w11, [x10]; stlr w11, [x7]; <the registers>; b tail
+ *   two: sub x13, x10, x13; ldapr x11, [x13]; ldapur x12, [x13, #8]
+ *        lsl x13, x10, #3; lsr x11, x11, x13; neg x13, x13
+ *        lsl x12, x12, x13; orr x11, x11, x12; b store
+ *   turn:
+ * Two loads read bytes beyond the 8 only in the words that hold some of
+ * them.  A store whose address is looked up may be anywhere within 16 bytes.
+ * The flags are the loop's, and stay.  A fault has changed nothing: TCG runs
+ * the turn's first instruction and the rest goes byte by byte.
+ */
+static void copy_chunks(XtdUnit *u, XtdCopy *cp)
+{
+    int wc = xtd_store_wc ? xtd_store_wc(u->insn[cp->store].pc) : XTD_WC_NOT;
+    int odd = -1, apart, few, less, four, two, store, cross, cross_dst = -1;
+    int left, src, dst, base, off = 8;
+
+    cp->nrec = 0;
+    if (!vjoin_eq(&u->vs, &u->jv[cp->tail])) {
+        return;
+    }
+    cp->rec = u->records;
+    dst = sum_emit(u, XTD_ADDR, &cp->dst);
+    if (wc == XTD_WC_NOT) {
+        odd = u->nc;
+        emit(u, 0);
+        emit(u, 0);
+    }
+    left = sum_emit(u, XTD_T2, &cp->left);
+    emit(u, a64_lsr_i(true, XTD_T3, left, 2));
+    few = u->nc;
+    emit(u, 0);
+    src = sum_emit(u, XTD_T0, &cp->src);
+    emit(u, a64_addsub_r(2, true, XTD_T3, dst, src, A64_LSL, 0));
+    emit(u, a64_addsub_i(2, true, XTD_T3, XTD_T3, 1, false));
+    emit(u, a64_lsr_i(true, XTD_T3, XTD_T3, 3));
+    apart = u->nc;
+    emit(u, 0);
+
+    emit(u, a64_lsr_i(true, XTD_T3, left, 3));
+    less = u->nc;
+    emit(u, 0);
+    if (wc == XTD_WC_NOT) {
+        four = u->nc;
+        emit(u, 0);
+    } else {
+        four = copy_crosses(u, dst, MO_64);
+    }
+    emit(u, a64_bitfield(2, true, XTD_T3, src, 0, 2));
+    two = u->nc;
+    emit(u, 0);
+    record(u);
+    emit(u, ordered_ldst(MO_64, true, XTD_T1, src, 0));
+    store = u->nc;
+    copy_finish(u, cp, MO_64, wc, dst);
+
+    u->code[less] = a64_cb(false, true, XTD_T3, 4 * (u->nc - less));
+    if (wc == XTD_WC_NOT) {
+        copy_tbnz(u, four, dst, 2);
+    } else {
+        copy_tbnz(u, four, XTD_T3, 4);
+        cross_dst = copy_crosses(u, dst, MO_32);
+    }
+    cross = copy_crosses(u, src, MO_32);
+    record(u);
+    emit(u, ordered_ldst(MO_32, true, XTD_T1, src, 0));
+    copy_finish(u, cp, MO_32, wc, dst);
+
+    u->code[two] = a64_cb(true, true, XTD_T3, 4 * (u->nc - two));
+    emit(u, a64_addsub_r(2, true, XTD_T3, src, XTD_T3, A64_LSL, 0));
+    record(u);
+    emit(u, ordered_ldst(MO_64, true, XTD_T1, XTD_T3, 0));
+    base = ldapr_base(u, XTD_T2, XTD_T3, &off);
+    record(u);
+    emit(u, ordered_ldst(MO_64, true, XTD_T2, base, off));
+    emit(u, a64_lsl_i(true, XTD_T3, src, 3));
+    emit(u, a64_shiftv(1, true, XTD_T1, XTD_T1, XTD_T3));
+    emit(u, a64_addsub_r(2, true, XTD_T3, A64_ZR, XTD_T3, A64_LSL, 0));
+    emit(u, a64_shiftv(0, true, XTD_T2, XTD_T2, XTD_T3));
+    emit(u, a64_logic_r(1, true, XTD_T1, XTD_T1, XTD_T2));
+    emit(u, a64_b(4 * (store - u->nc)));
+    if (u->overflow) {
+        return;
+    }
+
+    cp->nrec = u->records - cp->rec;
+    for (int k = cp->rec; k < u->records; k++) {
+        u->rec_live[k] |= XTD_REC_REPLAY;
+    }
+    if (odd >= 0) {
+        copy_tbnz(u, odd, dst, 0);
+        copy_tbnz(u, odd + 1, dst, 1);
+    }
+    if (cross_dst >= 0) {
+        copy_tbnz(u, cross_dst, XTD_T3, 4);
+    }
+    copy_tbnz(u, cross, XTD_T3, 4);
+    u->code[few] = a64_cb(false, true, XTD_T3, 4 * (u->nc - few));
+    u->code[apart] = a64_cb(false, true, XTD_T3, 4 * (u->nc - apart));
+}
+
 static void compile(XtdUnit *u, vaddr entry)
 {
     int lit_word, nstub;
@@ -15737,6 +16353,11 @@ static void compile(XtdUnit *u, vaddr entry)
             poll(u, in->pc);        /* XTCG_DIRECT_POLL=all: landings poll */
         }
         deferred_before(u, in);
+        for (int k = 0; k < u->ncopy; k++) {
+            if (u->copy[k].head == i) {
+                copy_chunks(u, &u->copy[k]);
+            }
+        }
         u->no_line = 0;
         u->vres = 0;
         records = u->records;
@@ -16027,6 +16648,47 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
     b->nstop_unit = count_stops(u, XTD_STOP_UNIT);
     b->nkept = u->nkept;
     return true;
+}
+
+int xtd_build_stores(CPUX86State *env, uint32_t hflags, vaddr entry,
+                     const uint8_t *bytes, vaddr base, size_t size,
+                     XtdStore st[XTD_STORES_MAX])
+{
+    XtdUnit *u = &xtd_built;
+    int n = 0;
+
+    if (!(hflags & HF_CS64_MASK)) {
+        return 0;
+    }
+    xtd_build_check = xtd_build_slow = xtd_build_reloc = false;
+    unit_reset(u);
+    u->env = env;
+    u->hflags = hflags;
+    u->bytes = bytes;
+    u->base = base;
+    u->size = size;
+    u->max_insns = XTD_MAX_INSNS;
+    xtd_unit_join = NULL;
+    discover(u, entry);
+    for (int i = 0; i < u->n && n < XTD_STORES_MAX; i++) {
+        const XtdInsn *in = &u->insn[i];
+        const AddressParts *m = &in->d.mem;
+        uint64_t addr = m->disp;
+
+        if (in->op != XTD_MOV || !in->d.op[0].has_ea ||
+            in->ds.aflag != MO_64 || in->ds.override >= 0 ||
+            (m->base == R_ESP && m->index < 0)) {
+            continue;
+        }
+        if (m->base >= 0) {
+            addr += env->regs[m->base];
+        }
+        if (m->index >= 0) {
+            addr += (uint64_t)env->regs[m->index] << m->scale;
+        }
+        st[n++] = (XtdStore) { .pc = in->pc, .addr = addr };
+    }
+    return n;
 }
 
 /* The unit just built, at DST: its branches to DISP and FAULT linked. */
@@ -18026,6 +18688,57 @@ static int lowered_index(XtdUnit *u, int nlow, vaddr pc)
     return -1;
 }
 
+/* The registers at tcg_run's last arrival at a byte copy loop's head. */
+static uint64_t xtd_copy_r[16];
+
+static uint64_t sum_of(const XtdSumOf *v, const uint64_t *r)
+{
+    uint64_t x = v->c;
+
+    for (int k = 0; k < 16; k++) {
+        x += (int64_t)v->k[k] * r[k];
+    }
+    return x;
+}
+
+/*
+ * Whether record K may be tested, in a unit with byte copy loops: a copy
+ * of several bytes is tried first, where the first turn makes one, and else
+ * the loop's own accesses.  *ALONE: only that record can be the one.
+ */
+static bool copy_first(const XtdUnit *u, int k, bool *alone)
+{
+    for (int c = 0; c < u->ncopy; c++) {
+        const XtdCopy *cp = &u->copy[c];
+        uint64_t src = sum_of(&cp->src, xtd_copy_r);
+        uint64_t dst = sum_of(&cp->dst, xtd_copy_r);
+        uint64_t left = sum_of(&cp->left, xtd_copy_r);
+        bool own = k >= cp->rec && k < cp->rec + cp->nrec;
+        int size = 0;
+
+        if (!own && (u->rec_insn[k] < cp->head ||
+                     u->rec_insn[k] > cp->store)) {
+            continue;
+        }
+        if (cp->nrec && (dst - src - 1) >> 3) {
+            for (size = 8; size >= 4; size >>= 1) {
+                if (left >= size && (size == 8 || (src & 15) <= 12) &&
+                    (xtd_store_wc ? (dst & 15) <= 16 - size
+                                  : !(dst & (size - 1)))) {
+                    break;
+                }
+            }
+            size = size < 4 ? 0 : size;
+        }
+        /* load, store; the 4 bytes' load, store; the two loads. */
+        *alone = own && cp->nrec == 6 &&
+                 (k == cp->rec + (size == 8 ? 1 : 3) ||
+                  (size == 8 && (src & 7) && k >= cp->rec + 4));
+        return own == (size != 0);
+    }
+    return true;
+}
+
 /*
  * TCG, one instruction at a time from IN (EF its flags) until an exit (an
  * instruction not in the unit) or the NBACK'th back edge (a step to an
@@ -18082,6 +18795,11 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
             break;          /* a checked or slow unit's branches leave it */
         }
         last = idx;
+        for (int c = 0; c < u->ncopy; c++) {
+            if (idx == u->copy[c].head) {
+                memcpy(xtd_copy_r, env->regs, sizeof(xtd_copy_r));
+            }
+        }
         if (nback == 1 && is_rep(&u->insn[idx]) && env->regs[R_ECX] &&
             env->df > 0) {
             break;          /* the poll run: a REP polls before iterating */
@@ -19228,12 +19946,16 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                 rk = rnd() % u->records;
                 stop_pc = xtd_stub[u->rec_stub[rk]].rip;
             }
-            if (mode == 2 || (mode != 1 && rnd() % 2)) {
+            if (u->ncopy && mode == 0) {
+                continue;       /* its back edges aren't TCG's */
+            }
+            if (!u->ncopy && (mode == 2 || (mode != 1 && rnd() % 2))) {
                 do {
                     start = rnd() % nlow;
                 } while (!u->insn[start].join);
             }
-            nback = mode == 0 ? 1 : mode == 3 ? 1000 : 2 + rnd() % 15;
+            nback = mode == 0 ? 1 : mode == 3 || u->ncopy ? 1000
+                    : 2 + rnd() % 15;
             xin = xgen;
             if (nice) {
                 rnd_x87d(u, start, cpu_env(cs), &xin);
@@ -19290,12 +20012,18 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
 
                 bool store, first = true;
 
-                alone = rnd() % 2 && !stores_two(u, stop_pc);
+                /* A MOV's store with a lookup has two, and runs one. */
+                alone = rnd() % 2 && !stores_two(u, stop_pc) &&
+                        !(xtd_store_wc &&
+                          u->insn[u->rec_insn[rk]].op == XTD_MOV);
                 if ((u->insn[u->rec_insn[rk]].op == XTD_MOVS ||
                      u->insn[u->rec_insn[rk]].op == XTD_STOS) &&
                     is_rep(&u->insn[u->rec_insn[rk]])) {
                     first = string_first(u, rk, t.r, &store);
                     alone = first && store;
+                }
+                if (u->ncopy && stopped && !copy_first(u, rk, &alone)) {
+                    continue;
                 }
                 if (getenv("XTCG_DT_VERBOSE")) {
                     fprintf(stderr, "xtd: state %" PRIu64 " record %d at"
@@ -20080,6 +20808,12 @@ static void ext87_tool(CPUX86State *env, uint64_t n)
 #endif
 #endif
 
+/* XTCG_DT_WC=1: every MOV's store looks its address up. */
+static int run_store_wc(vaddr pc)
+{
+    return pc & 1 ? XTD_WC_LOOKUP : XTD_WC_UNALIGNED;
+}
+
 void xtd_run_tool(CPUX86State *env, const char *file)
 {
     CPUState *cs = env_cpu(env);
@@ -20125,6 +20859,15 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     }
 #endif
     xtd_call_stub = (void *)(uintptr_t)xtd_call_asm;
+    if (getenv("XTCG_DT_WC")) {
+        /* Every other page of the scratch is in the table. */
+        for (uint64_t k = xtd_scr >> XTD_WC_SHIFT;
+             k < (xtd_scr + XTD_SCR_SIZE) >> XTD_WC_SHIFT; k += 2) {
+            xtd_wc_table[k % XTD_WC_SLOTS] = k;
+        }
+        xtd_store_wc = run_store_wc;
+        fprintf(stderr, "xtd: MOVs' stores look their address up\n");
+    }
     xtd_build_fault_flags = getenv("XTCG_DT_FAULTFLAGS") != NULL;
     hflags = env->hflags |
         (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));

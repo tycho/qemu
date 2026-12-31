@@ -3023,6 +3023,10 @@ static bool image_unit_bad(const XtdImage *m, uint32_t u, bool pages)
             return true;
         }
     }
+    if (xt_wc_in(m->base + lo, m->base + hi) ||
+        xtd_copy_refused(m->base + lo, m->base + hi)) {
+        return true;
+    }
     /* A page it covers without an instruction there has none here. */
     for (uint32_t k = pages ? imgfile_page_from(&m->f, lo & TARGET_PAGE_MASK)
                             : m->f.npage;
@@ -3157,7 +3161,9 @@ static void image_chunks(XtdImage *m, uint32_t k, uint32_t n)
         }
         memset(m->there + k, true, n);
     }
-    for (uint32_t u = first; u < end && (!ok || nbad || xtd_ndeclined); u++) {
+    for (uint32_t u = first; u < end && (!ok || nbad || xtd_ndeclined ||
+                                         xt_wc_any() ||
+                                         xtd_copy_refused(0, -1)); u++) {
         XtdUnitInfo *ui = &xtd_units[m->first + u];
 
         if (!ui->retired && (!ok || image_unit_bad(m, u, nbad))) {
@@ -3419,6 +3425,13 @@ static bool ucache_use(const TCGStoreEnv *env, void *opaque)
             u->t_use += ticks_now() - t0;
             return false;
         }
+    }
+    if (xt_wc_in(v->lo, v->hi) ||
+        xtd_copy_refused(v->lo, v->hi)) {
+        /* Kept by a process that hadn't found what its store writes to. */
+        xtd_stats.uc_declined++;
+        u->t_use += ticks_now() - t0;
+        return false;
     }
     for (int k = 0; !d && (n = unitrec_run(v, &k, &pc)); bytes += n) {
         d = tcg_cache_gcmp(bytes, (const void *)(uintptr_t)pc, n);
@@ -3898,7 +3911,7 @@ static uintptr_t build_unit(XtThread *t, vaddr rip, bool check)
                                          b.hi - b.lo);
     }
     host = publish(r, &v, &b);
-    if (files && host != XTD_TCG && !nexcl) {
+    if (files && host != XTD_TCG && !nexcl && !xt_wc_in(b.lo, b.hi)) {
         ucache_put(&v, bytes, image ? &img : NULL);
     }
     return host;
@@ -4538,12 +4551,24 @@ static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
     }
 }
 
-/* Decline the instruction at PC: TCG's from now on (after a crossing). */
-static void decline(vaddr pc)
+/*
+ * Decline the instruction at PC: TCG's from now on (after a crossing).  But
+ * first, if SEVERAL (the access did several instructions' or turns' work),
+ * units without a copy loop's wider accesses there.
+ */
+static void decline(vaddr pc, bool several)
 {
     WITH_MMAP_LOCK_GUARD() {
         XtdRoute *r;
 
+        if (several && xtd_copy_refuse(pc)) {
+            direct_invalidate(pc, pc);
+            return;
+        }
+        if (xt_wc_unaligned(pc)) {
+            direct_invalidate(pc, pc);
+            return;
+        }
         if (xtd_ndeclined < XTD_DECLINED) {
             xtd_declined[xtd_ndeclined++] = pc;
         }
@@ -4554,6 +4579,58 @@ static void decline(vaddr pc)
         }
     }
 }
+
+#ifdef TARGET_X86_64
+/* The units with the instruction at PC go, for others.  mmap lock held. */
+void xt_direct_rebuild(vaddr pc)
+{
+    direct_invalidate(pc, pc);
+}
+
+/* Units take the instruction at PC again: true if it was declined. */
+bool xt_direct_undecline(vaddr pc)
+{
+    bool was = false;
+
+    for (unsigned i = xtd_ndeclined; i-- > 0; ) {
+        if (xtd_declined[i] == pc) {
+            xtd_declined[i] = xtd_declined[--xtd_ndeclined];
+            was = true;
+        }
+    }
+    return was;
+}
+
+/*
+ * The MOVs to memory of the code a unit at PC covers, by T's registers
+ * (xtd_build_stores): their number.
+ */
+unsigned xt_direct_stores(XtThread *t, vaddr pc,
+                          XtdStore st[XTD_STORES_MAX])
+{
+    static uint8_t bytes[2 * TARGET_PAGE_SIZE];
+    vaddr base = pc & TARGET_PAGE_MASK;
+    size_t size = sizeof(bytes);
+
+    if (!route_mode(t) || xt_is_ec_code(pc)) {
+        return 0;
+    }
+    WITH_MMAP_LOCK_GUARD() {
+        if (!page_eligible(base)) {
+            return 0;
+        }
+        if (!page_eligible(base + TARGET_PAGE_SIZE)) {
+            size = TARGET_PAGE_SIZE;
+        }
+        if (!xt_code_read(bytes, base, size)) {
+            return 0;
+        }
+        return xtd_build_stores(t->env, t->env->hflags, pc, bytes, base, size,
+                                st);
+    }
+    g_assert_not_reached();
+}
+#endif
 
 static void state_in(CPUX86State *env, XtDirectThread *d,
                      XtDirectState *st)
@@ -5080,7 +5157,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
                         (vaddr)env->eip);
             }
             qatomic_inc(&xtd_stats.crosses);
-            decline(env->eip);
+            decline(env->eip, d->f.replay);
             end = XTD_END_CROSS;
             break;
         }
