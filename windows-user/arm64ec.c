@@ -79,7 +79,7 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) != 0x100);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_src) != 0x118);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_op) != 0x128);
 QEMU_BUILD_BUG_ON(offsetof(X86CPU, eflags_in_tcg) -
-                  offsetof(X86CPU, env) != 0x3c70);
+                  offsetof(X86CPU, env) != 0x3c60);
 QEMU_BUILD_BUG_ON(CC_OP_EFLAGS != 0);
 QEMU_BUILD_BUG_ON(CC_C != 0x1 || CC_Z != 0x40 || CC_S != 0x80 ||
                   CC_O != 0x800);
@@ -120,12 +120,12 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, mxcsr) != 0x3c0);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, dr[6]) != 0x34d8);
 QEMU_BUILD_BUG_ON(sizeof(((CPUX86State *)0)->dr[6]) != 8);
 QEMU_BUILD_BUG_ON((DR6_BS | 0xf) != 0x400f);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, retsp) != 0x3c38);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_guest) != 0x3c48);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, retsp) != 0x3c48);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_guest) != 0x3be4);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, sse_status) != 0x3b4);
 QEMU_BUILD_BUG_ON(sizeof(bool) != 1);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_native) != 0x3c4c);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_held) != 0x3c50);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_native) != 0x3be8);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_held) != 0x3bec);
 QEMU_BUILD_BUG_ON(X86_HOST_FPCR_NATIVE != 1);
 QEMU_BUILD_BUG_ON(offsetof(struct rcu_reader_data, waiting) != 4);
 QEMU_BUILD_BUG_ON(sizeof(((struct rcu_reader_data *)0)->waiting) != 1);
@@ -1087,6 +1087,19 @@ static NTSTATUS ec_process_init(void)
 
 #define XT_EMULATOR_STACK (256 * 1024)
 #define XT_EC_THREAD_PAGE 0x1000
+/*
+ * The frame's place in its page: not the start, where the CPU area and
+ * other lines every crossing reads are in theirs, more of them than an L1
+ * data cache indexed by the address's low 14 bits has ways.
+ */
+#define XT_EC_FRAME_AT 0x800
+QEMU_BUILD_BUG_ON(XT_EC_FRAME_AT + sizeof(XtEcFrame) > XT_EC_THREAD_PAGE);
+
+/* The allocation frame F is in: its page and the emulator stack. */
+static void *ec_frame_mem(XtEcFrame *f)
+{
+    return (uint8_t *)f - XT_EC_FRAME_AT;
+}
 
 /*
  * A thread's emulator stack, above a page of its own (XtEcFrame): the
@@ -1099,6 +1112,7 @@ static NTSTATUS ec_thread_init(void)
     PVOID mem = NULL;
     SIZE_T size = XT_EC_THREAD_PAGE + XT_EMULATOR_STACK;
     uintptr_t stack;
+    XtEcFrame *f;
 
     reached |= 0x100;
     if (!area) {
@@ -1109,12 +1123,13 @@ static NTSTATUS ec_thread_init(void)
         return STATUS_NO_MEMORY;
     }
     stack = (uintptr_t)mem + XT_EC_THREAD_PAGE;
-    area->SuspendDoorbell = &((XtEcFrame *)mem)->doorbell;
+    f = (XtEcFrame *)((uint8_t *)mem + XT_EC_FRAME_AT);
+    area->SuspendDoorbell = &f->doorbell;
     area->EmulatorStackLimit = stack;
     area->EmulatorStackBase = stack + XT_EMULATOR_STACK;
     area->EmulatorData[0] = NULL;
-    area->EmulatorData[1] = mem;
-    qatomic_store_release(&xt_gate_self()->frame, mem);
+    area->EmulatorData[1] = f;
+    qatomic_store_release(&xt_gate_self()->frame, f);
     return STATUS_SUCCESS;
 }
 
@@ -1756,7 +1771,7 @@ static void ec_reap_gates(void)
             hr = NULL;
         }
         if (f) {
-            xt_reap_later(hf, f);
+            xt_reap_later(hf, ec_frame_mem(f));
             hf = NULL;
         }
         if (hr) {
@@ -1807,7 +1822,7 @@ static void ec_term_self(XtGate *g)
     /* Before the CPU state goes: no entry of this thread's is storing. */
     qatomic_set(&f->env, NULL);
     ec_unregister(t);
-    xt_reap_later(stack_ref, f);
+    xt_reap_later(stack_ref, ec_frame_mem(f));
     stack_ref = NULL;
     xt_thread_free(t);
     xt_crt_thread_fini();

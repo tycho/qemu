@@ -2401,6 +2401,22 @@ typedef struct CPUArchState {
     DECLARE_BITMAP(avail_cpu_topo, CPU_TOPOLOGY_LEVEL__MAX);
 
     /*
+     * x-ssefp=native, while the host FP state is held (host-fpenv.h): the
+     * host FP control for MXCSR, the one native code is given, and which
+     * of them the host holds (X86_HOST_FPCR_*).  A departure to native
+     * code that keeps the state held gives it its mode, and the return
+     * loads the guest's back.  With direct_lut, every call to native code
+     * reads these: they are here for the place in the L1 data cache it
+     * gives them (arm64ec.c's XT_EC_FRAME_AT).
+     */
+    uint32_t host_fpcr_guest;
+    uint32_t host_fpcr_native;
+    uint32_t host_fpcr_held;
+
+    /* The direct translator's lookup table (XTD_LUT_BITS), its units' x12 */
+    uint64_t direct_lut;
+
+    /*
      * TCG's synthetic timers: next expiry, queued expiration messages
      * (reset by x86_tcg_hyperv_reset)
      */
@@ -2415,20 +2431,6 @@ typedef struct CPUArchState {
     uintptr_t retsp;
     /* tcg_retstack_env: the return stack's epoch (tcg_retstack_bump). */
     uint64_t retep;
-
-    /*
-     * x-ssefp=native, while the host FP state is held (host-fpenv.h): the
-     * host FP control for MXCSR, the one native code is given, and which
-     * of them the host holds (X86_HOST_FPCR_*).  A departure to native
-     * code that keeps the state held gives it its mode, and the return
-     * loads the guest's back.
-     */
-    uint32_t host_fpcr_guest;
-    uint32_t host_fpcr_native;
-    uint32_t host_fpcr_held;
-
-    /* The direct translator's lookup table (XTD_LUT_BITS), its units' x12 */
-    uint64_t direct_lut;
 
     /* The direct translator's: FDP if the x87 instruction has an exception */
     target_ulong fpdp_next;

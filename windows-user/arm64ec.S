@@ -155,14 +155,14 @@ xt_check_call:
 #define E_EIP       0x100
 #define E_CC_SRC    0x118
 #define E_CC_OP     0x128
-#define E_EFLAGS_IN_TCG 0x3c70  /* X86CPU's, from env */
+#define E_EFLAGS_IN_TCG 0x3c60  /* X86CPU's, from env */
 #define E_MXCSR     0x3c0
 #define E_SSE_FLAGS 0x3b4       /* sse_status's exception flags */
 #define E_DR6       0x34d8
-#define E_RETSP     0x3c38
-#define E_FPCR_GUEST    0x3c48  /* host_fpcr_guest */
-#define E_FPCR_NATIVE   0x3c4c  /* host_fpcr_native */
-#define E_FPCR_HELD     0x3c50  /* host_fpcr_held */
+#define E_RETSP     0x3c48
+#define E_FPCR_GUEST    0x3be4  /* host_fpcr_guest */
+#define E_FPCR_NATIVE   0x3be8  /* host_fpcr_native */
+#define E_FPCR_HELD     0x3bec  /* host_fpcr_held */
 #define E_SEGS      0x138       /* ES-GS: selector, then base at 8 */
 #define E_SEG       0x18
 
@@ -437,6 +437,22 @@ xt_check_call:
 .endm
 
 /*
+ * The byte of a level a departure kept, at \at, claimed: \new if it is
+ * XT_ADM_OUT, else to \failed; \tmp is lost.  An exclusive pair, not a
+ * compare-and-swap, which costs several times as much: only the thread
+ * itself writes the byte, so all it has to notice is an interruption of
+ * its own, and an exception's return clears the monitor.
+ */
+.macro adm_claim tmp, new, at, failed
+.Lclaim\@:
+    ldxrb   \tmp, [\at]
+    sub     \tmp, \tmp, #XT_ADM_OUT
+    cbnz    \tmp, \failed
+    stxrb   \tmp, \new, [\at]
+    cbnz    \tmp, .Lclaim\@
+.endm
+
+/*
  * An entry's admission (arm64ec-gate.c's adm_enter): the level pushed by
  * one compare-and-swap; over a level already admitted (its byte in
  * CHECKING clear) it inherits, else its own byte is set before the push,
@@ -444,20 +460,19 @@ xt_check_call:
  * or a level leaked above, it parks), and the byte cleared last: the store
  * that admits it.  Over a level a departure kept (XT_ADM_OUT) it adopts
  * that level instead, without a push, and otherwise as a push: its byte
- * claimed by a compare-and-swap from XT_ADM_OUT (failing if an
- * interruption adopted the level first: from the start), to 0 over a
- * level already admitted, which it inherits with no gate read, else to 1,
- * the gate read, the word re-read and the byte cleared as after a push.
- * Before the
- * entry writes anything of the engine's, in x10-x12, x16 and x17, with no
- * instruction that sets flags, so NZCV is still the guest's when
- * entry_tail reads it.  The push and the adoption are relaxed: the
- * owner's flush of every processor's writes is the pair's other half.  A
- * refusal, a parked or poisoned word, 32 levels, or a SEQ that would
- * wrap, goes to C, which never returns; x11 then holds the COUNT below
- * the entry's level.  With TP (the inject copies), the harness's test
- * points TP + 1 to TP + 6 in its windows, and an adoption's TP + 7 before
- * its byte's claim, TP + 8 after it and TP + 9 before its admission.
+ * claimed from XT_ADM_OUT (adm_claim, failing if an interruption adopted
+ * the level first: from the start), to 0 over a level already admitted,
+ * which it inherits with no gate read, else to 1, the gate read, the word
+ * re-read and the byte cleared as after a push.  Before the entry writes
+ * anything of the engine's, in x10-x12, x16 and x17, with no instruction
+ * that sets flags, so NZCV is still the guest's when entry_tail reads it.
+ * The push and the adoption are relaxed: the owner's flush of every
+ * processor's writes is the pair's other half.  A refusal, a parked or
+ * poisoned word, 32 levels, or a SEQ that would wrap, goes to C, which
+ * never returns; x11 then holds the COUNT below the entry's level.  With TP
+ * (the inject copies), the harness's test points TP + 1 to TP + 6 in its
+ * windows, and an adoption's TP + 7 before its byte's claim, TP + 8 after
+ * it and TP + 9 before its admission.
  */
 .macro adm_enter tp=0
     ldr     x16, [x18, #TEB_CPU_AREA]
@@ -541,10 +556,7 @@ xt_check_call:
     tp_point (\tp + 7)
 .endif
     add     x17, x12, #(G_CHECKING - 1)
-    mov     w12, #2                     /* XT_ADM_OUT */
-    casb    w12, w10, [x17]
-    sub     w12, w12, #2
-    cbnz    w12, .Ladm_try\@
+    adm_claim w12, w10, x17, .Ladm_try\@
 .if \tp
     tp_point (\tp + 8)
 .endif
@@ -781,10 +793,7 @@ RetToEntryThunk:
     cbz     w10, .Lret_claim
     mov     w10, #1
 .Lret_claim:
-    mov     w11, #2                     /* XT_ADM_OUT */
-    casb    w11, w10, [x12]
-    sub     w11, w11, #2
-    cbnz    w11, .Lret_entry
+    adm_claim w11, w10, x12, .Lret_entry
     /* The level's COUNT: its byte's index in checking, plus 1. */
     sub     x11, x12, x16
     sub     x11, x11, #(G_CHECKING - 1)

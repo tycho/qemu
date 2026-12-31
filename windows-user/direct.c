@@ -465,6 +465,11 @@ uint32_t xtd_gen;
 
 /* The thread's state: its ring, between two guard regions. */
 #define XTD_RING_SIZE   (64 * KiB)
+/*
+ * An empty ring's top: about the middle, and not at a multiple of 16 KiB,
+ * whose L1 data cache set other lines the calls use are in already.
+ */
+#define XTD_RING_TOP    (XTD_RING_SIZE / 2 + 0x1800)
 typedef struct XtDirectThread {
     uint8_t *ring_base;     /* guard, ring, guard: 64 KiB each */
     uint64_t top;
@@ -1241,10 +1246,11 @@ static bool xtd_ok(void)
 
     /*
      * The dispatcher (x10 the target RIP): the table's entry for it, its
-     * poll, the jump; a miss or a poll goes out, to the exit.
+     * poll, the jump; a miss or a poll goes out, to the exit.  The table is
+     * env's, as in the units' own lookups.
      */
     w = (uint32_t *)xtd_code;
-    w[0] = a64_ldr_lit(12, 40);
+    w[0] = a64_ldst_u(3, true, 12, 28, offsetof(CPUX86State, direct_lut));
     w[1] = a64_bitfield(1, true, 12, 10, 60, XTD_LUT_BITS - 1);
     w[2] = a64_ldp(12, 13, 12);
     w[3] = a64_addsub_r(2, true, 12, 12, 10, A64_LSL, 0);
@@ -1265,7 +1271,6 @@ static bool xtd_ok(void)
     }
     w[8] = a64_ldr_lit(11, 16);         /* out: */
     w[9] = a64_br(11);
-    memcpy(w + 10, &xtd_lut, 8);
     {
         /*
          * The x64 module's units leave through the departure to native
@@ -4182,7 +4187,7 @@ static uint64_t ring_reset(XtDirectThread *d)
         e[i] = 0;
         e[i + 1] = xtd_out;
     }
-    return (uintptr_t)(d->ring_base + XTD_RING_SIZE + XTD_RING_SIZE / 2);
+    return (uintptr_t)(d->ring_base + XTD_RING_SIZE + XTD_RING_TOP);
 }
 
 bool xt_direct_ring_fault(XtThread *t, vaddr addr, XtNativeContext *ctx)

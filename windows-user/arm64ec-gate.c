@@ -540,13 +540,14 @@ XtGate *xt_gate_for(HANDLE h, bool create_closed, NTSTATUS *st)
  * arm64ec.S's xtd_mod_out_lean): it marks it XT_ADM_OUT with a release
  * store, after the engine's last access, and the next entry adopts it
  * rather than pushing, with no compare-and-swap of the word, and otherwise
- * as a push: it claims the byte from XT_ADM_OUT (a compare-and-swap of the
- * byte), then over a level already admitted inherits; else its window
- * marked, the gate read, the word re-read, the mark cleared.  The claim
- * and the gate's read pair with the closer's closure, flush and read of
- * the byte (ec_certify), as a push's do with its snapshot: a closer that
- * reads XT_ADM_OUT as the thread's only level takes the thread as out of
- * the module, and the thread's next entry then finds the gate closed.
+ * as a push: it claims the byte from XT_ADM_OUT (atomic against the
+ * thread's own interruptions), then over a level already admitted inherits;
+ * else its window marked, the gate read, the word re-read, the mark
+ * cleared.  The claim and the gate's read pair with the closer's closure,
+ * flush and read of the byte (ec_certify), as a push's do with its
+ * snapshot: a closer that reads XT_ADM_OUT as the thread's only level takes
+ * the thread as out of the module, and the thread's next entry then finds
+ * the gate closed.
  */
 XtGate *xt_gate_closed_by;
 
