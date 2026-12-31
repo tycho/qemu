@@ -128,6 +128,9 @@ static QemuMutex dir_wwork;
 #define DIR_TIDY_END        (60 * SCALE_MS)     /* at a quiesce */
 /* The extra work's, at most, once the process ends. */
 #define DIR_EXTRA_NS        (100 * SCALE_MS)
+/* The same at a direct exit, and how much longer that waits for its end. */
+#define DIR_EXTRA_EXIT_NS   (60 * SCALE_MS)
+#define DIR_EXTRA_REST_NS   (30 * SCALE_MS)
 /* An image whose lock another process holds is tried again. */
 #define DIR_BUSY_TRIES      4
 #define DIR_BUSY_US         3000
@@ -142,6 +145,19 @@ static QemuMutex dir_wwork;
 /* And for the setup and, by a fork, for the end of the writer's round. */
 #define DIR_SETUP_MS        250
 #define DIR_FORK_MS         250
+
+/*
+ * On Windows not alertable, as g_usleep is: this may be the guest's thread,
+ * ending the process, and its queued calls would run here.
+ */
+static void dir_busy_sleep(void)
+{
+#ifdef _WIN32
+    Sleep(DIR_BUSY_US / 1000);
+#else
+    g_usleep(DIR_BUSY_US);
+#endif
+}
 
 static TCGStoreWriter *dir_store_writer;
 static TCGUpkeep dir_upkeep;        /* the writer's, or the exit's */
@@ -1182,7 +1198,7 @@ static bool dir_publish(void *buf, size_t len, bool exit,
         int n = 0;
 
         if (try) {
-            g_usleep(DIR_BUSY_US);
+            dir_busy_sleep();
         }
         for (int i = 0; try ? i < nbusy : tcg_store_next_id(buf, len, &id);
              i++) {
@@ -1388,19 +1404,25 @@ static void dir_tidy_step(int64_t ns, bool end)
 
 /*
  * Short programs often end while the extra work is under way, each time
- * they are run: it may go on a little then, or it would never be done.  Not
- * where the thread that publishes at the exit waits for dir_wwork, which it
- * does for a few milliseconds only.
+ * they are run: it may go on a little then, or it would never be done.  A
+ * process that ends itself without a quiesce waits for it too, until
+ * dir_extra_end and a little longer (tcg_cache_dir_exit).
  */
+static bool dir_extra_busy;
+static int64_t dir_extra_end;
+
 static bool dir_extra_stop(void)
 {
     static int64_t since;
-
     int shutdown = qatomic_read(&dir_shutdown);
 
-    if (shutdown != DIR_QUIESCED) {
-        return shutdown == DIR_EXITING || qatomic_read(&dir_abandoned)
-               || qatomic_read(&dir_wanted);
+    if (shutdown == DIR_RUNNING) {
+        return qatomic_read(&dir_abandoned) || qatomic_read(&dir_wanted);
+    }
+    if (shutdown == DIR_EXITING) {
+        int64_t end = qatomic_read(&dir_extra_end);
+
+        return qatomic_read(&dir_abandoned) || (end && get_clock() > end);
     }
     if (!since) {
         since = get_clock();
@@ -1575,7 +1597,9 @@ static void *dir_writer_main(void *arg)
 
             if (qatomic_xchg(&dir_extra_wanted, false)
                 && tcg_upkeep_room(&dir_upkeep)) {
+                qatomic_set(&dir_extra_busy, true);
                 extra = tcg_cache_dir_extra(dir_extra_stop);
+                qatomic_set(&dir_extra_busy, false);
             }
             if (dir_first || (dir_look_cut && idle) || extra) {
                 dir_first = false;
@@ -1890,13 +1914,22 @@ void tcg_cache_dir_exit(void)
     }
     /*
      * The writer, in a round, gives back what it hasn't published, so this
-     * waits a little for it.  Testing (XTCG_CACHE_EXIT_NOLOCK): without
-     * dir_wwork, as a hazard.
+     * waits a little for it, and longer for extra work (dir_extra_stop).
+     * Testing (XTCG_CACHE_EXIT_NOLOCK): without dir_wwork, as a hazard.
      */
     if (qatomic_read(&dir_shutdown) == DIR_EXITING && !dir_exit_nolock) {
-        for (int try = 0; try < DIR_BUSY_TRIES && !locked; try++) {
+        int64_t end = get_clock() + DIR_EXTRA_EXIT_NS;
+        bool extra = false;
+
+        qatomic_set(&dir_extra_end, end);
+        for (int try = 0; !locked; try++) {
             if (try) {
-                g_usleep(DIR_BUSY_US);
+                extra |= qatomic_read(&dir_extra_busy);
+                if (extra ? get_clock() > end + DIR_EXTRA_REST_NS
+                          : try >= DIR_BUSY_TRIES) {
+                    break;
+                }
+                dir_busy_sleep();
             }
             locked = !qemu_mutex_trylock(&dir_wwork);
         }
