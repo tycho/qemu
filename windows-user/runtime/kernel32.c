@@ -333,7 +333,7 @@ WINBOOL WINAPI FlsSetValue(DWORD index, PVOID value)
 static ULONG nt_alloc_type(DWORD type)
 {
     return type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN |
-                   MEM_LARGE_PAGES);
+                   MEM_LARGE_PAGES | MEM_WRITE_WATCH);
 }
 
 static LPVOID virtual_alloc(LPVOID addr, SIZE_T len, DWORD type, DWORD prot)
