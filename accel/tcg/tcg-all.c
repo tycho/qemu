@@ -270,6 +270,8 @@ static XtcgOverride xtcg_overrides[] = {
       "x-tso=acqrel: 16-byte crossings found by the host's fault" },
     { "x-ldapur", "off", "on", &tcg_ldapur, NULL,
       "x-tso=acqrel: LDAPUR for loads with an offset (aarch64)" },
+    { "x-tso-wc", "off", "on", &tcg_tso_wc, xtcg_ovr_user,
+      "Windows x64: plain stores to write-combining memory" },
     { "x-slowthunk", "off", "on", &tcg_slowthunk, NULL,
       "x-tso=acqrel: ordered accesses' slow paths through a thunk" },
     { "x-edgesys", "off", "on", &tcg_edge_sys, NULL,

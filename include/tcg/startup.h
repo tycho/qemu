@@ -59,6 +59,12 @@ extern TCGTsoMode tcg_tso_mode;
 extern bool tcg_ldapur;
 
 /*
+ * Windows' x64 module, x-tso=acqrel: stores found to go to write-combining
+ * memory, which x86 doesn't order, are plain ones there (x-tso-wc).
+ */
+extern bool tcg_tso_wc;
+
+/*
  * User mode: when the last thread but one exits, the remaining CPU goes
  * back to serial code, as before the first thread was created (x-tso=auto).
  */

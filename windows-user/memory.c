@@ -146,6 +146,7 @@ void xt_mem_forget(int kind, ULONG prot, vaddr start, vaddr len)
     if (kind != 2) {
         xt_volmeta_forget(from, last);
     }
+    xt_wc_forget(from, last);
     while (keep && from <= last) {
         XtUnprotect u = { from, last };
         vaddr page;

@@ -3693,6 +3693,74 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
     return true;
 }
 
+/* See direct.h. */
+uint64_t xtd_wc_table[XTD_WC_SLOTS];
+int (*xtd_store_wc)(vaddr pc);
+
+/*
+ * A MOV's store.  One that may go to write-combining memory
+ * (xtd_store_wc): a plain store if the table has its address, else the
+ * ordered one.  An address with an offset goes to x7, which units leave
+ * free; x12 and x13 are temporaries, and the flags stay.
+ */
+static bool store_mov(XtdUnit *u, const XtdInsn *in, int size, int rt)
+{
+    int base, off, miss, done, wc;
+    bool ordered;
+
+    if (!xtd_store_wc || u->c32 || tcg_tso_mode != TCG_TSO_ACQREL ||
+        store_plain(in)) {
+        return store(u, in, size, rt);
+    }
+    wc = xtd_store_wc(in->pc);
+    if (wc == XTD_WC_NOT) {
+        return store(u, in, size, rt);
+    }
+    if (!address(u, in, &base, &off, &ordered)) {
+        return NO(u);
+    }
+    if (!ordered || off <= -4096 || off >= 4096) {
+        record(u);
+        emit(u, ordered ? ordered_ldst(size, false, rt, base, off)
+                        : ldst(size, false, rt, base, off));
+        return true;
+    }
+    if (off) {
+        emit(u, a64_addsub_i(off < 0 ? 2 : 0, true, XTD_ADDR, base,
+                             off < 0 ? -off : off, false));
+        base = XTD_ADDR;
+    }
+    QEMU_BUILD_BUG_ON(XTD_WC_SLOTS & (XTD_WC_SLOTS - 1));
+    /* UBFX */
+    emit(u, a64_bitfield(2, true, XTD_T2, base, XTD_WC_SHIFT,
+                         XTD_WC_SHIFT + ctz32(XTD_WC_SLOTS) - 1));
+    add_fix(u, 3, -1, -1, add_host_lit(u, xtd_wc_table));
+    emit(u, a64_ldr_lit(XTD_T3, 0));
+    emit(u, a64_ldst_rr(3, true, XTD_T3, XTD_T3, XTD_T2, true));
+    /* EOR with the address, LSR #XTD_WC_SHIFT: 0 if it is there */
+    emit(u, a64_logic_rs(2, true, XTD_T3, XTD_T3, base, 1,
+                         XTD_WC_SHIFT));
+    miss = u->nc;
+    emit(u, a64_cb(true, true, XTD_T3, 0));
+    record(u);
+    emit(u, ldst(size, false, rt, base, 0));
+    done = u->nc;
+    emit(u, a64_b(0));
+    if (!u->overflow) {
+        u->code[miss] = a64_cb(true, true, XTD_T3, 4 * (u->nc - miss));
+    }
+    if (wc == XTD_WC_UNALIGNED) {
+        order_barrier(u, 0xd5033bbf);           /* DMB ISH */
+    }
+    record(u);
+    emit(u, wc == XTD_WC_UNALIGNED ? ldst(size, false, rt, base, 0)
+                                   : ordered_ldst(size, false, rt, base, 0));
+    if (!u->overflow) {
+        u->code[done] = a64_b(4 * (u->nc - done));
+    }
+    return true;
+}
+
 /*
  * A LOCK read-modify-write of the memory operand: the LSE operation OP
  * (a64_ldopal's: 0 add, 1 bit clear, 2 eor, 3 set, 8 swap) of SRC,
@@ -5307,7 +5375,7 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
                 src = XTD_T1;
             }
         }
-        return store(u, in, d->ot, src);
+        return store_mov(u, in, d->ot, src);
     }
     r = greg(u, in, d->n, d->ot);
     if (r < 0) {
@@ -16029,6 +16097,47 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
     return true;
 }
 
+int xtd_build_stores(CPUX86State *env, uint32_t hflags, vaddr entry,
+                     const uint8_t *bytes, vaddr base, size_t size,
+                     XtdStore st[XTD_STORES_MAX])
+{
+    XtdUnit *u = &xtd_built;
+    int n = 0;
+
+    if (!(hflags & HF_CS64_MASK)) {
+        return 0;
+    }
+    xtd_build_check = xtd_build_slow = xtd_build_reloc = false;
+    unit_reset(u);
+    u->env = env;
+    u->hflags = hflags;
+    u->bytes = bytes;
+    u->base = base;
+    u->size = size;
+    u->max_insns = XTD_MAX_INSNS;
+    xtd_unit_join = NULL;
+    discover(u, entry);
+    for (int i = 0; i < u->n && n < XTD_STORES_MAX; i++) {
+        const XtdInsn *in = &u->insn[i];
+        const AddressParts *m = &in->d.mem;
+        uint64_t addr = m->disp;
+
+        if (in->op != XTD_MOV || !in->d.op[0].has_ea ||
+            in->ds.aflag != MO_64 || in->ds.override >= 0 ||
+            (m->base == R_ESP && m->index < 0)) {
+            continue;
+        }
+        if (m->base >= 0) {
+            addr += env->regs[m->base];
+        }
+        if (m->index >= 0) {
+            addr += (uint64_t)env->regs[m->index] << m->scale;
+        }
+        st[n++] = (XtdStore) { .pc = in->pc, .addr = addr };
+    }
+    return n;
+}
+
 /* The unit just built, at DST: its branches to DISP and FAULT linked. */
 bool xtd_build_emit(uint32_t *dst, uintptr_t disp, uintptr_t fault)
 {
@@ -19290,7 +19399,10 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
 
                 bool store, first = true;
 
-                alone = rnd() % 2 && !stores_two(u, stop_pc);
+                /* A MOV's store with a lookup has two, and runs one. */
+                alone = rnd() % 2 && !stores_two(u, stop_pc) &&
+                        !(xtd_store_wc &&
+                          u->insn[u->rec_insn[rk]].op == XTD_MOV);
                 if ((u->insn[u->rec_insn[rk]].op == XTD_MOVS ||
                      u->insn[u->rec_insn[rk]].op == XTD_STOS) &&
                     is_rep(&u->insn[u->rec_insn[rk]])) {
@@ -20080,6 +20192,12 @@ static void ext87_tool(CPUX86State *env, uint64_t n)
 #endif
 #endif
 
+/* XTCG_DT_WC=1: every MOV's store looks its address up. */
+static int run_store_wc(vaddr pc)
+{
+    return pc & 1 ? XTD_WC_LOOKUP : XTD_WC_UNALIGNED;
+}
+
 void xtd_run_tool(CPUX86State *env, const char *file)
 {
     CPUState *cs = env_cpu(env);
@@ -20125,6 +20243,15 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     }
 #endif
     xtd_call_stub = (void *)(uintptr_t)xtd_call_asm;
+    if (getenv("XTCG_DT_WC")) {
+        /* Every other page of the scratch is in the table. */
+        for (uint64_t k = xtd_scr >> XTD_WC_SHIFT;
+             k < (xtd_scr + XTD_SCR_SIZE) >> XTD_WC_SHIFT; k += 2) {
+            xtd_wc_table[k % XTD_WC_SLOTS] = k;
+        }
+        xtd_store_wc = run_store_wc;
+        fprintf(stderr, "xtd: MOVs' stores look their address up\n");
+    }
     xtd_build_fault_flags = getenv("XTCG_DT_FAULTFLAGS") != NULL;
     hflags = env->hflags |
         (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));

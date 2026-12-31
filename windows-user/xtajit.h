@@ -922,6 +922,33 @@ void xt_volmeta_forget(vaddr start, vaddr last);
 bool xt_volmeta_followed(vaddr pc);
 /* Identifies the table followed for the image at BASE; 0 if none is. */
 uint64_t xt_volmeta_id(uintptr_t base);
+/* wcstore.c: stores to write-combining memory (x-tso-wc) */
+#ifdef TARGET_X86_64
+typedef struct XtWcStats {
+    uint64_t looked, stores, learned, dropped, unheard, queries;
+    uint64_t look_ns, check_ns;
+} XtWcStats;
+struct XtdStore;
+void xt_wc_init(void);
+/* What is mapped in [START, LAST] changes, or has changed. */
+void xt_wc_forget(vaddr start, vaddr last);
+bool xt_wc_in(vaddr lo, vaddr hi);
+bool xt_wc_any(void);
+void xt_wc_sample(XtThread *t, vaddr pc);
+void xt_wc_report(void);
+bool xt_wc_unaligned(vaddr pc);
+void xt_direct_rebuild(vaddr pc);
+bool xt_direct_undecline(vaddr pc);
+unsigned xt_direct_stores(XtThread *t, vaddr pc, struct XtdStore *st);
+#else
+static inline void xt_wc_init(void) { }
+static inline void xt_wc_forget(vaddr start, vaddr last) { }
+static inline bool xt_wc_in(vaddr lo, vaddr hi) { return false; }
+static inline bool xt_wc_any(void) { return false; }
+static inline bool xt_wc_unaligned(vaddr pc) { return false; }
+static inline void xt_wc_sample(XtThread *t, vaddr pc) { }
+static inline void xt_wc_report(void) { }
+#endif
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);

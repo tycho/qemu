@@ -17,6 +17,7 @@ windows_user_ss.add(files(
   'thread.c',
   'track.c',
   'volmeta.c',
+  'wcstore.c',
   'runtime/crt.c',
   'runtime/glib.c',
   'runtime/heap.c',
