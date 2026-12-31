@@ -296,6 +296,7 @@ bool tcg_reserial;
 bool tcg_tso_stack;
 bool tcg_ldapur = true;
 bool tcg_tso_wc;
+bool tcg_copyloop;
 int tcg_tso_volmeta;
 bool (*tcg_store_unordered)(vaddr pc);
 bool (*tcg_nop_barrier)(vaddr pc);

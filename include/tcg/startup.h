@@ -65,6 +65,13 @@ extern bool tcg_ldapur;
 extern bool tcg_tso_wc;
 
 /*
+ * tcg_copyloop: a loop of the guest's that copies one byte a turn copies 8
+ * at a time where that can't be told apart (x-copyloop; the direct
+ * translator, 64-bit code).
+ */
+extern bool tcg_copyloop;
+
+/*
  * User mode: when the last thread but one exits, the remaining CPU goes
  * back to serial code, as before the first thread was created (x-tso=auto).
  */

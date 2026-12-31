@@ -532,6 +532,17 @@ enum { XTD_WC_NOT, XTD_WC_LOOKUP, XTD_WC_UNALIGNED };
 extern int (*xtd_store_wc)(vaddr pc);
 
 /*
+ * An access at PC that did several turns' work faulted for the memory's type:
+ * a byte copy loop (x-copyloop) with its head there is a plain loop in units
+ * from now on.  False if that can't be noted or doesn't help.  mmap lock
+ * held.
+ */
+bool xtd_copy_refuse(vaddr pc);
+
+/* Whether there is such a head in [LO, HI). */
+bool xtd_copy_refused(vaddr lo, vaddr hi);
+
+/*
  * The MOVs to memory of the unit that xtd_build would find at ENTRY, and
  * the address each goes to by env's registers, but for accesses by RSP
  * alone and by segments: their number.  Forgets the unit built last.

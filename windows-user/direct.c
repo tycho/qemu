@@ -3023,7 +3023,8 @@ static bool image_unit_bad(const XtdImage *m, uint32_t u, bool pages)
             return true;
         }
     }
-    if (xt_wc_in(m->base + lo, m->base + hi)) {
+    if (xt_wc_in(m->base + lo, m->base + hi) ||
+        xtd_copy_refused(m->base + lo, m->base + hi)) {
         return true;
     }
     /* A page it covers without an instruction there has none here. */
@@ -3161,7 +3162,8 @@ static void image_chunks(XtdImage *m, uint32_t k, uint32_t n)
         memset(m->there + k, true, n);
     }
     for (uint32_t u = first; u < end && (!ok || nbad || xtd_ndeclined ||
-                                         xt_wc_any()); u++) {
+                                         xt_wc_any() ||
+                                         xtd_copy_refused(0, -1)); u++) {
         XtdUnitInfo *ui = &xtd_units[m->first + u];
 
         if (!ui->retired && (!ok || image_unit_bad(m, u, nbad))) {
@@ -3424,7 +3426,8 @@ static bool ucache_use(const TCGStoreEnv *env, void *opaque)
             return false;
         }
     }
-    if (xt_wc_in(v->lo, v->hi)) {
+    if (xt_wc_in(v->lo, v->hi) ||
+        xtd_copy_refused(v->lo, v->hi)) {
         /* Kept by a process that hadn't found what its store writes to. */
         xtd_stats.uc_declined++;
         u->t_use += ticks_now() - t0;
@@ -4548,12 +4551,20 @@ static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
     }
 }
 
-/* Decline the instruction at PC: TCG's from now on (after a crossing). */
-static void decline(vaddr pc)
+/*
+ * Decline the instruction at PC: TCG's from now on (after a crossing).  But
+ * first, if SEVERAL (the access did several instructions' or turns' work),
+ * units without a copy loop's wider accesses there.
+ */
+static void decline(vaddr pc, bool several)
 {
     WITH_MMAP_LOCK_GUARD() {
         XtdRoute *r;
 
+        if (several && xtd_copy_refuse(pc)) {
+            direct_invalidate(pc, pc);
+            return;
+        }
         if (xt_wc_unaligned(pc)) {
             direct_invalidate(pc, pc);
             return;
@@ -5146,7 +5157,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
                         (vaddr)env->eip);
             }
             qatomic_inc(&xtd_stats.crosses);
-            decline(env->eip);
+            decline(env->eip, d->f.replay);
             end = XTD_END_CROSS;
             break;
         }

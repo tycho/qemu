@@ -272,6 +272,8 @@ static XtcgOverride xtcg_overrides[] = {
       "x-tso=acqrel: LDAPUR for loads with an offset (aarch64)" },
     { "x-tso-wc", "off", "on", &tcg_tso_wc, xtcg_ovr_user,
       "Windows x64: plain stores to write-combining memory" },
+    { "x-copyloop", "off", "on", &tcg_copyloop, xtcg_ovr_user,
+      "Windows x64: loops that copy a byte a turn copy 8 at once" },
     { "x-slowthunk", "off", "on", &tcg_slowthunk, NULL,
       "x-tso=acqrel: ordered accesses' slow paths through a thunk" },
     { "x-edgesys", "off", "on", &tcg_edge_sys, NULL,
