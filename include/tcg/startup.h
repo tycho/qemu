@@ -52,6 +52,13 @@ typedef enum TCGTsoMode {
 extern TCGTsoMode tcg_tso_mode;
 
 /*
+ * x-tso=acqrel, aarch64: LDAPUR for load-acquires with an offset and for
+ * sign-extending ones (x-ldapur).  Without it, an addition, LDAPR and an
+ * extension: some cores have LDAPUR wait as LDAR does.
+ */
+extern bool tcg_ldapur;
+
+/*
  * User mode: when the last thread but one exits, the remaining CPU goes
  * back to serial code, as before the first thread was created (x-tso=auto).
  */
