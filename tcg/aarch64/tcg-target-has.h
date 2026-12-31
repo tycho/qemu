@@ -13,6 +13,7 @@
 #define have_lse2   (cpuinfo & CPUINFO_LSE2)
 #define have_lrcpc  (cpuinfo & CPUINFO_LRCPC)
 #define have_lrcpc2 (cpuinfo & CPUINFO_LRCPC2)
+#define use_ldapur  (have_lrcpc2 && tcg_ldapur)
 #define have_lrcpc3 (cpuinfo & CPUINFO_LRCPC3)
 
 /* qemu_atomic, with FEAT_LSE (its constraint set says) */
