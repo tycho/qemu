@@ -92,6 +92,14 @@ ULONG_PTR xt_own_base(void)
 }
 #endif
 
+/*
+ * A block of its own (smaller than its alignment, a span's) is committed as
+ * it is reserved: Windows then keeps nothing for a page until its first
+ * touch, where a commitment apart has an entry made for each, and removed
+ * again.  This is the one high_commit has still to be called for.
+ */
+static __thread void *committed_whole;
+
 static void *high_map(size_t size, size_t align, size_t *offset,
                       size_t *mapped_size)
 {
@@ -100,6 +108,7 @@ static void *high_map(size_t size, size_t align, size_t *offset,
     MEM_EXTENDED_PARAMETER ext = { 0 };
     PVOID base = NULL;
     SIZE_T len = size;
+    bool whole = size < align;
     NTSTATUS st;
 
     if (NtQuerySystemInformation(SystemBasicInformation, &sbi, sizeof(sbi),
@@ -114,10 +123,14 @@ static void *high_map(size_t size, size_t align, size_t *offset,
     ext.Pointer = &req;
     own_op = true;
     st = NtAllocateVirtualMemoryEx(GetCurrentProcess(), &base, &len,
-                                   MEM_RESERVE, PAGE_READWRITE, &ext, 1);
+                                   MEM_RESERVE | (whole ? MEM_COMMIT : 0),
+                                   PAGE_READWRITE, &ext, 1);
     own_op = false;
     if (st < 0) {
         return NULL;
+    }
+    if (whole) {
+        committed_whole = base;
     }
     *offset = 0;
     *mapped_size = len;
@@ -130,6 +143,10 @@ static void high_commit(void *addr, size_t size)
     SIZE_T len = size;
     NTSTATUS st;
 
+    if (addr == committed_whole) {
+        committed_whole = NULL;
+        return;
+    }
     own_op = true;
     st = NtAllocateVirtualMemory(GetCurrentProcess(), &base, 0, &len,
                                  MEM_COMMIT, PAGE_READWRITE);
