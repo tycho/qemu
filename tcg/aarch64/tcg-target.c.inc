@@ -3089,7 +3089,7 @@ static void tcg_out_qemu_ld_acquire(TCGContext *s, MemOp memop, TCGType ext,
         insn = Ildapr_X;
         break;
     case MO_SB:
-        if (have_lrcpc2) {
+        if (use_ldapur) {
             insn = ext ? Ildapurs_BX : Ildapurs_BW;
             break;
         }
@@ -3097,7 +3097,7 @@ static void tcg_out_qemu_ld_acquire(TCGContext *s, MemOp memop, TCGType ext,
         tcg_out_ext8s(s, ext, data_r, data_r);
         return;
     case MO_SW:
-        if (have_lrcpc2) {
+        if (use_ldapur) {
             insn = ext ? Ildapurs_HX : Ildapurs_HW;
             break;
         }
@@ -3107,7 +3107,7 @@ static void tcg_out_qemu_ld_acquire(TCGContext *s, MemOp memop, TCGType ext,
     case MO_SL:
         /* A 32-bit value's register stays zero-extended (x-zext32). */
         tcg_debug_assert(ext == TCG_TYPE_I64);
-        if (have_lrcpc2) {
+        if (use_ldapur) {
             insn = Ildapurs_WX;
             break;
         }
@@ -3643,7 +3643,7 @@ static void tgen_qemu_ld_x(TCGContext *s, TCGType type, TCGReg data,
         uint32_t insn = 0;
 
         tcg_debug_assert(index == TCG_REG_XZR || index_zero);
-        if (ofs && have_lrcpc2) {
+        if (ofs && use_ldapur) {
             switch (mop & MO_SSIZE) {
             case MO_SB:
                 insn = type ? Ildapurs_BX : Ildapurs_BW;

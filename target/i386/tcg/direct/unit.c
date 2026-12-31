@@ -45,6 +45,7 @@ static const int8_t xtd_gpr[16] = {
 
 enum {
     XTD_ENV = 28,
+    XTD_ADDR = 7,           /* an access's address, where units need one */
     XTD_PF = 9,
     XTD_AF = 24,
     XTD_T0 = 10,            /* the emitter's temporaries x10-x13 */
@@ -3586,6 +3587,44 @@ static uint32_t ordered_ldst(int size, bool ld, int rt, int base, int off)
     return ld ? a64_ldapr(size, rt, base) : a64_stlr(size, rt, base);
 }
 
+/*
+ * x-ldapur=off: the base for an ordered load into RT from BASE + *OFF, and
+ * no offset left.  In RT itself if it is a temporary, else in x7, which
+ * units leave free.  Before the access's record.
+ */
+static int ldapr_base(XtdUnit *u, int rt, int base, int *off)
+{
+    int t = rt >= XTD_T0 && rt <= XTD_T3 ? rt : XTD_ADDR;
+
+    if (tcg_ldapur || tcg_tso_mode == TCG_TSO_NONE || !*off) {
+        return base;
+    }
+    emit(u, a64_addsub_i(*off < 0 ? 2 : 0, true, t, base,
+                         *off < 0 ? -*off : *off, false));
+    *off = 0;
+    return t;
+}
+
+/*
+ * An ordered load of 1 << SIZE bytes at BASE + OFF into RT, sign-extended to
+ * 64 bits (SF) or 32, under a record.
+ */
+static void load_sx_ordered(XtdUnit *u, int size, int rt, bool sf, int base,
+                            int off)
+{
+    if (!tcg_ldapur) {
+        base = ldapr_base(u, rt, base, &off);
+        record(u);
+        emit(u, a64_ldapr(size, rt, base));
+        emit(u, a64_bitfield(0, sf, rt, rt, 0, (8 << size) - 1));
+        return;
+    }
+    record(u);
+    /* LDAPURS* (FEAT_LRCPC2; LDAPR has no signed form) */
+    emit(u, 0x19000000 | ((uint32_t)size << 30) | ((sf ? 2u : 3u) << 22) |
+            ((off & 0x1ff) << 12) | (base << 5) | rt);
+}
+
 /* A barrier (DMB) for the same order, which x-tso=none leaves out. */
 static void order_barrier(XtdUnit *u, uint32_t dmb)
 {
@@ -3603,6 +3642,9 @@ static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
     if (!address_s(u, in, &base, &off, &ordered, size, false)) {
         return NO(u);
     }
+    if (ordered) {
+        base = ldapr_base(u, rt, base, &off);
+    }
     record(u);
     emit(u, ordered ? ordered_ldst(size, true, rt, base, off)
                     : ldst(size, true, rt, base, off));
@@ -3619,11 +3661,14 @@ static bool load_sx(XtdUnit *u, const XtdInsn *in, int size, int rt, bool sf)
     if (!address(u, in, &base, &off, &ordered)) {
         return NO(u);
     }
-    ordered &= tcg_tso_mode != TCG_TSO_NONE;
+    if (ordered && tcg_tso_mode != TCG_TSO_NONE) {
+        load_sx_ordered(u, size, rt, sf, base, off);
+        return true;
+    }
     record(u);
-    /* LDURS* / LDAPURS* (FEAT_LRCPC2; LDAPR has no signed form) */
-    emit(u, (ordered ? 0x19000000 : 0x38000000) | ((uint32_t)size << 30) |
-            (opc << 22) | ((off & 0x1ff) << 12) | (base << 5) | rt);
+    /* LDURS* */
+    emit(u, 0x38000000 | ((uint32_t)size << 30) | (opc << 22) |
+            ((off & 0x1ff) << 12) | (base << 5) | rt);
     return true;
 }
 
@@ -3657,7 +3702,6 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
  * which units leave free.  Under a record, as a load: a fault there (one
  * crossing 16 bytes included) leaves with nothing written.
  */
-#define XTD_ADDR 7
 static bool atomic_address(XtdUnit *u, const XtdInsn *in, int *base)
 {
     int off;
@@ -7181,6 +7225,9 @@ static void x87_fdp_done(XtdUnit *u, const XtdInsn *in)
 static void x87_ldst(XtdUnit *u, int size, bool ld, int rt, int base, int off,
                      bool ordered)
 {
+    if (ordered && ld) {
+        base = ldapr_base(u, rt, base, &off);
+    }
     record(u);
     emit(u, ordered ? ordered_ldst(size, ld, rt, base, off)
                     : ldst(size, ld, rt, base, off));
@@ -7206,11 +7253,14 @@ static bool x87_access(XtdUnit *u, const XtdInsn *in, int size, bool ld,
     }
     ordered &= !plain;
     if (sx) {
-        /* LDURSH / LDAPURSH (FEAT_LRCPC2) into W */
-        record(u);
-        ordered &= tcg_tso_mode != TCG_TSO_NONE;
-        emit(u, (ordered ? 0x19000000 : 0x38000000) | (1u << 30) |
-                (3u << 22) | ((off & 0x1ff) << 12) | (base << 5) | XTD_T2);
+        if (ordered && tcg_tso_mode != TCG_TSO_NONE) {
+            load_sx_ordered(u, MO_16, XTD_T2, false, base, off);
+        } else {
+            /* LDURSH into W */
+            record(u);
+            emit(u, 0x38000000 | (1u << 30) | (3u << 22) |
+                    ((off & 0x1ff) << 12) | (base << 5) | XTD_T2);
+        }
     } else {
         x87_ldst(u, size, ld, XTD_T2, base, off, ordered);
     }
