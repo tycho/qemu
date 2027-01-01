@@ -375,6 +375,15 @@ bool tcg_can_tso_chain(void)
     return tcg_op_supported(INDEX_op_addr_dep, TCG_TYPE_REG, 0);
 }
 
+bool tcg_ldapur_auto(void)
+{
+#ifdef TCG_TARGET_LDAPUR_AUTO
+    return TCG_TARGET_LDAPUR_AUTO;
+#else
+    return true;
+#endif
+}
+
 bool tcg_tso_chain_auto(void)
 {
 #ifdef TCG_TARGET_TSO_CHAIN_AUTO

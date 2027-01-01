@@ -54,9 +54,11 @@ extern TCGTsoMode tcg_tso_mode;
 /*
  * x-tso=acqrel, aarch64: LDAPUR for load-acquires with an offset and for
  * sign-extending ones (x-ldapur).  Without it, an addition, LDAPR and an
- * extension: some cores have LDAPUR wait as LDAR does.
+ * extension: some cores have LDAPUR wait as LDAR does, and by default
+ * (tcg_ldapur_auto) it is left out where the host has one.
  */
 extern bool tcg_ldapur;
+bool tcg_ldapur_auto(void);
 
 /*
  * Windows' x64 module, x-tso=acqrel: stores found to go to write-combining

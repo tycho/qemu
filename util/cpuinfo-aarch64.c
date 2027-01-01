@@ -4,6 +4,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "host/cpuinfo.h"
 
 #ifdef CONFIG_LINUX
@@ -51,9 +52,19 @@
 # endif
 #endif
 
-/* MIDR_EL1's implementer field: Apple's code. */
+/* MIDR_EL1's implementer and part number fields, and some of their values. */
 #define MIDR_IMPLEMENTER(midr)  (((midr) >> 24) & 0xff)
+#define MIDR_IMPL_ARM           0x41
 #define MIDR_IMPL_APPLE         0x61
+#define MIDR_PARTNUM(midr)      (((midr) >> 4) & 0xfff)
+#define MIDR_PART_X3            0xd4e
+#define MIDR_PART_V2            0xd4f
+#define MIDR_PART_X4            0xd82
+#define MIDR_PART_V3AE          0xd83
+#define MIDR_PART_V3            0xd84
+#define MIDR_PART_X925          0xd85
+#define MIDR_PART_C1_ULTRA      0xd8c
+#define MIDR_PART_C1_PREMIUM    0xd90
 #ifdef CONFIG_ELF_AUX_INFO
 #include <sys/auxv.h>
 #endif
@@ -106,15 +117,29 @@ NTSTATUS NTAPI NtQueryValueKey(HANDLE, PUNICODE_STRING, int, PVOID, ULONG,
  * register's MRS encoding in hex (op0 bit 0, op1, CRn, CRm, op2), so
  * ID_AA64ISAR0_EL1 is "CP 4030".  Processor 0's are read, through ntdll
  * alone, so that code loaded before kernel32 and advapi32 can run this.
+ * (slow_ldapur also reads the others' MIDR_EL1.)
  */
-static HANDLE win32_cpu_key(void)
+static HANDLE win32_cpu_key(unsigned cpu)
 {
+    wchar_t path[] = L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION"
+                     L"\\System\\CentralProcessor\\\0\0\0";
+    wchar_t *p = path + ARRAY_SIZE(path) - 4;
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES oa;
     HANDLE key;
 
-    RtlInitUnicodeString(&name, L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION"
-                         L"\\System\\CentralProcessor\\0");
+    /* The processor's number, in decimal: up to three digits. */
+    if (cpu >= 1000) {
+        return NULL;
+    }
+    if (cpu >= 100) {
+        *p++ = L'0' + cpu / 100;
+    }
+    if (cpu >= 10) {
+        *p++ = L'0' + cpu / 10 % 10;
+    }
+    *p = L'0' + cpu % 10;
+    RtlInitUnicodeString(&name, path);
     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
     return NtOpenKey(&key, KEY_QUERY_VALUE, &oa) < 0 ? NULL : key;
 }
@@ -145,7 +170,7 @@ static uint64_t win32_id_reg(HANDLE key, const wchar_t *value)
 
 uint64_t cpuinfo_win32_ctr_el0(void)
 {
-    HANDLE key = win32_cpu_key();
+    HANDLE key = win32_cpu_key(0);
     uint64_t ctr = 0;
 
     if (key) {
@@ -153,6 +178,85 @@ uint64_t cpuinfo_win32_ctr_el0(void)
         NtClose(key);
     }
     return ctr;
+}
+#endif
+
+#if defined(_WIN32) || defined(CONFIG_LINUX) || defined(CONFIG_ELF_AUX_INFO)
+/* Processor CPU's MIDR_EL1; 0 if there is none or it can't be read. */
+static uint64_t cpu_midr(unsigned cpu)
+{
+    uint64_t midr = 0;
+#if defined(_WIN32)
+    HANDLE key = win32_cpu_key(cpu);
+
+    if (key) {
+        midr = win32_id_reg(key, L"CP 4000");
+        NtClose(key);
+    }
+#elif defined(CONFIG_LINUX)
+    char path[80], text[32];
+    const char *end;
+    int fd;
+
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/regs/"
+             "identification/midr_el1", cpu);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, text, sizeof(text) - 1);
+
+        if (n > 0) {
+            text[n] = 0;
+            if (qemu_strtou64(text, &end, 16, &midr) < 0) {
+                midr = 0;
+            }
+        }
+        close(fd);
+    }
+#endif
+    return midr;
+}
+
+/*
+ * Whether any of the host's cores, one of which has MIDR, is an Arm design
+ * whose LDAPUR, by an erratum, waits for earlier release stores as LDAR
+ * does (LLVM and GCC don't use the instruction for these).  The cores of
+ * one host differ, and a thread may move between them.
+ */
+static bool slow_ldapur(uint64_t midr)
+{
+    unsigned count = 1000;      /* win32_cpu_key's limit */
+
+#ifdef CONFIG_LINUX
+    /* An offline processor has no MIDR to read: go on to the next. */
+    count = MAX(sysconf(_SC_NPROCESSORS_CONF), 0);
+#endif
+    if (MIDR_IMPLEMENTER(midr) != MIDR_IMPL_ARM) {
+        return false;
+    }
+    for (unsigned cpu = 0; ; cpu++) {
+        if (MIDR_IMPLEMENTER(midr) == MIDR_IMPL_ARM) {
+            switch (MIDR_PARTNUM(midr)) {
+            case MIDR_PART_X3:
+            case MIDR_PART_V2:
+            case MIDR_PART_X4:
+            case MIDR_PART_V3AE:
+            case MIDR_PART_V3:
+            case MIDR_PART_X925:
+            case MIDR_PART_C1_ULTRA:
+            case MIDR_PART_C1_PREMIUM:
+                return true;
+            }
+        }
+        if (cpu >= count) {
+            return false;
+        }
+        midr = cpu_midr(cpu);
+#ifndef CONFIG_LINUX
+        if (!midr) {
+            return false;       /* past the last processor */
+        }
+#endif
+    }
 }
 #endif
 
@@ -202,6 +306,9 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
 
         asm("mrs %0, midr_el1" : "=r"(midr));
         info |= MIDR_IMPLEMENTER(midr) == MIDR_IMPL_APPLE ? CPUINFO_APPLE : 0;
+        if ((info & CPUINFO_LRCPC2) && slow_ldapur(midr)) {
+            info |= CPUINFO_SLOW_LDAPUR;
+        }
     }
 
     unsigned long hwcap2 = qemu_getauxval(AT_HWCAP2);
@@ -238,7 +345,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
 #endif
 #ifdef _WIN32
     {
-        HANDLE key = win32_cpu_key();
+        HANDLE key = win32_cpu_key(0);
 
         if (key) {
             uint64_t isar0 = win32_id_reg(key, L"CP 4030");
@@ -270,6 +377,9 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
             info |= ID_FIELD(isar0, 52) >= 2 ? CPUINFO_FLAGM2 : 0;
             info |= MIDR_IMPLEMENTER(midr) == MIDR_IMPL_APPLE ?
                     CPUINFO_APPLE : 0;
+            if ((info & CPUINFO_LRCPC2) && slow_ldapur(midr)) {
+                info |= CPUINFO_SLOW_LDAPUR;
+            }
         } else {
             /*
              * The processor features the kernel publishes in

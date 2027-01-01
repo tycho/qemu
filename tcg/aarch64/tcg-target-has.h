@@ -14,6 +14,9 @@
 #define have_lrcpc  (cpuinfo & CPUINFO_LRCPC)
 #define have_lrcpc2 (cpuinfo & CPUINFO_LRCPC2)
 #define use_ldapur  (have_lrcpc2 && tcg_ldapur)
+
+/* tcg_ldapur_auto */
+#define TCG_TARGET_LDAPUR_AUTO  (!(cpuinfo & CPUINFO_SLOW_LDAPUR))
 #define have_lrcpc3 (cpuinfo & CPUINFO_LRCPC3)
 
 /* qemu_atomic, with FEAT_LSE (its constraint set says) */
