@@ -10911,6 +10911,38 @@ static int vbase(XtdUnit *u, int d, int a, int l)
 }
 
 /*
+ * RCP (RECP) and RSQRT on a host without FEAT_RPRES, whose estimate E has 8
+ * bits: T = the factor that makes E * T the estimate to a relative error
+ * below 2^-12.8, a Newton-Raphson step's, as the aarch64 TCG backend's
+ * expand_fest has it (its comment says why nothing raises a flag); both
+ * give the same bits.  MASK 0x7ffffc00 and, for RSQRT, INF 0x7f800000 in
+ * each word (rcp_lits); T2 a scratch, RSQRT's alone.
+ */
+static void rcp_step(XtdUnit *u, bool recp, int t, int t2, int x, int mask,
+                     int inf)
+{
+    emit(u, a64_frsqrte(recp, true, t, x));
+    if (recp) {
+        emit(u, a64_frsqrts(true, t, t, x));
+    } else {
+        emit(u, a64_cmtst_4s(t2, x, inf));
+        emit(u, a64_v3(0, t2, t2, x));
+        emit(u, a64_v3(0, t2, t2, mask));
+        emit(u, a64_umin_4s(t2, t2, inf));
+        emit(u, a64_fmulx(t2, t2, t));
+        emit(u, a64_frsqrts(false, t, t2, t));
+    }
+    emit(u, a64_v3(0, t, t, mask));
+}
+
+static void rcp_lits(XtdUnit *u, bool recp, int *mask, int *inf)
+{
+    *mask = vcache_lit(u, 0x7ffffc007ffffc00ull, 0x7ffffc007ffffc00ull);
+    *inf = recp ? -1 : vcache_lit(u, 0x7f8000007f800000ull,
+                                  0x7f8000007f800000ull);
+}
+
+/*
  * DPPS/VDPPS, 128 bits, as TCG's native form: the elements IMM[7:4] leaves
  * out +0.0 in both sources (by AND, so they raise nothing), the products,
  * then x86's order of additions, (p0 + p1) + (p2 + p3), by FADDP twice
@@ -11632,13 +11664,14 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
     }
     case XTD_RSQRT: case XTD_RCP: {
         /*
-         * The host's estimates, as TCG's native form takes them (with
-         * FEAT_RPRES, as precise as x86's); the scalar form keeps d's other
-         * elements (one source: Rd's, by FPCR.NEP).
+         * The host's estimates, as TCG's native form takes them: with
+         * FEAT_RPRES, as precise as x86's, else refined by rcp_step.  The
+         * scalar form keeps d's other elements (by FPCR.NEP, the estimate
+         * Rd's and the product Rn's).
          */
-        bool recp = in->op == XTD_RCP;
+        bool recp = in->op == XTD_RCP, step = !(cpuinfo & CPUINFO_RPRES);
 
-        if (d < 0 || !(cpuinfo & CPUINFO_RPRES) ||
+        if (d < 0 || (step && dt_off("rcpstep")) ||
             (in->ds.prefix & (PREFIX_DATA | PREFIX_REPNZ)) ||
             (o[2].has_ea && o[2].ot != (sz ? MO_32 : MO_128)) ||
             (sz && a < 0)) {
@@ -11651,12 +11684,23 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         if (l < 0 || u->vfail) {
             return NO(u);
         }
-        if (sz) {
-            r = vbase(u, d, a, l);
-            emit(u, a64_frsqrte(recp, false, r, l));
-        } else {
-            r = vdest(u, d);
-            emit(u, a64_frsqrte(recp, true, r, l));
+        if (step) {
+            int mask, inf, t2 = -1;
+
+            rcp_lits(u, recp, &mask, &inf);
+            if (!recp) {
+                t2 = vtemp(u, l);
+            }
+            if (u->vfail) {
+                return NO(u);
+            }
+            rcp_step(u, recp, XTD_VT1, t2, l, mask, inf);
+        }
+        r = sz ? vbase(u, d, a, l) : vdest(u, d);
+        emit(u, a64_frsqrte(recp, !sz, r, l));
+        if (step) {
+            emit(u, sz ? a64_fp2(0, false, r, r, XTD_VT1)
+                       : a64_vfp3(2, false, r, r, XTD_VT1));
         }
         vwrite(u, d, r, VF_X);
         return true;
@@ -14464,7 +14508,8 @@ static bool avx_altsub(XtdUnit *u, XtdInsn *in)
  * One lane of a packed floating point operation as lower_fp's: FADD to
  * FMAX and FCMP (RD = RN OP RM), FSQRT, CVTDQ2PS, CVT(T)PS2DQ and ROUND
  * (RD = f(RM)); T and T2 scratches, C1 and C2 constants (CVT(T)PS2DQ's
- * without FEAT_FRINTTS; C1 FCMP's NaN bound).
+ * without FEAT_FRINTTS; C1 FCMP's NaN bound; RCP's and RSQRT's rcp_lits
+ * without FEAT_RPRES, else -1).
  */
 static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
                     int t, int t2, int c1, int c2)
@@ -14483,7 +14528,13 @@ static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_vscvtf(false, rd, rm));
         break;
     case XTD_RSQRT: case XTD_RCP:
+        if (c1 >= 0) {
+            rcp_step(u, in->op == XTD_RCP, t, t2, rm, c1, c2);
+        }
         emit(u, a64_frsqrte(in->op == XTD_RCP, true, rd, rm));
+        if (c1 >= 0) {
+            emit(u, a64_vfp3(2, false, rd, rd, t));
+        }
         break;
     case XTD_ROUND:
         round_op(u, in, true, in->d.b & 1, rd, rm, t);
@@ -14547,6 +14598,8 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
     bool fcmp = in->op == XTD_FCMP, dbl = in->ds.prefix & PREFIX_DATA;
     bool two = (in->op >= XTD_FADD && in->op <= XTD_FMAX) || fcmp;
     bool cvt = in->op == XTD_CVTTPS2DQ || in->op == XTD_CVTPS2DQ;
+    bool step = (in->op == XTD_RCP || in->op == XTD_RSQRT) &&
+                !(cpuinfo & CPUINFO_RPRES);
     int pred = in->d.immediate & 31;
     bool nan = fcmp && (pred < 8 ? (pred & 3) == 3 : fcmp_nan(pred));
     bool wide = in->op == XTD_CVTPS2PD;
@@ -14567,6 +14620,8 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
     } else if (nan) {
         c1 = dbl ? vcache_lit(u, 0xffe0000000000000ull, 0xffe0000000000000ull)
                  : vcache_lit(u, 0xff000000ff000000ull, 0xff000000ff000000ull);
+    } else if (step) {
+        rcp_lits(u, in->op == XTD_RCP, &c1, &c2);
     }
     if (two) {
         vconv(u, a, VF_X);
@@ -14598,7 +14653,7 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
         al = u->vs.x[a].loc;
     }
     r = vdest(u, d);
-    if (cvt || (fcmp && (nan || pred >= 8)) || in->op == XTD_ROUND) {
+    if (cvt || (fcmp && (nan || pred >= 8)) || in->op == XTD_ROUND || step) {
         t = vtemp(u, r);
         t2 = vtemp2(u, r, t);
         if (u->vfail) {
@@ -15127,8 +15182,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         }
         break;
     case XTD_RSQRT: case XTD_RCP:
-        if (y && !fp_scalar(in) && (cpuinfo & CPUINFO_RPRES) &&
-            !dt_off("yrcp")) {
+        if (y && !fp_scalar(in) && !dt_off("yrcp") &&
+            ((cpuinfo & CPUINFO_RPRES) || !dt_off("rcpstep"))) {
             return avx_fp(u, in);
         }
         break;
