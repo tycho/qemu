@@ -13,3 +13,8 @@
 
 DEF(aa64_sshl_vec, 1, 2, 0, TCG_OPF_VECTOR)
 DEF(aa64_sli_vec, 1, 2, 1, TCG_OPF_VECTOR)
+DEF(aa64_frecpe_vec, 1, 1, 0, TCG_OPF_VECTOR)
+DEF(aa64_frsqrte_vec, 1, 1, 0, TCG_OPF_VECTOR)
+DEF(aa64_frecps_vec, 1, 2, 0, TCG_OPF_VECTOR)
+DEF(aa64_frsqrts_vec, 1, 2, 0, TCG_OPF_VECTOR)
+DEF(aa64_fmulx_vec, 1, 2, 0, TCG_OPF_VECTOR)

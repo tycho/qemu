@@ -493,6 +493,9 @@ static void tcg_follow_settings(void)
     /* x-tso=acqrel: ordered accesses' slow paths through a thunk */
     tcg_slowthunk = acqrel;
 
+    /* x-tso=acqrel: LDAPUR, unless one of the host's cores is slow at it */
+    tcg_ldapur = tcg_ldapur_auto();
+
     /* x-region: exit-request checks on cycle edges (system mode) */
     tcg_edge_sys = tcg_region;
 

@@ -731,7 +731,7 @@ static bool gen_fp_native_3(DisasContext *s, X86DecodedInsn *decode,
 static bool fp_native_s(TCGOpcode opc, unsigned vece)
 {
     return tcg_ssefp_native &&
-           tcg_can_emit_vec_op(opc, TCG_TYPE_V128, vece) > 0;
+           tcg_can_emit_vec_op(opc, TCG_TYPE_V128, vece) != 0;
 }
 
 /*
@@ -1623,7 +1623,8 @@ illegal_op:
 }
 /*
  * With x-ssefp=native, RCPPS/RSQRTPS and RCPSS/RSQRTSS are the host's
- * estimates, where the host's are as precise as x86's.
+ * estimates, which the backend refines where they are less precise than
+ * x86's.
  */
 #define UNARY_FP32_SSE(uname, lname, vecop)                                   \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)              \
