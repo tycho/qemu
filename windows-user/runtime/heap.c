@@ -24,6 +24,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include <winternl.h>
 #include "runtime.h"
 #define RPMALLOC_FIRST_CLASS_HEAPS 1
@@ -65,6 +66,40 @@ bool xt_heap_own_op_set(bool on)
     return was;
 }
 
+#ifdef __arm64ec__
+/* From the headers of the program's image, which are there before we are. */
+ULONG_PTR xt_own_base(void)
+{
+    static ULONG_PTR cached = 1;
+    ULONG_PTR v = qatomic_read(&cached);
+
+    if (unlikely(v == 1)) {
+        /* Reserved3[1]: ImageBaseAddress */
+        const char *img = NtCurrentTeb()->ProcessEnvironmentBlock->Reserved3[1];
+        const IMAGE_DOS_HEADER *dos = (const void *)img;
+        const IMAGE_NT_HEADERS64 *nt = (const void *)(img + dos->e_lfanew);
+
+        v = nt->OptionalHeader.DllCharacteristics &
+            IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA ? 0 : XT_FIXED_OWN_BASE;
+        qatomic_set(&cached, v);
+    }
+    return v;
+}
+#else
+ULONG_PTR xt_own_base(void)
+{
+    return 0;
+}
+#endif
+
+/*
+ * A block of its own (smaller than its alignment, a span's) is committed as
+ * it is reserved: Windows then keeps nothing for a page until its first
+ * touch, where a commitment apart has an entry made for each, and removed
+ * again.  This is the one high_commit has still to be called for.
+ */
+static __thread void *committed_whole;
+
 static void *high_map(size_t size, size_t align, size_t *offset,
                       size_t *mapped_size)
 {
@@ -73,13 +108,14 @@ static void *high_map(size_t size, size_t align, size_t *offset,
     MEM_EXTENDED_PARAMETER ext = { 0 };
     PVOID base = NULL;
     SIZE_T len = size;
+    bool whole = size < align;
     NTSTATUS st;
 
     if (NtQuerySystemInformation(SystemBasicInformation, &sbi, sizeof(sbi),
                                  NULL) < 0) {
         return NULL;
     }
-    req.LowestStartingAddress = (void *)HIGH_BASE;
+    req.LowestStartingAddress = (void *)MAX(HIGH_BASE, xt_own_base());
     req.HighestEndingAddress = (void *)sbi.MaximumUserModeAddress;
     /* Any power of two from the allocation granule up. */
     req.Alignment = align > sbi.AllocationGranularity ? align : 0;
@@ -87,10 +123,14 @@ static void *high_map(size_t size, size_t align, size_t *offset,
     ext.Pointer = &req;
     own_op = true;
     st = NtAllocateVirtualMemoryEx(GetCurrentProcess(), &base, &len,
-                                   MEM_RESERVE, PAGE_READWRITE, &ext, 1);
+                                   MEM_RESERVE | (whole ? MEM_COMMIT : 0),
+                                   PAGE_READWRITE, &ext, 1);
     own_op = false;
     if (st < 0) {
         return NULL;
+    }
+    if (whole) {
+        committed_whole = base;
     }
     *offset = 0;
     *mapped_size = len;
@@ -103,6 +143,10 @@ static void high_commit(void *addr, size_t size)
     SIZE_T len = size;
     NTSTATUS st;
 
+    if (addr == committed_whole) {
+        committed_whole = NULL;
+        return;
+    }
     own_op = true;
     st = NtAllocateVirtualMemory(GetCurrentProcess(), &base, 0, &len,
                                  MEM_COMMIT, PAGE_READWRITE);

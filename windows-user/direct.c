@@ -61,6 +61,7 @@
 #include "imgfile.h"
 #include "imgmaker.h"
 #include "unitrec.h"
+#include "runtime/runtime.h"
 #ifdef TARGET_X86_64
 #include "arm64ec.h"
 #else
@@ -133,9 +134,8 @@ static uint64_t *xtd_lut;
  * a build declined, 0 for none yet.  Open addressing; keys are written
  * once, under the mmap lock, and read without it.
  *
- * Two tables, one after the other in xtd_routes: most programs fit the
- * first.  The second is committed when the first is full, and takes every
- * new key from then on.
+ * Two tables: most programs fit the first.  The second is made when the
+ * first is full, and takes every new key from then on.
  */
 #define XTD_TCG         1
 #define XTD_ROUTE_BITS  19
@@ -146,8 +146,18 @@ typedef struct XtdRoute {
     vaddr pc;
     uintptr_t host;
 } XtdRoute;
-static XtdRoute *xtd_routes;
+static XtdRoute *xtd_routes, *xtd_routes_more;
 static unsigned xtd_nroutes, xtd_nroutes2;
+
+/* R's place in the two tables, one after the other. */
+static uint32_t route_index(const XtdRoute *r)
+{
+    uintptr_t at = (uintptr_t)r - (uintptr_t)xtd_routes;
+
+    return at < sizeof(XtdRoute) << XTD_ROUTE_BITS ? at / sizeof(XtdRoute)
+           : (1u << XTD_ROUTE_BITS) + (r - xtd_routes_more);
+}
+
 static unsigned xtd_routes_max = (1u << XTD_ROUTE_BITS) / 4 * 3;
 static unsigned xtd_routes2_max = (1u << XTD_ROUTE2_BITS) / 2;
 static bool xtd_routes2;        /* the second table is in use */
@@ -303,9 +313,19 @@ static unsigned xtd_nins;
 static unsigned xtd_npcs;
 
 /*
- * The code buffer and the arrays whose size follows it are reserved whole
- * and committed as they fill: SIZE bytes of BASE in steps of STEP.
+ * For tables that a program touches here and there: where a whole 64 KiB is
+ * committed, Windows prepares all of it at a new process's first touch of
+ * any page, which takes 20 us on some systems, but not in memory whose
+ * writes it watches (1 us).  Nothing asks what was written.
  */
+#define XTD_SPARSE      MEM_WRITE_WATCH
+
+/*
+ * The code buffer and the arrays whose size follows it are reserved whole
+ * and committed as they fill: SIZE bytes of BASE in steps of STEP.  An
+ * array's first step is less than 64 KiB (see XTD_SPARSE).
+ */
+#define XTD_GROW_FIRST  (32 * KiB)
 typedef struct XtdGrow {
     size_t size, step, committed;
 } XtdGrow;
@@ -322,7 +342,9 @@ static XtdGrow xtd_ins_grow = { XTD_INS * sizeof(uint16_t), 512 * KiB };
 /* The first END bytes committed (under the lock): false if they can't be. */
 static bool grow_to(XtdGrow *g, void *base, size_t end, DWORD prot)
 {
-    size_t to = MIN(ROUND_UP(end, g->step), g->size);
+    bool first = !g->committed && end <= XTD_GROW_FIRST &&
+                 prot == PAGE_READWRITE;
+    size_t to = MIN(ROUND_UP(end, first ? XTD_GROW_FIRST : g->step), g->size);
 
     if (end <= g->committed) {
         return true;
@@ -465,6 +487,11 @@ uint32_t xtd_gen;
 
 /* The thread's state: its ring, between two guard regions. */
 #define XTD_RING_SIZE   (64 * KiB)
+/*
+ * An empty ring's top: about the middle, and not at a multiple of 16 KiB,
+ * whose L1 data cache set other lines the calls use are in already.
+ */
+#define XTD_RING_TOP    (XTD_RING_SIZE / 2 + 0x1800)
 typedef struct XtDirectThread {
     uint8_t *ring_base;     /* guard, ring, guard: 64 KiB each */
     uint64_t top;
@@ -792,7 +819,7 @@ static unsigned xtd_ntcg_pcs, xtd_tcg_pcs_next;
 static void route_tcg(XtdRoute *r, vaddr pc, int why)
 {
     if (xtd_route_why) {
-        xtd_route_why[r - xtd_routes] = why;
+        xtd_route_why[route_index(r)] = why;
     }
     if (pc && qatomic_read(&r->host) != XTD_TCG) {
         if (xtd_ntcg_pcs < XTD_TCG_PCS) {
@@ -842,8 +869,10 @@ static int xtd_poll_off(void)
  *
  * - the files of each image units are looked up in (the first lookup in
  *   an image queues it), in the order of their pages, the index first;
- * - the code buffer's XTD_PF_WINDOW past what is used, moved on by
- *   publish each XTD_PF_STEP.
+ * - the code buffer past what is used, as much again but at least
+ *   XTD_PF_STEP_MIN and at most XTD_PF_WINDOW, moved on by publish each
+ *   time a quarter of that is used: a process that runs little code
+ *   touches little.
  *
  * Not the hash tables: a program touches the pages of them its pages of
  * code have their entries in (probe_init), which are few.
@@ -876,6 +905,7 @@ static int xtd_poll_off(void)
 #define XTD_PF_IMGS         64
 #define XTD_PF_WINDOW       (8 * MiB)
 #define XTD_PF_STEP         (2 * MiB)
+#define XTD_PF_STEP_MIN     (256 * KiB)
 #define XTD_PF_CHUNK        256
 #define XTD_PF_IDLE_MS      50
 #define XTD_PF_FILES_BASE   (8 * MiB)
@@ -1033,8 +1063,8 @@ void xt_direct_prefault_start(void)
 /* The code buffer's window moved on past what is used: under the lock. */
 static void prefault_code(void)
 {
-    size_t end = MIN(ROUND_UP(xtd_code_used + XTD_PF_WINDOW, 4096),
-                     XTD_CODE_SIZE);
+    size_t window = MIN(MAX(xtd_code_used, XTD_PF_STEP_MIN), XTD_PF_WINDOW);
+    size_t end = MIN(ROUND_UP(xtd_code_used + window, 4096), XTD_CODE_SIZE);
 
     if (!prefault_ready()) {
         return;
@@ -1042,8 +1072,9 @@ static void prefault_code(void)
     if (!code_room(end)) {
         end = xtd_code_grow.committed;
     }
-    /* At the step's boundaries, where the files' allowance grows too. */
-    xtd_pf_code_next = ROUND_UP(xtd_code_used + 1, XTD_PF_STEP);
+    /* No later than a step's boundary, where the files' allowance grows. */
+    xtd_pf_code_next = MIN(xtd_code_used + window / 4,
+                           ROUND_UP(xtd_code_used + 1, XTD_PF_STEP));
     qatomic_store_release(&xtd_pf_code_end, end);
     NtAlertThread(xtd_pf_thread);
 }
@@ -1089,14 +1120,16 @@ static bool xtd_ok(void)
     xtd_code = VirtualAlloc(NULL, XTD_CODE_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     lut = VirtualAlloc(NULL, 32u << XTD_LUT_BITS, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
-    xtd_routes = VirtualAlloc(NULL, XTD_ROUTES * sizeof(XtdRoute),
-                              MEM_RESERVE, PAGE_READWRITE);
+    xtd_routes = VirtualAlloc(NULL, sizeof(XtdRoute) << XTD_ROUTE_BITS,
+                              MEM_RESERVE | MEM_COMMIT | XTD_SPARSE,
+                              PAGE_READWRITE);
     xtd_units = VirtualAlloc(NULL, xtd_units_grow.size, MEM_RESERVE,
                              PAGE_READWRITE);
-    xtd_grain = VirtualAlloc(NULL, xtd_grain_grow.size, MEM_RESERVE,
-                             PAGE_READWRITE);
+    xtd_grain = VirtualAlloc(NULL, xtd_grain_grow.size,
+                             MEM_RESERVE | XTD_SPARSE, PAGE_READWRITE);
     xtd_page_head = VirtualAlloc(NULL, sizeof(uint32_t) << XTD_PAGE_BITS,
-                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                                 MEM_RESERVE | MEM_COMMIT | XTD_SPARSE,
+                                 PAGE_READWRITE);
     xtd_nodes = VirtualAlloc(NULL, xtd_nodes_grow.size, MEM_RESERVE,
                              PAGE_READWRITE);
     xtd_recs = VirtualAlloc(NULL, XTD_RECS * sizeof(XtdRec), MEM_RESERVE,
@@ -1106,12 +1139,11 @@ static bool xtd_ok(void)
     xtd_ins = VirtualAlloc(NULL, xtd_ins_grow.size, MEM_RESERVE,
                            PAGE_READWRITE);
     xtd_joins = VirtualAlloc(NULL, sizeof(XtdJoin) << XTD_JOIN_BITS,
-                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                             MEM_RESERVE | MEM_COMMIT | XTD_SPARSE,
+                             PAGE_READWRITE);
     if (!xtd_code || !lut || !xtd_recs || !xtd_joins || !xtd_grain ||
         !xtd_page_head || !xtd_nodes ||
-        !xtd_pcs || !xtd_ins || !xtd_units || !xtd_routes ||
-        !VirtualAlloc(xtd_routes, sizeof(XtdRoute) << XTD_ROUTE_BITS,
-                      MEM_COMMIT, PAGE_READWRITE) || !code_room(1)) {
+        !xtd_pcs || !xtd_ins || !xtd_units || !xtd_routes || !code_room(1)) {
         return false;
     }
     if (getenv("XTCG_DIRECT_TEST_FULL")) {
@@ -1186,7 +1218,8 @@ static bool xtd_ok(void)
     /* The exit report's setting comes later, and is read at each count. */
     xtd_counting = getenv("XTCG_DIRECT_STATS");
     xtd_pend = VirtualAlloc(NULL, sizeof(uint32_t) << XTD_PEND_BITS,
-                            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                            MEM_RESERVE | MEM_COMMIT | XTD_SPARSE,
+                            PAGE_READWRITE);
     xtd_links = VirtualAlloc(NULL, XTD_LINKS_MAX * sizeof(XtdLink),
                              MEM_RESERVE, PAGE_READWRITE);
     if (!xtd_pend || !xtd_links) {
@@ -1241,10 +1274,11 @@ static bool xtd_ok(void)
 
     /*
      * The dispatcher (x10 the target RIP): the table's entry for it, its
-     * poll, the jump; a miss or a poll goes out, to the exit.
+     * poll, the jump; a miss or a poll goes out, to the exit.  The table is
+     * env's, as in the units' own lookups.
      */
     w = (uint32_t *)xtd_code;
-    w[0] = a64_ldr_lit(12, 40);
+    w[0] = a64_ldst_u(3, true, 12, 28, offsetof(CPUX86State, direct_lut));
     w[1] = a64_bitfield(1, true, 12, 10, 60, XTD_LUT_BITS - 1);
     w[2] = a64_ldp(12, 13, 12);
     w[3] = a64_addsub_r(2, true, 12, 12, 10, A64_LSL, 0);
@@ -1265,7 +1299,6 @@ static bool xtd_ok(void)
     }
     w[8] = a64_ldr_lit(11, 16);         /* out: */
     w[9] = a64_br(11);
-    memcpy(w + 10, &xtd_lut, 8);
     {
         /*
          * The x64 module's units leave through the departure to native
@@ -1370,14 +1403,18 @@ static XtdRoute *route_probe(XtdRoute *tab, unsigned bits, vaddr pc,
     return NULL;
 }
 
-/* The second table in use, from now on: false if it can't be committed. */
+/* The second table in use, from now on: false if there is no memory. */
 static bool routes2_open(void)
 {
-    if (!xtd_routes2 &&
-        VirtualAlloc(xtd_routes + (1u << XTD_ROUTE_BITS),
-                     sizeof(XtdRoute) << XTD_ROUTE2_BITS, MEM_COMMIT,
-                     PAGE_READWRITE)) {
-        qatomic_store_release(&xtd_routes2, true);
+    if (!xtd_routes2) {
+        bool was = xt_heap_own_op_set(true);
+
+        xtd_routes_more = VirtualAlloc(NULL,
+                                       sizeof(XtdRoute) << XTD_ROUTE2_BITS,
+                                       MEM_RESERVE | MEM_COMMIT,
+                                       PAGE_READWRITE);
+        xt_heap_own_op_set(was);
+        qatomic_store_release(&xtd_routes2, xtd_routes_more != NULL);
     }
     return xtd_routes2;
 }
@@ -1392,8 +1429,7 @@ static XtdRoute *route_find(vaddr pc, bool insert)
     }
     r = route_probe(xtd_routes, XTD_ROUTE_BITS, pc, false);
     if (!r && qatomic_load_acquire(&xtd_routes2)) {
-        r = route_probe(xtd_routes + (1u << XTD_ROUTE_BITS), XTD_ROUTE2_BITS,
-                        pc, false);
+        r = route_probe(xtd_routes_more, XTD_ROUTE2_BITS, pc, false);
     }
     if (r || !insert) {
         return r;
@@ -1406,8 +1442,7 @@ static XtdRoute *route_find(vaddr pc, bool insert)
         }
     }
     if (xtd_nroutes2 < xtd_routes2_max && routes2_open()) {
-        r = route_probe(xtd_routes + (1u << XTD_ROUTE_BITS), XTD_ROUTE2_BITS,
-                        pc, true);
+        r = route_probe(xtd_routes_more, XTD_ROUTE2_BITS, pc, true);
         if (r) {
             xtd_nroutes2++;
             return r;
@@ -1682,13 +1717,14 @@ static bool page_tracked(vaddr page)
 
 /*
  * Executable, mapped, and never writable, so that the guest's stores can't
- * change it, or tracked.
+ * change it, or tracked.  Not one with a breakpoint, which TCG looks for.
  */
 static bool page_eligible(vaddr page)
 {
     int f;
 
-    if (page > guest_addr_max || xt_is_ec_code(page)) {
+    if (page > guest_addr_max || xt_is_ec_code(page) ||
+        tcg_breakpoint_page(page)) {
         return false;
     }
     f = page_get_flags(page);
@@ -1703,6 +1739,7 @@ static bool page_trackable(vaddr page)
     const int rwx = PAGE_VALID | PAGE_EXEC | PAGE_READ | PAGE_WRITE;
 
     return tcg_smc_track && page <= guest_addr_max && !xt_is_ec_code(page) &&
+           !tcg_breakpoint_page(page) &&
            (page_get_flags(page) & rwx) == rwx && tcg_smc_tracker->wants(page);
 }
 
@@ -1752,6 +1789,7 @@ static bool page_checkable(vaddr page)
 
     /* The flags last: a page without any is looked up under the mmap lock. */
     if (!tcg_direct_checked || page > guest_addr_max || xt_is_ec_code(page) ||
+        tcg_breakpoint_page(page) ||
         (page_get_flags(page) & (PAGE_VALID | PAGE_EXEC | PAGE_READ)) !=
         (PAGE_VALID | PAGE_EXEC | PAGE_READ)) {
         return false;
@@ -1780,6 +1818,33 @@ static bool page_checkable(vaddr page)
  */
 #define XTD_CK_HOT_BITS 16
 static uint32_t xtd_ck_hot[1 << XTD_CK_HOT_BITS];   /* tag << 8 | asks */
+
+/*
+ * Code on PAGE is hot: if the page is an image's and can be tracked, its
+ * translations, which check their code, go, and unchecked units take their
+ * place.  Under the mmap lock.
+ */
+static void page_hot(vaddr page)
+{
+    /* page_checkable() is for pages that aren't eligible. */
+    if (tcg_smc_track && !page_eligible(page) && page_checkable(page) &&
+        xt_page_image(page) && xt_track_ask(page)) {
+        xt_invalidate(page, TARGET_PAGE_SIZE);
+        if (page_admit(page)) {
+            /* unit_due needn't count asks for the page's other code. */
+            qatomic_set(ck_slot(page), 0);
+        }
+    }
+}
+
+void xt_direct_page_hot(vaddr page)
+{
+    if (tcg_direct && tcg_direct_checked && !page_eligible(page)) {
+        WITH_MMAP_LOCK_GUARD() {
+            page_hot(page);
+        }
+    }
+}
 
 /* An ask for RIP: true each xtd_ck_hot_min-th time. */
 static bool checked_ask(vaddr rip)
@@ -1817,7 +1882,7 @@ static bool unit_due(vaddr rip, vaddr page)
             (known || checked_ask(rip))) {
             return true;
         }
-        /* An image's pages can't be: page_admit would only find that out. */
+        /* An image's page is tracked only once hot (page_hot). */
         return tcg_direct_checked == TCG_DIRECT_CHECKED_ALL &&
                page_trackable(page);
     }
@@ -2577,8 +2642,8 @@ static uintptr_t publish(XtdRoute *r, const XtdUnitView *v, const XtdBuild *b)
 
     host = (uintptr_t)dst;
     if (ui->checked) {
-        qatomic_or(&xtd_route_checked[(r - xtd_routes) / 32],
-                   1u << ((r - xtd_routes) % 32));
+        qatomic_or(&xtd_route_checked[route_index(r) / 32],
+                   1u << (route_index(r) % 32));
     }
     qatomic_store_release(&r->host, host);
     lut_set(pc, host);
@@ -2732,12 +2797,14 @@ static uintptr_t roundtrip(XtdRoute *r, const XtdUnitView *v)
  * a program wrote and made read-only, such as a copy of an image's code)
  * are kept too if they can be relative, as TCG_CACHE_KIND_UNIT_COPY,
  * keyed by the entry's offset in its page, a hash of the whole page's
- * bytes and hflags, under one ID (XTD_COPY_ID).  The same bytes at
+ * bytes and hflags, under one ID (xtd_copy_id): with x-cache-tidy the
+ * program's own, else XTD_COPY_ID for all.  The same bytes at
  * another page give the same key and record, installed where every page
  * it covers is eligible, image or not, and its guest bytes are what
  * memory holds.
  */
 #define XTD_COPY_ID 0x3159504f43445458ull       /* "XTDCOPY1" */
+static uint64_t xtd_copy_id = XTD_COPY_ID;
 static int xtd_uc_state;                /* 0 unknown, 1 on, 2 off */
 
 /*
@@ -2801,43 +2868,36 @@ static bool ucache_on(void)
                   tcg_direct_cache && tcg_cache_files &&
                   tcg_cache_mode == TCG_CACHE_ON;
         /*
-         * The process's environment block, under the PEB's lock: Environment
-         * and EnvironmentSize (bytes) at 0x80 and 0x3f0 of the 64-bit
-         * RTL_USER_PROCESS_PARAMETERS.  Each NAME=VALUE, its name in ASCII
+         * The process's environment: each NAME=VALUE, its name in ASCII
          * (others aren't ours).
          */
         if (on) {
-            RTL_USER_PROCESS_PARAMETERS *pp =
-                NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters;
             const WCHAR *w;
-            size_t n, k = 0;
 
-            RtlAcquirePebLock();
-            w = *(const WCHAR **)((char *)pp + 0x80);
-            n = *(SIZE_T *)((char *)pp + 0x3f0) / sizeof(WCHAR);
-            while (w && k < n && w[k]) {
+            for (w = xt_env_block(); *w; w += wcslen(w) + 1) {
                 char name[64];
                 int i = 0;
 
-                while (k + i < n && w[k + i] && w[k + i] != '=' &&
-                       i < sizeof(name) - 1) {
-                    name[i] = w[k + i] < 0x80 ? (char)w[k + i] : '?';
+                while (w[i] && w[i] != '=' && i < sizeof(name) - 1) {
+                    name[i] = w[i] < 0x80 ? (char)w[i] : '?';
                     i++;
                 }
                 name[i] = 0;
                 if (i && !ucache_env_ok(name)) {
                     on = false;
                 }
-                while (k < n && w[k]) {
-                    k++;
-                }
-                k++;
             }
-            RtlReleasePebLock();
         }
         if (on) {
             xtd_uc_buf = g_malloc(sizeof(TCGStoreEnv) + TCG_CACHE_ART_MAX);
             xtd_uc_hit.room = g_malloc(XTD_UREC_ROOM);
+            if (tcg_cache_tidy) {
+                uint64_t main_id = xt_main_program_id();
+
+                xtd_copy_id = tcg_cache_hash64(XTD_COPY_ID, &main_id,
+                                               sizeof(main_id));
+                qatomic_set(&tcg_cache_tidy_id, xtd_copy_id);
+            }
         }
         xtd_uc_state = on ? 1 : 2;
     }
@@ -2863,7 +2923,7 @@ static int ucache_valid(const void *e)
         env->cflags > UINT16_MAX ||
         (env->kind == TCG_CACHE_KIND_UNIT
          ? moves != !env->cs_base
-         : TARGET_LONG_BITS == 32 || !moves || env->id != XTD_COPY_ID ||
+         : TARGET_LONG_BITS == 32 || !moves || env->id != xtd_copy_id ||
            env->rva >= TARGET_PAGE_SIZE)) {
         return TCG_CACHE_V_KEY;
     }
@@ -2962,6 +3022,10 @@ static bool image_unit_bad(const XtdImage *m, uint32_t u, bool pages)
         if (xtd_declined[i] >= m->base + lo && xtd_declined[i] < m->base + hi) {
             return true;
         }
+    }
+    if (xt_wc_in(m->base + lo, m->base + hi) ||
+        xtd_copy_refused(m->base + lo, m->base + hi)) {
+        return true;
     }
     /* A page it covers without an instruction there has none here. */
     for (uint32_t k = pages ? imgfile_page_from(&m->f, lo & TARGET_PAGE_MASK)
@@ -3097,7 +3161,9 @@ static void image_chunks(XtdImage *m, uint32_t k, uint32_t n)
         }
         memset(m->there + k, true, n);
     }
-    for (uint32_t u = first; u < end && (!ok || nbad || xtd_ndeclined); u++) {
+    for (uint32_t u = first; u < end && (!ok || nbad || xtd_ndeclined ||
+                                         xt_wc_any() ||
+                                         xtd_copy_refused(0, -1)); u++) {
         XtdUnitInfo *ui = &xtd_units[m->first + u];
 
         if (!ui->retired && (!ok || image_unit_bad(m, u, nbad))) {
@@ -3360,6 +3426,13 @@ static bool ucache_use(const TCGStoreEnv *env, void *opaque)
             return false;
         }
     }
+    if (xt_wc_in(v->lo, v->hi) ||
+        xtd_copy_refused(v->lo, v->hi)) {
+        /* Kept by a process that hadn't found what its store writes to. */
+        xtd_stats.uc_declined++;
+        u->t_use += ticks_now() - t0;
+        return false;
+    }
     for (int k = 0; !d && (n = unitrec_run(v, &k, &pc)); bytes += n) {
         d = tcg_cache_gcmp(bytes, (const void *)(uintptr_t)pc, n);
     }
@@ -3435,7 +3508,7 @@ static uintptr_t ucache_get(XtdRoute *r, vaddr pc, uint32_t hflags,
             return 0;
         }
         kind = TCG_CACHE_KIND_UNIT_COPY;
-        id = XTD_COPY_ID;
+        id = xtd_copy_id;
         rva = pc & ~TARGET_PAGE_MASK;
         cs_base = ucache_copy_hash(page);
         u.img = NULL;
@@ -3496,7 +3569,8 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page,
     } else if (v->moves && tcg_direct_cache == TCG_DIRECT_CACHE_COPIES) {
         for (vaddr p = v->lo & TARGET_PAGE_MASK; p < v->hi;
              p += TARGET_PAGE_SIZE) {
-            if (!page_eligible(p)) {
+            /* Stores may be plain by where they are: no other copy's are. */
+            if (!page_eligible(p) || xt_volmeta_followed(p)) {
                 xtd_stats.uc_put_image++;
                 return;
             }
@@ -3512,7 +3586,7 @@ static void ucache_put(const XtdUnitView *v, const uint8_t *page,
     }
     if (copy) {
         key = (TCGStoreEnv){
-            .kind = TCG_CACHE_KIND_UNIT_COPY, .id = XTD_COPY_ID,
+            .kind = TCG_CACHE_KIND_UNIT_COPY, .id = xtd_copy_id,
             .rva = v->pc & ~TARGET_PAGE_MASK, .cs_base = ucache_copy_hash(page),
             .flags = v->hflags, .cflags = v->x87,
         };
@@ -3837,7 +3911,7 @@ static uintptr_t build_unit(XtThread *t, vaddr rip, bool check)
                                          b.hi - b.lo);
     }
     host = publish(r, &v, &b);
-    if (files && host != XTD_TCG && !nexcl) {
+    if (files && host != XTD_TCG && !nexcl && !xt_wc_in(b.lo, b.hi)) {
         ucache_put(&v, bytes, image ? &img : NULL);
     }
     return host;
@@ -3903,7 +3977,7 @@ static bool route_mode(XtThread *t)
 
     return tcg_direct && mode &&
            !(env->eflags & (TF_MASK | RF_MASK)) && !cpu_single_stepping(cs) &&
-           QTAILQ_EMPTY(&cs->breakpoints);
+           !(cs->tcg_cflags & CF_BP_CHECK);
 }
 
 /*
@@ -3975,6 +4049,16 @@ static uintptr_t route(XtThread *t, vaddr rip, int *why, bool tcg)
              * changed since the check above would miss that change's
              * invalidation.
              */
+            page_hot(pc & TARGET_PAGE_MASK);
+            if ((pc & ~TARGET_PAGE_MASK) >
+                TARGET_PAGE_SIZE - 15) {
+                /*
+                 * The first instruction may go on into the next page, whose
+                 * code would be read only if it is eligible too: without
+                 * it, there would be no unit here for good.
+                 */
+                page_hot((pc & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE);
+            }
             ok = page_admit(pc & TARGET_PAGE_MASK);
             if (ok || page_checkable(pc & TARGET_PAGE_MASK)) {
 #ifndef TARGET_X86_64
@@ -4006,7 +4090,7 @@ static uintptr_t route(XtThread *t, vaddr rip, int *why, bool tcg)
         r = route_find(rip, false);
         *why = !r ? XTD_END_TABLE :
                !qatomic_read(&r->host) ? XTD_END_UNREADABLE :
-               xtd_route_why[r - xtd_routes];
+               xtd_route_why[route_index(r)];
     } else {
         /* Why it is one is kept only for the profile and the bounce test. */
         *why = host == XTD_TCG ? XTD_END_ROUTED : XTD_END_TABLE;
@@ -4146,7 +4230,7 @@ static uint64_t ring_reset(XtDirectThread *d)
         e[i] = 0;
         e[i + 1] = xtd_out;
     }
-    return (uintptr_t)(d->ring_base + XTD_RING_SIZE + XTD_RING_SIZE / 2);
+    return (uintptr_t)(d->ring_base + XTD_RING_SIZE + XTD_RING_TOP);
 }
 
 bool xt_direct_ring_fault(XtThread *t, vaddr addr, XtNativeContext *ctx)
@@ -4467,12 +4551,24 @@ static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
     }
 }
 
-/* Decline the instruction at PC: TCG's from now on (after a crossing). */
-static void decline(vaddr pc)
+/*
+ * Decline the instruction at PC: TCG's from now on (after a crossing).  But
+ * first, if SEVERAL (the access did several instructions' or turns' work),
+ * units without a copy loop's wider accesses there.
+ */
+static void decline(vaddr pc, bool several)
 {
     WITH_MMAP_LOCK_GUARD() {
         XtdRoute *r;
 
+        if (several && xtd_copy_refuse(pc)) {
+            direct_invalidate(pc, pc);
+            return;
+        }
+        if (xt_wc_unaligned(pc)) {
+            direct_invalidate(pc, pc);
+            return;
+        }
         if (xtd_ndeclined < XTD_DECLINED) {
             xtd_declined[xtd_ndeclined++] = pc;
         }
@@ -4483,6 +4579,58 @@ static void decline(vaddr pc)
         }
     }
 }
+
+#ifdef TARGET_X86_64
+/* The units with the instruction at PC go, for others.  mmap lock held. */
+void xt_direct_rebuild(vaddr pc)
+{
+    direct_invalidate(pc, pc);
+}
+
+/* Units take the instruction at PC again: true if it was declined. */
+bool xt_direct_undecline(vaddr pc)
+{
+    bool was = false;
+
+    for (unsigned i = xtd_ndeclined; i-- > 0; ) {
+        if (xtd_declined[i] == pc) {
+            xtd_declined[i] = xtd_declined[--xtd_ndeclined];
+            was = true;
+        }
+    }
+    return was;
+}
+
+/*
+ * The MOVs to memory of the code a unit at PC covers, by T's registers
+ * (xtd_build_stores): their number.
+ */
+unsigned xt_direct_stores(XtThread *t, vaddr pc,
+                          XtdStore st[XTD_STORES_MAX])
+{
+    static uint8_t bytes[2 * TARGET_PAGE_SIZE];
+    vaddr base = pc & TARGET_PAGE_MASK;
+    size_t size = sizeof(bytes);
+
+    if (!route_mode(t) || xt_is_ec_code(pc)) {
+        return 0;
+    }
+    WITH_MMAP_LOCK_GUARD() {
+        if (!page_eligible(base)) {
+            return 0;
+        }
+        if (!page_eligible(base + TARGET_PAGE_SIZE)) {
+            size = TARGET_PAGE_SIZE;
+        }
+        if (!xt_code_read(bytes, base, size)) {
+            return 0;
+        }
+        return xtd_build_stores(t->env, t->env->hflags, pc, bytes, base, size,
+                                st);
+    }
+    g_assert_not_reached();
+}
+#endif
 
 static void state_in(CPUX86State *env, XtDirectThread *d,
                      XtDirectState *st)
@@ -4602,8 +4750,8 @@ static bool checked_ever(vaddr pc)
 {
     XtdRoute *r = route_find(pc, false);
 
-    return r && (qatomic_read(&xtd_route_checked[(r - xtd_routes) / 32]) &
-                 1u << ((r - xtd_routes) % 32));
+    return r && (qatomic_read(&xtd_route_checked[route_index(r) / 32]) &
+                 1u << (route_index(r) % 32));
 }
 #endif
 
@@ -4687,7 +4835,7 @@ static uintptr_t ring_pop_fresh(XtDirectThread *d, vaddr pc)
 /*
  * An activation that ends at native code leaves for it as cpu_exec would
  * (ec_foreign_pc's XT_EXCP_NATIVE), without a run of cpu_exec to find
- * that out.  Route's mode checks have passed (no single step, breakpoint,
+ * that out.  Route's mode checks have passed (no single step, CF_BP_CHECK,
  * TF or RF) and the loop's poll found no request; a one-shot cflags is
  * cpu_exec's to consume.
  */
@@ -4719,6 +4867,13 @@ static bool direct_native(XtThread *t, CPUState *cs, vaddr pc)
 {
     if (!xtd_calls || cs->cflags_next_tb != -1 || !xt_is_ec_code(pc)) {
         return false;
+    }
+    /*
+     * A return to a native caller: units take no entry off TCG's return
+     * stack, where the native code's call put one (ec_retstack_entry).
+     */
+    if (tcg_retalign) {
+        tcg_retstack_pop_key(cs, pc);
     }
     t->native_target = pc;
     act_inc(&xtd_stats.natives);
@@ -4766,7 +4921,7 @@ static uint8_t direct_lean(XtThread *t, CPUState *cs, CPUX86State *env,
         cs->cflags_next_tb != -1 || cs->exception_index != -1 ||
         !cs->neg.can_do_io || !cs->host_fp_guest || cs->host_fp_suspended ||
         xtd_mx_off || cpu_single_stepping(cs) ||
-        !QTAILQ_EMPTY(&cs->breakpoints) || (env->dr[6] & 0x400f) ||
+        (cs->tcg_cflags & CF_BP_CHECK) || (env->dr[6] & 0x400f) ||
         !xt_ec_segs_loaded(t) || t->ec_suspended || t->after_suspend ||
         t->bp_skip || t->bp_hit || t->gfault.code) {
         return 0;
@@ -5002,7 +5157,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
                         (vaddr)env->eip);
             }
             qatomic_inc(&xtd_stats.crosses);
-            decline(env->eip);
+            decline(env->eip, d->f.replay);
             end = XTD_END_CROSS;
             break;
         }
@@ -5138,16 +5293,10 @@ bool xt_direct_in_exec(CPUState *cs)
     act_inc(&xtd_stats.activations);
     act_inc(&xtd_stats.exec_activations);
     /*
-     * The x64 module's readers stay registered for the thread's life
-     * (t->rcu_reader); the WOW64 module's are registered per acquire.
+     * The readers stay registered for the thread's life (t->rcu_reader).
      */
-#ifdef TARGET_X86_64
     direct_activation(t, cs, env, d, t->rcu_reader,
                       ring_pop_fresh(d, env->eip), true);
-#else
-    direct_activation(t, cs, env, d, get_ptr_rcu_reader(),
-                      ring_pop_fresh(d, env->eip), true);
-#endif
     direct_exec_out(t, env);
     return true;
 }

@@ -697,6 +697,428 @@ static void test_used(void)
     root_free(&u, path);
 }
 
+/* What test_file finds of a path's first letter. */
+static TCGUpkeepFound at_disk[128];
+static int asked;
+
+/* Called by test_file, once: what another process does meanwhile. */
+static void (*meanwhile)(void);
+
+static TCGUpkeepFound test_file(const TCGUpkeepFile *f)
+{
+    void (*fn)(void) = meanwhile;
+
+    asked++;
+    meanwhile = NULL;
+    if (fn) {
+        fn();
+    }
+    g_assert_cmpuint(f->len, ==, 3);
+    return at_disk[f->path[0]];
+}
+
+/* Image @c, last used @ago seconds ago, from the files that @from names. */
+static void from_make(TCGUpkeep *u, const char *path, const char *c,
+                      const char *from, int64_t ago)
+{
+    void *d;
+
+    image_make(u, path, V1, FP("0a"), c, KIB, ago);
+    d = dir_at(u, V1, FP("0a"), c, false);
+    for (; *from; from++) {
+        TCGUpkeepFile f = { .file = 1, .len = 3, .path = { *from, 'x', 'y' } };
+
+        g_assert_true(tcg_upkeep_from(u, d, &f));
+        clock_now++;
+    }
+    ops.dir_close(d);
+    dir_age(path, V1, FP("0a"), c, ago);
+}
+
+static void image_drop(const char *path, const char *c)
+{
+    g_autofree char *p = g_build_filename(path, V1, FP("0a"), c, NULL);
+
+    tree_remove(p);
+}
+
+static bool image_there(const char *path, const char *c)
+{
+    return there(path, V1, FP("0a"), c);
+}
+
+/* An image whose files are gone goes, some time after that was seen. */
+static void test_gone(void)
+{
+    static const char *const id[] = {
+        "0000000000000001", "0000000000000002", "0000000000000003",
+        "0000000000000004", "0000000000000005", "0000000000000006",
+    };
+    TCGUpkeepFile f = { .file = 1, .len = 3, .path = "Gxy" };
+    TCGUpkeep u;
+    char *path = root_new(&u);
+    void *d;
+
+    g_assert_cmpint(u.gone_s, ==, 14 * DAY);
+    g_assert_cmpint(u.stale_s, ==, 14 * DAY);
+    u.gone_s = 7 * DAY;
+    u.file = test_file;
+    at_disk['T'] = TCG_FILE_THERE;
+    at_disk['G'] = at_disk['H'] = TCG_FILE_GONE;
+    at_disk['U'] = TCG_FILE_UNKNOWN;
+    from_make(&u, path, id[0], "T", 100 * DAY);
+    from_make(&u, path, id[1], "G", 100 * DAY);
+    from_make(&u, path, id[2], "GT", 100 * DAY);
+    from_make(&u, path, id[3], "GU", 100 * DAY);
+    from_make(&u, path, id[4], "GH", 100 * DAY);
+    image_make(&u, path, V1, FP("0a"), id[5], KIB, 100 * DAY);
+
+    /* Found gone, however long ago it was used: not yet. */
+    g_assert_true(tcg_upkeep_look(&u));
+    for (int i = 0; i < 6; i++) {
+        g_assert_true(image_there(path, id[i]));
+    }
+    /* What was found is noted, which is no use of the store. */
+    d = dir_at(&u, V1, FP("0a"), id[1], false);
+    g_assert_cmpint(ops.dir_time(d), <, clock_now - 99 * DAY);
+    ops.dir_close(d);
+    /* Within a day nothing is asked again. */
+    asked = 0;
+    clock_now += DAY / 2;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_cmpint(asked, ==, 0);
+    clock_now += 6 * DAY;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_cmpint(asked, >, 0);
+    g_assert_cmpuint(u.removed, ==, 0);
+    clock_now += DAY;
+    g_assert_true(tcg_upkeep_look(&u));
+    for (int i = 0; i < 6; i++) {
+        g_assert_true(image_there(path, id[i]) == (i != 1 && i != 4));
+    }
+    g_assert_cmpuint(u.gone, ==, 2);
+    g_assert_cmpuint(u.removed, ==, 2);
+
+    /* There again meanwhile: the week begins anew. */
+    from_make(&u, path, id[1], "G", 100 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    clock_now += 2 * DAY;
+    at_disk['G'] = TCG_FILE_THERE;
+    g_assert_true(tcg_upkeep_look(&u));
+    clock_now += 2 * DAY;
+    at_disk['G'] = TCG_FILE_GONE;
+    g_assert_true(tcg_upkeep_look(&u));
+    clock_now += 5 * DAY;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(image_there(path, id[1]));
+    /* A use last week keeps it. */
+    clock_now += 3 * DAY;
+    dir_age(path, V1, FP("0a"), id[1], 6 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(image_there(path, id[1]));
+    /* It is asked before it goes, however short ago it was. */
+    dir_age(path, V1, FP("0a"), id[1], 100 * DAY);
+    at_disk['G'] = TCG_FILE_THERE;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(image_there(path, id[1]));
+    at_disk['G'] = TCG_FILE_GONE;
+    clock_now += 2 * DAY;
+    g_assert_true(tcg_upkeep_look(&u));
+    clock_now += 8 * DAY;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_false(image_there(path, id[1]));
+
+    /* The clock set back: neither when it was found nor its use is known. */
+    from_make(&u, path, id[1], "G", 100 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    clock_now -= 30 * DAY;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(image_there(path, id[1]));
+    clock_now += 8 * DAY;
+    dir_age(path, V1, FP("0a"), id[1], -5 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(image_there(path, id[1]));
+    image_drop(path, id[1]);
+
+    /* Used once it had been found gone, on the same day: it stays. */
+    from_make(&u, path, id[1], "G", 100 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    d = dir_at(&u, V1, FP("0a"), id[1], false);
+    g_assert_true(tcg_upkeep_from(&u, d, &f));
+    ops.dir_close(d);
+    for (int i = 0; i < 3; i++) {
+        clock_now += 8 * DAY;
+        g_assert_true(tcg_upkeep_look(&u));
+    }
+    g_assert_true(image_there(path, id[1]));
+    image_drop(path, id[1]);
+
+    /* Without a way to ask, nothing goes. */
+    from_make(&u, path, id[1], "G", 100 * DAY);
+    u.file = NULL;
+    for (int i = 0; i < 3; i++) {
+        g_assert_true(tcg_upkeep_look(&u));
+        clock_now += 8 * DAY;
+    }
+    g_assert_true(image_there(path, id[1]));
+    root_free(&u, path);
+}
+
+/* The files noted: up to four, and a damaged note is none. */
+static void test_from(void)
+{
+    const char *id = "0000000000000001";
+    TCGUpkeepFile f = { .file = 1, .len = 3, .path = "Txy" };
+    TCGUpkeep u;
+    char *path = root_new(&u);
+    g_autofree char *note = g_build_filename(path, V1, FP("0a"), id,
+                                             "g-from", NULL);
+    g_autofree char *was = NULL, *is = NULL;
+    size_t n, m;
+    void *d, *lock;
+
+    u.file = test_file;
+    u.gone_s = 7 * DAY;
+    at_disk['T'] = TCG_FILE_THERE;
+    at_disk['a'] = at_disk['b'] = at_disk['c'] = at_disk['d'] = TCG_FILE_GONE;
+    /* The last one counts. */
+    from_make(&u, path, id, "abcT", 100 * DAY);
+    d = dir_at(&u, V1, FP("0a"), id, false);
+    for (int i = 0; i < 3; i++) {
+        g_assert_true(tcg_upkeep_look(&u));
+        clock_now += 8 * DAY;
+    }
+    g_assert_true(image_there(path, id));
+
+    /* From more than there is room for, it never goes for that. */
+    f.path[0] = 'd';
+    g_assert_true(tcg_upkeep_from(&u, d, &f));
+    at_disk['T'] = TCG_FILE_GONE;
+    for (int i = 0; i < 3; i++) {
+        g_assert_true(tcg_upkeep_look(&u));
+        clock_now += 8 * DAY;
+    }
+    g_assert_true(image_there(path, id));
+
+    /* What is noted already isn't written again; anew, it is. */
+    ops.dir_close(d);
+    image_drop(path, id);
+    f = (TCGUpkeepFile) { .file = 1, .volume = 1, .len = 3, .path = "Txy" };
+    from_make(&u, path, id, "T", 100 * DAY);
+    d = dir_at(&u, V1, FP("0a"), id, false);
+    g_assert_true(tcg_upkeep_from(&u, d, &f));
+    g_assert_true(g_file_get_contents(note, &was, &n, NULL));
+    clock_now++;
+    lock = ops.trylock(d);
+    g_assert_true(tcg_upkeep_from(&u, d, &f));
+    f.file++;
+    g_assert_false(tcg_upkeep_from(&u, d, &f));
+    f.file--;
+    f.volume++;
+    g_assert_false(tcg_upkeep_from(&u, d, &f));
+    ops.unlock(lock);
+    g_assert_true(g_file_get_contents(note, &is, &m, NULL));
+    g_assert_cmpmem(was, n, is, m);
+    g_assert_true(tcg_upkeep_from(&u, d, &f));
+    g_clear_pointer(&is, g_free);
+    g_assert_true(g_file_get_contents(note, &is, &m, NULL));
+    g_assert_cmpuint(n, ==, m);
+    g_assert_true(memcmp(was, is, n));
+
+    /* Damaged anywhere: nothing is asked, nothing goes. */
+    for (size_t at = 0; at < n; at += at < 64 ? 1 : 97) {
+        is[at] ^= 0x10;
+        g_assert_true(g_file_set_contents(note, is, n, NULL));
+        chmod(note, 0600);
+        is[at] ^= 0x10;
+        asked = 0;
+        clock_now += 8 * DAY;
+        dir_age(path, V1, FP("0a"), id, 100 * DAY);
+        g_assert_true(tcg_upkeep_look(&u));
+        g_assert_cmpint(asked, ==, 0);
+    }
+    g_assert_true(image_there(path, id));
+    ops.dir_close(d);
+    root_free(&u, path);
+}
+
+static TCGUpkeep *race_u;
+static void *race_dir, *race_lock;
+
+static void race_from(void)
+{
+    TCGUpkeepFile f = { .file = 1, .len = 3, .path = "Txy" };
+
+    g_assert_true(tcg_upkeep_from(race_u, race_dir, &f));
+}
+
+static void race_hold(void)
+{
+    race_lock = ops.trylock(race_dir);
+    g_assert_nonnull(race_lock);
+}
+
+/* Another process at the same store while its files are looked for. */
+static void test_from_race(void)
+{
+    const char *id = "0000000000000001";
+    TCGUpkeep u;
+    char *path = root_new(&u);
+
+    race_u = &u;
+    u.gone_s = 7 * DAY;
+    u.file = test_file;
+    at_disk['T'] = TCG_FILE_THERE;
+    at_disk['G'] = TCG_FILE_GONE;
+    from_make(&u, path, id, "G", 100 * DAY);
+    race_dir = dir_at(&u, V1, FP("0a"), id, false);
+    /* It holds the lock: as if nothing had been found, and it stays. */
+    g_assert_true(tcg_upkeep_look(&u));
+    clock_now += 8 * DAY;
+    meanwhile = race_hold;
+    g_assert_true(tcg_upkeep_look(&u));
+    ops.unlock(race_lock);
+    g_assert_true(image_there(path, id));
+    /* It notes another file: that isn't lost. */
+    meanwhile = race_from;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_null(meanwhile);
+    for (int i = 0; i < 3; i++) {
+        clock_now += 8 * DAY;
+        asked = 0;
+        g_assert_true(tcg_upkeep_look(&u));
+        g_assert_true(image_there(path, id));
+    }
+    ops.dir_close(race_dir);
+
+    /* The same before it was ever found gone. */
+    id = "0000000000000002";
+    from_make(&u, path, id, "G", 100 * DAY);
+    race_dir = dir_at(&u, V1, FP("0a"), id, false);
+    meanwhile = race_from;
+    g_assert_true(tcg_upkeep_look(&u));
+    for (int i = 0; i < 3; i++) {
+        clock_now += 8 * DAY;
+        asked = 0;
+        g_assert_true(tcg_upkeep_look(&u));
+        g_assert_cmpint(asked, ==, 2);
+        g_assert_true(image_there(path, id));
+    }
+    ops.dir_close(race_dir);
+    root_free(&u, path);
+}
+
+static bool stop_asked;
+
+static void stop_meanwhile(void)
+{
+    stop_asked = true;
+}
+
+static bool stop_now(void)
+{
+    return stop_asked;
+}
+
+/* A look that is stopped while it asks changes nothing that was known. */
+static void test_from_stopped(void)
+{
+    const char *id = "0000000000000001";
+    TCGUpkeep u;
+    char *path = root_new(&u);
+
+    u.gone_s = 7 * DAY;
+    u.file = test_file;
+    u.stop = stop_now;
+    at_disk['G'] = TCG_FILE_GONE;
+    from_make(&u, path, id, "G", 100 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    clock_now += 5 * DAY;
+    at_disk['G'] = TCG_FILE_UNKNOWN;
+    meanwhile = stop_meanwhile;
+    g_assert_false(tcg_upkeep_look(&u));
+    stop_asked = false;
+    at_disk['G'] = TCG_FILE_GONE;
+    clock_now += 3 * DAY;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_false(image_there(path, id));
+    root_free(&u, path);
+}
+
+/* A note alone doesn't keep a directory that was never filled. */
+static void test_from_empty(void)
+{
+    const char *id = "0000000000000001";
+    TCGUpkeepFile f = { .file = 1, .len = 3, .path = "Txy" };
+    TCGUpkeep u;
+    char *path = root_new(&u);
+    void *d = dir_at(&u, V1, FP("0a"), id, true);
+
+    g_assert_true(tcg_upkeep_from(&u, d, &f));
+    ops.dir_close(d);
+    dir_age(path, V1, FP("0a"), id, DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(image_there(path, id));
+    dir_age(path, V1, FP("0a"), id, 3 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_false(image_there(path, id));
+    root_free(&u, path);
+}
+
+/* Another version's go once none of them has been used for a fortnight. */
+static void test_stale(void)
+{
+    const char *a = "0000000000000001", *b = "0000000000000002";
+    TCGUpkeep u;
+    char *path = root_new(&u);
+
+    u.version = V2;
+    image_make(&u, path, V2, FP("0a"), a, KIB, 100 * DAY);
+    image_make(&u, path, V1, FP("0a"), a, KIB, 100 * DAY);
+    image_make(&u, path, V1, FP("0b"), b, KIB, 13 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_cmpuint(u.removed, ==, 0);
+    clock_now += 2 * DAY;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(there(path, V2, FP("0a"), a));
+    g_assert_false(there(path, V1, FP("0a"), a));
+    g_assert_false(there(path, V1, FP("0b"), b));
+    g_assert_cmpuint(u.stale, ==, 2);
+    /* Used in a time to come, once the clock was set back: not known. */
+    image_make(&u, path, V1, FP("0a"), a, KIB, -5 * DAY);
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(there(path, V1, FP("0a"), a));
+    dir_age(path, V1, FP("0a"), a, 100 * DAY);
+    u.version = NULL;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(there(path, V1, FP("0a"), a));
+    root_free(&u, path);
+}
+
+/* Over the budget, what goes anyway goes first, but not what is in use. */
+static void test_leftover_first(void)
+{
+    const char *a = "0000000000000001", *b = "0000000000000002";
+    TCGUpkeep u;
+    char *path = root_new(&u);
+
+    u.file = test_file;
+    u.version = V1;
+    at_disk['T'] = TCG_FILE_THERE;
+    at_disk['G'] = TCG_FILE_GONE;
+    from_make(&u, path, a, "T", 50 * DAY);
+    image_make(&u, path, V2, FP("0a"), b, 8 * KIB, 20 * DAY);
+    u.min = u.max = 10 * KIB;
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_true(image_there(path, a));
+    g_assert_false(there(path, V2, FP("0a"), b));
+    from_make(&u, path, b, "G", 0);
+    g_assert_true(tcg_upkeep_look(&u));
+    g_assert_false(image_there(path, a));
+    g_assert_true(image_there(path, b));
+    root_free(&u, path);
+}
+
 /*
  * Processes that write to a few images and read them, while each also
  * removes what is over a small budget, killed at any moment.
@@ -852,6 +1274,13 @@ int main(int argc, char **argv)
     g_test_add_func("/cache-upkeep/filled-anew", test_filled_anew);
     g_test_add_func("/cache-upkeep/ended", test_ended);
     g_test_add_func("/cache-upkeep/used", test_used);
+    g_test_add_func("/cache-upkeep/gone", test_gone);
+    g_test_add_func("/cache-upkeep/from", test_from);
+    g_test_add_func("/cache-upkeep/from-race", test_from_race);
+    g_test_add_func("/cache-upkeep/from-stopped", test_from_stopped);
+    g_test_add_func("/cache-upkeep/from-empty", test_from_empty);
+    g_test_add_func("/cache-upkeep/stale", test_stale);
+    g_test_add_func("/cache-upkeep/leftover-first", test_leftover_first);
     g_test_add_func("/cache-upkeep/processes", test_processes);
     return g_test_run();
 }

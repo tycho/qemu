@@ -254,6 +254,11 @@ void tcg_gen_spin_hint(void)
     tcg_emit_op(INDEX_op_spin_hint, 0);
 }
 
+void tcg_gen_smc_check(void)
+{
+    tcg_emit_op(INDEX_op_smc_check, 0);
+}
+
 void tcg_gen_mb(TCGBar mb_type)
 {
 #ifdef CONFIG_USER_ONLY

@@ -89,6 +89,7 @@ typedef enum XtdOp {
     XTD_SFENCE,
     XTD_MFENCE,
     XTD_PAUSE,
+    XTD_RDTSC,
     XTD_STMXCSR,    /* STMXCSR, VSTMXCSR m32 */
     XTD_LDMXCSR,    /* LDMXCSR, VLDMXCSR m32 */
     XTD_STOS,       /* STOS and REP STOS */
@@ -99,6 +100,14 @@ typedef enum XtdOp {
     XTD_SAHF,       /* SAHF */
     XTD_MOVS,       /* MOVS and REP MOVS */
     XTD_XLAT,       /* XLAT */
+    XTD_LODS,       /* LODS (not REP) */
+    XTD_CLC,        /* CLC */
+    XTD_STC,        /* STC */
+    XTD_CMC,        /* CMC */
+    XTD_CLD,        /* CLD */
+    XTD_STD,        /* STD */
+    XTD_PUSHF,      /* PUSHF (not 16 bits) */
+    XTD_POPF,       /* POPF (not 16 bits) */
     XTD_CMPXCHG8B,  /* LOCK CMPXCHG8B m64, in 32-bit code */
     /*
      * SSE (XTD_VEC_FIRST on): the legacy encodings; the VEX encodings of
@@ -333,6 +342,8 @@ typedef enum XtdOp {
     XTD_HADDP,      /* HADDPS, HADDPD */
     XTD_HSUBP,      /* HSUBPS, HSUBPD */
     XTD_ADDSUBP,    /* ADDSUBPS, ADDSUBPD */
+    XTD_CVTPH2PS,
+    XTD_CVTPS2PH,
     /*
      * The FMAs (VFMADD/VFNMADD/VFMSUB/VFNMSUB), by kind then form: 231,
      * 213, 132; scalar (SS/SD) by an odd opcode, else packed (PS/PD).
@@ -506,6 +517,45 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
                const vaddr *excl, int nexcl,
                bool (*is_join)(vaddr pc, vaddr entry, bool *holds),
                XtdBuild *b);
+/*
+ * Stores to write-combining memory (x-tso-wc).  If xtd_store_wc is set and
+ * not XTD_WC_NOT for the PC of a 64-bit MOV to memory, its unit looks the
+ * address up in xtd_wc_table: the entry at (address >> XTD_WC_SHIFT) %
+ * XTD_WC_SLOTS is address >> XTD_WC_SHIFT if that page is write-combining,
+ * and the store is a plain one; anything else (0: none) and it keeps its
+ * order, by a barrier for XTD_WC_UNALIGNED, as an STLR may fault.
+ */
+#define XTD_WC_SHIFT    12
+#define XTD_WC_SLOTS    32768
+extern uint64_t xtd_wc_table[XTD_WC_SLOTS];
+enum { XTD_WC_NOT, XTD_WC_LOOKUP, XTD_WC_UNALIGNED };
+extern int (*xtd_store_wc)(vaddr pc);
+
+/*
+ * An access at PC that did several turns' work faulted for the memory's type:
+ * a byte copy loop (x-copyloop) with its head there is a plain loop in units
+ * from now on.  False if that can't be noted or doesn't help.  mmap lock
+ * held.
+ */
+bool xtd_copy_refuse(vaddr pc);
+
+/* Whether there is such a head in [LO, HI). */
+bool xtd_copy_refused(vaddr lo, vaddr hi);
+
+/*
+ * The MOVs to memory of the unit that xtd_build would find at ENTRY, and
+ * the address each goes to by env's registers, but for accesses by RSP
+ * alone and by segments: their number.  Forgets the unit built last.
+ */
+#define XTD_STORES_MAX  64
+typedef struct XtdStore {
+    vaddr pc;
+    uint64_t addr;
+} XtdStore;
+int xtd_build_stores(CPUX86State *env, uint32_t hflags, vaddr entry,
+                     const uint8_t *bytes, vaddr base, size_t size,
+                     XtdStore st[XTD_STORES_MAX]);
+
 /*
  * Whether the instruction at PC, the first of the SIZE bytes at BYTES, is
  * one a unit may leave, with XTD_RIP_TCG, for TCG to run.  From any thread.

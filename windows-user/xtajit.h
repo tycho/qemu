@@ -181,14 +181,14 @@ typedef struct XtThread {
      */
     CPUState *cpu;
     CPUX86State *env;
-    /* The x64 module's: the thread's reader, once registered (its TLS's) */
+    /* The thread's RCU reader, once registered (its TLS's) */
     struct rcu_reader_data *rcu_reader;
     void *teb;
     XtState state;
     XtActive active;
     uint32_t activation;
     int suspend_req;        /* set by another thread (cpu_exit after) */
-    int terminating;        /* another thread is terminating this one */
+    uint32_t terminating;   /* another thread's mark (xt_mark_terminating) */
     XtGuestFault gfault;
     bool wow64;             /* under wow64.dll: slot 2, the CPU area */
     bool rcu_registered;
@@ -240,11 +240,23 @@ typedef struct XtThread {
     vaddr direct_seen;      /* ec_foreign_pc: a RIP the engine routes */
 #ifdef TARGET_X86_64
     vaddr bp_raised;        /* the last breakpoint raised (xt_ec_begin) */
+    vaddr bp_raised_rsp;    /* RSP there */
     uint64_t dr[4], dr7;    /* DR0-DR3 and DR7 as last set */
 #endif
     XtEvent *ring;          /* RING_SIZE of them, a power of two */
     unsigned ring_size;
     void *cpu_image;        /* the CPU as it was built (xt_cpu_get) */
+    int retired;            /* by the thread terminating this one */
+#ifndef TARGET_X86_64
+    /*
+     * The FXSAVE image last published, if FX_VALID: the CPU's own x87 and
+     * SSE state while Windows owns the thread, so that an import finding it
+     * unchanged in the context has nothing to restore.
+     */
+    bool fx_valid;
+    uint8_t fx[512] QEMU_ALIGNED(16);
+#endif
+    unsigned sample_seen;   /* track.c: the ask it was last sampled for */
 } XtThread;
 
 extern __thread XtThread *xt_self;
@@ -267,6 +279,9 @@ int xt_engine_init(const char *defaults, const char *settings, int *applied,
 extern bool xt_fault_context_partial;
 /* The x64 module runs under its native test harness (xt_ec_test_init). */
 extern bool xt_native_harness;
+#ifdef TARGET_X86_64
+extern uintptr_t xt_ntdll_base;     /* arm64ec.c */
+#endif
 /*
  * Diagnostics at every transition between Windows and the engine: the
  * state machine's invariant checks (xt_check) and the routine events
@@ -579,9 +594,12 @@ void xt_log_flush(XtThread *t);
 void xt_log_open(void);
 void xt_log_text(const char *s);
 bool xt_guest_read(XtThread *t, vaddr addr, void *buf, size_t len);
+void xt_mark_terminating(XtThread *t);
 void xt_record_hold(void);
 void xt_record_release(void);
 void xt_thread_retire(XtThread *t, void *thread_handle);
+HANDLE xt_handle_dup(HANDLE h);
+void xt_handle_close(HANDLE h);
 DWORD xt_terminated_thread(HANDLE thread, void **teb, HANDLE *own);
 void xt_reap_later(void *thread_handle, void *alloc);
 void xt_park(XtThread *t);
@@ -606,6 +624,8 @@ static inline uint32_t xt_ec_eflags(CPUX86State *env)
 }
 
 void xt_ec_pack(XtThread *t, ARM64_NT_CONTEXT *n);
+/* DR0-DR3 and DR7: the execute breakpoints they enable, set. */
+void xt_set_breakpoints(XtThread *t, const uint64_t dr[4], uint64_t dr7);
 void xt_ec_import_entry(XtThread *t, uint64_t pc, uint32_t nzcv);
 void xt_ec_import_engine(XtThread *t, uint64_t pc, uint32_t nzcv);
 
@@ -673,6 +693,7 @@ typedef struct XtTrackStats {
     uint64_t own;               /* blocks of the engine's own code buffers */
     uint64_t notes;             /* writes by the kernel, reported after */
     uint64_t paused, resumed;   /* pages sent back to checks, and ended */
+    uint64_t sampled, hot;      /* samples; images' pages found hot */
 } XtTrackStats;
 extern XtTrackStats xt_track_stats;
 /* Labels in touch()'s code. */
@@ -690,6 +711,12 @@ void xt_track_own_thread(void);
 /* A note of a write by the kernel: true if it was the start-up test's. */
 bool xt_track_note(uintptr_t addr);
 void xt_track_noted(vaddr start, vaddr last);
+bool xt_track_ask(vaddr page);
+/* T, asked out of generated code, was at PC; while xt_track_sampling. */
+extern bool xt_track_sampling;
+void xt_track_sample(XtThread *t, vaddr pc);
+/* direct.c: code on PAGE runs much, TCG's. */
+void xt_direct_page_hot(vaddr page);
 void xt_track_flushed(vaddr start, vaddr last);
 /*
  * A fault of track.c's own guarded store: *PC moved past it.  Before any
@@ -698,6 +725,8 @@ void xt_track_flushed(vaddr start, vaddr last);
 bool xt_touch_take(EXCEPTION_RECORD *er, uint64_t *pc);
 /* 0 while nothing is queued for this process's emulator. */
 extern const uint32_t *xt_work_head;
+/* Whether that is known: xt_work_head is the queue's own. */
+extern bool xt_work_seen;
 /* The delivery of what is, through the notifications; or NULL. */
 extern void (*xt_work)(void);
 extern uint32_t xt_work_busy;
@@ -707,7 +736,7 @@ void xt_work_ask(void);
 static inline bool xt_work_due(void)
 {
     return unlikely(qatomic_load_acquire(xt_work_head) ||
-                    qatomic_read(&xt_work_busy));
+                    qatomic_load_acquire(&xt_work_busy));
 }
 #ifndef TARGET_X86_64
 void xt_track_late(void);
@@ -747,7 +776,8 @@ static inline void xt_inject(XtThread *t, int point)
 
 /*
  * A thread another one is terminating stops here, where it holds nothing
- * of the engine's and slot 2 bit 0 is clear, until Windows ends it.
+ * of the engine's and slot 2 bit 0 is clear, until Windows ends it or the
+ * other thread hasn't tried again for a while.
  */
 static inline void xt_park_if_terminating(XtThread *t)
 {
@@ -759,6 +789,7 @@ static inline void xt_park_if_terminating(XtThread *t)
 /* WOW64's TLS slots, in the 64-bit TEB's TlsSlots (TEB + 0x1480). */
 #define TEB_TLS_SLOTS 0x1480
 #define WOW64_TLS_CPURESERVED_FLAGS 2   /* bit 0: running guest code */
+#define WOW64_TLS_WORK_LIST 6           /* its cross-process work list */
 #define XT_TLS_THREAD 16                /* ours; unused by wow64.dll */
 
 static inline void **xt_tls_slots(void *teb)
@@ -784,9 +815,11 @@ static inline void xt_set_slot2(XtThread *t, bool running)
 /*
  * WINDOWS -> ACQUIRING -> ENGINE.  Slot 2 bit 0 is set before the import,
  * so a suspension from here on takes the cooperative path and waits for
- * this thread's next notification.  The WOW64 module registers the RCU
- * reader here, for as long as the engine owns the thread; the x64 module
- * registers it once, for the thread's life (xt_rcu_ensure).
+ * this thread's next notification.  The thread's RCU reader is registered
+ * at its first acquire, once: the registry has one lock for all threads,
+ * and a reader outside a read section, as wherever Windows owns the thread,
+ * holds up no grace period.  The x64 module's retirer unregisters it
+ * (xt_rcu_ensure); the WOW64 module's goes with the record (free_record).
  * xt_acquire_begin and xt_acquire_end are the two
  * halves, for a caller that imports the state itself in between.
  */
@@ -798,16 +831,15 @@ static inline void xt_acquire_begin(XtThread *t)
     }
     t->state = XT_ACQUIRING;
     xt_set_slot2(t, true);
-#ifdef TARGET_X86_64
     if (unlikely(!t->rcu_registered)) {
+#ifdef TARGET_X86_64
         xt_rcu_ensure();
+#else
+        rcu_register_thread();
+#endif
         t->rcu_reader = get_ptr_rcu_reader();
         t->rcu_registered = true;
     }
-#else
-    rcu_register_thread();
-    t->rcu_registered = true;
-#endif
     xt_inject(t, XT_INJ_ACQUIRE);
 }
 
@@ -823,9 +855,8 @@ static inline void xt_acquire_end(XtThread *t)
 /*
  * ENGINE -> PUBLISHING -> WINDOWS: the exit's architectural effect is
  * complete; export (into C, unless it is NULL: a caller that takes the
- * state from the CPU itself), then end the RCU reader (the WOW64 module;
- * the x64 module's stays registered, outside any read section), then
- * clear bit 0.
+ * state from the CPU itself), then clear bit 0.  The RCU reader stays
+ * registered, outside any read section.
  * The caller notifies (Wow64NotifyUnsimulateComplete) after.
  */
 static inline void xt_publish(XtThread *t, XtGuestContext *c)
@@ -838,10 +869,6 @@ static inline void xt_publish(XtThread *t, XtGuestContext *c)
         xt_export(t, c);
     }
     xt_inject(t, XT_INJ_PUBLISH);
-#ifndef TARGET_X86_64
-    rcu_unregister_thread();
-    t->rcu_registered = false;
-#endif
     t->state = XT_WINDOWS;
     xt_set_slot2(t, false);
     if (unlikely(xt_diag)) {
@@ -883,6 +910,45 @@ void xt_cache_fault(int64_t code);
  * guard page isn't read, and keeps its guard for the guest's own access.
  */
 bool xt_code_read(void *dst, vaddr src, size_t len);
+/* The identity of the process's main program, its path in it; or 0. */
+uint64_t xt_main_program_id(void);
+int xt_image_path(uint64_t id, WCHAR *path, size_t max);
+/* The same of the image at BASE. */
+int xt_image_path_at(uintptr_t base, WCHAR *path, size_t max);
+/* volmeta.c: volatile metadata (x-tso-volmeta) */
+void xt_volmeta_init(void);
+void xt_volmeta_forget(vaddr start, vaddr last);
+/* Whether PC is in an image whose table is followed. */
+bool xt_volmeta_followed(vaddr pc);
+/* Identifies the table followed for the image at BASE; 0 if none is. */
+uint64_t xt_volmeta_id(uintptr_t base);
+/* wcstore.c: stores to write-combining memory (x-tso-wc) */
+#ifdef TARGET_X86_64
+typedef struct XtWcStats {
+    uint64_t looked, stores, learned, dropped, unheard, queries;
+    uint64_t look_ns, check_ns;
+} XtWcStats;
+struct XtdStore;
+void xt_wc_init(void);
+/* What is mapped in [START, LAST] changes, or has changed. */
+void xt_wc_forget(vaddr start, vaddr last);
+bool xt_wc_in(vaddr lo, vaddr hi);
+bool xt_wc_any(void);
+void xt_wc_sample(XtThread *t, vaddr pc);
+void xt_wc_report(void);
+bool xt_wc_unaligned(vaddr pc);
+void xt_direct_rebuild(vaddr pc);
+bool xt_direct_undecline(vaddr pc);
+unsigned xt_direct_stores(XtThread *t, vaddr pc, struct XtdStore *st);
+#else
+static inline void xt_wc_init(void) { }
+static inline void xt_wc_forget(vaddr start, vaddr last) { }
+static inline bool xt_wc_in(vaddr lo, vaddr hi) { return false; }
+static inline bool xt_wc_any(void) { return false; }
+static inline bool xt_wc_unaligned(vaddr pc) { return false; }
+static inline void xt_wc_sample(XtThread *t, vaddr pc) { }
+static inline void xt_wc_report(void) { }
+#endif
 void xt_cache_print_stats(void);
 void xt_cache_dump(void);
 void xt_cache_selftest(void);
@@ -891,6 +957,9 @@ extern IMAGE_DOS_HEADER __ImageBase;
 extern bool xt_cache_fresh;
 void xt_cache_files_init(CPUState *first);
 void *xt_store_path(const WCHAR *path, size_t len, bool plain);
+struct TCGUpkeepFile;
+void xt_store_file(struct TCGUpkeepFile *f);
+int xt_store_file_found(const struct TCGUpkeepFile *f);
 
 /*
  * direct.c: the direct engine (x-direct, the x64 module).  Routing:

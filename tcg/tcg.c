@@ -60,6 +60,7 @@
 #include "tcg-internal.h"
 #include "tcg-cache-rec.h"
 #include "tcg/tcg-cache-store.h"
+#include "tcg/tcg-cache-tidy.h"
 #include "tcg/tcg-cache-upkeep.h"
 #include "qemu/xxhash.h"
 
@@ -84,6 +85,9 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
 #ifdef TCG_TARGET_HAS_QEMU_ATOMIC
 static bool tcg_out_qemu_atomic_slow_path(TCGContext *s,
                                           TCGLabelQemuLdst *l);
+#endif
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+static bool tcg_out_smc_hit_path(TCGContext *s, TCGLabelQemuLdst *l);
 #endif
 #ifdef TCG_TARGET_HAS_PINNED_ST_PAIRS
 static void tcg_out_pinned_st_pairs(TCGContext *s);
@@ -144,6 +148,9 @@ struct TCGLabelQemuLdst {
     /* qemu_atomic: its TCGAtomicOp + 1 (else 0), and its compare operand */
     int atomic;
     TCGReg cmp_reg;
+    /* x-smc=check: helper_smc_hit, which leaves: the TB's code changes */
+    bool smc_hit;
+    bool smc_entry;         /* ... at its entry: smc_ck_stale */
     /* qemu_ld_vec_x, qemu_st_vec_x: the address is addr_reg + addr_ofs */
     int addr_ofs;
     QSIMPLEQ_ENTRY(TCGLabelQemuLdst) next;
@@ -287,6 +294,12 @@ bool tcg_iopl_runtime;
 TCGTsoMode tcg_tso_mode;
 bool tcg_reserial;
 bool tcg_tso_stack;
+bool tcg_ldapur = true;
+bool tcg_tso_wc;
+bool tcg_copyloop;
+int tcg_tso_volmeta;
+bool (*tcg_store_unordered)(vaddr pc);
+bool (*tcg_nop_barrier)(vaddr pc);
 bool tcg_tso_chain;
 bool tcg_tso_vec_group;
 bool tcg_tso_vec_none;
@@ -360,6 +373,15 @@ bool tcg_sync_point_since(TCGOp *mark)
 bool tcg_can_tso_chain(void)
 {
     return tcg_op_supported(INDEX_op_addr_dep, TCG_TYPE_REG, 0);
+}
+
+bool tcg_ldapur_auto(void)
+{
+#ifdef TCG_TARGET_LDAPUR_AUTO
+    return TCG_TARGET_LDAPUR_AUTO;
+#else
+    return true;
+#endif
 }
 
 bool tcg_tso_chain_auto(void)
@@ -988,6 +1010,24 @@ static void new_pool_l8(TCGContext *s, int rtype, tcg_insn_unit *label,
  * Generate TB finalization at the end of block
  */
 
+bool tcg_has_smc_check(void)
+{
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+    return cpuinfo & CPUINFO_CRC32;
+#else
+    return false;
+#endif
+}
+
+bool tcg_has_smc_store_test(void)
+{
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+    return true;
+#else
+    return false;
+#endif
+}
+
 static int tcg_out_ldst_finalize(TCGContext *s)
 {
     TCGLabelQemuLdst *lb;
@@ -1006,8 +1046,16 @@ static int tcg_out_ldst_finalize(TCGContext *s)
         tcg_out_pinned_st_tail(s);
     }
 #endif
+    s->smc_hit_tail = s->smc_hit_call = s->smc_hit_pin = NULL;
     /* qemu_ld/st slow paths */
     QSIMPLEQ_FOREACH(lb, &s->ldst_labels, next) {
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+        if (lb->smc_hit) {
+            if (!tcg_out_smc_hit_path(s, lb)) {
+                return -2;
+            }
+        } else
+#endif
 #ifdef TCG_TARGET_HAS_QEMU_ATOMIC
         if (lb->atomic) {
             if (!tcg_out_qemu_atomic_slow_path(s, lb)) {
@@ -3605,6 +3653,7 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         return tcg_nzcv_host();
     case INDEX_op_discard:
     case INDEX_op_flags_use:
+    case INDEX_op_smc_check:
     case INDEX_op_set_label:
     case INDEX_op_call:
     case INDEX_op_br:
@@ -6027,6 +6076,7 @@ static bool op_is_guest_access(TCGOpcode opc);
 static bool la_access_drops(const TCGOp *op)
 {
     return tcg_fault_loose() && op->opc != INDEX_op_qemu_atomic &&
+           op->opc != INDEX_op_smc_check &&
            !(TCGOP_FLAGS(op) & TCGOP_LDST_EXACT);
 }
 
@@ -6057,12 +6107,33 @@ static void la_fault_insn(TCGContext *s, TCGOp **acc, int nb_acc,
 }
 
 /*
+ * x-smc-store=test in the backend: a store that finds its TB's code changed
+ * leaves it, and what runs then need not write what the old code wrote.
+ */
+static bool la_store_tested(TCGContext *s, const TCGOp *op, bool last_insn)
+{
+    if (!s->smc_st_len || last_insn) {
+        return false;
+    }
+    switch (op->opc) {
+    case INDEX_op_qemu_ld:
+    case INDEX_op_qemu_ld2:
+    case INDEX_op_qemu_ld_vec:
+    case INDEX_op_qemu_ld_x:
+        return false;
+    default:
+        return true;
+    }
+}
+
+/*
  * tcg_faultflags: mark exact the guest accesses whose fault-optional
  * globals a later insn may need from env: those of an insn that reads one
  * before writing it, or holds a flags_use (QEMU may restart an insn at its
  * own access), and those followed by a flags_use, a label or a branch
  * before the globals it names are written again (a restart at the access
- * runs that reader, which then reads them from env).  Liveness
+ * runs that reader, which then reads them from env); and the stores that
+ * may leave for changed code (la_store_tested).  Liveness
  * keeps everything at an exact access; at the others it keeps only what a
  * later op reads in TCG.
  *
@@ -6104,7 +6175,7 @@ static void la_fault_readers(TCGContext *s)
             continue;
         }
         if (op_is_guest_access(op->opc)) {
-            if (need) {
+            if (need || la_store_tested(s, op, !grp_end)) {
                 TCGOP_FLAGS(op) |= TCGOP_LDST_EXACT;
             } else {
                 TCGOP_FLAGS(op) &= ~TCGOP_LDST_EXACT;
@@ -7358,6 +7429,7 @@ static bool op_is_guest_access(TCGOpcode opc)
     case INDEX_op_qemu_ld_vec_x:
     case INDEX_op_qemu_st_vec_x:
     case INDEX_op_qemu_atomic:
+    case INDEX_op_smc_check:
         return true;
     default:
         return false;
@@ -10970,6 +11042,33 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     }
 }
 
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+/* As a guest access without operands: its way out needs every global. */
+static void tcg_reg_alloc_smc_check(TCGContext *s, const TCGOp *op)
+{
+    TCGLazyDead *lazy = NULL;
+
+    assert_carry_dead(s);
+    s->ldst_nb_wb = 0;
+    if (op_lazysync(op->opc)) {
+        lazy = &s->lazy_dead[--s->nb_lazy_dead];
+        tcg_debug_assert(lazy->op == op);
+        ldst_record_writeback(s, s->reserved_regs);
+    } else {
+        sync_globals(s, s->reserved_regs);
+    }
+    tcg_out_smc_check(s);
+    if (lazy && lazy->dead) {
+        for (int i = find_first_bit(lazy->dead, s->nb_globals);
+             i < s->nb_globals;
+             i = find_next_bit(lazy->dead, s->nb_globals, i + 1)) {
+            s->temps[i].desc = 0;
+            temp_dead(s, &s->temps[i]);
+        }
+    }
+}
+#endif
+
 static void load_arg_reg(TCGContext *s, TCGReg reg, TCGTemp *ts,
                          TCGRegSet allocated_regs)
 {
@@ -13523,6 +13622,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         case INDEX_op_spin_hint:
             tcg_out_spin_hint(s);
             break;
+#ifdef TCG_TARGET_HAS_SMC_STORE_TEST
+        case INDEX_op_smc_check:
+            tcg_reg_alloc_smc_check(s, op);
+            break;
+#endif
         case INDEX_op_ret_cancel:
             tcg_out_ret_cancel(s);
             break;

@@ -29,6 +29,7 @@
 #include "direct.h"
 #include "a64.h"
 #include "x87-fast.h"
+#include "host/counter.h"
 #include "host/cpuinfo.h"
 #include "disas/disas.h"
 #include "fpu/softfloat-helpers.h"
@@ -44,6 +45,7 @@ static const int8_t xtd_gpr[16] = {
 
 enum {
     XTD_ENV = 28,
+    XTD_ADDR = 7,           /* an access's address, where units need one */
     XTD_PF = 9,
     XTD_AF = 24,
     XTD_T0 = 10,            /* the emitter's temporaries x10-x13 */
@@ -181,6 +183,22 @@ enum {
     XTD_VLAST = 31,
 };
 
+/* The sum of K[n] times register n as a loop's turn begins, and C. */
+typedef struct XtdSumOf {
+    int8_t k[16];
+    int64_t c;
+    bool bad;
+} XtdSumOf;
+
+/* A loop that copies bytes (copy_loop): from insn HEAD, its own end TAIL. */
+typedef struct XtdCopy {
+    int head, tail, store, byte;    /* insns; the register it goes through */
+    int rec, nrec;                  /* the records of its copies of several */
+    XtdSumOf src, dst, left;        /* addresses, and turns left */
+    int8_t step[16];                /* each register's a turn */
+    int8_t past[16];                /* ... and in the turn so far at TAIL */
+} XtdCopy;
+
 typedef struct XtdInsn {
     vaddr pc;
     int len;
@@ -258,7 +276,8 @@ typedef struct XtdUnit {
     const char *end_why;
     vaddr end_pc;
 
-    uint32_t code[XTD_MAX_CODE];
+    /* The last word is for what is filled in later where the code is full. */
+    uint32_t code[XTD_MAX_CODE + 1];
     int nc;
     XtdFix fix[XTD_MAX_CODE];
     int nfix;
@@ -423,6 +442,9 @@ typedef struct XtdUnit {
     int flt_at[XTD_MAX_REC];        /* recovery stubs' fault-exit branches */
     int nflt;
     bool overflow;          /* code, stubs, fixes or records past a limit */
+    int max_insns;          /* at most, as this compile has it */
+    int ncopy;              /* byte copy loops (copy_loop) */
+    XtdCopy copy[4];
 } XtdUnit;
 
 /* Stubs: one per exit (a target RIP, the flags' conversion). */
@@ -632,7 +654,7 @@ static int add_lit2(XtdUnit *u, uint64_t lo, uint64_t hi)
         }
     }
     if (u->nlit + 2 > XTD_MAX_LIT) {
-        u->vfail = true;
+        u->vfail = u->overflow = true;
         return 0;
     }
     u->lit[u->nlit] = lo;
@@ -1338,6 +1360,19 @@ static bool xtd_load(void *opaque, CPUX86State *env, vaddr pc, int len,
 
 static const X86FetchOps xtd_fetch = { .load = xtd_load };
 
+/*
+ * RCL's and RCR's immediate count (one without), as it turns the operand
+ * and CF: a multiple of the two's width does nothing.
+ */
+static unsigned rc_count(const XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+
+    return in->d.op[2].unit == X86_OP_SKIP ? 1
+           : ot == MO_64 ? in->d.immediate & 63
+           : (in->d.immediate & 31) % ((8 << ot) + 1);
+}
+
 /* What each covered operation does to the flags. */
 static void flag_effects(XtdInsn *in)
 {
@@ -1388,9 +1423,10 @@ static void flag_effects(XtdInsn *in)
         }
         break;
     case XTD_RCL: case XTD_RCR:
-        /* Lowered by one alone: another count's flags are of no use. */
-        in->fuse = F_C;
-        in->fdef = F_C | F_O;
+        /* A zero count, by CL too, keeps both: CF goes into the result. */
+        in->fdef = in->d.op[2].unit == X86_OP_INT || rc_count(in)
+                   ? F_C | F_O : 0;
+        in->fuse = in->d.op[2].unit == X86_OP_INT ? F_C | F_O : F_C;
         break;
     case XTD_SHLD: case XTD_SHRD:
         if (in->d.e.op3 != X86_TYPE_I) {
@@ -1424,6 +1460,18 @@ static void flag_effects(XtdInsn *in)
         break;
     case XTD_SAHF:
         in->fdef = F_ALL & ~F_O;
+        break;
+    case XTD_PUSHF:
+        in->fuse = F_ALL;
+        break;
+    case XTD_POPF:
+        in->fdef = F_ALL;
+        break;
+    case XTD_CLC: case XTD_STC:
+        in->fdef = F_C;
+        break;
+    case XTD_CMC:
+        in->fdef = in->fuse = F_C;
         break;
     case XTD_CMPXCHG8B:
         in->fdef = F_Z;
@@ -1511,6 +1559,7 @@ enum {
     XTD_STOP_SIZE,          /* XTD_MAX_INSNS */
     XTD_STOP_DECODE,        /* not decoded, or overlapping another */
     XTD_STOP_UNIT,          /* a join of another unit (xtd_unit_join) */
+    XTD_STOP_PAD,           /* padding after a call (call_pad) */
     XTD_STOP__MAX
 };
 
@@ -1604,6 +1653,9 @@ static XtdOp fp_op(const XtdInsn *in, XtdOp op)
         return XTD_NONE;
     }
     if (op == XTD_CVTPD2PS && dt_off("pd2ps")) {
+        return XTD_NONE;
+    }
+    if ((op == XTD_CVTPH2PS || op == XTD_CVTPS2PH) && dt_off("f16c")) {
         return XTD_NONE;
     }
     if (op == XTD_HADDP && dt_off("hadd")) {
@@ -1704,7 +1756,8 @@ static bool check_ends(const XtdInsn *in)
 {
     switch (in->op) {
     case XTD_JCC: case XTD_JMP: case XTD_CALL: case XTD_CALLM:
-    case XTD_PUSH: case XTD_INT: case XTD_XADD: case XTD_CMPXCHG:
+    case XTD_PUSH: case XTD_PUSHF: case XTD_INT: case XTD_XADD:
+    case XTD_CMPXCHG:
     case XTD_CMPXCHG8B: case XTD_XCHG: case XTD_STMXCSR: case XTD_STOS:
     case XTD_MOVS: case XTD_MASKMOV_ST:
         return true;
@@ -1763,6 +1816,19 @@ static void mark_fields(const XtdUnit *u, XtdInsn *in)
 }
 
 /*
+ * Whether IN, right after a call, is taken for padding: opcode 00, an ADD
+ * of a byte register that compilers don't begin a landing with, while
+ * zeros commonly follow a call that doesn't return, as in a table of
+ * stubs.  Read on, such a table gives each stub a unit as long as a unit
+ * can be, of the next ones misread.  If the call returns after all, its
+ * landing has its own unit, as after any other end of a path.
+ */
+static bool call_pad(const XtdInsn *in)
+{
+    return in->d.b == 0 && !dt_off("callpad");
+}
+
+/*
  * Follow the paths from WORK[0 .. NW), WORK holding XTD_WORK, decoding
  * into U; each ends at a branch out, an instruction already decoded or a
  * stop, and if JOINS, at another unit's join, with at most MAX
@@ -1778,6 +1844,7 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
 
     while (nw > 0) {
         vaddr pc = work[--nw];
+        bool called = false;
 
         for (;;) {
             XtdInsn *in = &u->insn[u->n];
@@ -1830,6 +1897,10 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
                 stop(u, pc, XTD_STOP_DECODE);
                 break;
             }
+            if (called && call_pad(in)) {
+                stop(u, pc, XTD_STOP_PAD);
+                break;
+            }
             in->op = self_test(in, fp_op(in, x86_direct_op(&in->d,
                                                            &in->ext)));
             if (in->op == XTD_NONE ||
@@ -1850,6 +1921,7 @@ static void walk(XtdUnit *u, vaddr *work, int nw, vaddr entry, bool joins,
             flag_effects(in);
             map_insn(u, u->n++);
             pc = xtd_pc(u, pc + in->len);
+            called = in->op == XTD_CALL || in->op == XTD_CALLM;
             if (in->op == XTD_JCC || in->op == XTD_JMP) {
                 in->target_pc = xtd_pc(u, pc + (target_long)in->d.immediate);
                 if (xtd_build_check || xtd_build_slow) {
@@ -1972,7 +2044,7 @@ static void keep_past(XtdUnit *u, vaddr head)
 
     work[0] = head;
     walk(u, work, 1, u->entry, false, NULL, NULL,
-         MIN(XTD_MAX_INSNS, n0 + XTD_PAST_MAX));
+         MIN(u->max_insns, n0 + XTD_PAST_MAX));
     for (int i = 0; i < u->n; i++) {
         u->insn[i].past = i >= n0;
     }
@@ -2028,6 +2100,333 @@ static int count_stops(XtdUnit *u, int kind)
 }
 #endif
 
+static bool hbyte(const XtdInsn *in, const X86DecodedOp *o);
+
+static bool sum_add(XtdSumOf *d, const XtdSumOf *a, int k)
+{
+    d->bad |= a->bad;
+    for (int r = 0; r < 16; r++) {
+        int v = d->k[r] + a->k[r] * k;
+
+        if (v < -8 || v > 8) {
+            d->bad = true;
+            return false;
+        }
+        d->k[r] = v;
+    }
+    d->c += a->c * k;
+    return !d->bad;
+}
+
+static XtdSumOf sum_ea(const XtdInsn *in, const XtdSumOf *e)
+{
+    const AddressParts *m = &in->d.mem;
+    XtdSumOf v = { .c = m->disp };
+
+    v.bad = m->base < -1 || in->ds.aflag != MO_64 || in->ds.override >= 0 ||
+            in->disp_mv;
+    if (m->base >= 0) {
+        sum_add(&v, &e[m->base], 1);
+    }
+    if (m->index >= 0) {
+        sum_add(&v, &e[m->index], 1 << m->scale);
+    }
+    return v;
+}
+
+/* What V changes by a turn; false if it isn't of registers with a step. */
+static bool sum_step(const XtdSumOf *v, uint16_t temps, const int8_t *step,
+                     int *by)
+{
+    *by = 0;
+    for (int r = 0; r < 16; r++) {
+        if (v->k[r] && (temps >> r & 1)) {
+            return false;
+        }
+        *by += v->k[r] * step[r];
+    }
+    return !v->bad;
+}
+
+/* Whether V takes few instructions (sum_emit). */
+static bool sum_ok(const XtdSumOf *v)
+{
+    int n = 0;
+
+    for (int r = 0; r < 16; r++) {
+        if (v->k[r] < -1 || v->k[r] > 1) {
+            return false;
+        }
+        n += v->k[r] != 0;
+    }
+    return n && n <= 4 && v->c > -4096 && v->c < 4096;
+}
+
+/*
+ * Whether the tail of CP, up to insn END, reads one of TEMPS before it makes
+ * it: a value of the turn before, which a copy of several doesn't have.  The
+ * byte itself it does.
+ */
+static bool tail_stale(const XtdUnit *u, const XtdCopy *cp, int end,
+                       uint16_t temps)
+{
+    temps &= ~(1u << cp->byte);
+    for (int j = cp->tail; j < end; j++) {
+        const XtdInsn *in = &u->insn[j];
+        const X86DecodedOp *o = in->d.op;
+        const AddressParts *m = &in->d.mem;
+        uint16_t use = 0;
+
+        if (in->op == XTD_LEA) {
+            use |= m->base >= 0 ? 1u << m->base : 0;
+            use |= m->index >= 0 ? 1u << m->index : 0;
+        } else if (in->op == XTD_INC || in->op == XTD_DEC) {
+            use |= 1u << o[0].n;
+        } else {
+            use |= 1u << o[1].n;
+            if (in->op != XTD_MOV && o[2].unit == X86_OP_INT) {
+                use |= 1u << o[2].n;
+            }
+        }
+        if (use & temps) {
+            return true;
+        }
+        if (in->op != XTD_CMP) {
+            temps &= ~(1u << o[0].n);
+        }
+    }
+    return false;
+}
+
+/*
+ * Whether the loop from insn H to a JNE back to it copies bytes, one a turn:
+ * one load (MOVZX), one store of the register it loaded, and otherwise
+ * only 64-bit LEA, ADD, SUB, INC, DEC, MOV and a last CMP between registers
+ * that either change by a constant each turn or are made anew from such.
+ * Each of these is followed as a sum of the registers' values as the turn
+ * begins.  What comes after the store (TAIL on) computes nothing from the
+ * byte, so it can end a turn that copied several.
+ */
+static bool copy_loop(XtdUnit *u, int h, XtdCopy *cp)
+{
+    XtdSumOf e[16] = {}, at_tail[16], end = {};
+    uint16_t temps = 0, wrote = 0;
+    uint8_t flags = 0;      /* written before the store */
+    int load = -1, test = -1, j, by;
+
+    memset(cp, 0, sizeof(*cp));
+    cp->head = h;
+    cp->store = -1;
+    for (int r = 0; r < 16; r++) {
+        e[r].k[r] = 1;
+    }
+    for (j = h; ; j++) {
+        const XtdInsn *in = &u->insn[j];
+        const X86DecodedOp *d = &in->d.op[0], *a = &in->d.op[1];
+        const X86DecodedOp *b = &in->d.op[2];
+        XtdSumOf v = {};
+        bool sub = in->op == XTD_SUB || in->op == XTD_CMP;
+
+        if (in->op == XTD_JCC) {
+            if ((in->d.b & 0xf) != 5 || in->target != h) {
+                return false;
+            }
+            break;
+        }
+        if (j - h > 10 || j + 1 >= u->n || in->ft != j + 1 ||
+            (j > h && in->join) || in->landing || in->imm_mv ||
+            (in->ds.prefix & (PREFIX_LOCK | PREFIX_REPZ | PREFIX_REPNZ))) {
+            return false;
+        }
+        if (cp->store < 0) {
+            flags |= in->fdef;
+        }
+        switch (in->op) {
+        case XTD_LEA:
+            if (d->ot != MO_64) {
+                return false;
+            }
+            v = sum_ea(in, e);
+            break;
+        case XTD_MOV:
+            if (a->has_ea) {
+                if (load >= 0 || a->ot != MO_8 || d->ot < MO_32 ||
+                    in->ext != XTD_EXT_ZERO) {
+                    return false;
+                }
+                load = j;
+                cp->byte = d->n;
+                cp->src = sum_ea(in, e);
+                v.bad = true;
+                break;
+            }
+            if (d->has_ea) {
+                if (load < 0 || cp->store >= 0 || d->ot != MO_8 ||
+                    a->unit != X86_OP_INT || hbyte(in, a) ||
+                    a->n != cp->byte || !e[a->n].bad) {
+                    return false;
+                }
+                cp->store = j;
+                cp->dst = sum_ea(in, e);
+                memcpy(at_tail, e, sizeof(e));
+                continue;
+            }
+            if (d->ot != MO_64 || a->unit != X86_OP_INT || a->ot != MO_64) {
+                return false;
+            }
+            v = e[a->n];
+            break;
+        case XTD_INC:
+        case XTD_DEC:
+            if (d->has_ea || d->ot != MO_64) {
+                return false;
+            }
+            v = e[d->n];
+            v.c += in->op == XTD_INC ? 1 : -1;
+            end = v;
+            test = j;
+            break;
+        case XTD_ADD:
+        case XTD_SUB:
+        case XTD_CMP:
+            if (d->has_ea || a->has_ea || b->has_ea || a->ot != MO_64 ||
+                a->unit != X86_OP_INT ||
+                (b->unit != X86_OP_INT && b->unit != X86_OP_IMM)) {
+                return false;
+            }
+            v = e[a->n];
+            if (b->unit == X86_OP_IMM) {
+                v.c += sub ? -b->imm : b->imm;
+            } else {
+                sum_add(&v, &e[b->n], sub ? -1 : 1);
+            }
+            end = v;
+            test = j;
+            if (in->op == XTD_CMP) {
+                continue;
+            }
+            break;
+        default:
+            return false;
+        }
+        if (d->n == cp->byte && load >= 0 && load != j && cp->store < 0) {
+            return false;       /* not the byte loaded that is stored */
+        }
+        e[d->n] = v;
+        wrote |= 1u << d->n;
+    }
+    if (cp->store < 0 || test <= cp->store ||
+        (flags & ~u->insn[test].fdef)) {
+        return false;       /* no end, or its flags are partly the turn's */
+    }
+    cp->tail = cp->store + 1;
+    for (int r = 0; r < 16; r++) {
+        XtdSumOf self = {};
+
+        self.k[r] = 1;
+        if (!(wrote >> r & 1)) {
+            continue;
+        }
+        if (e[r].bad || memcmp(e[r].k, self.k, sizeof(self.k)) ||
+            e[r].c < -64 || e[r].c > 64) {
+            temps |= 1u << r;
+        } else {
+            cp->step[r] = e[r].c;
+        }
+    }
+    for (int r = 0; r < 16; r++) {
+        XtdSumOf self = {};
+
+        self.k[r] = 1;
+        if (r == cp->byte || !(wrote >> r & 1)) {
+            continue;
+        }
+        /* One made anew must be so in the tail; it isn't known before. */
+        if (temps >> r & 1 ? !sum_step(&e[r], temps, cp->step, &by) ||
+                             memcmp(at_tail[r].k, self.k, sizeof(self.k)) ||
+                             at_tail[r].c || at_tail[r].bad
+            : at_tail[r].bad ||
+              memcmp(at_tail[r].k, self.k, sizeof(self.k)) ||
+              at_tail[r].c < -64 || at_tail[r].c > 64) {
+            return false;
+        }
+        cp->past[r] = at_tail[r].c;
+    }
+    if (tail_stale(u, cp, j, temps)) {
+        return false;
+    }
+    if (!(temps >> cp->byte & 1) ||
+        !sum_step(&cp->src, temps, cp->step, &by) || by != 1 ||
+        !sum_step(&cp->dst, temps, cp->step, &by) || by != 1 ||
+        !sum_step(&end, temps, cp->step, &by) || (by != 1 && by != -1)) {
+        return false;
+    }
+    /* The turn that finds 0 is the last: 1 more than the turns until it. */
+    cp->left.c = 1;
+    return sum_add(&cp->left, &end, -by) && sum_ok(&cp->left) &&
+           sum_ok(&cp->src) && sum_ok(&cp->dst);
+}
+
+/*
+ * Heads of loops whose copies of several bytes faulted for the memory's
+ * type, which their own accesses don't (xtd_copy_refuse), and how often.
+ */
+static struct {
+    vaddr pc;
+    int faults;
+} copy_no[64];
+static unsigned copy_nno;
+
+bool xtd_copy_refused(vaddr lo, vaddr hi)
+{
+    for (unsigned i = 0; i < copy_nno; i++) {
+        if (copy_no[i].pc >= lo && copy_no[i].pc < hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool xtd_copy_refuse(vaddr pc)
+{
+    unsigned i = 0;
+
+    if (!tcg_copyloop) {
+        return false;
+    }
+    while (i < copy_nno && copy_no[i].pc != pc) {
+        i++;
+    }
+    if (i == ARRAY_SIZE(copy_no)) {
+        return false;
+    }
+    if (i == copy_nno) {
+        copy_no[copy_nno++].pc = pc;
+    }
+    /*
+     * Threads still in the unit that had the copies may fault once more
+     * each; a fault that goes on has another cause.
+     */
+    return ++copy_no[i].faults <= 64;
+}
+
+static void copy_loops(XtdUnit *u)
+{
+    u->ncopy = 0;
+    if (!tcg_copyloop || u->c32 || xtd_build_check ||
+        tcg_tso_mode != TCG_TSO_ACQREL || dt_off("copyloop")) {
+        return;
+    }
+    for (int i = 0; i < u->n && u->ncopy < ARRAY_SIZE(u->copy); i++) {
+        vaddr pc = u->insn[i].pc;
+
+        if (u->insn[i].join && !xtd_copy_refused(pc, pc + 1) &&
+            copy_loop(u, i, &u->copy[u->ncopy])) {
+            u->insn[u->copy[u->ncopy++].tail].join = true;
+        }
+    }
+}
+
 static void discover(XtdUnit *u, vaddr entry)
 {
     vaddr work[XTD_WORK], head[XTD_WORK];
@@ -2043,7 +2442,7 @@ static void discover(XtdUnit *u, vaddr entry)
     u->win_hi = u->win_lo + XTD_WIN;
     memset(u->at, 0, sizeof(u->at));
     work[0] = entry;
-    walk(u, work, 1, entry, true, head, &nhead, XTD_MAX_INSNS);
+    walk(u, work, 1, entry, true, head, &nhead, u->max_insns);
     if (dt_off("loops")) {
         nhead = 0;
     }
@@ -2086,6 +2485,7 @@ static void discover(XtdUnit *u, vaddr entry)
             u->insn[in->ft].join = u->insn[in->ft].landing = true;
         }
     }
+    copy_loops(u);
 }
 
 /*
@@ -2107,6 +2507,12 @@ static bool x87_leaves(const XtdInsn *in)
     return in->d.b == 0xd9 && in->ds.modrm == 0xd0;
 }
 
+/* A VCVTPS2PH whose immediate gives the rounding mode (avx_f16c). */
+static bool ph_leaves(const XtdInsn *in)
+{
+    return in->op == XTD_CVTPS2PH && !(in->d.immediate & 4);
+}
+
 /*
  * Whether IN may leave the unit before it executes, to its own RIP, with
  * the state before it: DIV/IDIV off their fast path.
@@ -2117,7 +2523,9 @@ static bool may_leave(const XtdInsn *in)
     return in->op == XTD_DIV || in->op == XTD_IDIV ||
            in->op == XTD_VPGATHERD || in->op == XTD_VPGATHERQ ||
            in->op == XTD_LDMXCSR || in->op == XTD_STOS || in->op == XTD_WAIT ||
-           in->op == XTD_MOVS || (in->op == XTD_X87 && x87_leaves(in));
+           in->op == XTD_MOVS || in->op == XTD_LODS ||
+           in->op == XTD_POPF || ph_leaves(in) ||
+           (in->op == XTD_X87 && x87_leaves(in));
 }
 
 /* The code xtd_may_leave_at decodes. */
@@ -2177,7 +2585,7 @@ static uint16_t implicit_writes(const XtdInsn *in)
             return 1u << R_EAX;     /* AL the quotient, AH the remainder */
         }
         return 1u << R_EAX | 1u << R_EDX;
-    case XTD_MUL: case XTD_IMUL1:
+    case XTD_MUL: case XTD_IMUL1: case XTD_RDTSC:
         return 1u << R_EAX | 1u << R_EDX;
     case XTD_MULX:
         return 1u << in->ds.vex_v;
@@ -2193,6 +2601,8 @@ static uint16_t implicit_writes(const XtdInsn *in)
         return 1u << R_ECX;
     case XTD_LAHF:
         return 1u << R_EAX;
+    case XTD_LODS:
+        return 1u << R_EAX | 1u << R_ESI;
     case XTD_MOVS:
         return 1u << R_ESI | 1u << R_EDI | (is_rep(in) ? 1u << R_ECX : 0);
     case XTD_CMPXCHG8B:
@@ -2273,7 +2683,7 @@ static bool may_fault(const XtdInsn *in)
         return false;
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_STOS: case XTD_LEAVE: case XTD_MOVS:
-    case XTD_XLAT:
+    case XTD_XLAT: case XTD_LODS: case XTD_PUSHF: case XTD_POPF:
         return true;
     default:
         for (int k = 0; k < 3; k++) {
@@ -2331,9 +2741,13 @@ static void liveness_pass(XtdUnit *u, bool exports)
             if (in->landing) {
                 li |= r[PFR_LAND];      /* an entry */
             }
-            if (may_leave(in) || (u->x87d && (in->join ||
-                                              in->op == XTD_X87))) {
-                li |= root;     /* its exit may leave before it */
+            if ((may_leave(in) && in->op != XTD_POPF) ||
+                (u->x87d && (in->join || in->op == XTD_X87))) {
+                /*
+                 * Its exit may leave before it.  POPF, run again there,
+                 * needs none of the flags it replaces.
+                 */
+                li |= root;
             }
             if (xtd_build_fault_flags && may_fault(in)) {
                 li |= root;     /* its record recovers every flag */
@@ -2406,12 +2820,12 @@ static bool vroot(const XtdInsn *in)
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM:
     case XTD_RET: case XTD_JMPM: case XTD_DIV: case XTD_IDIV:
     case XTD_STOS: case XTD_LEAVE: case XTD_WAIT: case XTD_MOVS:
-    case XTD_XLAT:
+    case XTD_XLAT: case XTD_LODS: case XTD_PUSHF: case XTD_POPF:
         return true;
     case XTD_X87:       /* its helpers' calls */
         return true;
     default:
-        return false;
+        return may_leave(in);
     }
 }
 
@@ -2581,8 +2995,13 @@ static void vec_uses(const XtdInsn *in, uint16_t *use, uint16_t *def,
         *use = xbit(xreg(&o[2])) | (fp_scalar(in) ? xbit(d) : 0);
         break;
     case XTD_CVTDQ2PS ... XTD_CVTPS2PD: case XTD_CVTPD2PS:
+    case XTD_CVTPH2PS:
         *def = xbit(d);
         *use = xbit(xreg(&o[2]));
+        break;
+    case XTD_CVTPS2PH:
+        *def = xbit(d);
+        *use = xbit(xreg(&o[1]));
         break;
     case XTD_MOVSS_LD: case XTD_MOVSD_LD:
         *def = xbit(d);
@@ -3485,6 +3904,81 @@ static void record(XtdUnit *u)
     u->records++;
 }
 
+/*
+ * The record of an access whose fault TCG raises, running the instruction
+ * again (XTD_REC_REPLAY): one that performs two guest instructions' (a
+ * pair of PUSHes or POPs), whose fault may be the second's, or a gather's
+ * element.
+ */
+static void record_replay(XtdUnit *u)
+{
+    record(u);
+    if (!u->overflow) {
+        u->rec_live[u->records - 1] |= XTD_REC_REPLAY;
+    }
+}
+
+/*
+ * A guest load or store that keeps its place among the thread's others:
+ * LDAPR or STLR, or their forms with an offset; plain with x-tso=none.
+ */
+static uint32_t ordered_ldst(int size, bool ld, int rt, int base, int off)
+{
+    if (tcg_tso_mode == TCG_TSO_NONE) {
+        return a64_ldur(size, ld, rt, base, off);
+    }
+    if (off) {
+        return a64_ldapur(size, ld, rt, base, off);
+    }
+    return ld ? a64_ldapr(size, rt, base) : a64_stlr(size, rt, base);
+}
+
+/*
+ * x-ldapur=off: the base for an ordered load into RT from BASE + *OFF, and
+ * no offset left.  In RT itself if it is a temporary, else in x7, which
+ * units leave free.  Before the access's record.
+ */
+static int ldapr_base(XtdUnit *u, int rt, int base, int *off)
+{
+    int t = rt >= XTD_T0 && rt <= XTD_T3 ? rt : XTD_ADDR;
+
+    if (tcg_ldapur || tcg_tso_mode == TCG_TSO_NONE || !*off) {
+        return base;
+    }
+    emit(u, a64_addsub_i(*off < 0 ? 2 : 0, true, t, base,
+                         *off < 0 ? -*off : *off, false));
+    *off = 0;
+    return t;
+}
+
+/*
+ * An ordered load of 1 << SIZE bytes at BASE + OFF into RT, sign-extended to
+ * 64 bits (SF) or 32, under a record.
+ */
+static void load_sx_ordered(XtdUnit *u, int size, int rt, bool sf, int base,
+                            int off)
+{
+    if (!tcg_ldapur) {
+        base = ldapr_base(u, rt, base, &off);
+        record(u);
+        emit(u, a64_ldapr(size, rt, base));
+        emit(u, a64_bitfield(0, sf, rt, rt, 0, (8 << size) - 1));
+        return;
+    }
+    record(u);
+    /* LDAPURS* (FEAT_LRCPC2; LDAPR has no signed form) */
+    emit(u, 0x19000000 | ((uint32_t)size << 30) | ((sf ? 2u : 3u) << 22) |
+            ((off & 0x1ff) << 12) | (base << 5) | rt);
+}
+
+/* A barrier (DMB) for the same order, which x-tso=none leaves out. */
+static void order_barrier(XtdUnit *u, uint32_t dmb)
+{
+    if (tcg_tso_mode != TCG_TSO_NONE) {
+        emit(u, dmb);
+    }
+}
+
 /* A guest load of SIZE (log2) into RT, zero-extended. */
 static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
 {
@@ -3494,14 +3988,12 @@ static bool load(XtdUnit *u, const XtdInsn *in, int size, int rt)
     if (!address_s(u, in, &base, &off, &ordered, size, false)) {
         return NO(u);
     }
-    record(u);
-    if (!ordered) {
-        emit(u, ldst(size, true, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, true, rt, base, off));
-    } else {
-        emit(u, a64_ldapr(size, rt, base));
+    if (ordered) {
+        base = ldapr_base(u, rt, base, &off);
     }
+    record(u);
+    emit(u, ordered ? ordered_ldst(size, true, rt, base, off)
+                    : ldst(size, true, rt, base, off));
     return true;
 }
 
@@ -3515,29 +4007,115 @@ static bool load_sx(XtdUnit *u, const XtdInsn *in, int size, int rt, bool sf)
     if (!address(u, in, &base, &off, &ordered)) {
         return NO(u);
     }
+    if (ordered && tcg_tso_mode != TCG_TSO_NONE) {
+        load_sx_ordered(u, size, rt, sf, base, off);
+        return true;
+    }
     record(u);
-    /* LDURS* / LDAPURS* (FEAT_LRCPC2; LDAPR has no signed form) */
-    emit(u, (ordered ? 0x19000000 : 0x38000000) | ((uint32_t)size << 30) |
-            (opc << 22) | ((off & 0x1ff) << 12) | (base << 5) | rt);
+    /* LDURS* */
+    emit(u, 0x38000000 | ((uint32_t)size << 30) | (opc << 22) |
+            ((off & 0x1ff) << 12) | (base << 5) | rt);
     return true;
+}
+
+/* The stores of IN need no order, by its image's metadata (x-tso-volmeta). */
+static bool store_plain(const XtdInsn *in)
+{
+    return tcg_store_unordered && tcg_store_unordered(in->pc);
 }
 
 static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
 {
     int base, off;
-    bool ordered;
+    bool ordered, plain = store_plain(in);
 
-    if (!address_s(u, in, &base, &off, &ordered, size, false)) {
+    if (!address_s(u, in, &base, &off, &ordered, size, plain)) {
         return NO(u);
     }
+    ordered &= !plain;
     record(u);
-    if (!ordered) {
-        emit(u, ldst(size, false, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, false, rt, base, off));
-    } else {
-        emit(u, a64_stlr(size, rt, base));
+    emit(u, ordered ? ordered_ldst(size, false, rt, base, off)
+                    : ldst(size, false, rt, base, off));
+    return true;
+}
+
+/* See direct.h. */
+uint64_t xtd_wc_table[XTD_WC_SLOTS];
+int (*xtd_store_wc)(vaddr pc);
+
+/*
+ * RT to the address in BASE: plain if xtd_wc_table has its page, else as an
+ * ordered store, or with WC XTD_WC_UNALIGNED behind a barrier.  x12 and x13
+ * are temporaries.
+ */
+static void store_lookup(XtdUnit *u, int wc, int size, int rt, int base)
+{
+    int miss, done;
+
+    QEMU_BUILD_BUG_ON(XTD_WC_SLOTS & (XTD_WC_SLOTS - 1));
+    /* UBFX */
+    emit(u, a64_bitfield(2, true, XTD_T2, base, XTD_WC_SHIFT,
+                         XTD_WC_SHIFT + ctz32(XTD_WC_SLOTS) - 1));
+    add_fix(u, 3, -1, -1, add_host_lit(u, xtd_wc_table));
+    emit(u, a64_ldr_lit(XTD_T3, 0));
+    emit(u, a64_ldst_rr(3, true, XTD_T3, XTD_T3, XTD_T2, true));
+    /* EOR with the address, LSR #XTD_WC_SHIFT: 0 if it is there */
+    emit(u, a64_logic_rs(2, true, XTD_T3, XTD_T3, base, 1,
+                         XTD_WC_SHIFT));
+    miss = u->nc;
+    emit(u, a64_cb(true, true, XTD_T3, 0));
+    record(u);
+    emit(u, ldst(size, false, rt, base, 0));
+    done = u->nc;
+    emit(u, a64_b(0));
+    if (!u->overflow) {
+        u->code[miss] = a64_cb(true, true, XTD_T3, 4 * (u->nc - miss));
     }
+    if (wc == XTD_WC_UNALIGNED) {
+        order_barrier(u, 0xd5033bbf);           /* DMB ISH */
+    }
+    record(u);
+    emit(u, wc == XTD_WC_UNALIGNED ? ldst(size, false, rt, base, 0)
+                                   : ordered_ldst(size, false, rt, base, 0));
+    if (!u->overflow) {
+        u->code[done] = a64_b(4 * (u->nc - done));
+    }
+}
+
+/*
+ * A MOV's store.  One that may go to write-combining memory
+ * (xtd_store_wc): a plain store if the table has its address, else the
+ * ordered one.  An address with an offset goes to x7, which units leave
+ * free; x12 and x13 are temporaries, and the flags stay.
+ */
+static bool store_mov(XtdUnit *u, const XtdInsn *in, int size, int rt)
+{
+    int base, off, wc;
+    bool ordered;
+
+    if (!xtd_store_wc || u->c32 || tcg_tso_mode != TCG_TSO_ACQREL ||
+        store_plain(in)) {
+        return store(u, in, size, rt);
+    }
+    wc = xtd_store_wc(in->pc);
+    if (wc == XTD_WC_NOT) {
+        return store(u, in, size, rt);
+    }
+    if (!address(u, in, &base, &off, &ordered)) {
+        return NO(u);
+    }
+    if (!ordered || off <= -4096 || off >= 4096) {
+        record(u);
+        emit(u, ordered ? ordered_ldst(size, false, rt, base, off)
+                        : ldst(size, false, rt, base, off));
+        return true;
+    }
+    if (off) {
+        emit(u, a64_addsub_i(off < 0 ? 2 : 0, true, XTD_ADDR, base,
+                             off < 0 ? -off : off, false));
+        base = XTD_ADDR;
+    }
+    store_lookup(u, wc, size, rt, base);
     return true;
 }
 
@@ -3550,7 +4128,6 @@ static bool store(XtdUnit *u, const XtdInsn *in, int size, int rt)
  * which units leave free.  Under a record, as a load: a fault there (one
  * crossing 16 bytes included) leaves with nothing written.
  */
-#define XTD_ADDR 7
 static bool atomic_address(XtdUnit *u, const XtdInsn *in, int *base)
 {
     int off;
@@ -4081,7 +4658,7 @@ static bool writes_rsp(const XtdInsn *in)
 {
     switch (in->op) {
     case XTD_PUSH: case XTD_POP: case XTD_CALL: case XTD_CALLM: case XTD_RET:
-    case XTD_LEAVE:
+    case XTD_LEAVE: case XTD_PUSHF: case XTD_POPF:
         return true;
     default:
         return false;
@@ -4863,6 +5440,58 @@ static bool lower_int(XtdUnit *u, XtdInsn *in)
     return true;
 }
 
+/*
+ * RDTSC as TCG's inline form (gen_tsc_counter): the host's counter scaled to
+ * the guest's TSC, no less than one above the vCPU's last read, which it
+ * then is; rDX:rAX its halves, the flags kept.  Right after LFENCE or MFENCE
+ * the counter isn't read before earlier instructions complete.
+ */
+static bool lower_rdtsc(XtdUnit *u, XtdInsn *in)
+{
+    uint32_t last = offsetof(CPUX86State, tsc_counter_last);
+
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, tsc_counter_last) % 8 ||
+                      offsetof(CPUX86State, tsc_counter_last) >= 4096 * 8);
+    if (!tcg_tsc_counter) {
+        return NO(u);
+    }
+    if (in > u->insn && in[-1].pc + in[-1].len == in->pc &&
+        (in[-1].op == XTD_LFENCE || in[-1].op == XTD_MFENCE)) {
+        emit(u, 0xd5033fdf);                    /* ISB */
+    }
+    emit(u, a64_mrs_cntvct(XTD_T1));
+    if (host_counter_shift || host_counter_mult != 1) {
+        movi(u, XTD_T2, host_counter_mult);
+        if (host_counter_shift) {
+            emit(u, a64_umulh(XTD_T3, XTD_T1, XTD_T2));
+        }
+        emit(u, a64_madd(true, XTD_T1, XTD_T1, XTD_T2, A64_ZR));
+        if (host_counter_shift) {
+            emit(u, a64_lsr_i(true, XTD_T1, XTD_T1, host_counter_shift));
+            emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T3, A64_LSL,
+                                 64 - host_counter_shift));
+        }
+    }
+    /*
+     * The greater of it and the last plus one, without the flags.  Both are
+     * counts since the host started, far below 2^63, so the difference's
+     * sign tells which.
+     */
+    emit(u, a64_ldst_u(3, true, XTD_T2, XTD_ENV, last));
+    emit(u, a64_addsub_i(0, true, XTD_T2, XTD_T2, 1, false));
+    if ((cpuinfo & CPUINFO_CSSC) && !dt_off("cssc")) {
+        emit(u, a64_umax(XTD_T1, XTD_T1, XTD_T2));
+    } else {
+        emit(u, a64_addsub_r(2, true, XTD_T3, XTD_T1, XTD_T2, A64_LSL, 0));
+        emit(u, a64_logic_rs(0, true, XTD_T3, XTD_T3, XTD_T3, A64_ASR, 63));
+        emit(u, a64_addsub_r(2, true, XTD_T1, XTD_T1, XTD_T3, A64_LSL, 0));
+    }
+    emit(u, a64_ldst_u(3, false, XTD_T1, XTD_ENV, last));
+    emit(u, a64_mov_r(false, xtd_gpr[R_EAX], XTD_T1));
+    emit(u, a64_lsr_i(true, xtd_gpr[R_EDX], XTD_T1, 32));
+    return true;
+}
+
 /* ADD/SUB/CMP and the logic group. */
 static bool lower_alu(XtdUnit *u, XtdInsn *in, int i)
 {
@@ -5104,7 +5733,7 @@ static bool lower_mov(XtdUnit *u, XtdInsn *in)
                 src = XTD_T1;
             }
         }
-        return store(u, in, d->ot, src);
+        return store_mov(u, in, d->ot, src);
     }
     r = greg(u, in, d->n, d->ot);
     if (r < 0) {
@@ -5202,6 +5831,34 @@ static void lea32(XtdUnit *u, const XtdInsn *in, int r)
     }
 }
 
+/*
+ * LEA of a 16-bit register: the sum's low 16 bits, whatever the address's
+ * width.  A constant that moves with its image is TCG's.
+ */
+static bool lea16(XtdUnit *u, const XtdInsn *in)
+{
+    const AddressParts *m = &in->d.mem;
+    int a = A64_ZR;
+
+    if (m->base == -2 || in->disp_mv || dt_off("lea16")) {
+        return NO(u);
+    }
+    if ((uint16_t)m->disp || (m->base < 0 && m->index < 0)) {
+        movi(u, XTD_T2, (uint16_t)m->disp);
+        a = XTD_T2;
+    }
+    if (m->base >= 0) {
+        emit(u, a64_addsub_r(0, false, XTD_T2, xtd_gpr[m->base], a, A64_LSL,
+                             0));
+        a = XTD_T2;
+    }
+    if (m->index >= 0) {
+        emit(u, a64_addsub_r(0, false, XTD_T2, a, xtd_gpr[m->index], A64_LSL,
+                             m->scale));
+    }
+    return write_reg(u, in, in->d.op[0].n, MO_16, XTD_T2);
+}
+
 static bool lower_lea(XtdUnit *u, XtdInsn *in)
 {
     const AddressParts *m = &in->d.mem;
@@ -5219,9 +5876,12 @@ static bool lower_lea(XtdUnit *u, XtdInsn *in)
      * whose base address() would add, which LEA doesn't (32-bit code's
      * address32 leaves a LEA's segment out).
      */
-    if (r < 0 || in->d.op[0].ot < MO_32 || in->ds.aflag == MO_16 ||
+    if (r < 0 || in->ds.aflag == MO_16 ||
         (in->ds.override >= 0 && !u->c32)) {
         return NO(u);
+    }
+    if (in->d.op[0].ot < MO_32) {
+        return lea16(u, in);
     }
     if (m->base >= 0 && m->index >= 0 && m->disp == 0) {
         emit(u, a64_addsub_r(0, ot == MO_64, r, xtd_gpr[m->base],
@@ -5643,7 +6303,7 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
     }
     if (bt) {
         record(u);
-        emit(u, a64_ldapr(ot, XTD_T3, base));
+        emit(u, ordered_ldst(ot, true, XTD_T3, base, 0));
     } else {
         if (bimm) {
             emit(u, a64_movw(2, sf, XTD_T2, 1u << (bit & 15), bit >> 4));
@@ -5655,12 +6315,12 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
         if (in->ds.prefix & PREFIX_LOCK) {
             emit(u, a64_ldopal(ot, lse[in->op], XTD_T2, XTD_T3, base));
         } else {
-            emit(u, a64_ldapr(ot, XTD_T3, base));
+            emit(u, ordered_ldst(ot, true, XTD_T3, base, 0));
             emit(u, in->op == XTD_BTR
                     ? a64_bic(sf, XTD_T2, XTD_T3, XTD_T2)
                     : a64_logic_r(lop, sf, XTD_T2, XTD_T3, XTD_T2));
             record(u);
-            emit(u, a64_stlr(ot, XTD_T2, base));
+            emit(u, ordered_ldst(ot, false, XTD_T2, base, 0));
         }
     }
     if (in->flive & F_C) {
@@ -5906,8 +6566,9 @@ static bool lower_adc(XtdUnit *u, XtdInsn *in)
 }
 
 /*
- * ROL/ROR of an 8- or 16-bit register by an immediate, as TCG does it: the
- * value replicated to 32 bits and rotated there; CF and OF as lower_rot's.
+ * ROL/ROR of an 8- or 16-bit operand, as TCG does it: the value replicated
+ * to 32 bits and rotated there; CF and OF as lower_rot's, by CL past a CBZ
+ * on the masked count, in the carry's polarity there.
  */
 static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
 {
@@ -5915,16 +6576,17 @@ static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
     unsigned w = 8 << ot;
     unsigned cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
                    : in->d.immediate & 31;
-    bool rol = in->op == XTD_ROL;
+    bool var = in->d.op[2].unit == X86_OP_INT, pol = u->c_normal;
+    bool rol = in->op == XTD_ROL, mem = in->d.op[0].has_ea;
     uint8_t live = in->flive & in->fdef;
-    int r;
+    int r, cx = xtd_gpr[R_ECX], skip = -1;
     uint32_t enc = 0;
 
-    if (cnt == 0) {
-        return true;
-    }
     if (!rmw_src(u, in, ot, &r)) {
         return false;
+    }
+    if (cnt == 0 && !var) {
+        return !mem || store(u, in, ot, r);
     }
     if (r != XTD_T1) {
         a64_limm(w == 8 ? 0xff : 0xffff, false, &enc);
@@ -5934,24 +6596,49 @@ static bool lower_rot_narrow(XtdUnit *u, XtdInsn *in)
     if (w == 8) {
         emit(u, a64_logic_rs(1, false, XTD_T1, XTD_T1, XTD_T1, A64_LSL, 16));
     }
-    emit(u, a64_ror_i(false, XTD_T2, XTD_T1, rol ? (32 - cnt) & 31 : cnt));
+    if (var) {
+        if (rol) {
+            emit(u, a64_addsub_r(2, false, XTD_T3, A64_ZR, cx, A64_LSL, 0));
+        }
+        emit(u, a64_rorv(false, XTD_T2, XTD_T1, rol ? XTD_T3 : cx));
+    } else {
+        emit(u, a64_ror_i(false, XTD_T2, XTD_T1,
+                          rol ? (32 - cnt) & 31 : cnt));
+    }
+    if (mem && !store(u, in, ot, XTD_T2)) {
+        return false;
+    }
+    if (var && (live & (F_C | F_O))) {
+        a64_limm(31, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
+        skip = u->nc;
+        emit(u, a64_cb(false, false, XTD_T3, 0));
+    }
     if (live & F_C) {
         emit(u, a64_rmif(XTD_T2, rol ? 63 : 30, 2));
-        u->c_normal = true;
+        if (var && !pol) {
+            cfinv(u, CF_SHIFT);
+        }
+        u->c_normal = var ? pol : true;
     }
     if (live & F_O) {
         emit(u, a64_logic_r(2, false, XTD_T3, XTD_T1, XTD_T2));
         emit(u, a64_rmif(XTD_T3, w - 1, 1));
     }
-    return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
+    if (skip >= 0) {
+        u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
+    }
+    return mem || write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
 }
 
 /*
- * ROL/ROR, 32 and 64 bits, of a register: the result into T2, then CF and
- * OF by RMIF as TCG computes them for any nonzero count (CF ROL's bit 0 or
- * ROR's MSB, OF the MSB of the source XOR the result); SF, ZF, PF and AF
- * kept.  By CL, a zero count changes no flag: they are computed past a CBZ
- * on the masked count, in the carry's polarity there.
+ * ROL/ROR, 32 and 64 bits: the result into T2, then CF and OF by RMIF as
+ * TCG computes them for any nonzero count (CF ROL's bit 0 or ROR's MSB, OF
+ * the MSB of the source XOR the result); SF, ZF, PF and AF kept.  By CL, a
+ * zero count changes no flag: they are computed past a CBZ on the masked
+ * count, in the carry's polarity there.  A memory operand's result is
+ * stored before any flag is written, as lower_incdec's; by a zero count too,
+ * as x86 does.
  */
 static bool lower_rot(XtdUnit *u, XtdInsn *in)
 {
@@ -5962,31 +6649,38 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
     unsigned cnt = in->d.op[2].unit == X86_OP_SKIP ? 1
                    : in->d.immediate & (w - 1);
     uint8_t live = in->flive & in->fdef;
-    bool pol = u->c_normal;
+    bool pol = u->c_normal, mem = in->d.op[0].has_ea;
     int r, res, cx = xtd_gpr[R_ECX], skip = -1;
 
-    if (ot < MO_32 && !var && !in->d.op[0].has_ea) {
-        return lower_rot_narrow(u, in);
-    }
-    if (in->d.op[0].has_ea || ot < MO_32 ||
-        (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8))) {
+    if (mem && dt_off("rotmem")) {
         return NO(u);
     }
-    r = greg(u, in, in->d.op[0].n, ot);
+    if (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8)) {
+        return NO(u);
+    }
+    if (ot < MO_32) {
+        return var && dt_off("nrcl") ? NO(u) : lower_rot_narrow(u, in);
+    }
+    if (!rmw_src(u, in, ot, &r)) {
+        return false;
+    }
     /* OF compares the result with the source; else into the register. */
-    res = (live & F_O) || dt_off("shreg") ? XTD_T2 : r;
+    res = (live & F_O) || mem || dt_off("shreg") ? XTD_T2 : r;
     if (var && rol) {
-        emit(u, a64_addsub_r(2, false, XTD_T1, A64_ZR, cx, A64_LSL, 0));
-        emit(u, a64_rorv(sf, res, r, XTD_T1));
+        emit(u, a64_addsub_r(2, false, XTD_T3, A64_ZR, cx, A64_LSL, 0));
+        emit(u, a64_rorv(sf, res, r, XTD_T3));
     } else if (var) {
         emit(u, a64_rorv(sf, res, r, cx));
     } else if (cnt == 0) {
-        if (!sf) {
+        if (!sf && !mem) {
             emit(u, a64_mov_r(false, r, r));
         }
-        return true;
+        return !mem || store(u, in, ot, r);
     } else {
         emit(u, a64_ror_i(sf, res, r, rol ? w - cnt : cnt));
+    }
+    if (mem && !store(u, in, ot, XTD_T2)) {
+        return false;
     }
     if (live & (F_C | F_O)) {
         if (var) {
@@ -6014,7 +6708,7 @@ static bool lower_rot(XtdUnit *u, XtdInsn *in)
             u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
         }
     }
-    if (res != r) {
+    if (res != r && !mem) {
         emit(u, a64_mov_r(sf, r, XTD_T2));
     }
     return true;
@@ -6057,6 +6751,156 @@ static bool lower_rc1(XtdUnit *u, XtdInsn *in)
         emit(u, a64_rmif(XTD_T3, w - 1, 1));
     }
     emit(u, a64_mov_r(sf, r, XTD_T2));
+    return true;
+}
+
+/*
+ * RCL/RCR of an 8- or 16-bit register by CNT or CL (VAR): CF above the
+ * operand, and the W + 1 bits repeated often enough in 64 for any count to
+ * leave them whole after one shift right.  CF is the result's bit W; OF the
+ * change of the operand's top bit, as TCG computes it for any count, not
+ * by a multiple of W + 1, which changes nothing.
+ */
+static bool lower_rc_narrow(XtdUnit *u, XtdInsn *in, unsigned cnt, bool var)
+{
+    MemOp ot = in->d.op[0].ot;
+    unsigned w = 8 << ot, all = ot == MO_8 ? 36 : 34;
+    bool left = in->op == XTD_RCL;
+    uint8_t live = in->flive & in->fdef;
+    int r, cx = xtd_gpr[R_ECX], skip;
+    uint32_t enc = 0;
+
+    if (!rmw_src(u, in, ot, &r)) {
+        return false;
+    }
+    if (r != XTD_T1) {
+        emit(u, a64_bitfield(2, false, XTD_T1, r, 0, w - 1));
+    }
+    emit(u, a64_csinc(false, XTD_T2, A64_ZR, A64_ZR,
+                      u->c_normal ? A64_LO : A64_HS));
+    emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T2, A64_LSL, w));
+    emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T1, A64_LSL, w + 1));
+    if (ot == MO_8) {
+        emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T1, A64_LSL, 18));
+    }
+    emit(u, a64_logic_rs(1, true, XTD_T1, XTD_T1, XTD_T1, A64_LSL, w + 1));
+    if (var) {
+        a64_limm(31, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
+        if (left) {
+            movi(u, XTD_T2, all);
+            emit(u, a64_addsub_r(2, false, XTD_T3, XTD_T2, XTD_T3, A64_LSL,
+                                 0));
+        }
+        emit(u, a64_shiftv(1, true, XTD_T2, XTD_T1, XTD_T3));
+    } else {
+        emit(u, a64_lsr_i(true, XTD_T2, XTD_T1, left ? all - cnt : cnt));
+    }
+    if (live & F_C) {
+        emit(u, a64_rmif(XTD_T2, w - 1, 2));
+        u->c_normal = true;
+    }
+    if (live & F_O) {
+        skip = -1;
+        emit(u, a64_logic_r(2, false, XTD_T1, XTD_T1, XTD_T2));
+        if (var) {
+            /* Bit N set: a count of N changes nothing. */
+            movi(u, XTD_T3, ot == MO_8 ? 0x08040201 : 0x00020001);
+            emit(u, a64_shiftv(1, false, XTD_T3, XTD_T3, cx));
+            skip = u->nc;
+            emit(u, 0);
+        }
+        emit(u, a64_rmif(XTD_T1, w - 1, 1));
+        if (skip >= 0) {
+            u->code[skip] = a64_tb(true, XTD_T3, 0, 4 * (u->nc - skip));
+        }
+    }
+    return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
+}
+
+/*
+ * RCL/RCR of a register, any width, by any count: 32 and 64 bits from two
+ * parts, the operand shifted by the count, and the operand and CF next to
+ * it shifted the other way by the width less the count.  CF is the last bit
+ * shifted out, OF as lower_rc_narrow's; by CL all of it past a CBZ on the
+ * masked count, in the carry's polarity there.
+ */
+static bool lower_rc(XtdUnit *u, XtdInsn *in)
+{
+    MemOp ot = in->d.op[0].ot;
+    bool sf = ot == MO_64, left = in->op == XTD_RCL;
+    bool var = in->d.op[2].unit == X86_OP_INT, pol = u->c_normal;
+    unsigned w = 8 << ot, cnt = rc_count(in);
+    uint8_t live = in->flive & in->fdef;
+    int r, cx = xtd_gpr[R_ECX], skip = -1;
+    uint32_t enc = 0;
+
+    if (ot >= MO_32 && in->d.op[2].unit == X86_OP_SKIP) {
+        return lower_rc1(u, in);
+    }
+    if (in->d.op[0].has_ea || dt_off("rcany") ||
+        (var && (in->d.op[2].n != R_ECX || in->d.op[2].ot != MO_8))) {
+        return NO(u);
+    }
+    if (ot < MO_32) {
+        return !var && !cnt ? true : lower_rc_narrow(u, in, cnt, var);
+    }
+    r = greg(u, in, in->d.op[0].n, ot);
+    if (!sf && (var || !cnt)) {
+        /* A 32-bit result is zero-extended, one by a zero count too. */
+        emit(u, a64_mov_r(false, r, r));
+    }
+    if (!var && !cnt) {
+        return true;
+    }
+    if (var) {
+        a64_limm(w - 1, false, &enc);
+        emit(u, a64_logic_i(0, false, XTD_T3, cx, enc));
+        skip = u->nc;
+        emit(u, a64_cb(false, false, XTD_T3, 0));
+    }
+    /* The operand and CF: CF below it for RCR, above it for RCL. */
+    emit(u, a64_csinc(sf, XTD_T1, A64_ZR, A64_ZR,
+                      u->c_normal ? A64_LO : A64_HS));
+    if (left) {
+        emit(u, a64_extr(sf, XTD_T1, XTD_T1, r, 1));
+    } else {
+        emit(u, a64_logic_rs(1, sf, XTD_T1, XTD_T1, r, A64_LSL, 1));
+    }
+    if (var) {
+        emit(u, a64_addsub_r(2, false, XTD_T2, A64_ZR, XTD_T3, A64_LSL, 0));
+        emit(u, a64_shiftv(left ? 1 : 0, sf, XTD_T1, XTD_T1, XTD_T2));
+        emit(u, a64_shiftv(left ? 0 : 1, sf, XTD_T2, r, XTD_T3));
+        emit(u, a64_logic_r(1, sf, XTD_T2, XTD_T1, XTD_T2));
+    } else {
+        emit(u, left ? a64_lsr_i(sf, XTD_T1, XTD_T1, w - cnt)
+                     : a64_lsl_i(sf, XTD_T1, XTD_T1, w - cnt));
+        emit(u, a64_logic_rs(1, sf, XTD_T2, XTD_T1, r,
+                             left ? A64_LSL : A64_LSR, cnt));
+    }
+    if (live & F_C) {
+        if (var) {
+            emit(u, left ? a64_addsub_r(2, false, XTD_T3, A64_ZR, XTD_T3,
+                                        A64_LSL, 0)
+                         : a64_addsub_i(2, false, XTD_T3, XTD_T3, 1, false));
+            emit(u, a64_shiftv(1, sf, XTD_T3, r, XTD_T3));
+            emit(u, a64_rmif(XTD_T3, 63, 2));
+            if (!pol) {
+                cfinv(u, CF_SHIFT);
+            }
+        } else {
+            emit(u, a64_rmif(r, ((left ? w - cnt : cnt - 1) - 1) & 63, 2));
+        }
+        u->c_normal = var ? pol : true;
+    }
+    if (live & F_O) {
+        emit(u, a64_logic_r(2, sf, XTD_T1, r, XTD_T2));
+        emit(u, a64_rmif(XTD_T1, w - 1, 1));
+    }
+    emit(u, a64_mov_r(sf, r, XTD_T2));
+    if (skip >= 0) {
+        u->code[skip] = a64_cb(false, false, XTD_T3, 4 * (u->nc - skip));
+    }
     return true;
 }
 
@@ -6807,14 +7651,12 @@ static void x87_fdp_done(XtdUnit *u, const XtdInsn *in)
 static void x87_ldst(XtdUnit *u, int size, bool ld, int rt, int base, int off,
                      bool ordered)
 {
-    record(u);
-    if (!ordered) {
-        emit(u, ldst(size, ld, rt, base, off));
-    } else if (off) {
-        emit(u, a64_ldapur(size, ld, rt, base, off));
-    } else {
-        emit(u, ld ? a64_ldapr(size, rt, base) : a64_stlr(size, rt, base));
+    if (ordered && ld) {
+        base = ldapr_base(u, rt, base, &off);
     }
+    record(u);
+    emit(u, ordered ? ordered_ldst(size, ld, rt, base, off)
+                    : ldst(size, ld, rt, base, off));
 }
 
 /*
@@ -6829,17 +7671,22 @@ static bool x87_access(XtdUnit *u, const XtdInsn *in, int size, bool ld,
 {
     int seg = in->ds.override >= 0 ? in->ds.override : in->d.mem.def_seg;
     int base, off;
-    bool ordered;
+    bool ordered, plain = !ld && store_plain(in);
 
     if (seg == R_FS || seg == R_GS ||
-        !address_s(u, in, &base, &off, &ordered, sx ? -1 : size, false)) {
+        !address_s(u, in, &base, &off, &ordered, sx ? -1 : size, plain)) {
         return NO(u);
     }
+    ordered &= !plain;
     if (sx) {
-        /* LDURSH / LDAPURSH (FEAT_LRCPC2) into W */
-        record(u);
-        emit(u, (ordered ? 0x19000000 : 0x38000000) | (1u << 30) |
-                (3u << 22) | ((off & 0x1ff) << 12) | (base << 5) | XTD_T2);
+        if (ordered && tcg_tso_mode != TCG_TSO_NONE) {
+            load_sx_ordered(u, MO_16, XTD_T2, false, base, off);
+        } else {
+            /* LDURSH into W */
+            record(u);
+            emit(u, 0x38000000 | (1u << 30) | (3u << 22) |
+                    ((off & 0x1ff) << 12) | (base << 5) | XTD_T2);
+        }
     } else {
         x87_ldst(u, size, ld, XTD_T2, base, off, ordered);
     }
@@ -6864,6 +7711,7 @@ static bool x87_access80(XtdUnit *u, const XtdInsn *in, bool ld)
         !address_s(u, in, &base, &off, &ordered, -1, false)) {
         return NO(u);
     }
+    ordered &= ld || !store_plain(in);
     if (off + 8 > 255 || !ld) {
         /* The whole address in x10, which no later access finds. */
         emit(u, a64_addsub_i(off < 0 ? 2 : 0, true, XTD_T0, base,
@@ -7542,19 +8390,16 @@ static bool lahf_ok(const XtdUnit *u)
 }
 
 /*
- * LAHF: AH = SF:ZF:0:AF:0:PF:1:CF, from NZCV (the carry in
+ * EFLAGS' low byte into T0, SF:ZF:0:AF:0:PF:1:CF, from NZCV (the carry in
  * its current polarity), PF's source and AF's (PF the even parity of x9's
- * low byte, AF bit 4 of x24 ^ x9), any recipe materialized first;
- * the flags unchanged, EAX's other bits kept.
+ * low byte, AF bit 4 of x24 ^ x9), any recipe materialized first.  T1 to T3
+ * are written; the flags are not.
  */
-static bool lower_lahf(XtdUnit *u, XtdInsn *in)
+static void eflags_low(XtdUnit *u)
 {
     uint32_t c0, c6, c10;
     int odd;
 
-    if (!lahf_ok(u) || dt_off("lahf")) {
-        return NO(u);
-    }
     a64_limm(0xc0, false, &c0);
     a64_limm(6, false, &c6);
     a64_limm(0x10, false, &c10);
@@ -7571,29 +8416,31 @@ static bool lower_lahf(XtdUnit *u, XtdInsn *in)
     emit(u, a64_logic_r(2, false, XTD_T3, XTD_AF, XTD_PF));
     emit(u, a64_logic_i(0, false, XTD_T3, XTD_T3, c10));       /* AF */
     emit(u, a64_logic_r(1, false, XTD_T0, XTD_T0, XTD_T3));
+}
+
+/* LAHF: AH the flags' low byte; the flags unchanged, EAX's other bits kept. */
+static bool lower_lahf(XtdUnit *u, XtdInsn *in)
+{
+    if (!lahf_ok(u) || dt_off("lahf")) {
+        return NO(u);
+    }
+    eflags_low(u);
     emit(u, a64_bitfield(1, !u->c32, xtd_gpr[R_EAX], XTD_T0,
                          u->c32 ? 24 : 56, 7));
     return true;
 }
 
 /*
- * SAHF: SF, ZF and CF from AH into NZCV (the carry
- * normal), OF kept; PF's and AF's sources as an import makes them (x9 =
- * PF ? 0 : 1, x24 = (AF << 4) ^ x9).  The flags dead after it aren't
- * written.
+ * The flags L from their places in T0's low byte: SF, ZF and CF into NZCV
+ * (the carry normal), PF's and AF's sources as an import makes them (x9 =
+ * PF ? 0 : 1, x24 = (AF << 4) ^ x9).
  */
-static bool lower_sahf(XtdUnit *u, XtdInsn *in)
+static void eflags_from_low(XtdUnit *u, uint8_t l)
 {
-    uint8_t l = in->flive;
     uint32_t one, c10;
 
-    if (!lahf_ok(u) || dt_off("lahf")) {
-        return NO(u);
-    }
     a64_limm(1, false, &one);
     a64_limm(0x10, false, &c10);
-    materialize(u);
-    emit(u, a64_bitfield(2, false, XTD_T0, xtd_gpr[R_EAX], 8, 15));
     if (l & (F_S | F_Z)) {
         emit(u, a64_rmif(XTD_T0, 4, (l & F_S ? 8 : 0) | (l & F_Z ? 4 : 0)));
     }
@@ -7609,6 +8456,118 @@ static bool lower_sahf(XtdUnit *u, XtdInsn *in)
         emit(u, a64_logic_i(0, false, XTD_AF, XTD_T0, c10));
         emit(u, a64_logic_r(2, false, XTD_AF, XTD_AF, XTD_PF));
     }
+}
+
+/* SAHF: the flags but OF from AH; those dead after it aren't written. */
+static bool lower_sahf(XtdUnit *u, XtdInsn *in)
+{
+    if (!lahf_ok(u) || dt_off("lahf")) {
+        return NO(u);
+    }
+    materialize(u);
+    emit(u, a64_bitfield(2, false, XTD_T0, xtd_gpr[R_EAX], 8, 15));
+    eflags_from_low(u, in->flive);
+    return true;
+}
+
+#define XTD_LONG_SIZE   (TARGET_LONG_BITS == 64 ? MO_64 : MO_32)
+
+/* Load or store env->eflags, from or to T1. */
+static void eflags_ldst(XtdUnit *u, bool load)
+{
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eflags) % sizeof(target_ulong) ||
+                      offsetof(CPUX86State, eflags) >=
+                      4096 * sizeof(target_ulong));
+    emit(u, a64_ldst_u(XTD_LONG_SIZE, load, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, eflags)));
+}
+
+/*
+ * CLD and STD.  DF has two places while a unit runs, which agree: env->df,
+ * 1 or -1, and its bit in env->eflags, which is EFLAGS as a whole between
+ * units (the arithmetic flags there are stale inside one).
+ */
+static bool lower_df(XtdUnit *u, XtdInsn *in)
+{
+    uint32_t enc = 0;
+
+    if (dt_off("pushf")) {
+        return NO(u);
+    }
+    eflags_ldst(u, true);
+    a64_limm(in->op == XTD_CLD ? ~(uint32_t)DF_MASK : DF_MASK, false, &enc);
+    emit(u, a64_logic_i(in->op == XTD_CLD ? 0 : 1, false, XTD_T1, XTD_T1,
+                        enc));
+    eflags_ldst(u, false);
+    movi(u, XTD_T1, in->op == XTD_CLD ? 1 : UINT32_MAX);
+    emit(u, a64_ldst_u(2, false, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, df)));
+    return true;
+}
+
+/*
+ * PUSHF: the arithmetic flags, and the rest from env->eflags without VM and
+ * RF, as TCG's helper has it; the flags unchanged.
+ */
+static bool lower_pushf(XtdUnit *u, XtdInsn *in)
+{
+    int size = u->c32 ? MO_32 : MO_64;
+
+    if ((in->ds.prefix & PREFIX_DATA) || dt_off("pushf") ||
+        (u->hflags & VM_MASK)) {
+        return NO(u);
+    }
+    eflags_low(u);
+    emit(u, a64_csinc(false, XTD_T1, A64_ZR, A64_ZR, A64_VC));  /* OF */
+    emit(u, a64_logic_rs(1, false, XTD_T0, XTD_T0, XTD_T1, A64_LSL, 11));
+    eflags_ldst(u, true);
+    movi(u, XTD_T2, CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C | VM_MASK |
+                    RF_MASK);
+    emit(u, a64_bic(false, XTD_T1, XTD_T1, XTD_T2));
+    emit(u, a64_logic_r(1, false, XTD_T0, XTD_T0, XTD_T1));
+    record(u);
+    emit(u, a64_ldur(size, false, XTD_T0, XTD_RSP, -(1 << size)));
+    emit(u, a64_addsub_i(2, !u->c32, XTD_RSP, XTD_RSP, 1 << size, false));
+    return true;
+}
+
+/*
+ * POPF at CPL 3 with IOPL below it: the arithmetic flags and DF.  A value
+ * that changes another flag it may (TF, NT, AC, ID) leaves for TCG to run
+ * the instruction (XTD_RIP_TCG); the rest of it is ignored, as x86 does.
+ */
+static bool lower_popf(XtdUnit *u, XtdInsn *in)
+{
+    int size = u->c32 ? MO_32 : MO_64;
+    uint32_t enc = 0;
+
+    if ((in->ds.prefix & PREFIX_DATA) || dt_off("pushf") ||
+        (u->hflags & VM_MASK) || (u->hflags & HF_CPL_MASK) != 3 ||
+        (u->hflags & IOPL_MASK) == IOPL_MASK) {
+        return NO(u);
+    }
+    materialize(u);
+    record(u);
+    emit(u, a64_ldst_u(size, true, XTD_T0, XTD_RSP, 0));
+    eflags_ldst(u, true);
+    emit(u, a64_logic_r(2, false, XTD_T3, XTD_T1, XTD_T0));
+    movi(u, XTD_T2, TF_MASK | NT_MASK | AC_MASK | ID_MASK);
+    emit(u, a64_logic_r(0, false, XTD_T3, XTD_T3, XTD_T2));
+    self_exit(u, in, 1, a64_cb(true, false, XTD_T3, 0));
+    /* DF, in both places (lower_df); env->df is 0 or -1, then 1 or -1. */
+    emit(u, a64_bitfield(2, false, XTD_T3, XTD_T0, 10, 10));
+    emit(u, a64_bitfield(1, false, XTD_T1, XTD_T3, 22, 0));
+    eflags_ldst(u, false);
+    emit(u, a64_bitfield(0, false, XTD_T1, XTD_T0, 10, 10));
+    a64_limm(1, false, &enc);
+    emit(u, a64_logic_i(1, false, XTD_T1, XTD_T1, enc));
+    emit(u, a64_ldst_u(2, false, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, df)));
+    if (in->flive & F_O) {
+        emit(u, a64_rmif(XTD_T0, 11, 1));
+    }
+    eflags_from_low(u, in->flive);
+    emit(u, a64_addsub_i(0, !u->c32, XTD_RSP, XTD_RSP, 1 << size, false));
     return true;
 }
 
@@ -7916,6 +8875,53 @@ static void mxcsr_modes(XtdUnit *u, int rnd, int ftz, int daz)
 }
 
 /*
+ * The bulk of a REP STOS, RCX not 0: 64 bytes at a time while as many are
+ * left.
+ *   lsr x12, x0, #(6 - size); cbz x12, elements
+ *   dup v16, rAX
+ *   bulk: ldr w11, [x28, #poll]; tbnz w11, #31, out
+ *         stp q16, q16, [x26]; stp q16, q16, [x26, #32]
+ *         add x26, x26, #64; sub x0, x0, #(64 >> size)
+ *         lsr x12, x0, #(6 - size); cbnz x12, bulk
+ *   out: cbz x0, <done, returned>
+ *   elements:
+ * A poll that fires leaves by the elements' own.  A chunk that faults has
+ * changed no register: TCG runs the instruction from there, element by
+ * element where it must (XTD_REC_REPLAY).
+ */
+#define XTD_STOS_BULK_LOG 6
+
+static int stos_bulk(XtdUnit *u, int size)
+{
+    int cx = xtd_gpr[R_ECX], di = xtd_gpr[R_EDI], few, top, poll, done;
+    bool sf = !u->c32;
+
+    emit(u, a64_lsr_i(sf, XTD_T2, cx, XTD_STOS_BULK_LOG - size));
+    few = u->nc;
+    emit(u, 0);
+    emit(u, a64_dupg(size, XTD_VT0, xtd_gpr[R_EAX]));
+    top = u->nc;
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                     (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                           sizeof(CPUState))));
+    poll = u->nc;
+    emit(u, 0);
+    for (int off = 0; off < 64; off += 32) {
+        record_replay(u);
+        emit(u, a64_stp_q(XTD_VT0, XTD_VT0, di, off));
+    }
+    emit(u, a64_addsub_i(0, sf, di, di, 64, false));
+    emit(u, a64_addsub_i(2, sf, cx, cx, 64 >> size, false));
+    emit(u, a64_lsr_i(sf, XTD_T2, cx, XTD_STOS_BULK_LOG - size));
+    emit(u, a64_cb(true, sf, XTD_T2, 4 * (top - u->nc)));
+    u->code[poll] = a64_tbnz(XTD_T1, 31, 4 * (u->nc - poll));
+    done = u->nc;
+    emit(u, 0);
+    u->code[few] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - few));
+    return done;
+}
+
+/*
  * STOS and REP STOS (REP and REPNZ alike), 64-bit addressing, or 32-bit
  * in 32-bit code: rAX's low bytes to [RDI], RDI advanced; under REP, RCX
  * times, RCX counted down.  In 32-bit code EDI and ECX change in W form
@@ -7924,6 +8930,7 @@ static void mxcsr_modes(XtdUnit *u, int rnd, int ftz, int daz)
  * STOS is an ordered store, as a MOV's.  REP:
  *   ldr w11, [x28, #df]; tbnz w11, #31, <TCG>
  *   cbz x0, done; dmb ishst
+ *   <the bulk, 64 bytes at a time: stos_bulk>
  *   loop: <poll: RIP the instruction>
  *         <record> str rAX, [x26], #n; sub x0, x0, #1; cbnz x0, loop
  *   done:
@@ -7938,7 +8945,7 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
 {
     int size = in->d.op[1].ot;          /* rAX, read: operand 1 */
     int ax = xtd_gpr[R_EAX], cx = xtd_gpr[R_ECX], di = xtd_gpr[R_EDI];
-    int top, done, s;
+    int top, done, bulk = -1, s;
     bool sf = !u->c32;              /* EDI and ECX wrap at 2^32 */
 
     QEMU_BUILD_BUG_ON(offsetof(CPUX86State, df) % 4 ||
@@ -7952,13 +8959,16 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
     if (!is_rep(in)) {
         record(u);
-        emit(u, a64_stlr(size, ax, di));
+        emit(u, ordered_ldst(size, false, ax, di, 0));
         emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
         return true;
     }
     done = u->nc;
     emit(u, a64_cb(false, true, cx, 0));
-    emit(u, 0xd5033abf);                        /* DMB ISHST */
+    order_barrier(u, 0xd5033abf);               /* DMB ISHST */
+    if (!dt_off("stosbulk")) {
+        bulk = stos_bulk(u, size);
+    }
     top = u->nc;
     s = add_stub(in->pc, u->c_normal, true);
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
@@ -7976,7 +8986,84 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
     emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
     emit(u, a64_cb(true, sf, cx, 4 * (top - u->nc)));
     u->code[done] = a64_cb(false, true, cx, 4 * (u->nc - done));
+    if (bulk >= 0) {
+        u->code[bulk] = a64_cb(false, sf, cx, 4 * (u->nc - bulk));
+    }
     return true;
+}
+
+/*
+ * The bulk of a REP MOVS, RCX not 0: 64 bytes at a time while as many are
+ * left, if there are XTD_MOVS_BULK to begin with and RSI and RDI aren't
+ * within 64 bytes of each other, where a chunk would load what an earlier
+ * element is to store (or, run again after a fault, what it stored):
+ *   lsr x12, x0, #(7 - size); cbz x12, elements
+ *   sub x12, x26, x25; add x12, x12, #64; lsr x12, x12, #7
+ *   cbz x12, elements
+ *   dmb ish
+ *   bulk: ldr w11, [x28, #poll]; tbnz w11, #31, out
+ *         ldp q16, q17, [x25];      stp q16, q17, [x26]
+ *         ldp q16, q17, [x25, #32]; stp q16, q17, [x26, #32]
+ *         add x25, x25, #64; add x26, x26, #64; sub x0, x0, #(64 >> size)
+ *         lsr x12, x0, #(6 - size); cbnz x12, bulk
+ *   out: dmb ishld
+ *   cbz x0, <done, returned>
+ *   elements:
+ * A poll that fires leaves by the elements' own, past the barrier.
+ * The string's stores are unordered among themselves, as fast-string
+ * operation allows.  So are its loads, among themselves and with its
+ * stores, which x86 doesn't allow; helper_rep_fast's bulk copies do the
+ * same.  The barriers order the string with what comes before and after,
+ * and later ordered stores follow its own.
+ * To write-combining memory, such as a mapped buffer of a graphics card,
+ * ordered stores go out one by one, and these as whole lines; a barrier
+ * in the loop would drain them each time.
+ * A chunk that faults has changed no register: TCG runs the instruction
+ * from there, element by element where it must (XTD_REC_REPLAY).
+ * RSI and RDI are compared as the guest's addresses: two views of the same
+ * memory that overlap otherwise are copied by chunks.
+ */
+#define XTD_MOVS_BULK_LOG 7
+
+static int movs_bulk(XtdUnit *u, XtdInsn *in, int size)
+{
+    int cx = xtd_gpr[R_ECX], si = xtd_gpr[R_ESI], di = xtd_gpr[R_EDI];
+    int few, apart, top, poll, done;
+    bool sf = !u->c32;
+
+    emit(u, a64_lsr_i(sf, XTD_T2, cx, XTD_MOVS_BULK_LOG - size));
+    few = u->nc;
+    emit(u, 0);
+    emit(u, a64_addsub_r(2, sf, XTD_T2, di, si, A64_LSL, 0));
+    emit(u, a64_addsub_i(0, sf, XTD_T2, XTD_T2, 64, false));
+    emit(u, a64_lsr_i(sf, XTD_T2, XTD_T2, 7));
+    apart = u->nc;
+    emit(u, 0);
+    order_barrier(u, 0xd5033bbf);               /* DMB ISH */
+    top = u->nc;
+    emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
+                     (int)(offsetof(CPUState, neg.icount_decr.u32) -
+                           sizeof(CPUState))));
+    poll = u->nc;
+    emit(u, 0);
+    for (int off = 0; off < 64; off += 32) {
+        record_replay(u);
+        emit(u, a64_ldp_q(XTD_VT0, XTD_VT1, si, off));
+        record_replay(u);
+        emit(u, a64_stp_q(XTD_VT0, XTD_VT1, di, off));
+    }
+    emit(u, a64_addsub_i(0, sf, si, si, 64, false));
+    emit(u, a64_addsub_i(0, sf, di, di, 64, false));
+    emit(u, a64_addsub_i(2, sf, cx, cx, 64 >> size, false));
+    emit(u, a64_lsr_i(sf, XTD_T2, cx, 6 - size));
+    emit(u, a64_cb(true, sf, XTD_T2, 4 * (top - u->nc)));
+    u->code[poll] = a64_tbnz(XTD_T1, 31, 4 * (u->nc - poll));
+    order_barrier(u, 0xd50339bf);               /* DMB ISHLD */
+    done = u->nc;
+    emit(u, 0);
+    u->code[few] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - few));
+    u->code[apart] = a64_cb(false, sf, XTD_T2, 4 * (u->nc - apart));
+    return done;
 }
 
 /*
@@ -7989,6 +9076,7 @@ static bool lower_stos(XtdUnit *u, XtdInsn *in)
  * STLR), as a MOV's, and both come before any register changes:
  *   ldr w11, [x28, #df]; tbnz w11, #31, <TCG>
  *   cbz x0, done
+ *   <the bulk, if long: movs_bulk>
  *   loop: <poll: RIP the instruction>
  *         <record> ldapr rT, [x25]; <record> stlr rT, [x26]
  *         add x25, x25, #n; add x26, x26, #n; sub x0, x0, #1; cbnz x0, loop
@@ -8002,7 +9090,7 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
 {
     int size = in->d.b & 1 ? in->ds.dflag : MO_8;
     int cx = xtd_gpr[R_ECX], si = xtd_gpr[R_ESI], di = xtd_gpr[R_EDI];
-    int top, done, s;
+    int top, done, bulk = -1, s;
     bool sf = !u->c32;              /* ESI, EDI and ECX wrap at 2^32 */
 
     if (in->ds.aflag != (u->c32 ? MO_32 : MO_64) ||
@@ -8015,15 +9103,18 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
     if (!is_rep(in)) {
         record(u);
-        emit(u, a64_ldapr(size, XTD_T2, si));
+        emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
         record(u);
-        emit(u, a64_stlr(size, XTD_T2, di));
+        emit(u, ordered_ldst(size, false, XTD_T2, di, 0));
         emit(u, a64_addsub_i(0, sf, si, si, 1 << size, false));
         emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
         return true;
     }
     done = u->nc;
     emit(u, a64_cb(false, sf, cx, 0));
+    if (!dt_off("movsbulk")) {
+        bulk = movs_bulk(u, in, size);
+    }
     top = u->nc;
     s = add_stub(in->pc, u->c_normal, true);
     emit(u, a64_ldur(2, true, XTD_T1, XTD_ENV,
@@ -8032,14 +9123,17 @@ static bool lower_movs(XtdUnit *u, XtdInsn *in)
     add_fix(u, 2, -1, s, -1);
     emit(u, a64_tbnz(XTD_T1, 31, 0));
     record(u);
-    emit(u, a64_ldapr(size, XTD_T2, si));
+    emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
     record(u);
-    emit(u, a64_stlr(size, XTD_T2, di));
+    emit(u, ordered_ldst(size, false, XTD_T2, di, 0));
     emit(u, a64_addsub_i(0, sf, si, si, 1 << size, false));
     emit(u, a64_addsub_i(0, sf, di, di, 1 << size, false));
     emit(u, a64_addsub_i(2, sf, cx, cx, 1, false));
     emit(u, a64_cb(true, sf, cx, 4 * (top - u->nc)));
     u->code[done] = a64_cb(false, sf, cx, 4 * (u->nc - done));
+    if (bulk >= 0) {
+        u->code[bulk] = a64_cb(false, sf, cx, 4 * (u->nc - bulk));
+    }
     return true;
 }
 
@@ -8058,8 +9152,50 @@ static bool lower_xlat(XtdUnit *u, XtdInsn *in)
     emit(u, a64_addsub_x(0, !u->c32, XTD_T0, xtd_gpr[R_EBX], xtd_gpr[R_EAX],
                          0 /* UXTB */));
     record(u);
-    emit(u, a64_ldapr(MO_8, XTD_T2, XTD_T0));
+    emit(u, ordered_ldst(MO_8, true, XTD_T2, XTD_T0, 0));
     return write_reg(u, in, R_EAX, MO_8, XTD_T2);
+}
+
+/*
+ * LODS: rAX's low bytes from [RSI], then RSI advanced, as a lone MOVS (its
+ * ordered load, its addressing, DF set left to TCG).  REP LODS is TCG's.
+ */
+static bool lower_lods(XtdUnit *u, XtdInsn *in)
+{
+    int size = in->d.b & 1 ? in->ds.dflag : MO_8, si = xtd_gpr[R_ESI];
+
+    if (in->ds.aflag != (u->c32 ? MO_32 : MO_64) ||
+        in->ds.override == R_FS || in->ds.override == R_GS ||
+        (in->ds.prefix & (PREFIX_REPZ | PREFIX_REPNZ)) || dt_off("lods")) {
+        return NO(u);
+    }
+    emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV,
+                       offsetof(CPUX86State, df)));
+    self_exit(u, in, 2, a64_tbnz(XTD_T1, 31, 0));
+    record(u);
+    emit(u, ordered_ldst(size, true, XTD_T2, si, 0));
+    emit(u, a64_addsub_i(0, !u->c32, si, si, 1 << size, false));
+    return write_reg(u, in, R_EAX, size, XTD_T2);
+}
+
+/*
+ * CLC, STC and CMC: the host's carry cleared, in the polarity that makes it
+ * CF 0 or 1, or its polarity turned; any recipe materialized first, for the
+ * other flags.  Nothing if CF is dead after it.
+ */
+static bool lower_carry(XtdUnit *u, XtdInsn *in)
+{
+    if (!(in->flive & F_C)) {
+        return true;
+    }
+    materialize(u);
+    if (in->op == XTD_CMC) {
+        u->c_normal = !u->c_normal;
+        return true;
+    }
+    emit(u, a64_rmif(A64_ZR, 63, 2));
+    u->c_normal = in->op == XTD_CLC;
+    return true;
 }
 
 /*
@@ -8318,7 +9454,8 @@ static bool lower_shd_cl(XtdUnit *u, XtdInsn *in, int r)
  * SHLD/SHRD of a 32- or 64-bit register or memory operand by an immediate:
  * EXTR.  The flags
  * as SHL's and SHR's (CF the last bit out, OF the sign's change against
- * the operand shifted one less), AF left; a count of 0 changes nothing.
+ * the operand shifted one less), AF left; a count of 0 changes nothing,
+ * but memory is still written.
  */
 static bool lower_shd(XtdUnit *u, XtdInsn *in)
 {
@@ -8345,7 +9482,7 @@ static bool lower_shd(XtdUnit *u, XtdInsn *in)
         if (!sf && !mem) {
             emit(u, a64_mov_r(false, r, r));
         }
-        return true;
+        return !mem || store(u, in, ot, r);
     }
     if (!live && !mem && !dt_off("shreg")) {
         emit(u, shl ? a64_extr(sf, r, r, s, w - cnt)
@@ -8420,11 +9557,11 @@ static bool lower_shift_gen(XtdUnit *u, XtdInsn *in)
         cx = xtd_gpr[R_ECX];
         emit(u, a64_shiftv(kind, sf, res, src, cx));
     } else if (cnt == 0) {
-        /* Nothing changes (but a 32-bit register is zero-extended). */
+        /* A 32-bit register is zero-extended; memory is written, as on x86. */
         if (!mem && ot == MO_32) {
             emit(u, a64_mov_r(false, a, a));
         }
-        return true;
+        return !mem || store(u, in, ot, a);
     } else {
         emit(u, kind == 0 ? a64_lsl_i(sf, res, src, cnt)
              : kind == 1 ? a64_lsr_i(sf, res, src, cnt)
@@ -9221,18 +10358,24 @@ static int stack_pair(XtdUnit *u, const XtdInsn *in, int i, int r)
     return r2;
 }
 
-/*
- * The record of an access whose fault TCG raises, running the instruction
- * again (XTD_REC_REPLAY): one that performs two guest instructions' (a
- * pair of PUSHes or POPs), whose fault may be the second's, or a gather's
- * element.
- */
-static void record_replay(XtdUnit *u)
+/* PUSH and POP of a 16-bit register other than SP: two bytes. */
+static bool lower_stack16(XtdUnit *u, XtdInsn *in)
 {
-    record(u);
-    if (!u->overflow) {
-        u->rec_live[u->records - 1] |= XTD_REC_REPLAY;
+    bool push = in->op == XTD_PUSH;
+    const X86DecodedOp *o = &in->d.op[push ? 1 : 0];
+
+    if ((!push && in->op != XTD_POP) || o->unit != X86_OP_INT || o->has_ea ||
+        o->ot != MO_16 || o->n == R_ESP || dt_off("push16")) {
+        return NO(u);
     }
+    record(u);
+    if (push) {
+        emit(u, a64_ldur(1, false, xtd_gpr[o->n], XTD_RSP, -2));
+    } else {
+        emit(u, a64_ldst_u(1, true, XTD_T1, XTD_RSP, 0));
+    }
+    emit(u, a64_addsub_i(push ? 2 : 0, !u->c32, XTD_RSP, XTD_RSP, 2, false));
+    return push || write_reg(u, in, o->n, MO_16, XTD_T1);
 }
 
 static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
@@ -9243,7 +10386,7 @@ static bool lower_stack(XtdUnit *u, XtdInsn *in, int i)
     uint64_t imm;
 
     if (in->ds.prefix & PREFIX_DATA) {
-        return NO(u);       /* 16-bit forms */
+        return lower_stack16(u, in);
     }
     switch (in->op) {
     case XTD_PUSH:
@@ -9424,8 +10567,27 @@ static bool lower_cmov(XtdUnit *u, XtdInsn *in)
     uint64_t bv;
 
     if (r < 0 || in->d.op[0].has_ea ||
-        !operand(u, in, 2, XTD_T2, &b, &bimm, &bv) || bimm ||
-        !a64_cond(u, in->d.b & 0xf, &cond)) {
+        !operand(u, in, 2, XTD_T2, &b, &bimm, &bv) || bimm) {
+        return NO(u);
+    }
+    if ((in->d.b & 0xe) == 10) {
+        /*
+         * CMOVP, CMOVNP: no condition of the host's.  All ones in T1 for an
+         * odd parity, which keeps the destination (CMOVP) or takes the
+         * source (CMOVNP).
+         */
+        int from = in->d.b & 1 ? r : b, to = in->d.b & 1 ? b : r;
+
+        if (dt_off("cmovp")) {
+            return NO(u);
+        }
+        emit(u, a64_bitfield(0, true, XTD_T1, pf_odd(u, XTD_T1), 0, 0));
+        emit(u, a64_logic_r(2, true, XTD_T3, from, to));
+        emit(u, a64_logic_r(0, true, XTD_T3, XTD_T3, XTD_T1));
+        emit(u, a64_logic_r(2, true, XTD_T2, from, XTD_T3));
+        return write_reg(u, in, in->d.op[0].n, ot, XTD_T2);
+    }
+    if (!a64_cond(u, in->d.b & 0xf, &cond)) {
         return NO(u);
     }
     if (ot < MO_32) {
@@ -9746,6 +10908,38 @@ static int vbase(XtdUnit *u, int d, int a, int l)
     }
     emit(u, a64_vmov(r, u->vs.x[a].loc));
     return r;
+}
+
+/*
+ * RCP (RECP) and RSQRT on a host without FEAT_RPRES, whose estimate E has 8
+ * bits: T = the factor that makes E * T the estimate to a relative error
+ * below 2^-12.8, a Newton-Raphson step's, as the aarch64 TCG backend's
+ * expand_fest has it (its comment says why nothing raises a flag); both
+ * give the same bits.  MASK 0x7ffffc00 and, for RSQRT, INF 0x7f800000 in
+ * each word (rcp_lits); T2 a scratch, RSQRT's alone.
+ */
+static void rcp_step(XtdUnit *u, bool recp, int t, int t2, int x, int mask,
+                     int inf)
+{
+    emit(u, a64_frsqrte(recp, true, t, x));
+    if (recp) {
+        emit(u, a64_frsqrts(true, t, t, x));
+    } else {
+        emit(u, a64_cmtst_4s(t2, x, inf));
+        emit(u, a64_v3(0, t2, t2, x));
+        emit(u, a64_v3(0, t2, t2, mask));
+        emit(u, a64_umin_4s(t2, t2, inf));
+        emit(u, a64_fmulx(t2, t2, t));
+        emit(u, a64_frsqrts(false, t, t2, t));
+    }
+    emit(u, a64_v3(0, t, t, mask));
+}
+
+static void rcp_lits(XtdUnit *u, bool recp, int *mask, int *inf)
+{
+    *mask = vcache_lit(u, 0x7ffffc007ffffc00ull, 0x7ffffc007ffffc00ull);
+    *inf = recp ? -1 : vcache_lit(u, 0x7f8000007f800000ull,
+                                  0x7f8000007f800000ull);
 }
 
 /*
@@ -10470,13 +11664,14 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
     }
     case XTD_RSQRT: case XTD_RCP: {
         /*
-         * The host's estimates, as TCG's native form takes them (with
-         * FEAT_RPRES, as precise as x86's); the scalar form keeps d's other
-         * elements (one source: Rd's, by FPCR.NEP).
+         * The host's estimates, as TCG's native form takes them: with
+         * FEAT_RPRES, as precise as x86's, else refined by rcp_step.  The
+         * scalar form keeps d's other elements (by FPCR.NEP, the estimate
+         * Rd's and the product Rn's).
          */
-        bool recp = in->op == XTD_RCP;
+        bool recp = in->op == XTD_RCP, step = !(cpuinfo & CPUINFO_RPRES);
 
-        if (d < 0 || !(cpuinfo & CPUINFO_RPRES) ||
+        if (d < 0 || (step && dt_off("rcpstep")) ||
             (in->ds.prefix & (PREFIX_DATA | PREFIX_REPNZ)) ||
             (o[2].has_ea && o[2].ot != (sz ? MO_32 : MO_128)) ||
             (sz && a < 0)) {
@@ -10489,12 +11684,23 @@ static bool lower_fp(XtdUnit *u, XtdInsn *in)
         if (l < 0 || u->vfail) {
             return NO(u);
         }
-        if (sz) {
-            r = vbase(u, d, a, l);
-            emit(u, a64_frsqrte(recp, false, r, l));
-        } else {
-            r = vdest(u, d);
-            emit(u, a64_frsqrte(recp, true, r, l));
+        if (step) {
+            int mask, inf, t2 = -1;
+
+            rcp_lits(u, recp, &mask, &inf);
+            if (!recp) {
+                t2 = vtemp(u, l);
+            }
+            if (u->vfail) {
+                return NO(u);
+            }
+            rcp_step(u, recp, XTD_VT1, t2, l, mask, inf);
+        }
+        r = sz ? vbase(u, d, a, l) : vdest(u, d);
+        emit(u, a64_frsqrte(recp, !sz, r, l));
+        if (step) {
+            emit(u, sz ? a64_fp2(0, false, r, r, XTD_VT1)
+                       : a64_vfp3(2, false, r, r, XTD_VT1));
         }
         vwrite(u, d, r, VF_X);
         return true;
@@ -13302,7 +14508,8 @@ static bool avx_altsub(XtdUnit *u, XtdInsn *in)
  * One lane of a packed floating point operation as lower_fp's: FADD to
  * FMAX and FCMP (RD = RN OP RM), FSQRT, CVTDQ2PS, CVT(T)PS2DQ and ROUND
  * (RD = f(RM)); T and T2 scratches, C1 and C2 constants (CVT(T)PS2DQ's
- * without FEAT_FRINTTS; C1 FCMP's NaN bound).
+ * without FEAT_FRINTTS; C1 FCMP's NaN bound; RCP's and RSQRT's rcp_lits
+ * without FEAT_RPRES, else -1).
  */
 static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
                     int t, int t2, int c1, int c2)
@@ -13321,7 +14528,13 @@ static void fp_lane(XtdUnit *u, const XtdInsn *in, int rd, int rn, int rm,
         emit(u, a64_vscvtf(false, rd, rm));
         break;
     case XTD_RSQRT: case XTD_RCP:
+        if (c1 >= 0) {
+            rcp_step(u, in->op == XTD_RCP, t, t2, rm, c1, c2);
+        }
         emit(u, a64_frsqrte(in->op == XTD_RCP, true, rd, rm));
+        if (c1 >= 0) {
+            emit(u, a64_vfp3(2, false, rd, rd, t));
+        }
         break;
     case XTD_ROUND:
         round_op(u, in, true, in->d.b & 1, rd, rm, t);
@@ -13385,6 +14598,8 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
     bool fcmp = in->op == XTD_FCMP, dbl = in->ds.prefix & PREFIX_DATA;
     bool two = (in->op >= XTD_FADD && in->op <= XTD_FMAX) || fcmp;
     bool cvt = in->op == XTD_CVTTPS2DQ || in->op == XTD_CVTPS2DQ;
+    bool step = (in->op == XTD_RCP || in->op == XTD_RSQRT) &&
+                !(cpuinfo & CPUINFO_RPRES);
     int pred = in->d.immediate & 31;
     bool nan = fcmp && (pred < 8 ? (pred & 3) == 3 : fcmp_nan(pred));
     bool wide = in->op == XTD_CVTPS2PD;
@@ -13405,6 +14620,8 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
     } else if (nan) {
         c1 = dbl ? vcache_lit(u, 0xffe0000000000000ull, 0xffe0000000000000ull)
                  : vcache_lit(u, 0xff000000ff000000ull, 0xff000000ff000000ull);
+    } else if (step) {
+        rcp_lits(u, in->op == XTD_RCP, &c1, &c2);
     }
     if (two) {
         vconv(u, a, VF_X);
@@ -13436,7 +14653,7 @@ static bool avx_fp(XtdUnit *u, XtdInsn *in)
         al = u->vs.x[a].loc;
     }
     r = vdest(u, d);
-    if (cvt || (fcmp && (nan || pred >= 8)) || in->op == XTD_ROUND) {
+    if (cvt || (fcmp && (nan || pred >= 8)) || in->op == XTD_ROUND || step) {
         t = vtemp(u, r);
         t2 = vtemp2(u, r, t);
         if (u->vfail) {
@@ -13513,6 +14730,76 @@ static bool avx_cvtpd(XtdUnit *u, XtdInsn *in)
         emit(u, a64_vfrint32(x, true, t, bh));
         emit(u, a64_vfcvtzs(true, t, t));
         emit(u, a64_uzp(false, 2, r, r, t));
+    }
+    vwrite(u, d, r, VF_X);
+    yzero(u, d);
+    return !u->vfail;
+}
+
+/*
+ * VCVTPH2PS and VCVTPS2PH, of 128 and 256 bits, as TCG's native forms: a
+ * half denormal is neither flushed nor reported, as x86 ignores DAZ and FTZ
+ * for it.  A rounding mode in VCVTPS2PH's immediate that isn't MXCSR's,
+ * which the host's is, leaves for TCG to run the instruction (XTD_RIP_TCG).
+ */
+static bool avx_f16c(XtdUnit *u, XtdInsn *in)
+{
+    const X86DecodedOp *o = in->d.op;
+    bool y = in->ds.vex_l, st = in->op == XTD_CVTPS2PH && o[0].has_ea;
+    int k = in->op == XTD_CVTPS2PH ? 1 : 2, ms = y ? 4 : 3, imm, l, r, dh;
+    int d = xreg(&o[0]), a = xreg(&o[k]), base, off;
+
+    if ((d < 0 && !st) || (a < 0 && (k == 1 || !o[k].has_ea))) {
+        return NO(u);
+    }
+    if (k == 2) {
+        l = vsrc(u, in, 2, ms);
+        if (l < 0 || u->vfail) {
+            return NO(u);
+        }
+        if (y) {
+            dh = yw(u, d, XTD_VT1);
+            emit(u, a64_fcvtl_h(true, dh, l));
+        }
+        r = vdest(u, d);
+        emit(u, a64_fcvtl_h(false, r, l));
+        vwrite(u, d, r, VF_X);
+        if (y) {
+            ydone(u, d, dh);
+        } else {
+            yzero(u, d);
+        }
+        return !u->vfail;
+    }
+
+    if (ph_leaves(in)) {
+        imm = in->d.immediate & 3;
+        emit(u, a64_ldst_u(2, true, XTD_T1, XTD_ENV,
+                           offsetof(CPUX86State, mxcsr)));
+        emit(u, a64_bitfield(2, false, XTD_T1, XTD_T1, 13, 14));
+        if (imm) {
+            emit(u, a64_addsub_i(2, false, XTD_T1, XTD_T1, imm, false));
+        }
+        self_exit(u, in, 1, a64_cb(true, false, XTD_T1, 0));
+    }
+    vconv(u, a, VF_X);
+    if (u->vfail) {
+        return NO(u);
+    }
+    l = u->vs.x[a].loc;
+    dh = y ? yr(u, a, XTD_VT1) : -1;
+    if (st && !vaddress(u, in, ms, &base, &off)) {
+        return NO(u);
+    }
+    r = st ? XTD_VT0 : vdest(u, d);
+    emit(u, a64_fcvtn_h(false, r, l));
+    if (y) {
+        emit(u, a64_fcvtn_h(true, r, dh));
+    }
+    if (st) {
+        record(u);
+        emit(u, vldst(ms, false, r, base, off));
+        return !u->vfail;
     }
     vwrite(u, d, r, VF_X);
     yzero(u, d);
@@ -13895,8 +15182,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
         }
         break;
     case XTD_RSQRT: case XTD_RCP:
-        if (y && !fp_scalar(in) && (cpuinfo & CPUINFO_RPRES) &&
-            !dt_off("yrcp")) {
+        if (y && !fp_scalar(in) && !dt_off("yrcp") &&
+            ((cpuinfo & CPUINFO_RPRES) || !dt_off("rcpstep"))) {
             return avx_fp(u, in);
         }
         break;
@@ -13905,6 +15192,8 @@ static bool lower_avx(XtdUnit *u, XtdInsn *in, int i)
             return avx_cvtpd(u, in);
         }
         break;
+    case XTD_CVTPH2PS: case XTD_CVTPS2PH:
+        return avx_f16c(u, in);
     case XTD_PMOVSXBW ... XTD_PMOVZXDQ:
         return avx_pmovx(u, in, true);
     case XTD_PINSRW ... XTD_PINSR:
@@ -14298,6 +15587,15 @@ static bool lower_nop(XtdUnit *u, XtdInsn *in)
     int reg = (in->ds.modrm >> 3) & 7, base, off, prfop;
     bool ordered;
 
+    if (in->len == 1 && tcg_nop_barrier && tcg_nop_barrier(in->pc)) {
+        /*
+         * A compiler barrier: every store before it stays before every one
+         * after it, which a store-release for the next would do for that
+         * one alone.  Loads are ordered as they are.
+         */
+        order_barrier(u, 0xd5033abf);           /* DMB ISHST */
+        return true;
+    }
     if (!in->d.op[0].has_ea || dt_off("prfm") || in->ds.aflag != MO_64 ||
         (in->ds.override >= 0 && in->ds.override != R_GS)) {
         return true;
@@ -14361,11 +15659,13 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         [XTD_IMUL1] = "muldx", [XTD_DIV] = "div", [XTD_IDIV] = "div",
         [XTD_BTC] = "bitop", [XTD_BTS] = "bitop", [XTD_BTR] = "bitop",
         [XTD_BEXTR] = "bextr", [XTD_BZHI] = "bzhi", [XTD_PAUSE] = "pause",
+        [XTD_RDTSC] = "rdtsc",
         [XTD_RORX] = "rorx", [XTD_ANDN] = "andn",
         [XTD_BLSR] = "bls", [XTD_BLSMSK] = "bls", [XTD_BLSI] = "bls",
         [XTD_SHLX] = "shx", [XTD_SHRX] = "shx", [XTD_SARX] = "shx",
         [XTD_MULX] = "mulx", [XTD_ADCX] = "adcox", [XTD_ADOX] = "adcox",
-        [XTD_CRC32] = "crc32",
+        [XTD_CRC32] = "crc32", [XTD_CLC] = "cmc",
+        [XTD_STC] = "cmc", [XTD_CMC] = "cmc",
     };
 
     if (in->op < ARRAY_SIZE(off_name) && off_name[in->op] &&
@@ -14444,6 +15744,11 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         /* As TCG's barriers on the host: DMB ISHLD, ISHST, ISH. */
         emit(u, in->op == XTD_LFENCE ? 0xd50339bf
                 : in->op == XTD_SFENCE ? 0xd5033abf : 0xd5033bbf);
+        if (in->op != XTD_SFENCE &&
+            (i + 1 >= u->n || in[1].pc != in->pc + in->len)) {
+            /* What comes next, elsewhere, may be RDTSC: lower_rdtsc. */
+            emit(u, 0xd5033fdf);                /* ISB */
+        }
         return true;
     case XTD_PAUSE:
         /* As TCG's spin hint, where it doesn't leave the run loop. */
@@ -14452,6 +15757,8 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         }
         emit(u, 0xd5033fdf);                    /* ISB */
         return true;
+    case XTD_RDTSC:
+        return lower_rdtsc(u, in);
     case XTD_SHL: case XTD_SHR: case XTD_SAR:
         return lower_shift(u, in);
     case XTD_JCC:
@@ -14493,7 +15800,7 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
     case XTD_ROL: case XTD_ROR:
         return lower_rot(u, in);
     case XTD_RCL: case XTD_RCR:
-        return lower_rc1(u, in);
+        return lower_rc(u, in);
     case XTD_BSF: case XTD_BSR: case XTD_TZCNT: case XTD_LZCNT:
         return lower_bitscan(u, in);
     case XTD_POPCNT:
@@ -14549,6 +15856,16 @@ static bool lower(XtdUnit *u, XtdInsn *in, int i)
         return lower_movs(u, in);
     case XTD_XLAT:
         return lower_xlat(u, in);
+    case XTD_LODS:
+        return lower_lods(u, in);
+    case XTD_CLC: case XTD_STC: case XTD_CMC:
+        return lower_carry(u, in);
+    case XTD_CLD: case XTD_STD:
+        return lower_df(u, in);
+    case XTD_PUSHF:
+        return lower_pushf(u, in);
+    case XTD_POPF:
+        return lower_popf(u, in);
     case XTD_SAHF:
         return lower_sahf(u, in);
     case XTD_WAIT:
@@ -14792,6 +16109,196 @@ static void stubs_out(XtdUnit *u, int from)
     }
 }
 
+/* V into RD, or the register that holds it already.  Leaves the flags. */
+static int sum_emit(XtdUnit *u, int rd, const XtdSumOf *v)
+{
+    int at = -1;
+
+    for (int pass = 1; pass >= -1; pass -= 2) {
+        for (int r = 0; r < 16; r++) {
+            if (v->k[r] != pass) {
+                continue;
+            }
+            if (at < 0 && pass > 0) {
+                at = xtd_gpr[r];
+                continue;
+            }
+            emit(u, a64_addsub_r(pass > 0 ? 0 : 2, true, rd,
+                                 at < 0 ? A64_ZR : at, xtd_gpr[r],
+                                 A64_LSL, 0));
+            at = rd;
+        }
+    }
+    if (v->c) {
+        emit(u, a64_addsub_i(v->c < 0 ? 2 : 0, true, rd, at,
+                             v->c < 0 ? -v->c : v->c, false));
+        at = rd;
+    }
+    return at;
+}
+
+/* A branch, whose word it returns, if the 1 << SIZE bytes at R cross 16. */
+static int copy_crosses(XtdUnit *u, int r, int size)
+{
+    emit(u, a64_bitfield(2, true, XTD_T3, r, 0, 3));
+    emit(u, a64_addsub_i(0, true, XTD_T3, XTD_T3, (1 << size) - 1, false));
+    emit(u, 0);
+    return u->nc - 1;
+}
+
+/* The branch at word AT, a TBNZ of bit BIT of R, to here. */
+static void copy_tbnz(XtdUnit *u, int at, int r, int bit)
+{
+    u->code[at] = a64_tbnz(r, bit, 4 * (u->nc - at));
+}
+
+/*
+ * The rest of N turns at once, the N bytes loaded in x11: to DST, and the
+ * registers as the last of these turns leaves them at the tail.
+ */
+static void copy_finish(XtdUnit *u, const XtdCopy *cp, int size, int wc,
+                        int dst)
+{
+    int n = 1 << size;
+
+    if (wc != XTD_WC_NOT) {
+        store_lookup(u, XTD_WC_UNALIGNED, size, XTD_T1, dst);
+    } else {
+        record(u);
+        emit(u, ordered_ldst(size, false, XTD_T1, dst, 0));
+    }
+    for (int r = 0; r < 16; r++) {
+        int by = (n - 1) * cp->step[r] + cp->past[r];
+
+        if (by) {
+            emit(u, a64_addsub_i(by < 0 ? 2 : 0, true, xtd_gpr[r],
+                                 xtd_gpr[r], by < 0 ? -by : by, false));
+        }
+    }
+    emit(u, a64_lsr_i(size == MO_64, xtd_gpr[cp->byte], XTD_T1, 8 * (n - 1)));
+    add_fix(u, 0, cp->tail, -1, -1);
+    emit(u, a64_b(0));
+}
+
+/*
+ * At the start of a turn of the byte copy loop CP: 8 turns at once, or 4, if
+ * so many are left, and on to the loop's own end, whose test and branch
+ * bring it back here.  Each access is a single one: as x86 may show 8 stores
+ * in a row, and the loads likewise.  To other than write-back memory, as the
+ * loop's bytes may go, an ordered access that isn't aligned faults: so the
+ * store is aligned, and a load of 8 that isn't is two that are, in order.  A
+ * load of 4 that isn't may fault, if the program reads such memory: then the
+ * loop is to have no copies (xtd_copy_refuse).  Not if a byte stored is one
+ * that a later of these turns loads:
+ *   <x7: to>; tbnz x7, #0, turn; tbnz x7, #1, turn
+ *   <x12: turns left>; lsr x13, x12, #2; cbz x13, turn
+ *   <x10: from>; sub x13, x7, x10; sub x13, x13, #1
+ *   lsr x13, x13, #3; cbz x13, turn
+ *   lsr x13, x12, #3; cbz x13, four; tbnz x7, #2, four
+ *   ubfx x13, x10, #0, #3; cbnz x13, two
+ *   ldapr x11, [x10]
+ *   store: stlr x11, [x7]; <the registers>; b tail
+ *   four: <x10 crosses 16: turn>
+ *         ldapr w11, [x10]; stlr w11, [x7]; <the registers>; b tail
+ *   two: sub x13, x10, x13; ldapr x11, [x13]; ldapur x12, [x13, #8]
+ *        lsl x13, x10, #3; lsr x11, x11, x13; neg x13, x13
+ *        lsl x12, x12, x13; orr x11, x11, x12; b store
+ *   turn:
+ * Two loads read bytes beyond the 8 only in the words that hold some of
+ * them.  A store whose address is looked up may be anywhere within 16 bytes.
+ * The flags are the loop's, and stay.  A fault has changed nothing: TCG runs
+ * the turn's first instruction and the rest goes byte by byte.
+ */
+static void copy_chunks(XtdUnit *u, XtdCopy *cp)
+{
+    int wc = xtd_store_wc ? xtd_store_wc(u->insn[cp->store].pc) : XTD_WC_NOT;
+    int odd = -1, apart, few, less, four, two, store, cross, cross_dst = -1;
+    int left, src, dst, base, off = 8;
+
+    cp->nrec = 0;
+    if (!vjoin_eq(&u->vs, &u->jv[cp->tail])) {
+        return;
+    }
+    cp->rec = u->records;
+    dst = sum_emit(u, XTD_ADDR, &cp->dst);
+    if (wc == XTD_WC_NOT) {
+        odd = u->nc;
+        emit(u, 0);
+        emit(u, 0);
+    }
+    left = sum_emit(u, XTD_T2, &cp->left);
+    emit(u, a64_lsr_i(true, XTD_T3, left, 2));
+    few = u->nc;
+    emit(u, 0);
+    src = sum_emit(u, XTD_T0, &cp->src);
+    emit(u, a64_addsub_r(2, true, XTD_T3, dst, src, A64_LSL, 0));
+    emit(u, a64_addsub_i(2, true, XTD_T3, XTD_T3, 1, false));
+    emit(u, a64_lsr_i(true, XTD_T3, XTD_T3, 3));
+    apart = u->nc;
+    emit(u, 0);
+
+    emit(u, a64_lsr_i(true, XTD_T3, left, 3));
+    less = u->nc;
+    emit(u, 0);
+    if (wc == XTD_WC_NOT) {
+        four = u->nc;
+        emit(u, 0);
+    } else {
+        four = copy_crosses(u, dst, MO_64);
+    }
+    emit(u, a64_bitfield(2, true, XTD_T3, src, 0, 2));
+    two = u->nc;
+    emit(u, 0);
+    record(u);
+    emit(u, ordered_ldst(MO_64, true, XTD_T1, src, 0));
+    store = u->nc;
+    copy_finish(u, cp, MO_64, wc, dst);
+
+    u->code[less] = a64_cb(false, true, XTD_T3, 4 * (u->nc - less));
+    if (wc == XTD_WC_NOT) {
+        copy_tbnz(u, four, dst, 2);
+    } else {
+        copy_tbnz(u, four, XTD_T3, 4);
+        cross_dst = copy_crosses(u, dst, MO_32);
+    }
+    cross = copy_crosses(u, src, MO_32);
+    record(u);
+    emit(u, ordered_ldst(MO_32, true, XTD_T1, src, 0));
+    copy_finish(u, cp, MO_32, wc, dst);
+
+    u->code[two] = a64_cb(true, true, XTD_T3, 4 * (u->nc - two));
+    emit(u, a64_addsub_r(2, true, XTD_T3, src, XTD_T3, A64_LSL, 0));
+    record(u);
+    emit(u, ordered_ldst(MO_64, true, XTD_T1, XTD_T3, 0));
+    base = ldapr_base(u, XTD_T2, XTD_T3, &off);
+    record(u);
+    emit(u, ordered_ldst(MO_64, true, XTD_T2, base, off));
+    emit(u, a64_lsl_i(true, XTD_T3, src, 3));
+    emit(u, a64_shiftv(1, true, XTD_T1, XTD_T1, XTD_T3));
+    emit(u, a64_addsub_r(2, true, XTD_T3, A64_ZR, XTD_T3, A64_LSL, 0));
+    emit(u, a64_shiftv(0, true, XTD_T2, XTD_T2, XTD_T3));
+    emit(u, a64_logic_r(1, true, XTD_T1, XTD_T1, XTD_T2));
+    emit(u, a64_b(4 * (store - u->nc)));
+    if (u->overflow) {
+        return;
+    }
+
+    cp->nrec = u->records - cp->rec;
+    for (int k = cp->rec; k < u->records; k++) {
+        u->rec_live[k] |= XTD_REC_REPLAY;
+    }
+    if (odd >= 0) {
+        copy_tbnz(u, odd, dst, 0);
+        copy_tbnz(u, odd + 1, dst, 1);
+    }
+    if (cross_dst >= 0) {
+        copy_tbnz(u, cross_dst, XTD_T3, 4);
+    }
+    copy_tbnz(u, cross, XTD_T3, 4);
+    u->code[few] = a64_cb(false, true, XTD_T3, 4 * (u->nc - few));
+    u->code[apart] = a64_cb(false, true, XTD_T3, 4 * (u->nc - apart));
+}
+
 static void compile(XtdUnit *u, vaddr entry)
 {
     int lit_word, nstub;
@@ -14901,6 +16408,11 @@ static void compile(XtdUnit *u, vaddr entry)
             poll(u, in->pc);        /* XTCG_DIRECT_POLL=all: landings poll */
         }
         deferred_before(u, in);
+        for (int k = 0; k < u->ncopy; k++) {
+            if (u->copy[k].head == i) {
+                copy_chunks(u, &u->copy[k]);
+            }
+        }
         u->no_line = 0;
         u->vres = 0;
         records = u->records;
@@ -14910,7 +16422,7 @@ static void compile(XtdUnit *u, vaddr entry)
         } else if (fusable(u, i)) {
             in->code_end = u->nc;
             continue;
-        } else if (!lower(u, in, i)) {
+        } else if (!lower(u, in, i) && !u->overflow) {
             /* Not lowered: an exit from now on; compile again without it. */
             u->decline = "not lowered";
             u->decline_at = i;
@@ -14924,6 +16436,9 @@ static void compile(XtdUnit *u, vaddr entry)
             }
             return;
         }
+        if (u->overflow) {
+            return;             /* compile_fit takes fewer instructions */
+        }
         if (unlikely(xtd_check_reads) && u->records == records && !folded &&
             in->op != XTD_LEA && in->op != XTD_NOP &&
             (in->d.op[0].has_ea || in->d.op[1].has_ea ||
@@ -14936,7 +16451,8 @@ static void compile(XtdUnit *u, vaddr entry)
         u->vres = 0;
         if (in->fdef & F_P) {
             u->pf_bool = in->op == XTD_UCOMI || in->op == XTD_COMI ||
-                         in->op == XTD_SAHF || in->op == XTD_X87 ||
+                         in->op == XTD_SAHF || in->op == XTD_POPF ||
+                         in->op == XTD_X87 ||
                          in->op == XTD_POPCNT ||
                          in->op == XTD_PTEST || in->op == XTD_VTESTP ||
                          in->op == XTD_PCMPESTRI ||
@@ -15103,14 +16619,31 @@ static void unit_reset(XtdUnit *u)
 }
 #endif
 
-/* Compile, excluding each instruction that isn't lowered, until none is. */
+/*
+ * Compile, excluding each instruction that isn't lowered, until none is.
+ * Some instructions take many words (x87's above all), so that far fewer
+ * than XTD_MAX_INSNS of them can go over one of the other limits: then
+ * compile half as many, until they fit.  The rest gets units of its own.
+ */
+static void compile_fit(XtdUnit *u, vaddr entry)
+{
+    u->max_insns = XTD_MAX_INSNS;
+    for (;;) {
+        u->njst = u->jiter = 0;
+        do {
+            compile(u, entry);
+        } while (u->redo);
+        if (!u->overflow || u->n < 2) {
+            break;
+        }
+        u->max_insns = MIN(u->max_insns, u->n) / 2;
+    }
+}
+
 static void compile_unit(XtdUnit *u, vaddr entry)
 {
     u->nexcl = 0;
-    u->njst = u->jiter = 0;
-    do {
-        compile(u, entry);
-    } while (u->redo);
+    compile_fit(u, entry);
 }
 
 #ifdef CONFIG_USER_ONLY
@@ -15138,9 +16671,7 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
     u->nexcl = MIN(nexcl, (int)ARRAY_SIZE(u->excl));
     memcpy(u->excl, excl, u->nexcl * sizeof(vaddr));
     xtd_unit_join = is_join;
-    do {
-        compile(u, entry);
-    } while (u->redo);
+    compile_fit(u, entry);
     xtd_unit_join = NULL;
     memset(b, 0, sizeof(*b));
     b->why = u->entry_idx < 0 ? "entry" : u->overflow ? "size"
@@ -15172,6 +16703,47 @@ bool xtd_build(CPUX86State *env, uint32_t hflags, vaddr entry,
     b->nstop_unit = count_stops(u, XTD_STOP_UNIT);
     b->nkept = u->nkept;
     return true;
+}
+
+int xtd_build_stores(CPUX86State *env, uint32_t hflags, vaddr entry,
+                     const uint8_t *bytes, vaddr base, size_t size,
+                     XtdStore st[XTD_STORES_MAX])
+{
+    XtdUnit *u = &xtd_built;
+    int n = 0;
+
+    if (!(hflags & HF_CS64_MASK)) {
+        return 0;
+    }
+    xtd_build_check = xtd_build_slow = xtd_build_reloc = false;
+    unit_reset(u);
+    u->env = env;
+    u->hflags = hflags;
+    u->bytes = bytes;
+    u->base = base;
+    u->size = size;
+    u->max_insns = XTD_MAX_INSNS;
+    xtd_unit_join = NULL;
+    discover(u, entry);
+    for (int i = 0; i < u->n && n < XTD_STORES_MAX; i++) {
+        const XtdInsn *in = &u->insn[i];
+        const AddressParts *m = &in->d.mem;
+        uint64_t addr = m->disp;
+
+        if (in->op != XTD_MOV || !in->d.op[0].has_ea ||
+            in->ds.aflag != MO_64 || in->ds.override >= 0 ||
+            (m->base == R_ESP && m->index < 0)) {
+            continue;
+        }
+        if (m->base >= 0) {
+            addr += env->regs[m->base];
+        }
+        if (m->index >= 0) {
+            addr += (uint64_t)env->regs[m->index] << m->scale;
+        }
+        st[n++] = (XtdStore) { .pc = in->pc, .addr = addr };
+    }
+    return n;
 }
 
 /* The unit just built, at DST: its branches to DISP and FAULT linked. */
@@ -15744,7 +17316,7 @@ void xtd_corpus_tool(CPUX86State *env, const char *file)
     bool holds;
     GHashTable *ov_mid = g_hash_table_new(g_str_hash, g_str_equal);
     static const char *const stop_name[XTD_STOP__MAX] = {
-        "op", "declined", "window", "size", "decode", "unit",
+        "op", "declined", "window", "size", "decode", "unit", "pad",
     };
     FILE *f = fopen(file, "rb");
     GHashTable *pages = g_hash_table_new(g_int64_hash, g_int64_equal);
@@ -16446,7 +18018,12 @@ static uint8_t undef_after(const XtdInsn *in, uint8_t undef, uint64_t rcx)
                 (ot == MO_64 ? 63 : 31);
         return cnt ? undef & ~(F_C | F_O) : undef;
     case XTD_RCL: case XTD_RCR:
-        return undef & ~(F_C | F_O);
+        cnt = in->d.op[2].unit == X86_OP_INT
+              ? (ot == MO_64 ? rcx & 63 : (rcx & 31) % ((8 << ot) + 1))
+              : rc_count(in);
+        return cnt ? undef & ~(F_C | F_O) : undef;
+    case XTD_CLC: case XTD_STC: case XTD_CMC:
+        return undef & ~F_C;
     case XTD_AND: case XTD_OR: case XTD_XOR: case XTD_TEST: case XTD_BEXTR:
     case XTD_ANDN:
         return F_A;
@@ -16507,15 +18084,23 @@ static bool in_xpage(uint64_t a, unsigned size)
     return false;
 }
 
+/* The bytes PUSH, POP or CALL moves RSP by. */
+static int stack_size(const XtdInsn *in)
+{
+    return in->ds.prefix & PREFIX_DATA ? 2 : xtd_rt32 ? 4 : 8;
+}
+
 /* The implicit stack access of a stack operation: its address, or false. */
 static bool stack_ea(CPUX86State *env, const XtdInsn *in, uint64_t *a)
 {
     switch (in->op) {
-    case XTD_PUSH: case XTD_CALL: case XTD_CALLM:
-        *a = xtd_rt32 ? (uint32_t)(env->regs[R_ESP] - 4)
-                      : env->regs[R_ESP] - 8;
+    case XTD_PUSH: case XTD_PUSHF: case XTD_CALL: case XTD_CALLM:
+        *a = env->regs[R_ESP] - stack_size(in);
+        if (xtd_rt32) {
+            *a = (uint32_t)*a;
+        }
         return true;
-    case XTD_POP: case XTD_RET:
+    case XTD_POP: case XTD_POPF: case XTD_RET:
         *a = env->regs[R_ESP];
         return true;
     case XTD_LEAVE:
@@ -16699,7 +18284,7 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
         }
         for (int k = 0; k < 2; k++) {
             a = env->regs[k ? R_EDI : R_ESI];
-            if (n > XTD_SCR_SIZE || a < XTD_SCR ||
+            if (n > XTD_SCR_SIZE || a - XTD_SCR >= XTD_SCR_SIZE ||
                 a + (n << sz) > XTD_SCR + XTD_SCR_SIZE - 16) {
                 return RUN_OOB;
             }
@@ -16722,7 +18307,7 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
         if (!n) {
             return RUN_OK;
         }
-        if (n > XTD_SCR_SIZE || a < XTD_SCR ||
+        if (n > XTD_SCR_SIZE || a - XTD_SCR >= XTD_SCR_SIZE ||
             a + (n << in->d.op[1].ot) > XTD_SCR + XTD_SCR_SIZE - 16) {
             return RUN_OOB;
         }
@@ -16730,6 +18315,14 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
                ? RUN_CROSS : RUN_OK;
     }
 
+    if (in->op == XTD_LODS) {
+        a = env->regs[R_ESI];
+        if (a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16) {
+            return RUN_OOB;
+        }
+        return (a & 15) + (1u << (in->d.b & 1 ? in->ds.dflag : MO_8)) > 16
+               ? RUN_CROSS : RUN_OK;
+    }
     if (in->op == XTD_XLAT) {
         a = xlat_ea(env);
         return a < XTD_SCR || a > XTD_SCR + XTD_SCR_SIZE - 16 ? RUN_OOB
@@ -16796,8 +18389,17 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
         }
         return false;
     }
-    if (in->op == XTD_STOS || in->op == XTD_MOVS) {
+    if (in->op == XTD_STOS || in->op == XTD_MOVS || in->op == XTD_LODS) {
         return env->df < 0;     /* DF set (lower_stos, lower_movs) */
+    }
+    if (in->op == XTD_POPF) {
+        /* A change of TF, NT, AC or ID (lower_popf). */
+        return (ldl_le_p(g2h_untagged(env->regs[R_ESP])) ^ env->eflags) &
+               (TF_MASK | NT_MASK | AC_MASK | ID_MASK);
+    }
+    if (ph_leaves(in)) {
+        /* Another rounding mode than MXCSR's (avx_f16c). */
+        return extract32(env->mxcsr, 13, 2) != (in->d.immediate & 3);
     }
     if (in->op == XTD_LDMXCSR) {
         /* A change of the masks or the reserved bits (lower_mxcsr). */
@@ -16926,21 +18528,27 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         return;     /* the pointers still what they were; nothing loaded */
     }
     if (in->op == XTD_X87 || in->op == XTD_WAIT || in->op == XTD_LAHF ||
-        in->op == XTD_SAHF) {
-        /* AH or AX written from the flags or the x87 state alone. */
+        in->op == XTD_SAHF || in->op == XTD_RDTSC) {
+        /* Written from the flags, the x87 state or the time alone. */
         return;
     }
 
+    if (in->op == XTD_LODS) {
+        src_mem(&xtd_src[R_EAX], env->regs[R_ESI],
+                1 << (in->d.b & 1 ? in->ds.dflag : MO_8));
+        return;     /* the pointer still what it was */
+    }
     if (in->op == XTD_XLAT) {
         src_mem(&xtd_src[R_EAX], xlat_ea(env), 1);
         return;
     }
 
-    if (in->op == XTD_PUSH || in->op == XTD_CALL || in->op == XTD_CALLM) {
+    if (in->op == XTD_PUSH || in->op == XTD_PUSHF || in->op == XTD_CALL ||
+        in->op == XTD_CALLM) {
         int k = xtd_nstored < ARRAY_SIZE(xtd_stored) ? xtd_nstored++
                 : ARRAY_SIZE(xtd_stored) - 1;
 
-        xtd_stored[k].addr = env->regs[R_ESP] - (xtd_rt32 ? 4 : 8);
+        xtd_stored[k].addr = env->regs[R_ESP] - stack_size(in);
         xtd_stored[k].src.n = 0;
         if (in->op == XTD_PUSH && in->d.op[1].unit == X86_OP_INT &&
             !in->d.op[1].has_ea) {
@@ -16948,11 +18556,14 @@ static void src_track(CPUX86State *env, const XtdInsn *in)
         }
         return;
     }
+    if (in->op == XTD_POPF || in->op == XTD_CLD || in->op == XTD_STD) {
+        return;
+    }
     if (in->op == XTD_POP) {
         if (o0->unit == X86_OP_INT && !o0->has_ea && o0->n != R_ESP) {
             XtdSrc pacc = { 0 };
 
-            src_mem(&pacc, env->regs[R_ESP], xtd_rt32 ? 4 : 8);
+            src_mem(&pacc, env->regs[R_ESP], stack_size(in));
             xtd_src[o0->n] = pacc;
         }
         return;
@@ -17053,6 +18664,10 @@ static bool src_repair(CPUX86State *env, const XtdInsn *in, XtdState *st,
                (esi & ((1u << sz) - 1)) ? R_ESI : R_EDI;
         index = -1;
     }
+    if (in->op == XTD_LODS) {
+        base = R_ESI;
+        index = -1;
+    }
     if (in->op == XTD_XLAT) {
         base = R_EBX;
         index = -1;
@@ -17128,6 +18743,57 @@ static int lowered_index(XtdUnit *u, int nlow, vaddr pc)
     return -1;
 }
 
+/* The registers at tcg_run's last arrival at a byte copy loop's head. */
+static uint64_t xtd_copy_r[16];
+
+static uint64_t sum_of(const XtdSumOf *v, const uint64_t *r)
+{
+    uint64_t x = v->c;
+
+    for (int k = 0; k < 16; k++) {
+        x += (int64_t)v->k[k] * r[k];
+    }
+    return x;
+}
+
+/*
+ * Whether record K may be tested, in a unit with byte copy loops: a copy
+ * of several bytes is tried first, where the first turn makes one, and else
+ * the loop's own accesses.  *ALONE: only that record can be the one.
+ */
+static bool copy_first(const XtdUnit *u, int k, bool *alone)
+{
+    for (int c = 0; c < u->ncopy; c++) {
+        const XtdCopy *cp = &u->copy[c];
+        uint64_t src = sum_of(&cp->src, xtd_copy_r);
+        uint64_t dst = sum_of(&cp->dst, xtd_copy_r);
+        uint64_t left = sum_of(&cp->left, xtd_copy_r);
+        bool own = k >= cp->rec && k < cp->rec + cp->nrec;
+        int size = 0;
+
+        if (!own && (u->rec_insn[k] < cp->head ||
+                     u->rec_insn[k] > cp->store)) {
+            continue;
+        }
+        if (cp->nrec && (dst - src - 1) >> 3) {
+            for (size = 8; size >= 4; size >>= 1) {
+                if (left >= size && (size == 8 || (src & 15) <= 12) &&
+                    (xtd_store_wc ? (dst & 15) <= 16 - size
+                                  : !(dst & (size - 1)))) {
+                    break;
+                }
+            }
+            size = size < 4 ? 0 : size;
+        }
+        /* load, store; the 4 bytes' load, store; the two loads. */
+        *alone = own && cp->nrec == 6 &&
+                 (k == cp->rec + (size == 8 ? 1 : 3) ||
+                  (size == 8 && (src & 7) && k >= cp->rec + 4));
+        return own == (size != 0);
+    }
+    return true;
+}
+
 /*
  * TCG, one instruction at a time from IN (EF its flags) until an exit (an
  * instruction not in the unit) or the NBACK'th back edge (a step to an
@@ -17184,6 +18850,11 @@ static int tcg_run(CPUState *cs, XtdUnit *u, int nlow, vaddr start,
             break;          /* a checked or slow unit's branches leave it */
         }
         last = idx;
+        for (int c = 0; c < u->ncopy; c++) {
+            if (idx == u->copy[c].head) {
+                memcpy(xtd_copy_r, env->regs, sizeof(xtd_copy_r));
+            }
+        }
         if (nback == 1 && is_rep(&u->insn[idx]) && env->regs[R_ECX] &&
             env->df > 0) {
             break;          /* the poll run: a REP polls before iterating */
@@ -17915,8 +19586,9 @@ static void fp_from_fenv(const void *fenv, CPUX86State *env)
 }
 
 /*
- * Whether the instruction at PC is an FSTP m80.  Its two stores lie in one
- * page (it leaves the unit otherwise), so the second never faults alone.
+ * Whether the instruction at PC is an FSTP m80, whose two stores lie in one
+ * page (it leaves the unit otherwise), so that the second never faults
+ * alone.
  */
 static bool stores_two(const XtdUnit *u, vaddr pc)
 {
@@ -17929,6 +19601,37 @@ static bool stores_two(const XtdUnit *u, vaddr pc)
         }
     }
     return false;
+}
+
+/*
+ * A REP MOVS or REP STOS with registers R, about to iterate: whether record
+ * K is its first load (*STORE false) or its first store (true), in bulk or
+ * by element (movs_bulk, stos_bulk).  The others are reached with some of
+ * it done, which TCG's state, stopped at the instruction, doesn't have.
+ */
+static bool string_first(const XtdUnit *u, int k, const uint64_t *r,
+                         bool *store)
+{
+    const XtdInsn *in = &u->insn[u->rec_insn[k]];
+    int size = in->d.b & 1 ? in->ds.dflag : MO_8, n = 0, at;
+    uint64_t mask = u->c32 ? UINT32_MAX : UINT64_MAX;
+    bool bulk;
+
+    while (n < k && u->rec_insn[k - n - 1] == u->rec_insn[k]) {
+        n++;
+    }
+    if (in->op == XTD_STOS) {
+        bulk = !dt_off("stosbulk") &&
+               ((r[R_ECX] & mask) >> (XTD_STOS_BULK_LOG - size));
+        *store = true;
+        return n == (bulk || dt_off("stosbulk") ? 0 : 2);
+    }
+    bulk = !dt_off("movsbulk") &&
+           ((r[R_ECX] & mask) >> (XTD_MOVS_BULK_LOG - size)) &&
+           ((r[R_EDI] - r[R_ESI] + 64) & mask) >= 128;
+    at = bulk || dt_off("movsbulk") ? 0 : 4;    /* the bulk's four first */
+    *store = n == at + 1;
+    return n == at || n == at + 1;
 }
 
 /*
@@ -18099,7 +19802,8 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
     env_cpu((CPUX86State *)(fenv + XTD_FENV_AT))->host_fp_guest = true;
     for (int i = 0; i < u->n; i++) {
         fp |= u->insn[i].op >= XTD_FPMOV_FIRST;
-        stos |= u->insn[i].op == XTD_STOS || u->insn[i].op == XTD_MOVS;
+        stos |= u->insn[i].op == XTD_STOS || u->insn[i].op == XTD_MOVS ||
+                (u->insn[i].op >= XTD_LODS && u->insn[i].op <= XTD_POPF);
         mmx |= is_mm(&u->insn[i]);
         x87 |= u->insn[i].op == XTD_X87 || u->insn[i].op == XTD_WAIT ||
                is_mm(&u->insn[i]);
@@ -18248,6 +19952,8 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             cpu_env(cs)->eflags = (cpu_env(cs)->eflags & ~DF_MASK) |
                                   (df < 0 ? DF_MASK : 0);
             ((CPUX86State *)(fenv + XTD_FENV_AT))->df = df;
+            ((CPUX86State *)(fenv + XTD_FENV_AT))->eflags =
+                cpu_env(cs)->eflags;
         }
 
         if (poll_all()) {
@@ -18295,12 +20001,16 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                 rk = rnd() % u->records;
                 stop_pc = xtd_stub[u->rec_stub[rk]].rip;
             }
-            if (mode == 2 || (mode != 1 && rnd() % 2)) {
+            if (u->ncopy && mode == 0) {
+                continue;       /* its back edges aren't TCG's */
+            }
+            if (!u->ncopy && (mode == 2 || (mode != 1 && rnd() % 2))) {
                 do {
                     start = rnd() % nlow;
                 } while (!u->insn[start].join);
             }
-            nback = mode == 0 ? 1 : mode == 3 ? 1000 : 2 + rnd() % 15;
+            nback = mode == 0 ? 1 : mode == 3 || u->ncopy ? 1000
+                    : 2 + rnd() % 15;
             xin = xgen;
             if (nice) {
                 rnd_x87d(u, start, cpu_env(cs), &xin);
@@ -18355,7 +20065,21 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
             if (mode == 3) {
                 int at = u->rec_at[rk];
 
-                alone = rnd() % 2 && !stores_two(u, stop_pc);
+                bool store, first = true;
+
+                /* A MOV's store with a lookup has two, and runs one. */
+                alone = rnd() % 2 && !stores_two(u, stop_pc) &&
+                        !(xtd_store_wc &&
+                          u->insn[u->rec_insn[rk]].op == XTD_MOV);
+                if ((u->insn[u->rec_insn[rk]].op == XTD_MOVS ||
+                     u->insn[u->rec_insn[rk]].op == XTD_STOS) &&
+                    is_rep(&u->insn[u->rec_insn[rk]])) {
+                    first = string_first(u, rk, t.r, &store);
+                    alone = first && store;
+                }
+                if (u->ncopy && stopped && !copy_first(u, rk, &alone)) {
+                    continue;
+                }
                 if (getenv("XTCG_DT_VERBOSE")) {
                     fprintf(stderr, "xtd: state %" PRIu64 " record %d at"
                             " word %d (%08x), stub %d, rip %" VADDR_PRIx
@@ -18383,7 +20107,7 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
                                             (char *)(code + ak + 1));
                 }
                 rs.rec_reached += stopped;
-                rs.rec_hit[rk] += stopped;
+                rs.rec_hit[rk] += stopped && first;
                 undef |= stopped ? F_ALL & ~u->rec_live[rk] : 0;
             }
             in.rip = d.rip = u->insn[start].pc;
@@ -18483,6 +20207,17 @@ static void run_region(CPUState *cs, XtdUnit *u, const char *name,
 
                 e[0] = d.rip;
                 e[1] = landing_for(d.rip);
+            }
+            if (mode == 3 && find_insn(u, d.rip) >= 0 &&
+                u->insn[find_insn(u, d.rip)].op == XTD_CVTPS2PH) {
+                /*
+                 * Its store faulted after its conversion, which TCG's code
+                 * runs first too: the flags it raised, a run of it again
+                 * raises again.
+                 */
+                if (!(fx_mxcsr(fx_t) & ~fx_mxcsr(fx_d))) {
+                    fx_d = fx_t;
+                }
             }
             if (mode == 3) {
                 /* As linked: XTCG_DT_MUTATE's change kept. */
@@ -19128,6 +20863,12 @@ static void ext87_tool(CPUX86State *env, uint64_t n)
 #endif
 #endif
 
+/* XTCG_DT_WC=1: every MOV's store looks its address up. */
+static int run_store_wc(vaddr pc)
+{
+    return pc & 1 ? XTD_WC_LOOKUP : XTD_WC_UNALIGNED;
+}
+
 void xtd_run_tool(CPUX86State *env, const char *file)
 {
     CPUState *cs = env_cpu(env);
@@ -19173,6 +20914,15 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     }
 #endif
     xtd_call_stub = (void *)(uintptr_t)xtd_call_asm;
+    if (getenv("XTCG_DT_WC")) {
+        /* Every other page of the scratch is in the table. */
+        for (uint64_t k = xtd_scr >> XTD_WC_SHIFT;
+             k < (xtd_scr + XTD_SCR_SIZE) >> XTD_WC_SHIFT; k += 2) {
+            xtd_wc_table[k % XTD_WC_SLOTS] = k;
+        }
+        xtd_store_wc = run_store_wc;
+        fprintf(stderr, "xtd: MOVs' stores look their address up\n");
+    }
     xtd_build_fault_flags = getenv("XTCG_DT_FAULTFLAGS") != NULL;
     hflags = env->hflags |
         (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
@@ -19232,6 +20982,8 @@ void xtd_run_tool(CPUX86State *env, const char *file)
     xtd_build_check = getenv("XTCG_DT_CHECK") != NULL;
     xtd_check_reads = true;
     xtd_build_slow = getenv("XTCG_DT_SLOW") != NULL;
+    /* Two runs never read the same time: regions end at RDTSC. */
+    tcg_tsc_counter = false;
     /* The mode native code is given, as x-ncfpcr has it in the module. */
     if (getenv("XTCG_DT_NCFPCR")) {
         tcg_ncfpcr = atoi(getenv("XTCG_DT_NCFPCR"));

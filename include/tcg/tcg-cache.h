@@ -100,6 +100,18 @@ enum {
     TCG_CACHE_X_MAX
 };
 
+/* Keep TBs that check their own code, from images' writable pages. */
+extern bool tcg_cache_smc;
+/* x-cache-lz4: entries are written coded; coded ones are always read. */
+extern bool tcg_cache_lz4;
+/*
+ * x-cache-tidy: the store tcg_cache_tidy_id, a program's generated code,
+ * loses what its launches no longer use (tcg-cache-tidy.h).  The ID is set
+ * by the store's owner before its first lookup; 0: there is none.
+ */
+extern bool tcg_cache_tidy;
+extern uint64_t tcg_cache_tidy_id;
+
 extern const char *const tcg_cache_x_names[TCG_CACHE_X_MAX];
 /* Why the last capture returned NULL. */
 extern __thread unsigned tcg_cache_last_reason;
@@ -157,11 +169,12 @@ enum {
  * every multi-byte field is in host order.
  */
 #define TCG_CACHE_MAGIC     0x41435458      /* "XTCA" */
-#define TCG_CACHE_VERSION   3
+#define TCG_CACHE_VERSION   4
 
 /* TCGCacheArt.flags */
 #define TCG_CACHE_ART_SPLIT     1   /* hot and cold parts (tcg_tblayout) */
 #define TCG_CACHE_ART_PAGE2     2   /* the TB uses the next page too */
+#define TCG_CACHE_ART_SMC       4   /* checks its own code at its start */
 
 /* A place in the TB: bit 31 says the cold part. */
 #define TCG_CACHE_COLD_BIT      0x80000000u
@@ -187,7 +200,7 @@ typedef struct TCGCacheArt {
     uint8_t pad[3];
     uint32_t tb_flags;
     uint32_t cflags;
-    uint32_t pad1;
+    uint32_t smc_crc;       /* TCG_CACHE_ART_SMC: the TB's, as below */
     uint64_t pc;
     uint64_t cs_base;
     uint32_t hot_len;       /* code and pool */
@@ -196,7 +209,9 @@ typedef struct TCGCacheArt {
     uint32_t search_len;    /* unwind data, after the cold code */
     uint32_t ext_bytes;     /* the guest bytes of all extents */
     uint16_t n_guard;
-    uint16_t pad2;
+    uint16_t smc_len;
+    uint32_t smc_stale;     /* a place */
+    uint32_t smc_check_end;
 } TCGCacheArt;
 
 typedef struct TCGCacheArtSlot {
@@ -318,6 +333,11 @@ typedef struct TCGCacheHost {
      */
     bool (*page_image)(vaddr page, TCGCacheImage *img);
     /*
+     * The same for a page of an image that is writable, for a TB that
+     * checks its own code (tcg_cache_smc); may be NULL.
+     */
+    bool (*page_image_smc)(vaddr page, TCGCacheImage *img);
+    /*
      * Copy or compare host memory that may change or go under the
      * caller: 0 when copied or equal, 1 when different, or a fault code
      * (TCG_CACHE_GFAULT), after which @fault is called with it.
@@ -397,10 +417,13 @@ void tcg_cache_store_unlock(void);
 /*
  * Keep @art (g_malloc'd; the store owns it now, or frees it): "stored",
  * "dup" (an identical candidate is kept) or "full".  A fifth candidate
- * for a key replaces the oldest.
+ * for a key replaces the oldest.  One stored goes to the files too, with
+ * @file_key, unless that is NULL.
  */
 const char *tcg_cache_store_put(const TCGCacheImage *img, void *art,
-                                size_t len);
+                                size_t len,
+                                const struct TCGStoreEnv *file_key);
+bool tcg_cache_store_is_full(size_t len);
 /* A hash of the guest bytes an artifact read: offsets, lengths, bytes. */
 uint64_t tcg_cache_art_ghash(const void *art, size_t len);
 int tcg_cache_store_find(uint64_t id, uint64_t rva, uint32_t flags,
@@ -673,6 +696,17 @@ bool tcg_cache_files_dir(uint64_t id, TCGStoreDir *d);
 extern uint64_t (*tcg_cache_dir_extra)(bool (*stop)(void));
 void tcg_cache_dir_extra_ask(void);
 /*
+ * With x-cache-tidy, for the stores that updates leave behind
+ * (tcg-cache-upkeep.h): the version's directory's name; @from, which file
+ * the image @id was loaded from, false if it can't be told; @file, whether
+ * one is there still.  The writer calls them.  Before the start.
+ */
+struct TCGUpkeepFile;
+void tcg_cache_dir_leftover(const char *version,
+                            bool (*from)(uint64_t id,
+                                         struct TCGUpkeepFile *f),
+                            int (*file)(const struct TCGUpkeepFile *f));
+/*
  * Testing (XTCG_CACHE_FUZZ=seed): the stored artifacts, at most @arts,
  * damaged in every way their check must catch: the number it didn't.
  * Under mmap_lock.
@@ -722,7 +756,7 @@ typedef struct TCGCacheStats {
     uint64_t flushes, inj_promote, copies, checks, guard_lost;
     /* Files */
     uint64_t file_lookups, file_hits, file_reject[TCG_CACHE_V_MAX];
-    uint64_t sink_put, sink_raw, sink_dropped;
+    uint64_t sink_put, sink_raw, sink_dropped, sink_invalid, seal_ns;
     uint64_t published, publish_fail, publish_ns;
     uint64_t snaps, snap_skipped, snap_files, startup_ns, refresh_ns;
     uint64_t open_waits, open_wait_ns, asks, ask_late, ask_ns;

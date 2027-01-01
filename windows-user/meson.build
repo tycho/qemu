@@ -16,6 +16,8 @@ windows_user_ss.add(files(
   'runtime.c',
   'thread.c',
   'track.c',
+  'volmeta.c',
+  'wcstore.c',
   'runtime/crt.c',
   'runtime/glib.c',
   'runtime/heap.c',
@@ -35,6 +37,8 @@ windows_user_ss.add(when: 'TARGET_X86_64',
 windows_user_ss.add(files('direct.c', 'imgfile.c', 'imgmaker.c', 'unitrec.c'))
 
 # rpmalloc, with its own configuration and its own code's warnings.
+# Functions and lines alone in its debug information: CodeView can't
+# describe its thread-local variable where those are emulated.
 rpmalloc = static_library('rpmalloc', files('runtime/rpmalloc/rpmalloc.c'),
                           c_args: ['-DENABLE_OVERRIDE=0',
                                    '-DENABLE_DYNAMIC_LINK=0',
@@ -43,6 +47,7 @@ rpmalloc = static_library('rpmalloc', files('runtime/rpmalloc/rpmalloc.c'),
                                    '-DENABLE_LARGE_PAGES=0',
                                    '-DENABLE_ASSERTS=0',
                                    '-DRPMALLOC_FIRST_CLASS_HEAPS=1',
+                                   '-gline-tables-only',
                                    '-fms-extensions', '-w'],
                           build_by_default: false)
 windows_user_ss.add(declare_dependency(link_whole: rpmalloc))
@@ -64,13 +69,18 @@ ntdll_crt = custom_target('ntdll_crt',
 # space, at a fixed base: in a WOW64 process the loader relocates a
 # dynamic-base DLL below it.  The x64 module shares the address space with
 # the guest wherever it is.
+#
+# -Brepro: the header's timestamp, by which symbol servers and debuggers
+# tell builds of a DLL apart, is a hash of its contents.  -pdbaltpath: the
+# DLL names its PDB without the build machine's directory.
 compiler_rt = run_command(cc.cmd_array() + ['-print-libgcc-file-name'],
                           check: true).stdout().strip()
 windows_user_link_args = [
   '-nostdlib',
   '-Wl,--entry=DllMainCRTStartup',
   '-Wl,--gc-sections',
-  '-Wl,--no-insert-timestamp',
+  '-Wl,-Xlink=-Brepro',
+  '-Wl,-Xlink=-pdbaltpath:%_PDB%',
 ]
 if not host_arm64ec
   windows_user_link_args += [

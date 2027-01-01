@@ -144,7 +144,9 @@ static bool cache_fingerprint(const char *cpu_model, char *hex)
                            TB_JMP_SLOTS);
     object_property_iter_init(&iter, accel);
     while ((prop = object_property_iter_next(&iter))) {
-        if (prop->get) {
+        /* How entries are kept, not what they hold. */
+        if (prop->get && strcmp(prop->name, "x-cache-lz4") &&
+            strcmp(prop->name, "x-cache-tidy")) {
             g_autofree char *v = object_property_print(accel, prop->name,
                                                        true, NULL);
 
@@ -322,21 +324,11 @@ void cache_image_unmap(abi_ulong start, abi_ulong len)
     }
 }
 
-/*
- * A page whose translations are kept: an image's, never SMC-checked
- * (PAGE_FIXED_CODE: a private mapping) and that nothing can write.  The
- * guarded routines contain a fault from a mapping whose file was cut short.
- */
-static bool cache_page_image(vaddr page, TCGCacheImage *img)
+/* Whether @page is an image's, whose translations are kept. */
+static bool cache_page_learnt(vaddr page, TCGCacheImage *img)
 {
-    CacheImage *m;
-    int want = PAGE_VALID | PAGE_EXEC | PAGE_FIXED_CODE;
+    CacheImage *m = image_at(page, page);
 
-    if ((page_get_flags(page) & (want | PAGE_WRITE | PAGE_WRITE_ORG))
-        != want) {
-        return false;
-    }
-    m = image_at(page, page);
     if (!m || !m->learn) {
         return false;
     }
@@ -346,12 +338,35 @@ static bool cache_page_image(vaddr page, TCGCacheImage *img)
     return true;
 }
 
+/*
+ * A page whose translations are kept: an image's, never SMC-checked
+ * (PAGE_FIXED_CODE: a private mapping) and that nothing can write.  The
+ * guarded routines contain a fault from a mapping whose file was cut short.
+ */
+static bool cache_page_image(vaddr page, TCGCacheImage *img)
+{
+    int want = PAGE_VALID | PAGE_EXEC | PAGE_FIXED_CODE;
+
+    return (page_get_flags(page) & (want | PAGE_WRITE | PAGE_WRITE_ORG))
+           == want && cache_page_learnt(page, img);
+}
+
+/* The same for one that can be written, whose translations are checked. */
+static bool cache_page_image_smc(vaddr page, TCGCacheImage *img)
+{
+    int want = PAGE_VALID | PAGE_EXEC | PAGE_WRITE;
+
+    return (page_get_flags(page) & want) == want
+           && cache_page_learnt(page, img);
+}
+
 static void cache_fault(int64_t code)
 {
 }
 
 static const TCGCacheHost cache_host = {
     .page_image = cache_page_image,
+    .page_image_smc = cache_page_image_smc,
     .copy = tcg_cache_gcopy,
     .compare = tcg_cache_gcmp,
     .fault = cache_fault,

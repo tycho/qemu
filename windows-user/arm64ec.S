@@ -155,14 +155,14 @@ xt_check_call:
 #define E_EIP       0x100
 #define E_CC_SRC    0x118
 #define E_CC_OP     0x128
-#define E_EFLAGS_IN_TCG 0x3c70  /* X86CPU's, from env */
+#define E_EFLAGS_IN_TCG 0x3c60  /* X86CPU's, from env */
 #define E_MXCSR     0x3c0
 #define E_SSE_FLAGS 0x3b4       /* sse_status's exception flags */
 #define E_DR6       0x34d8
-#define E_RETSP     0x3c38
-#define E_FPCR_GUEST    0x3c48  /* host_fpcr_guest */
-#define E_FPCR_NATIVE   0x3c4c  /* host_fpcr_native */
-#define E_FPCR_HELD     0x3c50  /* host_fpcr_held */
+#define E_RETSP     0x3c48
+#define E_FPCR_GUEST    0x3be4  /* host_fpcr_guest */
+#define E_FPCR_NATIVE   0x3be8  /* host_fpcr_native */
+#define E_FPCR_HELD     0x3bec  /* host_fpcr_held */
 #define E_SEGS      0x138       /* ES-GS: selector, then base at 8 */
 #define E_SEG       0x18
 
@@ -191,7 +191,7 @@ xt_check_call:
 #define T_CO_FLUSH      0x6d8
 #define CS_HOST_FP      0x208   /* host_fp_guest, then host_fp_suspended */
 #define CS_SSTEP        0xe4
-#define CS_BREAKPOINTS  0x280
+#define CS_TCG_CFLAGS   0x2f8
 #define CS_CAN_DO_IO    0x4344
 #define R_WAITING       0x04
 #define AREA_RECORD     0x30    /* EmulatorData[0] */
@@ -212,6 +212,7 @@ xt_check_call:
 #define XT_EC_FAST_CLEAR 2
 #define XT_EC_TAIL_RCU  1
 #define XT_EC_TAIL_EXCL 2
+#define XT_EC_RETURN_OP 0x35
 #define XT_EC_KEPT_DIRECT_FAST 3
 #define XT_EC_KEPT_DIRECT_LEAN 4
 #define XT_ACT_DIRECT   5
@@ -436,6 +437,22 @@ xt_check_call:
 .endm
 
 /*
+ * The byte of a level a departure kept, at \at, claimed: \new if it is
+ * XT_ADM_OUT, else to \failed; \tmp is lost.  An exclusive pair, not a
+ * compare-and-swap, which costs several times as much: only the thread
+ * itself writes the byte, so all it has to notice is an interruption of
+ * its own, and an exception's return clears the monitor.
+ */
+.macro adm_claim tmp, new, at, failed
+.Lclaim\@:
+    ldxrb   \tmp, [\at]
+    sub     \tmp, \tmp, #XT_ADM_OUT
+    cbnz    \tmp, \failed
+    stxrb   \tmp, \new, [\at]
+    cbnz    \tmp, .Lclaim\@
+.endm
+
+/*
  * An entry's admission (arm64ec-gate.c's adm_enter): the level pushed by
  * one compare-and-swap; over a level already admitted (its byte in
  * CHECKING clear) it inherits, else its own byte is set before the push,
@@ -443,20 +460,19 @@ xt_check_call:
  * or a level leaked above, it parks), and the byte cleared last: the store
  * that admits it.  Over a level a departure kept (XT_ADM_OUT) it adopts
  * that level instead, without a push, and otherwise as a push: its byte
- * claimed by a compare-and-swap from XT_ADM_OUT (failing if an
- * interruption adopted the level first: from the start), to 0 over a
- * level already admitted, which it inherits with no gate read, else to 1,
- * the gate read, the word re-read and the byte cleared as after a push.
- * Before the
- * entry writes anything of the engine's, in x10-x12, x16 and x17, with no
- * instruction that sets flags, so NZCV is still the guest's when
- * entry_tail reads it.  The push and the adoption are relaxed: the
- * owner's flush of every processor's writes is the pair's other half.  A
- * refusal, a parked or poisoned word, 32 levels, or a SEQ that would
- * wrap, goes to C, which never returns; x11 then holds the COUNT below
- * the entry's level.  With TP (the inject copies), the harness's test
- * points TP + 1 to TP + 6 in its windows, and an adoption's TP + 7 before
- * its byte's claim, TP + 8 after it and TP + 9 before its admission.
+ * claimed from XT_ADM_OUT (adm_claim, failing if an interruption adopted
+ * the level first: from the start), to 0 over a level already admitted,
+ * which it inherits with no gate read, else to 1, the gate read, the word
+ * re-read and the byte cleared as after a push.  Before the entry writes
+ * anything of the engine's, in x10-x12, x16 and x17, with no instruction
+ * that sets flags, so NZCV is still the guest's when entry_tail reads it.
+ * The push and the adoption are relaxed: the owner's flush of every
+ * processor's writes is the pair's other half.  A refusal, a parked or
+ * poisoned word, 32 levels, or a SEQ that would wrap, goes to C, which
+ * never returns; x11 then holds the COUNT below the entry's level.  With TP
+ * (the inject copies), the harness's test points TP + 1 to TP + 6 in its
+ * windows, and an adoption's TP + 7 before its byte's claim, TP + 8 after
+ * it and TP + 9 before its admission.
  */
 .macro adm_enter tp=0
     ldr     x16, [x18, #TEB_CPU_AREA]
@@ -540,10 +556,7 @@ xt_check_call:
     tp_point (\tp + 7)
 .endif
     add     x17, x12, #(G_CHECKING - 1)
-    mov     w12, #2                     /* XT_ADM_OUT */
-    casb    w12, w10, [x17]
-    sub     w12, w12, #2
-    cbnz    w12, .Ladm_try\@
+    adm_claim w12, w10, x17, .Ladm_try\@
 .if \tp
     tp_point (\tp + 8)
 .endif
@@ -780,10 +793,7 @@ RetToEntryThunk:
     cbz     w10, .Lret_claim
     mov     w10, #1
 .Lret_claim:
-    mov     w11, #2                     /* XT_ADM_OUT */
-    casb    w11, w10, [x12]
-    sub     w11, w11, #2
-    cbnz    w11, .Lret_entry
+    adm_claim w11, w10, x12, .Lret_entry
     /* The level's COUNT: its byte's index in checking, plus 1. */
     sub     x11, x12, x16
     sub     x11, x11, #(G_CHECKING - 1)
@@ -844,14 +854,21 @@ ExitToX64:
 xt_ec_entry_tail:
     entry_tail 0
 
-/* Writes by the kernel to tell the engine of first (xt_ec_enter): declined. */
+/*
+ * Writes by the kernel to tell the engine of first (xt_ec_enter), or debug
+ * registers it changed (XT_EC_DOORBELL_DEBUG, bit 31 of the frame's first
+ * word): declined.
+ */
 .macro fr_work
     adrp    x10, xt_work_head
     ldr     x10, [x10, :lo12:xt_work_head]
     ldar    w10, [x10]
     adrp    x11, xt_work_busy
-    ldr     w11, [x11, :lo12:xt_work_busy]
+    add     x11, x11, :lo12:xt_work_busy
+    ldar    w11, [x11]
     orr     w10, w10, w11
+    ldr     w11, [x16]
+    orr     w10, w10, w11, lsr #31
     cbnz    w10, .Lfr_decline
 .endm
 
@@ -1254,7 +1271,7 @@ xt_ec_fast_resume:
  * fault continuation, one-shot cflags, a request), the FP state not the
  * default (held, MXCSR's control default, native code's mode QEMU's
  * too: env->host_fpcr_native), the segments not as an
- * entry loads them, single stepping or a breakpoint, or no landing on
+ * entry loads them, single stepping or CF_BP_CHECK, or no landing on
  * the return stack's top (x28, in the ring the C departure found, fr_lo
  * and fr_hi: 0 before).  Scratch: x0-x7, x16, x17 and x30.  Then
  * ec_callout's bookkeeping and ec_fast_frame's, the release (the RCU read
@@ -1313,7 +1330,8 @@ xt_ec_fast_depart:
     ldr     w17, [x5, #CS_SSTEP]
     and     w17, w17, #1                /* SSTEP_ENABLE */
     orr     x16, x16, x17
-    ldr     x17, [x5, #CS_BREAKPOINTS]
+    ldr     w17, [x5, #CS_TCG_CFLAGS]
+    and     w17, w17, #0x100000         /* CF_BP_CHECK */
     orr     x16, x16, x17
     /* The segments as an entry loads them (xt_ec_segs_loaded). */
     add     x2, x19, #E_SEGS
@@ -1497,7 +1515,7 @@ xt_ec_fast_depart:
     ldr     x17, [x17, #AREA_DOORBELL]
     cbz     x17, .Lew_out\@
     ldr     w17, [x17]
-    cbnz    w17, xt_ec_exit_suspend_point
+    tbnz    w17, #0, xt_ec_exit_suspend_point
 .Lew_out\@:
 .endm
 
@@ -1539,15 +1557,12 @@ xt_ec_fast_depart:
     cbz     x11, 9f
 .if \keep
     ldursw  x6, [x10, #-4]
-    mov     w12, #0x0200
-    movk    w12, #0xd63f, lsl #16       /* blr x16 */
-    eor     w11, w6, w12
+    ubfx    w11, w6, #26, #6
 .else
     ldur    w11, [x10, #-4]
-    mov     w12, #0x0200
-    movk    w12, #0xd63f, lsl #16       /* blr x16 */
-    eor     w11, w11, w12
+    lsr     w11, w11, #26
 .endif
+    sub     w11, w11, #XT_EC_RETURN_OP  /* not a call: xt_ec_exit_dispatch */
     cbz     w11, 9f
 .endm
 
@@ -1576,7 +1591,8 @@ xt_ec_fast_depart:
     ldr     w11, [x15, #CS_SSTEP]
     and     w11, w11, #1                /* SSTEP_ENABLE */
     orr     x16, x16, x11
-    ldr     x11, [x15, #CS_BREAKPOINTS]
+    ldr     w11, [x15, #CS_TCG_CFLAGS]
+    and     w11, w11, #0x100000         /* CF_BP_CHECK */
     orr     x16, x16, x11
     /* The segments as an entry loads them (xt_ec_segs_loaded). */
     add     x12, x28, #E_SEGS
@@ -1622,7 +1638,7 @@ xt_ec_fast_depart:
  * isn't read); xtd_out_fast (xtd_fast and xt_ec_fast_asm, no test
  * injection); none of ec_callout's declines (a frame kept, a fault
  * continuation, a one-shot cflags, a request); the host FP state held;
- * no single step or breakpoint; the segments as an entry loads them; the
+ * no single step or CF_BP_CHECK; the segments as an entry loads them; the
  * thread's RCU reader registered; the ring's top a call's entry (a key).
  * Else
  * xtd_mod_exit, nothing changed: the checks leave NZCV, x9 and x24 alone,
@@ -2005,12 +2021,19 @@ xt_ec_inj_begin:
  * Native code reached from x64 code, the x64 state in its ARM64EC places
  * and the target in x9: out of simulation, then, if the doorbell rang,
  * a trap that ResetToConsistentState continues at the resume point (the
- * thread is consistent there, so the suspension completes).  Then, as
- * FEX's ARM64EC module does: a target right after a "blr x16" is a return
- * into an exit thunk; anything else is a call, through the entry thunk
- * whose offset precedes the function, with the return address in lr (or
- * on the stack, where popping it would misalign sp, with lr a ret) and
- * x4 the x64 stack pointer (R10, which the x64 ABI doesn't preserve).
+ * thread is consistent there, so the suspension completes).  Then: a
+ * target right after an instruction that leaves its function and comes
+ * back is a return.  After a "blr x16" it is one into an exit thunk; after
+ * an "svc", into a function that was interrupted in a system call: x64
+ * code that suspends a thread and sends it to a handler (Cygwin's
+ * signals) has the handler return to where the thread was, which goes on
+ * from the registers an x64 context keeps.  All of these instructions
+ * have XT_EC_RETURN_OP in their top six bits, which would be an entry
+ * thunk some 700 MB away.  Anything else is a call, through the entry
+ * thunk whose offset precedes the function, with the return address in
+ * lr (or on the stack, where popping it would misalign sp, with lr a
+ * ret) and x4 the x64 stack pointer (R10, which the x64 ABI doesn't
+ * preserve).
  */
     .globl xt_ec_exit_dispatch
 xt_ec_exit_dispatch:
@@ -2020,9 +2043,8 @@ xt_ec_exit_withdrawn:
     .globl xt_ec_exit_resume_point
 xt_ec_exit_resume_point:
     ldursw  x16, [x9, #-4]
-    mov     w17, #0x0200
-    movk    w17, #0xd63f, lsl #16       /* blr x16 */
-    cmp     w16, w17
+    ubfx    w17, w16, #26, #6
+    cmp     w17, #XT_EC_RETURN_OP
     mov     x17, x9
     b.eq    6f
     and     x16, x16, #-4
@@ -2103,7 +2125,7 @@ xt_ec_adm_nogate:
     ldr     x17, [x17, #AREA_DOORBELL]
     cbz     x17, 4f
     ldr     w17, [x17]
-    cbnz    w17, xt_ec_exit_suspend_point
+    tbnz    w17, #0, xt_ec_exit_suspend_point
 4:
     inj_point 6, 16, 17
     b       xt_ec_exit_resume_point

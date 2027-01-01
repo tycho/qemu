@@ -131,6 +131,11 @@ static void xtcg_fork_defaults(Object *obj)
         { "x-zext32", "on" },
         /* A store-free loop checks its code every 64th iteration. */
         { "x-smc-loop", "64" },
+#ifdef _WIN32
+        { "x-tso-volmeta", "auto" },
+        { "x-tso-wc", "on" },
+        { "x-copyloop", "on" },
+#endif
 #ifndef _WIN32
         /*
          * Self-modifying code found by checksums, and EFLAGS at a guest
@@ -265,6 +270,12 @@ static XtcgOverride xtcg_overrides[] = {
       "dependency" },
     { "x-tso-fault", "off", "on", &tcg_tso_fault, tcg_tso_fault_supported,
       "x-tso=acqrel: 16-byte crossings found by the host's fault" },
+    { "x-ldapur", "off", "on", &tcg_ldapur, NULL,
+      "x-tso=acqrel: LDAPUR for loads with an offset (aarch64)" },
+    { "x-tso-wc", "off", "on", &tcg_tso_wc, xtcg_ovr_user,
+      "Windows x64: plain stores to write-combining memory" },
+    { "x-copyloop", "off", "on", &tcg_copyloop, xtcg_ovr_user,
+      "Windows x64: loops that copy a byte a turn copy 8 at once" },
     { "x-slowthunk", "off", "on", &tcg_slowthunk, NULL,
       "x-tso=acqrel: ordered accesses' slow paths through a thunk" },
     { "x-edgesys", "off", "on", &tcg_edge_sys, NULL,
@@ -295,6 +306,14 @@ static XtcgOverride xtcg_overrides[] = {
       "x-smc=check: a failing check leaves through the TB-start exit" },
     { "x-smc-store", "end", "test", &tcg_smc_store_test, xtcg_ovr_user,
       "x-smc=check: a store's address is tested against the TB's code" },
+    { "x-cache-smc", "off", "on", &tcg_cache_smc, xtcg_ovr_user,
+      "x-cache: TBs of an image's writable pages that check their own code "
+      "are kept" },
+    { "x-cache-lz4", "off", "on", &tcg_cache_lz4, xtcg_ovr_user,
+      "x-cache: what the files hold is coded with LZ4" },
+    { "x-cache-tidy", "off", "on", &tcg_cache_tidy, xtcg_ovr_user,
+      "x-cache: generated code has a store a program, and what launches no "
+      "longer use goes" },
     { "x-icache", "each", "batch", NULL, NULL,
       "Windows: code patches synchronized in batches" },
     { "x-pin", "off", "on", &tcg_pin, NULL,
@@ -473,6 +492,9 @@ static void tcg_follow_settings(void)
     /* x-tso=acqrel: ordered accesses' slow paths through a thunk */
     tcg_slowthunk = acqrel;
 
+    /* x-tso=acqrel: LDAPUR, unless one of the host's cores is slow at it */
+    tcg_ldapur = tcg_ldapur_auto();
+
     /* x-region: exit-request checks on cycle edges (system mode) */
     tcg_edge_sys = tcg_region;
 
@@ -532,6 +554,17 @@ static void tcg_follow_settings(void)
 
     /* x-smc=check: a store's address is tested against the TB's code */
     tcg_smc_store_test = tcg_smc_check;
+
+    /* x-cache: TBs that check their own code are kept */
+    tcg_cache_smc = tcg_smc_check;
+
+#ifdef CONFIG_WIN32
+    /* x-cache: coded files; Linux programs, shorter, start slower so */
+    tcg_cache_lz4 = true;
+
+    /* x-cache: generated code that launches no longer use goes */
+    tcg_cache_tidy = true;
+#endif
 
     /* Windows: code patches synchronized in batches, each a system call */
 #if defined(HOST_AARCH64) && defined(CONFIG_WIN32)
@@ -705,10 +738,10 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     /*
      * x-faultflags=loose: a TB of code that may change (x-smc=check) sees
      * its own stores to its code, by ending after them or by testing their
-     * addresses, so none retranslates changed code at an access that
-     * dropped a flag value; only a signal handler that changes the code
-     * after a faulting access can.  A TB on a page x-smc=track tracks has
-     * exact flags.
+     * addresses (those keep every flag value), so none retranslates changed
+     * code at an access that dropped a flag value; only a signal handler
+     * that changes the code after a faulting access can. A TB on a page
+     * x-smc=track tracks has exact flags.
      */
     if (tcg_faultflags_auto) {
         tcg_faultflags = tcg_smc_check;
@@ -1100,6 +1133,30 @@ static bool tcg_get_tso_stack(Object *obj, Error **errp)
 static void tcg_set_tso_stack(Object *obj, bool value, Error **errp)
 {
     tcg_tso_stack = value;
+}
+
+static char *tcg_get_tso_volmeta(Object *obj, Error **errp)
+{
+    static const char *const names[] = { "off", "on", "auto" };
+
+    return g_strdup(names[tcg_tso_volmeta]);
+}
+
+static void tcg_set_tso_volmeta(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "off")) {
+        tcg_tso_volmeta = TCG_VOLMETA_OFF;
+        return;
+    }
+    if (strcmp(value, "on") && strcmp(value, "auto")) {
+        error_setg(errp, "Invalid 'x-tso-volmeta' value: %s", value);
+        return;
+    }
+#if defined(CONFIG_USER_ONLY) && defined(_WIN32)
+    tcg_tso_volmeta = *value == 'o' ? TCG_VOLMETA_ON : TCG_VOLMETA_AUTO;
+#else
+    error_setg(errp, "x-tso-volmeta is for Windows guests' modules");
+#endif
 }
 
 static char *tcg_get_tso_vec(Object *obj, Error **errp)
@@ -1949,6 +2006,15 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "x-tso-stack",
         "qemu-user: guest accesses to the thread's own stack (x86: RSP-based, "
         "push/pop/call/ret) get no memory-order constraint");
+
+    object_class_property_add_str(oc, "x-tso-volmeta", tcg_get_tso_volmeta,
+                                  tcg_set_tso_volmeta);
+    object_class_property_set_description(oc, "x-tso-volmeta",
+        "Windows modules: stores that an image's volatile metadata covers and "
+        "doesn't list get no memory-order constraint: off, on (every image "
+        "that has it), auto (every image; fully for graphics drivers' and "
+        "Windows' own DLLs, others' stores also stay in order across what "
+        "may be a compiler barrier)");
 
     object_class_property_add_bool(oc, "x-simd", tcg_get_simd, tcg_set_simd);
     object_class_property_set_description(oc, "x-simd",

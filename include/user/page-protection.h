@@ -62,8 +62,9 @@ typedef struct TCGSmcTracker {
     /* Once, first: whether the host can. */
     bool (*start)(void);
     /*
-     * Whether PAGE, writable and executable, is to be tracked: the same
-     * answer until the mmap lock is taken outside a translation.
+     * Whether PAGE, writable and executable, is to be tracked.  A hint
+     * without the mmap lock: another thread may change the answer at any
+     * time, and track() asks again.
      */
     bool (*wants)(vaddr page);
     /* Track PAGE, writable: false if it isn't.  Under the mmap lock. */
@@ -170,6 +171,9 @@ void *page_get_target_data(vaddr address, size_t size);
 
 typedef int (*walk_memory_regions_fn)(void *, vaddr, vaddr, int);
 int walk_memory_regions(void *, walk_memory_regions_fn);
+/* The same for the regions that overlap [@start, @last], each whole. */
+int walk_memory_regions_in(void *, walk_memory_regions_fn,
+                           vaddr start, vaddr last);
 
 void page_dump(FILE *f);
 

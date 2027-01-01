@@ -12,13 +12,13 @@
 #define MAX_SIGINFO_LENGTH 128
 
 /**
- * gdb_may_set_breakpoints() - whether a breakpoint can ever be inserted
+ * gdb_may_set_breakpoints() - whether gdb can ever insert a breakpoint
  *
- * In user-only mode every breakpoint comes from gdb, and gdb is only ever
- * reachable if -g was given at startup, before the guest ran a single
- * instruction.  A run that has no gdbstub can therefore never acquire a
- * breakpoint, which lets translation take shortcuts that a breakpoint
- * would invalidate.  Stays true once true, even if gdb detaches.
+ * gdb is only ever reachable if -g was given at startup, before the guest
+ * ran a single instruction.  A run that has no gdbstub can therefore never
+ * acquire a breakpoint from it, which lets translation take shortcuts that
+ * one would invalidate.  (Breakpoints the guest sets itself are
+ * tcg_breakpoints_changed()'s.)  Stays true once true, even if gdb detaches.
  */
 bool gdb_may_set_breakpoints(void);
 

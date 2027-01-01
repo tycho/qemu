@@ -14,6 +14,27 @@
 /* An empty directory goes once it is this old: one may be about to fill. */
 #define EMPTY_S             (2 * DAY_S)
 
+/* What was found of an image's files is asked again after this. */
+#define ASK_S               DAY_S
+
+#define FROM_NAME           "g-from"
+#define FROM_MAGIC          0x31524658u     /* "XFR1" */
+#define FROMS               4
+
+/* The files an image was loaded from: the first ones. */
+typedef struct From {
+    uint32_t magic, n;
+    /*
+     * It was used once its files had been found gone, or was from more
+     * places than there is room for: they don't tell whether it will be.
+     */
+    uint32_t back, pad;
+    int64_t asked;          /* when they were last looked for */
+    int64_t gone;           /* since when none has been there, or 0 */
+    TCGUpkeepFile v[FROMS];
+    uint64_t check;
+} From;
+
 #define TALLY_NAME          "upkeep"
 #define TALLY_MAGIC         0x314b5055u     /* "UPK1" */
 
@@ -34,6 +55,7 @@ void tcg_upkeep_init(TCGUpkeep *u, const TCGStoreOps *ops, void *root)
     *u = (TCGUpkeep) {
         .ops = ops, .root = root, .min = 4 * GIB, .max = 32 * GIB,
         .free_min = 5 * GIB, .again = 60, .now = wall_now,
+        .gone_s = 14 * DAY_S, .stale_s = 14 * DAY_S,
     };
 }
 
@@ -147,6 +169,157 @@ bool tcg_upkeep_wrote(TCGUpkeep *u, uint64_t bytes)
     return due && (!u->looked || older(u, u->looked, u->again));
 }
 
+/* Where an image came from.  Written under the store's lock. */
+
+static uint64_t from_check(const From *r)
+{
+    return qemu_xxh3_64(r, offsetof(From, check));
+}
+
+/* False, and *@r empty, if there is none, or it is damaged. */
+static bool from_read(const TCGStoreOps *ops, void *dir, From *r)
+{
+    uint64_t size = 0;
+    bool bad, ok;
+    void *fh = ops->open(dir, FROM_NAME, false, &size, &bad);
+
+    ok = fh && size >= sizeof(*r) && ops->read(fh, r, sizeof(*r), 0)
+         && r->magic == FROM_MAGIC && r->check == from_check(r)
+         && r->n <= FROMS;
+    for (uint32_t i = 0; ok && i < r->n; i++) {
+        ok = r->v[i].len <= TCG_UPKEEP_PATH;
+    }
+    if (fh) {
+        ops->close(fh);
+    }
+    if (!ok) {
+        memset(r, 0, sizeof(*r));
+    }
+    return ok;
+}
+
+/*
+ * In place, so that the directory's time stays: only a use renews it.  A
+ * write cut short leaves one that isn't taken, as if there were none.
+ */
+static void from_write(const TCGStoreOps *ops, void *dir, From *r)
+{
+    uint64_t size;
+    bool bad;
+    void *fh = ops->open(dir, FROM_NAME, true, &size, &bad);
+
+    if (!fh && bad) {
+        ops->remove(dir, FROM_NAME);
+    }
+    if (!fh) {
+        fh = ops->create(dir, FROM_NAME);
+    }
+    if (fh) {
+        r->magic = FROM_MAGIC;
+        r->check = from_check(r);
+        ops->write(fh, r, sizeof(*r), 0);
+        ops->close(fh);
+    }
+}
+
+/* The one with @f's path, or r->n. */
+static uint32_t from_find(const From *r, const TCGUpkeepFile *f)
+{
+    uint32_t at = 0;
+
+    while (at < r->n && (r->v[at].len != f->len
+                         || memcmp(r->v[at].path, f->path, f->len))) {
+        at++;
+    }
+    return at;
+}
+
+bool tcg_upkeep_from(const TCGUpkeep *u, void *dir, const TCGUpkeepFile *f)
+{
+    const TCGStoreOps *ops = u->ops;
+    uint32_t at;
+    void *lock;
+    From r;
+
+    if (f->len > TCG_UPKEEP_PATH) {
+        return true;
+    }
+    from_read(ops, dir, &r);
+    at = from_find(&r, f);
+    if (r.back || (at < r.n && !r.gone && r.v[at].file == f->file
+                   && r.v[at].volume == f->volume)) {
+        return true;
+    }
+    lock = ops->trylock(dir);
+    if (!lock) {
+        return false;
+    }
+    /* Again, now that nobody else writes it. */
+    from_read(ops, dir, &r);
+    at = from_find(&r, f);
+    r.back |= r.gone || at == FROMS;
+    r.gone = 0;
+    if (at < FROMS) {
+        r.n = MAX(r.n, at + 1);
+        memset(&r.v[at], 0, sizeof(r.v[at]));
+        r.v[at].file = f->file;
+        r.v[at].volume = f->volume;
+        r.v[at].len = f->len;
+        memcpy(r.v[at].path, f->path, f->len);
+    }
+    from_write(ops, dir, &r);
+    ops->unlock(lock);
+    return true;
+}
+
+/*
+ * Since when the image of the store @dir has not been there to be run, as
+ * far as is known, or 0.
+ */
+static int64_t from_gone(const TCGUpkeep *u, void *dir)
+{
+    const TCGStoreOps *ops = u->ops;
+    int64_t now = u->now();
+    bool gone = true;
+    void *lock;
+    From r, is;
+
+    if (!u->file || !from_read(ops, dir, &r) || !r.n || r.back) {
+        return 0;
+    }
+    /* Always asked where it may go for it. */
+    if (!older(u, r.asked, ASK_S)
+        && !(r.gone && older(u, r.gone, u->gone_s))) {
+        return r.gone;
+    }
+    for (uint32_t i = 0; i < r.n && gone; i++) {
+        gone = u->file(&r.v[i]) == TCG_FILE_GONE;
+    }
+    if (u->stop && u->stop()) {
+        /* Perhaps not all were asked: nothing is known anew. */
+        return 0;
+    }
+    lock = ops->trylock(dir);
+    if (!lock) {
+        /* In use. */
+        return 0;
+    }
+    if (!from_read(ops, dir, &is) || memcmp(&is, &r, sizeof(r))) {
+        /* Used meanwhile, from elsewhere perhaps. */
+        ops->unlock(lock);
+        return 0;
+    }
+    if (!gone) {
+        r.gone = 0;
+    } else if (!r.gone || r.gone > now) {
+        r.gone = now;
+    }
+    r.asked = now;
+    from_write(ops, dir, &r);
+    ops->unlock(lock);
+    return r.gone;
+}
+
 /* Names. */
 
 static bool hex_ok(const char *s, int n)
@@ -239,6 +412,9 @@ typedef struct Unit {
     char at[3][64];
     uint64_t size;
     int64_t used;
+    int64_t gone;           /* since when its image has been, or 0 */
+    bool stale;             /* its version isn't used any more */
+    bool left;              /* either: it goes */
 } Unit;
 
 typedef struct Look {
@@ -274,6 +450,11 @@ static void look_unit(Look *k, void *dir, const char *const at[3])
         m->used = k->u->ops->dir_time(dir);
         if (m->used > k->u->now() + DAY_S) {
             m->used = 0;
+        }
+        m->gone = at[2] ? from_gone(k->u, dir) : 0;
+        m->stale = false;
+        if (l.n == 1 && !strcmp(l.v[0], FROM_NAME)) {
+            m->size = 0;        /* empty, but for the note */
         }
         k->total += l.size;
     }
@@ -337,10 +518,41 @@ static void look_flat(Look *k)
     g_free(l.v);
 }
 
+/* Found together, as they are in one directory. */
+static void look_stale(Look *k)
+{
+    const char *own = k->u->version;
+
+    for (int i = 0, end; own && i < k->n; i = end) {
+        int64_t used = 0;
+
+        for (end = i; end < k->n && !strcmp(k->v[end].at[0], k->v[i].at[0]);
+             end++) {
+            used = MAX(used, k->v[end].used);
+        }
+        /* A time that isn't known, or can't be, is none to go by. */
+        for (int j = i; j < end; j++) {
+            k->v[j].stale = used && strcmp(k->v[j].at[0], own)
+                            && older(k->u, used, k->u->stale_s);
+        }
+    }
+}
+
+/* Whether @m's image has been gone for long enough, and it wasn't used. */
+static bool unit_gone(const TCGUpkeep *u, const Unit *m)
+{
+    return m->gone && m->used && older(u, m->gone, u->gone_s)
+           && older(u, m->used, u->gone_s);
+}
+
+/* The order to go in. */
 static int unit_cmp(const void *a, const void *b)
 {
     const Unit *x = a, *y = b;
 
+    if (x->left != y->left) {
+        return y->left - x->left;
+    }
     return x->used < y->used ? -1 : x->used > y->used;
 }
 
@@ -367,7 +579,7 @@ static uint64_t unit_remove(TCGUpkeep *u, const Unit *m)
     if (n && (n == 3 || !m->at[n][0])) {
         int64_t used = ops->dir_time(d[n]);
         bool all = true;
-        Names l;
+        Names l, left = { 0 };
 
         if (used <= m->used || !m->used) {
             lock = ops->trylock(d[n]);
@@ -378,7 +590,12 @@ static uint64_t unit_remove(TCGUpkeep *u, const Unit *m)
                 for (int i = 0; i < l.n; i++) {
                     all &= ops->remove(d[n], l.v[i]);
                 }
-                size = all ? l.size : 0;
+                size = l.size;
+                if (!all && names_of(u, d[n], file_ok, &left)) {
+                    /* One that is in use may stay. */
+                    size -= MIN(size, left.size);
+                }
+                g_free(left.v);
                 all &= !l.other;
             }
             g_free(l.v);
@@ -414,14 +631,20 @@ bool tcg_upkeep_look(TCGUpkeep *u)
     }
     look_in(&k, u->root, at, 0);
     look_flat(&k);
-    if (!k.stopped) {
+    if (!look_stop(&k)) {
         most = budget(u, k.total);
+        look_stale(&k);
+        for (int i = 0; i < k.n; i++) {
+            k.v[i].left = k.v[i].stale || unit_gone(u, &k.v[i]);
+        }
         qsort(k.v, k.n, sizeof(*k.v), unit_cmp);
         if (k.total > most) {
             most -= most / 8;
         }
         for (int i = 0; i < k.n; i++) {
-            if (!(k.total > most
+            uint64_t removed = u->removed;
+
+            if (!(k.total > most || k.v[i].left
                   || (!k.v[i].size && older(u, k.v[i].used, EMPTY_S)))) {
                 continue;
             }
@@ -429,6 +652,10 @@ bool tcg_upkeep_look(TCGUpkeep *u)
                 break;
             }
             k.total -= unit_remove(u, &k.v[i]);
+            if (u->removed > removed) {
+                u->stale += k.v[i].stale;
+                u->gone += k.v[i].left && !k.v[i].stale;
+            }
         }
         /* If it was cut short, whoever comes next goes on at once. */
         u->looked = k.stopped ? 0 : u->now();

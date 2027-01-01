@@ -25,8 +25,6 @@
 #include "qemu/osdep.h"
 #include "xtajit.h"
 
-NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
-                                           SIZE_T, PSIZE_T);
 NTSTATUS NTAPI RtlExpandEnvironmentStrings_U(PVOID, PUNICODE_STRING,
                                              PUNICODE_STRING, PULONG);
 NTSTATUS NTAPI NtOpenProcessToken(HANDLE, ACCESS_MASK, PHANDLE);
@@ -36,9 +34,6 @@ NTSTATUS NTAPI NtOpenKey(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
 NTSTATUS NTAPI NtQueryValueKey(HANDLE, PUNICODE_STRING, int, PVOID, ULONG,
                                PULONG);
 
-#ifndef STATUS_VARIABLE_NOT_FOUND
-#define STATUS_VARIABLE_NOT_FOUND ((NTSTATUS)0xC0000100)
-#endif
 #define XT_KEY_VALUE_PARTIAL_INFORMATION 2
 
 /* A value as NtQueryValueKey gives it (KEY_VALUE_PARTIAL_INFORMATION). */
@@ -147,7 +142,8 @@ static ptrdiff_t reg_string(const WCHAR *path, const WCHAR *name, WCHAR *buf,
     dst.Buffer = buf;
     dst.Length = 0;
     dst.MaximumLength = MIN(size - 1, 16384) * sizeof(WCHAR);
-    if (RtlExpandEnvironmentStrings_U(NULL, &src, &dst, &n) < 0) {
+    if (RtlExpandEnvironmentStrings_U((PVOID)xt_env_block(), &src, &dst,
+                                      &n) < 0) {
         return -1;
     }
     buf[dst.Length / sizeof(WCHAR)] = 0;
@@ -159,18 +155,17 @@ bool xt_env(const WCHAR *name, WCHAR *buf, size_t size, size_t *lenp)
     static const WCHAR user[] = L"\\Registry\\User\\";
     static const WCHAR system[] = L"\\Registry\\Machine\\System\\"
         L"CurrentControlSet\\Control\\Session Manager\\Environment";
+    const WCHAR *val = xt_env_find(name);
     WCHAR path[256];
-    SIZE_T n = 0;
-    size_t k;
+    size_t k, n;
     ptrdiff_t r = -1;
-    NTSTATUS st = RtlQueryEnvironmentVariable(NULL, name, wlen(name), buf,
-                                              size - 1, &n);
 
-    if (st != STATUS_VARIABLE_NOT_FOUND) {
-        if (st < 0) {
+    if (val) {
+        n = wlen(val);
+        if (n >= size) {
             return false;
         }
-        buf[n] = 0;
+        memcpy(buf, val, (n + 1) * sizeof(WCHAR));
         *lenp = n;
         return true;
     }

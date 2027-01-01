@@ -333,7 +333,7 @@ WINBOOL WINAPI FlsSetValue(DWORD index, PVOID value)
 static ULONG nt_alloc_type(DWORD type)
 {
     return type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN |
-                   MEM_LARGE_PAGES);
+                   MEM_LARGE_PAGES | MEM_WRITE_WATCH);
 }
 
 static LPVOID virtual_alloc(LPVOID addr, SIZE_T len, DWORD type, DWORD prot)
@@ -345,16 +345,26 @@ static LPVOID virtual_alloc(LPVOID addr, SIZE_T len, DWORD type, DWORD prot)
     /*
      * In an ARM64EC process, the module's executable memory (TCG's code
      * buffer) holds native code: Windows must see it as EC code, not x64.
+     * Memory at no given address stays out of the program's way.
      */
+    MEM_ADDRESS_REQUIREMENTS req = {
+        .LowestStartingAddress = (void *)xt_own_base(),
+    };
+    MEM_EXTENDED_PARAMETER ext[2] = { };
+    ULONG n = 0;
+
     if (prot & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
                 PAGE_EXECUTE_WRITECOPY)) {
-        MEM_EXTENDED_PARAMETER ec = {
-            .Type = MemExtendedParameterAttributeFlags,
-            .ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE,
-        };
-
+        ext[n].Type = MemExtendedParameterAttributeFlags;
+        ext[n++].ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
+    }
+    if (!addr && req.LowestStartingAddress) {
+        ext[n].Type = MemExtendedParameterAddressRequirements;
+        ext[n++].Pointer = &req;
+    }
+    if (n) {
         if (NtAllocateVirtualMemoryEx(GetCurrentProcess(), &base, &size,
-                                      nt_alloc_type(type), prot, &ec, 1) < 0) {
+                                      nt_alloc_type(type), prot, ext, n) < 0) {
             return NULL;
         }
         return base;

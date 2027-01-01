@@ -538,18 +538,21 @@ void translator_region_reset(void)
 
 /*
  * Whether a breakpoint may stop code on @page.  A breakpoint on a TB's own
- * page makes the TB one insn (check_for_breakpoints), and setting one
- * invalidates nothing, so nothing stops a region's code on the next page
- * at a breakpoint set there, before or after the region was translated.
- * In user mode, the next page is used only without a gdbstub, which could
- * set one at any time; in system mode, only while none is set there.
+ * page makes the TB one insn (check_for_breakpoints), but nothing stops a
+ * region's code on the next page at a breakpoint there.  So in user mode
+ * the next page isn't used with a gdbstub, whose breakpoints invalidate
+ * nothing, nor by a CPU with CF_BP_CHECK, nor if it is one of the guest's
+ * breakpoint pages: a page's first breakpoint invalidates the TBs with code
+ * there (tcg_breakpoints_changed()).  In system mode, it is used only while
+ * none is set there.
  */
 static bool region_page_has_breakpoint(CPUState *cpu, vaddr page)
 {
     CPUBreakpoint *bp;
 
 #ifdef CONFIG_USER_ONLY
-    if (gdb_may_set_breakpoints()) {
+    if (gdb_may_set_breakpoints() || tcg_cflags_has(cpu, CF_BP_CHECK) ||
+        tcg_breakpoint_page(page)) {
         return true;
     }
 #endif
@@ -804,17 +807,20 @@ bool translator_is_same_page(const DisasContextBase *db, vaddr addr)
  *
  * What the same-page rule also provides is that execution cannot enter a page
  * without a TB lookup, and so without check_for_breakpoints(), which is what
- * makes a breakpoint set after a block was translated take effect.  Nothing
- * invalidates on breakpoint insertion, so a link established beforehand would
- * jump straight over it.  In user-only mode breakpoints only ever come from
- * gdb -- BP_CPU is g_assert_not_reached() there and the guest has no way to
- * ask for one -- and gdb has to be requested with -g before the first block
- * is translated, so a run that has no gdbstub can never acquire a breakpoint.
+ * makes a breakpoint set after a block was translated take effect: a link
+ * established beforehand would jump straight over it.  In user-only mode
+ * breakpoints come from gdb, which has to be requested with -g before the
+ * first block is translated, or from the guest itself (x86 debug registers,
+ * where windows-user provides them).  A page's first breakpoint of the
+ * latter kind breaks the links to the page, and from then on every other page
+ * enters it by a lookup (tcg_breakpoint_page()); or a CPU runs TBs of its own
+ * that enter all pages so (CF_BP_CHECK).
  */
-static bool use_cross_page_goto_tb(void)
+static bool use_cross_page_goto_tb(const DisasContextBase *db, vaddr dest)
 {
 #ifdef CONFIG_USER_ONLY
-    return !gdb_may_set_breakpoints();
+    return !gdb_may_set_breakpoints() &&
+           !(tb_cflags(db->tb) & CF_BP_CHECK) && !tcg_breakpoint_page(dest);
 #else
     return false;
 #endif
@@ -828,7 +834,8 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
     }
 
     /* Check for the dest on the same page as the start of the TB.  */
-    return use_cross_page_goto_tb() || translator_is_same_page(db, dest);
+    return use_cross_page_goto_tb(db, dest) ||
+           translator_is_same_page(db, dest);
 }
 
 bool translator_use_foreign_call(DisasContextBase *db, vaddr dest)
@@ -1293,6 +1300,27 @@ static bool smc_insn_ends_tb(const DisasContextBase *db, vaddr pc, TCGOp *op)
  * at: a program that changes code through another mapping of its page
  * serializes before it runs it, which ends the TB.
  */
+static void smc_note_store_tests(DisasContextBase *db, TranslationBlock *tb)
+{
+    TCGContext *s = tcg_ctx;
+    TCGOp *op;
+    int insn = -1;
+
+    /* The backend makes the tests, and their exits as slow paths. */
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        if (op->opc == INDEX_op_insn_start) {
+            if (++insn == db->num_insns - 1) {
+                return;
+            }
+        } else if (insn >= 0 && smc_store_addr(op)) {
+            s->smc_st_start = s->gen_insn_pc[insn + 1] - (SMC_STORE_MAX - 1);
+            s->smc_st_len = db->pc_first + tb->size - s->smc_st_start;
+            s->smc_st_last = db->num_insns - 1;
+            return;
+        }
+    }
+}
+
 static void smc_gen_store_tests(DisasContextBase *db, TranslationBlock *tb)
 {
     TCGContext *s = tcg_ctx;
@@ -1378,7 +1406,7 @@ static void smc_gen_store_tests(DisasContextBase *db, TranslationBlock *tb)
  * than the CRC steps it replaces; longer, the compare's constants cost
  * more than the steps.
  */
-#define SMC_INLINE_MAX 256
+#define SMC_INLINE_MAX (tcg_cache_smc ? 512 : 256)
 #define SMC_EXACT_MAX 16
 
 /* A CRC32C step of the word at OFF, shifted right by SHIFT bits. */
@@ -1533,15 +1561,28 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
      * predecessor may skip storing the chain-dead globals for it.
      */
     tb->chain_dead_in = false;
-    tcg_cache_exclude(s, TCG_CACHE_X_SMC);
+    if (!tcg_cache_smc) {
+        tcg_cache_exclude(s, TCG_CACHE_X_SMC);
+    }
 
     s->emit_before_op = mark ? QTAILQ_NEXT(mark, link)
                              : QTAILQ_FIRST(&s->ops);
     if (reject || tcg_smc_call || s->smc_fault_retry ||
         len > SMC_INLINE_MAX ||
         !tcg_op_supported(INDEX_op_crc32c, TCG_TYPE_I64, 0)) {
+        tcg_cache_exclude(s, TCG_CACHE_X_SMC);
         gen_helper_tb_smc_check(tcg_env, tcg_constant_ptr(tb));
         s->emit_before_op = NULL;
+        return;
+    }
+
+    if (tcg_has_smc_check()) {
+        s->smc_ck_base = (uintptr_t)g2h_untagged_vaddr(db->pc_first);
+        s->smc_ck_len = len;
+        s->smc_ck_crc = tb->smc_crc;
+        tcg_gen_smc_check();
+        s->emit_before_op = NULL;
+        tb->smc_inline = true;
         return;
     }
 
@@ -1575,6 +1616,7 @@ static void smc_gen_check(DisasContextBase *db, TranslationBlock *tb,
                          sizeof(CPUState));
         tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
     } else {
+        tcg_cache_exclude(s, TCG_CACHE_X_SMC);
         gen_helper_tb_smc_stale(tcg_env, tcg_constant_ptr(tb));
     }
     s->smc_stale = stale;
@@ -1717,7 +1759,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 #ifdef CONFIG_USER_ONLY
     tb->smc_check = false;
     tb->smc_inline = false;
+    tb->smc_check_end = 0;
     tcg_ctx->smc_stale = NULL;
+    tcg_ctx->smc_st_len = 0;
     if (tcg_ctx->smc_have) {
         memset(tcg_ctx->smc_have, 0, tcg_ctx->smc_len);
     }
@@ -2028,7 +2072,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
 #ifdef CONFIG_USER_ONLY
     if (tcg_smc_check && smc_needs_check(db, tb)) {
-        if (tcg_smc_store_test) {
+        if (tcg_smc_store_test && tcg_has_smc_store_test()) {
+            smc_note_store_tests(db, tb);
+        } else if (tcg_smc_store_test) {
             smc_gen_store_tests(db, tb);
         }
         /*

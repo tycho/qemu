@@ -86,6 +86,19 @@ bool xt_page_image(vaddr page)
            mbi.Type == MEM_IMAGE;
 }
 
+/* An image's writable page has the copying kind until it is copied. */
+static ULONG prot_kind(ULONG prot)
+{
+    switch (prot & 0xff) {
+    case PAGE_WRITECOPY:
+        return PAGE_READWRITE;
+    case PAGE_EXECUTE_WRITECOPY:
+        return PAGE_EXECUTE_READWRITE;
+    default:
+        return prot & 0xff;
+    }
+}
+
 /*
  * Memory notifications.  QEMU's page flags for the range are dropped
  * (with the translations of executable pages) and refilled from Windows
@@ -105,7 +118,7 @@ static bool protected_since(vaddr page, ULONG prot)
 
     return NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)page,
                                 0, &mbi, sizeof(mbi), NULL) >= 0 &&
-           (mbi.Protect & 0xff) != (prot & 0xff);
+           prot_kind(mbi.Protect) != prot_kind(prot);
 }
 
 void xt_mem_forget(int kind, ULONG prot, vaddr start, vaddr len)
@@ -130,11 +143,15 @@ void xt_mem_forget(int kind, ULONG prot, vaddr start, vaddr len)
     began = xt_adapter_begin();
     mmap_lock();
     xt_cache_forget(kind, from, last);
+    if (kind != 2) {
+        xt_volmeta_forget(from, last);
+    }
+    xt_wc_forget(from, last);
     while (keep && from <= last) {
         XtUnprotect u = { from, last };
         vaddr page;
 
-        if (!walk_memory_regions(&u, xt_find_protected)) {
+        if (!walk_memory_regions_in(&u, xt_find_protected, u.start, u.last)) {
             break;
         }
         page = u.found & TARGET_PAGE_MASK;
@@ -196,7 +213,7 @@ static void unprotect_range(vaddr start, vaddr len)
     }
     began = xt_adapter_begin();
     mmap_lock();
-    while (walk_memory_regions(&u, xt_find_protected)) {
+    while (walk_memory_regions_in(&u, xt_find_protected, u.start, u.last)) {
         page_unprotect(NULL, u.found, 0);
     }
     mmap_unlock();

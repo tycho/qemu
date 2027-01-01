@@ -12,6 +12,7 @@
 #include "hw/core/cpu.h"
 #include "cpu.h"
 #include "xtajit.h"
+#include "exec/translation-block.h"
 #include "tcg/debug-assert.h"
 #include "tcg/host-fpenv.h"
 
@@ -43,25 +44,30 @@ static void load_seg(XtThread *t, X86Seg r, int sel)
     cpu_x86_load_seg_cache(env, r, sel, base, limit, (d >> 32) & 0x00f0ff00);
 }
 
-static void set_breakpoints(XtThread *t, const CONTEXT *c)
+void xt_set_breakpoints(XtThread *t, const uint64_t dr[4], uint64_t dr7)
 {
-    const DWORD64 dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
+    bool changed = false;
 
     memcpy(t->dr, dr, sizeof(t->dr));
-    t->dr7 = c->Dr7;
+    t->dr7 = dr7;
     for (int i = 0; i < 4; i++) {
-        bool on = ((c->Dr7 >> (2 * i)) & 3) &&
-                  !((c->Dr7 >> (16 + 4 * i)) & 3);
+        bool on = ((dr7 >> (2 * i)) & 3) &&
+                  !((dr7 >> (16 + 4 * i)) & 3);
 
         if (t->bp_on[i] && (!on || t->bp[i] != dr[i])) {
             cpu_breakpoint_remove(t->cpu, t->bp[i], BP_GDB);
             t->bp_on[i] = false;
+            changed = true;
         }
         if (on && !t->bp_on[i]) {
             cpu_breakpoint_insert(t->cpu, dr[i], BP_GDB, NULL);
             t->bp[i] = dr[i];
             t->bp_on[i] = true;
+            changed = true;
         }
+    }
+    if (changed) {
+        tcg_breakpoints_changed(t->cpu);
     }
 }
 
@@ -106,7 +112,9 @@ void xt_import(XtThread *t, const CONTEXT *c)
         t->bp_hit = 0;
     }
     if ((f & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS) {
-        set_breakpoints(t, c);
+        const uint64_t dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
+
+        xt_set_breakpoints(t, dr, c->Dr7);
     }
     if ((f & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
         load_seg(t, R_DS, c->SegDs);

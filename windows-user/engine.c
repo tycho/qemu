@@ -352,7 +352,7 @@ static void refresh_region_flags(vaddr start, vaddr last, int flags)
         vaddr p;
         int keep = now;
 
-        if (!walk_memory_regions(&u, xt_find_protected)) {
+        if (!walk_memory_regions_in(&u, xt_find_protected, u.start, u.last)) {
             break;
         }
         p = u.found & TARGET_PAGE_MASK;
@@ -1481,6 +1481,8 @@ int xt_engine_init(const char *defaults, const char *settings,
         refuse_settings("partrans: not with cacheinj or the duplicate test");
     }
     log_settings(OBJECT(accel));
+    xt_volmeta_init();
+    xt_wc_init();
     if (tcg_cache_mode) {
         xt_cache_init();
     }

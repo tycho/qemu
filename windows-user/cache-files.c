@@ -115,10 +115,12 @@ static bool fingerprint(CPUState *first, char hex[33])
     object_property_iter_init(&iter, accel);
     while ((prop = object_property_iter_next(&iter))) {
         /*
-         * What is kept, when pages fault or which engine runs a RIP, not
-         * what is emitted.
+         * What is kept and how, when pages fault or which engine runs a
+         * RIP, not what is emitted.
          */
-        if (prop->get && strcmp(prop->name, "x-direct-cache") &&
+        if (prop->get && strcmp(prop->name, "x-cache-lz4") &&
+            strcmp(prop->name, "x-cache-tidy") &&
+            strcmp(prop->name, "x-direct-cache") &&
             strcmp(prop->name, "x-direct-image") &&
             strcmp(prop->name, "x-direct-prefault") &&
             strcmp(prop->name, "x-direct-resident") &&
@@ -157,6 +159,21 @@ static void *under(void *dir, const char *name)
         ops->dir_close(dir);
     }
     return d;
+}
+
+/* tcg_cache_dir_leftover */
+static bool image_from(uint64_t id, TCGUpkeepFile *f)
+{
+    int n = xt_image_path(id, (WCHAR *)f->path,
+                          sizeof(f->path) / sizeof(WCHAR));
+
+    if (!n) {
+        return false;
+    }
+    /* One too long is noted as such: xt_store_file_found can't tell. */
+    f->len = MAX(n, 0) * sizeof(WCHAR);
+    xt_store_file(f);
+    return true;
 }
 
 /* After the first CPU: the fingerprint, the directory, the writer. */
@@ -200,5 +217,6 @@ void xt_cache_files_init(CPUState *first)
         fprintf(stderr, "xtcg-cache: no directory of ours: files off\n");
         return;
     }
+    tcg_cache_dir_leftover(version, image_from, xt_store_file_found);
     tcg_cache_dir_start(d, v, t0);
 }

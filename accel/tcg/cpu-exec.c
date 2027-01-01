@@ -1265,6 +1265,13 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
     if (tb_next->cflags & CF_INVALID) {
         goto out_unlock_next;
     }
+#ifdef CONFIG_USER_ONLY
+    /* A page with breakpoints is entered by a lookup, which checks. */
+    if (((tb_page_addr0(tb) ^ tb_page_addr0(tb_next)) & TARGET_PAGE_MASK) &&
+        tcg_breakpoint_page(tb_page_addr0(tb_next))) {
+        goto out_unlock_next;
+    }
+#endif
     /* Atomically claim the jump destination slot only if it was NULL */
     old = qatomic_cmpxchg(&tb->jmp[n].dest, (uintptr_t)NULL,
                           (uintptr_t)tb_next);

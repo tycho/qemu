@@ -79,7 +79,7 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) != 0x100);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_src) != 0x118);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, cc_op) != 0x128);
 QEMU_BUILD_BUG_ON(offsetof(X86CPU, eflags_in_tcg) -
-                  offsetof(X86CPU, env) != 0x3c70);
+                  offsetof(X86CPU, env) != 0x3c60);
 QEMU_BUILD_BUG_ON(CC_OP_EFLAGS != 0);
 QEMU_BUILD_BUG_ON(CC_C != 0x1 || CC_Z != 0x40 || CC_S != 0x80 ||
                   CC_O != 0x800);
@@ -114,22 +114,24 @@ QEMU_BUILD_BUG_ON(offsetof(CPUState, neg.can_do_io) != 0x4344);
 QEMU_BUILD_BUG_ON(sizeof(((CPUState *)0)->neg.can_do_io) != 1);
 QEMU_BUILD_BUG_ON(offsetof(CPUState, singlestep_flags) != 0xe4);
 QEMU_BUILD_BUG_ON(SSTEP_ENABLE != 1);
-QEMU_BUILD_BUG_ON(offsetof(CPUState, breakpoints) != 0x280);
+QEMU_BUILD_BUG_ON(offsetof(CPUState, tcg_cflags) != 0x2f8);
+QEMU_BUILD_BUG_ON(CF_BP_CHECK != 0x100000);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, mxcsr) != 0x3c0);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, dr[6]) != 0x34d8);
 QEMU_BUILD_BUG_ON(sizeof(((CPUX86State *)0)->dr[6]) != 8);
 QEMU_BUILD_BUG_ON((DR6_BS | 0xf) != 0x400f);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, retsp) != 0x3c38);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_guest) != 0x3c48);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, retsp) != 0x3c48);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_guest) != 0x3be4);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, sse_status) != 0x3b4);
 QEMU_BUILD_BUG_ON(sizeof(bool) != 1);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_native) != 0x3c4c);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_held) != 0x3c50);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_native) != 0x3be8);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, host_fpcr_held) != 0x3bec);
 QEMU_BUILD_BUG_ON(X86_HOST_FPCR_NATIVE != 1);
 QEMU_BUILD_BUG_ON(offsetof(struct rcu_reader_data, waiting) != 4);
 QEMU_BUILD_BUG_ON(sizeof(((struct rcu_reader_data *)0)->waiting) != 1);
 QEMU_BUILD_BUG_ON(HOST_FPSR_FLAGS != 0x9f);
 QEMU_BUILD_BUG_ON(XT_EC_TAIL_RCU != 1 || XT_EC_TAIL_EXCL != 2);
+QEMU_BUILD_BUG_ON(XT_EC_RETURN_OP != 0x35);
 QEMU_BUILD_BUG_ON(offsetof(XtThread, teb) != 0x18);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, segs) != 0x138);
 QEMU_BUILD_BUG_ON(sizeof(SegmentCache) != 0x18);
@@ -472,13 +474,14 @@ static bool ec_foreign_code(vaddr pc)
 /*
  * tcg_foreign_goto (x-ecinline): an indirect exit to native code leaves
  * through the call-out (ec_callout), unless it returns to a native caller
- * (a return address past a "blr x16", the call through the dispatch or an
- * exit thunk), which never comes back to the TB's frame.  The word before
- * the target is read guarded (xt_code_read): EC code needn't be
- * readable, and a fault here would be the engine's.  Unread, it is taken
- * for a call.  The answer for the thread's last target is kept: it only
- * chooses between two correct exits (a call-out whose frame the next
- * entry discards, or the exit through the epilogue).
+ * (an address past a "blr x16", the call through the dispatch or an exit
+ * thunk, or past an "svc": xt_ec_exit_dispatch), which never comes back to
+ * the TB's frame.  The word before the target is read guarded
+ * (xt_code_read): EC code needn't be readable, and a fault here would be
+ * the engine's.  Unread, it is taken for a call.  The answer for the
+ * thread's last target is kept: it only chooses between two correct exits
+ * (a call-out whose frame the next entry discards, or the exit through the
+ * epilogue).
  */
 static const void *ec_foreign_goto(CPUState *cs)
 {
@@ -492,7 +495,8 @@ static const void *ec_foreign_goto(CPUState *cs)
     }
     if (pc != t->fg_pc) {
         t->fg_pc = pc;
-        t->fg_ret = xt_code_read(&insn, pc - 4, 4) && insn == 0xd63f0200;
+        t->fg_ret = xt_code_read(&insn, pc - 4, 4) &&
+                    insn >> 26 == XT_EC_RETURN_OP;
     }
     return t->fg_ret ? NULL : tcg_ec_callout_entry;
 }
@@ -1049,7 +1053,19 @@ static NTSTATUS ec_process_init(void)
         return STATUS_NO_MEMORY;
     }
     ec_tp_publish();
+    /*
+     * get_clock()'s rate, before QEMU's constructor sets it on the thread
+     * that brings the engine up: the process may end meanwhile, and the
+     * exit's deadlines need a clock that doesn't jump.
+     */
+    {
+        LARGE_INTEGER freq;
+
+        QueryPerformanceFrequency(&freq);
+        clock_freq = freq.QuadPart;
+    }
     xt_emutls_init();
+    xt_env_init(xt_ec_alloc_direct);
 {
         void *p = NULL;
         SIZE_T size = 0x1000;
@@ -1071,6 +1087,19 @@ static NTSTATUS ec_process_init(void)
 
 #define XT_EMULATOR_STACK (256 * 1024)
 #define XT_EC_THREAD_PAGE 0x1000
+/*
+ * The frame's place in its page: not the start, where the CPU area and
+ * other lines every crossing reads are in theirs, more of them than an L1
+ * data cache indexed by the address's low 14 bits has ways.
+ */
+#define XT_EC_FRAME_AT 0x800
+QEMU_BUILD_BUG_ON(XT_EC_FRAME_AT + sizeof(XtEcFrame) > XT_EC_THREAD_PAGE);
+
+/* The allocation frame F is in: its page and the emulator stack. */
+static void *ec_frame_mem(XtEcFrame *f)
+{
+    return (uint8_t *)f - XT_EC_FRAME_AT;
+}
 
 /*
  * A thread's emulator stack, above a page of its own (XtEcFrame): the
@@ -1083,6 +1112,7 @@ static NTSTATUS ec_thread_init(void)
     PVOID mem = NULL;
     SIZE_T size = XT_EC_THREAD_PAGE + XT_EMULATOR_STACK;
     uintptr_t stack;
+    XtEcFrame *f;
 
     reached |= 0x100;
     if (!area) {
@@ -1093,12 +1123,13 @@ static NTSTATUS ec_thread_init(void)
         return STATUS_NO_MEMORY;
     }
     stack = (uintptr_t)mem + XT_EC_THREAD_PAGE;
-    area->SuspendDoorbell = &((XtEcFrame *)mem)->doorbell;
+    f = (XtEcFrame *)((uint8_t *)mem + XT_EC_FRAME_AT);
+    area->SuspendDoorbell = &f->doorbell;
     area->EmulatorStackLimit = stack;
     area->EmulatorStackBase = stack + XT_EMULATOR_STACK;
     area->EmulatorData[0] = NULL;
-    area->EmulatorData[1] = mem;
-    qatomic_store_release(&xt_gate_self()->frame, mem);
+    area->EmulatorData[1] = f;
+    qatomic_store_release(&xt_gate_self()->frame, f);
     return STATUS_SUCCESS;
 }
 
@@ -1740,7 +1771,7 @@ static void ec_reap_gates(void)
             hr = NULL;
         }
         if (f) {
-            xt_reap_later(hf, f);
+            xt_reap_later(hf, ec_frame_mem(f));
             hf = NULL;
         }
         if (hr) {
@@ -1791,7 +1822,7 @@ static void ec_term_self(XtGate *g)
     /* Before the CPU state goes: no entry of this thread's is storing. */
     qatomic_set(&f->env, NULL);
     ec_unregister(t);
-    xt_reap_later(stack_ref, f);
+    xt_reap_later(stack_ref, ec_frame_mem(f));
     stack_ref = NULL;
     xt_thread_free(t);
     xt_crt_thread_fini();
@@ -1970,12 +2001,12 @@ static NTSTATUS ec_thread_term(HANDLE thread, LONG code, XtGate *me,
         tid = ec_thread_id(own);
     }
     if (tid == GetCurrentThreadId()) {
-        NtClose(own);
+        xt_handle_close(own);
         goto self;
     }
     ec_term_other(own, tid, me, level, popped);
     /* A suspension, if any is left, outlives the handle. */
-    NtClose(own);
+    xt_handle_close(own);
     return STATUS_SUCCESS;
 
 self:
@@ -2352,6 +2383,7 @@ static void ec_process_term(HANDLE h, BOOL after, NTSTATUS status)
         }
         if (getenv("XTCG_DIRECT_STATS")) {
             xt_track_report();
+            xt_wc_report();
         }
         if (xt_exit_report && tcg_ecfast) {
             char line[160];
@@ -2475,7 +2507,7 @@ XTEXPORT NTSTATUS ResetToConsistentState(EXCEPTION_RECORD *er, CONTEXT *guest,
      */
     if (native->Pc == (uintptr_t)xt_ec_exit_suspend_point) {
         ((XtEcFrame *)area->EmulatorData[1])->inj_armed = 1;
-        qatomic_set(area->SuspendDoorbell, 0);
+        qatomic_and(area->SuspendDoorbell, ~XT_EC_DOORBELL_SUSPEND);
         native->Pc = (uintptr_t)xt_ec_exit_resume_point;
         ec_continue_level(NULL, native);
     }
@@ -2746,7 +2778,7 @@ static void ec_ring_doorbells(void)
         XtThread *t = qatomic_read(&ec_threads[i]);
 
         if (t && qatomic_read(&t->state) == XT_ENGINE &&
-            qatomic_read(t->ec_doorbell) &&
+            (qatomic_read(t->ec_doorbell) & XT_EC_DOORBELL_SUSPEND) &&
             !qatomic_read(&t->suspend_req)) {
             qatomic_set(&t->suspend_req, 1);
             cpu_exit(t->cpu);
@@ -2934,34 +2966,41 @@ void xt_ec_direct_depart(XtThread *t, uintptr_t sp)
     __builtin_unreachable();
 }
 
+/*
+ * The debug registers in the packed context, where ntdll's conversions
+ * between the two contexts have them: DR0-DR3 in Bvr[0] to Bvr[3], DR6's
+ * bits in Bvr[4], and an execute breakpoint's enable bit in its Bcr.  The
+ * x64 context converted from it says it has the debug registers whether
+ * or not the packed one does, and the thread continues with them: without
+ * these the guest would lose its breakpoints.
+ */
+static void pack_debug(XtThread *t, ARM64_NT_CONTEXT *n, uint32_t dr6)
+{
+    if (!dr6 && !t->dr7 && !(t->dr[0] | t->dr[1] | t->dr[2] | t->dr[3])) {
+        return;
+    }
+    n->ContextFlags |= CONTEXT_ARM64_DEBUG_REGISTERS;
+    for (int i = 0; i < 4; i++) {
+        n->Bvr[i] = t->dr[i];
+        n->Bcr[i] = extract64(t->dr7, 16 + 4 * i, 2) ? 0 :
+                    0x1e0 | !!extract64(t->dr7, 2 * i, 2);
+    }
+    n->Bvr[4] = dr6;
+}
+
 static G_NORETURN void leave_syscall(XtThread *t)
 {
     XtKiFrame k;
 
     memset(&k.rec, 0, sizeof(k.rec));
     leave(t, &k.ctx, true);
+    pack_debug(t, &k.ctx, 0);
     xt_work_ask();
     k.rec.ExceptionCode = STATUS_EMULATION_SYSCALL;
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
     /* K is ntdll's from here: the engine's last access is behind. */
     xt_adm_exit(xt_gate_self());
     xt_ec_jump_set_stack(ki_exception_dispatcher, (uintptr_t)&k);
-}
-
-/*
- * The debug registers in the packed context, where ntdll's conversions
- * between the two contexts have them: DR0-DR3 in Bvr[0] to Bvr[3], DR6's
- * bits in Bvr[4], and an execute breakpoint's enable bit in its Bcr.
- */
-static void pack_debug(XtThread *t, ARM64_NT_CONTEXT *n, uint32_t dr6)
-{
-    n->ContextFlags |= CONTEXT_ARM64_DEBUG_REGISTERS;
-    for (int i = 0; i < 4; i++) {
-        n->Bvr[i] = t->dr[i];
-        n->Bcr[i] = extract64(t->dr7, 16 + 4 * i, 2) ? 0 :
-                    0x1e0 | extract64(t->dr7, 2 * i, 1);
-    }
-    n->Bvr[4] = dr6;
 }
 
 /*
@@ -3010,15 +3049,14 @@ static G_NORETURN void leave_exception(XtThread *t, XtExit *x)
         r->ExceptionCode = STATUS_SINGLE_STEP;
         if (dr6 & 0xf) {
             t->bp_raised = t->env->eip;
+            t->bp_raised_rsp = t->env->regs[R_ESP];
         }
     }
     r->ExceptionAddress = (void *)(uintptr_t)(t->env->eip -
                                               (x->vector == EXCP03_INT3));
     t->int3_rip = x->vector == EXCP03_INT3 ? t->env->eip : 0;
     leave(t, &n, true);
-    if (dr6) {
-        pack_debug(t, &n, dr6);
-    }
+    pack_debug(t, &n, dr6);
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
     xt_adm_exit(xt_gate_self());
     xt_syscall((uintptr_t)r, (uintptr_t)&n, first, 0, 0, 0, nr_raise);
@@ -3036,7 +3074,7 @@ static G_NORETURN void leave_suspend(XtThread *t, XtEcFrame *f)
     ARM64_NT_CONTEXT n;
 
     leave(t, &n, true);
-    qatomic_set(&f->doorbell, 0);
+    qatomic_and(&f->doorbell, ~XT_EC_DOORBELL_SUSPEND);
     f->inj_armed = 1;
     t->ec_suspended = true;
     xt_cpu_area(NtCurrentTeb())->InSimulation = 0;
@@ -3158,7 +3196,7 @@ static void ec_retstack_entry(XtThread *t, const XtEcFrame *f)
  * the run's preamble or cpu_exec's first steps to do: its registers in
  * the CPU state, the thread's reader registered, no termination or
  * suspension request, no breakpoint to step past (xt_ec_import_entry's
- * RF and bp_hit), no single step or breakpoints, no one-shot cflags or
+ * RF and bp_hit), no single step or CF_BP_CHECK, no one-shot cflags or
  * pending exception, the selectors loaded, no diagnostics or execution
  * log.  It fails before anything is written, and the entry is
  * xt_ec_enter's as before.
@@ -3170,12 +3208,13 @@ static inline QEMU_ALWAYS_INLINE bool ec_dispatch_ready(XtThread *t,
     CPUX86State *env = t->env;
 
     return likely(f->saved_to_env && t->rcu_reader &&
+                  !(qatomic_read(&f->doorbell) & XT_EC_DOORBELL_DEBUG) &&
                   !qatomic_read(&t->terminating) &&
                   !qatomic_read(&t->suspend_req) &&
                   !(env->eflags & RF_MASK) &&
                   (!t->bp_hit || t->bp_hit != f->pc) &&
                   !cpu_single_stepping(cs) &&
-                  QTAILQ_EMPTY(&cs->breakpoints) &&
+                  !(cs->tcg_cflags & CF_BP_CHECK) &&
                   cs->cflags_next_tb == -1 && cs->exception_index < 0 &&
                   !xt_diag &&
                   !qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC) &&
@@ -3477,7 +3516,7 @@ static bool ec_fast_asm_ok(void)
  * tcg_ecfast's departure: what the resume in assembly needs, if it can take
  * the return (else fr_key 0, and the C resume does): the return stack's
  * top entry with its landing (the return's key, as the C resume's
- * tcg_retstack_take_landing takes it), and no single step or breakpoint,
+ * tcg_retstack_take_landing takes it), and no single step or CF_BP_CHECK,
  * which the C resume handles.
  */
 static inline QEMU_ALWAYS_INLINE void ec_fast_frame(XtThread *t,
@@ -3489,7 +3528,7 @@ static inline QEMU_ALWAYS_INLINE void ec_fast_frame(XtThread *t,
 
     f->fr_key = 0;
     if (!xt_ec_fast_asm || cpu_single_stepping(cs) ||
-        !QTAILQ_EMPTY(&cs->breakpoints)) {
+        (cs->tcg_cflags & CF_BP_CHECK)) {
         return;
     }
     f->fr_land = tcg_retstack_peek_landing(cs, &f->fr_key, &f->fr_slot,
@@ -3814,7 +3853,7 @@ static uintptr_t ec_resume_owned(XtThread *t, XtEcFrame *f)
  * (a return, RSP past the return address), no single step coming in, the
  * host FP state still the guest's default (native code may have changed
  * the control), and none of what can change while native code runs: the
- * remote requests, a flush, single stepping or a breakpoint set, the
+ * remote requests, a flush, single stepping or CF_BP_CHECK set, the
  * one-shot cflags or a pending exception.  The selectors were as an
  * entry loads them at the departure (ec_callout's tcg_ecfast branch); what
  * else ec_dispatch_ready asks of a fresh entry (RF, bp_hit, the reader,
@@ -3833,7 +3872,8 @@ static inline QEMU_ALWAYS_INLINE bool ec_fast_resume_ready(XtThread *t,
            !qatomic_read(&cs->exit_request) &&
            !qatomic_read(&cs->neg.icount_decr.u16.high) &&
            cs->cflags_next_tb == -1 && cs->exception_index < 0 &&
-           !cpu_single_stepping(cs) && QTAILQ_EMPTY(&cs->breakpoints) &&
+           !cpu_single_stepping(cs) && !(cs->tcg_cflags & CF_BP_CHECK) &&
+           !(qatomic_read(&f->doorbell) & XT_EC_DOORBELL_DEBUG) &&
            qatomic_read(&tb_ctx.tb_flush_count) == t->co_flush;
 }
 
@@ -3933,6 +3973,29 @@ static inline QEMU_ALWAYS_INLINE void ec_cache_selftest(void)
 }
 
 /*
+ * Debug registers Windows changed while the thread was in native code
+ * (SetThreadContext from another thread, a handler's continuation there):
+ * taken from the CPU area before any x64 code runs.
+ */
+static void ec_take_debug(XtThread *t, XtEcFrame *f)
+{
+    const uint8_t *area = (const uint8_t *)xt_cpu_area(NtCurrentTeb());
+    uint64_t dr[4], dr7 = 0x400;
+
+    if (likely(!(qatomic_read(&f->doorbell) & XT_EC_DOORBELL_DEBUG))) {
+        return;
+    }
+    qatomic_and(&f->doorbell, ~XT_EC_DOORBELL_DEBUG);
+    memcpy(dr, area + XT_EC_AREA_BVR, sizeof(dr));
+    for (int i = 0; i < 4; i++) {
+        uint32_t bcr = ldl_le_p(area + XT_EC_AREA_BCR + 4 * i);
+
+        dr7 |= (uint64_t)(bcr & 1) << (2 * i);
+    }
+    xt_set_breakpoints(t, dr, dr7);
+}
+
+/*
  * A call, jump or return into x64 code (ExitToX64, DispatchJump,
  * RetToEntryThunk in arm64ec.S), with F's record of it: the x64 registers
  * are in the CPU state already, or, where the frame had none to name (a
@@ -3952,6 +4015,7 @@ static G_NORETURN void ec_enter(XtThread *t, XtEcFrame *f)
     } else {
         xt_ec_import_call(t, &f->ctx, f->pc, f->nzcv);
     }
+    ec_take_debug(t, f);
     xt_acquire_end(t);
     ec_cache_selftest();
     if (tcg_retalign) {
@@ -4115,15 +4179,18 @@ void xt_ec_begin(void)
     area->InSimulation = 1;
     xt_acquire_begin(t);
     xt_import(t, &c);
+    ec_take_debug(t, area->EmulatorData[1]);
     /*
      * A handler continues past an execute breakpoint with RF, which the
      * packed context can't carry: going on at the last one raised steps
      * past it.  Without RF x86 would raise it again for ever, so nothing
-     * continues there without meaning to go on.
+     * continues there without meaning to go on.  One that goes on
+     * elsewhere, with the stack back where it was, has handled it: the next
+     * time there is a new one.  Below that, a handler is still running.
      */
-    if (t->bp_raised && c.Rip == t->bp_raised) {
+    if (t->bp_raised && c.Rsp >= t->bp_raised_rsp) {
+        t->bp_skip |= c.Rip == t->bp_raised;
         t->bp_raised = 0;
-        t->bp_skip = true;
     }
     if (xt_ec_ymm(t)) {
         xt_ec_import_ymm(t, w);

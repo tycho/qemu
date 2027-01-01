@@ -123,6 +123,17 @@ static inline bool xt_is_ec_code(uint64_t addr)
 void xt_check_call(void);
 
 /*
+ * The doorbell's bits, set by Windows: the thread is to stop for a
+ * suspension or a context request; its debug registers changed, now in the
+ * CPU area (XT_EC_AREA_BVR, XT_EC_AREA_BCR), as it can be told of a change
+ * made while it was in native code.
+ */
+#define XT_EC_DOORBELL_SUSPEND  1u
+#define XT_EC_DOORBELL_DEBUG    0x80000000u
+#define XT_EC_AREA_BVR          0x858   /* DR0-DR3, as Bvr[0] to Bvr[3] */
+#define XT_EC_AREA_BCR          0x898   /* their Bcr, 32 bits each */
+
+/*
  * The page below a thread's emulator stack (ThreadInit): its doorbell, an
  * entry's record (arm64ec.S writes it: the kind, NZCV, the target and lr,
  * and where the registers went), the native registers of an entry that
@@ -132,7 +143,7 @@ void xt_check_call(void);
  * ended it), so that when it is set it is EmulatorData[0]'s.
  */
 typedef struct XtEcFrame {
-    ULONG doorbell;
+    ULONG doorbell;             /* XT_EC_DOORBELL_* */
     uint32_t entry;             /* XT_EC_ENTRY_*, at offset 4 */
     uint32_t nzcv;              /* at entry, as the Cpsr's */
     uint32_t saved_to_env;      /* the registers in ENV, not in CTX */
@@ -251,6 +262,13 @@ extern const char xt_ec_fast_depart[];
 void xt_ec_fast_depart_tail(struct XtThread *t, unsigned tails);
 #define XT_EC_TAIL_RCU      1   /* a writer waits for the reader */
 #define XT_EC_TAIL_EXCL     2   /* an exclusive section is pending */
+
+/*
+ * The top six bits of AArch64's branches to a register and exception
+ * calls (BLR, SVC): before a target in native code, the mark of a return
+ * into it (xt_ec_exit_dispatch).
+ */
+#define XT_EC_RETURN_OP     0x35
 void xt_ec_begin(void);
 
 /* arm64ec.S: transfers out of the engine; neither returns */

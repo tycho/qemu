@@ -20,6 +20,7 @@
 #include "accel/tcg/helper-retaddr.h"
 #include "xtajit.h"
 
+NTSTATUS NTAPI NtSetInformationObject(HANDLE, int, PVOID, ULONG);
 NTSTATUS NTAPI NtCreateFile(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
                             PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG,
                             ULONG, ULONG, PVOID, ULONG);
@@ -29,6 +30,9 @@ NTSTATUS NTAPI RtlQueryEnvironmentVariable(PVOID, PCWSTR, SIZE_T, PWSTR,
                                            SIZE_T, PSIZE_T);
 NTSTATUS NTAPI NtDelayExecution(BOOLEAN, PLARGE_INTEGER);
 NTSTATUS NTAPI NtYieldExecution(void);
+ULONG NTAPI NtGetTickCount(void);
+NTSTATUS NTAPI NtOpenThread(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                            PCLIENT_ID);
 NTSTATUS NTAPI NtCompareObjects(HANDLE, HANDLE);
 NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG);
 NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
@@ -37,7 +41,13 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
 __thread XtThread *xt_self;
 uint32_t xt_inject_point;
 
-/* The TEB's ThreadLocalStoragePointer (TEB + 0x58); its process id. */
+/* A handle's attribute, and the class to change it with. */
+#ifndef OBJ_PROTECT_CLOSE
+#define OBJ_PROTECT_CLOSE 1
+#endif
+#define OBJECT_HANDLE_FLAGS 4     /* ObjectHandleFlagInformation */
+
+/* The TEB's ThreadLocalStoragePointer. */
 #define TEB_TLS_POINTER 0x58
 
 #ifndef TARGET_X86_64
@@ -62,7 +72,7 @@ void *xt_alloc_high(size_t len)
                                  NULL) < 0) {
         return NULL;
     }
-    req.LowestStartingAddress = (void *)0x100000000ull;
+    req.LowestStartingAddress = (void *)MAX(0x100000000ull, xt_own_base());
     req.HighestEndingAddress = (void *)sbi.MaximumUserModeAddress;
     ext.Type = MemExtendedParameterAddressRequirements;
     ext.Pointer = &req;
@@ -163,19 +173,18 @@ static uint64_t read_cntvct(void)
     return v;
 }
 
-static uint64_t ev_seq;
-
 /*
  * The per-thread event ring: written only by its thread, from any context
  * including the exception handler (no locks, no allocation, no
- * formatting); formatted only at safe points (xt_dump).
+ * formatting); formatted only at safe points (xt_dump).  Threads' events are
+ * put in order by the counter all cores share, so that recording one
+ * writes nothing that another thread's does.
  */
 void xt_event(XtThread *t, XtEv kind, uint64_t a, uint64_t b)
 {
     XtEvent *e = &t->ring[t->ring_pos++ & (t->ring_size - 1)];
 
-    e->seq = qatomic_fetch_inc(&ev_seq);
-    e->cnt = read_cntvct();
+    e->seq = e->cnt = read_cntvct();
     e->kind = kind;
     e->state = t->state;
     e->active = t->active;
@@ -193,8 +202,7 @@ void xt_gevent(XtEv kind, uint64_t a, uint64_t b)
 {
     XtEvent *e = &gring[qatomic_fetch_inc(&gring_pos) % XT_RING];
 
-    e->seq = qatomic_fetch_inc(&ev_seq);
-    e->cnt = read_cntvct();
+    e->seq = e->cnt = read_cntvct();
     e->kind = kind;
     e->state = 0;
     e->active = 0;
@@ -222,6 +230,34 @@ void xt_placement(const char *what, const void *p)
 QEMU_BUILD_BUG_ON(offsetof(XtThread, ec_doorbell) + sizeof(ULONG *) >
                   sizeof(DeviceState));
 
+/*
+ * A handle of the module's own to the thread H names, with H's access,
+ * protected from being closed: Windows itself may close a number twice.  A
+ * thread terminated just as it lets a cooperative suspension through has
+ * closed the event it signalled, and the suspender (wow64.dll's
+ * Wow64SuspendLocalThread) closes it again; by then the number may be that
+ * of a handle made since.  NULL if there is none to be had.
+ */
+HANDLE xt_handle_dup(HANDLE h)
+{
+    HANDLE own = NULL;
+
+    if (NtDuplicateObject(GetCurrentProcess(), h, GetCurrentProcess(), &own,
+                          0, OBJ_PROTECT_CLOSE, DUPLICATE_SAME_ACCESS) < 0) {
+        return NULL;
+    }
+    return own;
+}
+
+void xt_handle_close(HANDLE h)
+{
+    /* OBJECT_HANDLE_FLAG_INFORMATION: inherit, protect from close */
+    BOOLEAN flags[2] = { false, false };
+
+    NtSetInformationObject(h, OBJECT_HANDLE_FLAGS, flags, sizeof(flags));
+    NtClose(h);
+}
+
 XtThread *xt_thread_new(bool wow64)
 {
     /* The record and its events in one block. */
@@ -235,9 +271,7 @@ XtThread *xt_thread_new(bool wow64)
     t->tid = GetCurrentThreadId();
     t->teb = NtCurrentTeb();
     /* Its own: whatever other threads' handles to it allow. */
-    NtDuplicateObject(GetCurrentProcess(), GetCurrentThread(),
-                      GetCurrentProcess(), &t->handle, 0, 0,
-                      DUPLICATE_SAME_ACCESS);
+    t->handle = xt_handle_dup(GetCurrentThread());
     t->wow64 = wow64;
     t->state = XT_WINDOWS;
     t->cpu = xt_cpu_get(&t->cpu_image);
@@ -258,11 +292,12 @@ XtThread *xt_thread_new(bool wow64)
 }
 
 /*
- * Records found through a TEB by another thread (BTCpuSuspendLocalThread,
- * which runs on a thread of Windows' own, without a TLS block) are used
- * between xt_record_hold and xt_record_release.  A record is unlinked
- * from its TEB first, and freed only once no user is left: a user that
- * found it before the unlink is still counted.
+ * Records found by another thread, through a TEB or the CPU list (one that
+ * suspends, terminates or lists threads; BTCpuSuspendLocalThread runs on a
+ * thread of Windows' own, without a TLS block), are used between
+ * xt_record_hold and xt_record_release.  A record is unlinked from its TEB
+ * first, and freed only once no user is left: a user that found it before
+ * the unlink is still counted.
  */
 static int record_users;
 
@@ -307,8 +342,10 @@ static void unlink_record(XtThread *t)
 /*
  * The CPU leaves the CPU list and is freed (xt_cpu_free), as in
  * linux-user's exit, with an RCU reader of the calling thread's: in the
- * WOW64 module registered for the duration (a thread Windows owns has
- * none), in the x64 module for the thread's life (xt_rcu_ensure).  The
+ * WOW64 module the one it has registered (xt_acquire_begin), else one for
+ * the duration, in the x64 module one for the thread's life
+ * (xt_rcu_ensure).  T's own reader, in its TLS block, which outlives the
+ * record, is unregistered after.  The
  * thread T belonged to no longer runs it; its allocator heap goes back,
  * from whatever thread this is (the loader may have freed T's TLS, or T
  * may have been terminated).
@@ -324,12 +361,26 @@ static void free_record(XtThread *t, bool own_end)
     xt_rcu_ensure();
     xt_cpu_put(cs, t->cpu_image, own_end);
 #else
-    rcu_register_thread();
-    xt_cpu_put(cs, t->cpu_image, own_end);
-    rcu_unregister_thread();
+    {
+        struct rcu_reader_data *mine = get_ptr_rcu_reader();
+        /* By the records: the registry's links are under its lock. */
+        bool had = own_end ? t->rcu_registered :
+                   xt_self && xt_self->rcu_registered;
+
+        if (!had) {
+            rcu_register_thread();
+        }
+        xt_cpu_put(cs, t->cpu_image, own_end);
+        if (t->rcu_registered) {
+            rcu_unregister_reader(t->rcu_reader);
+        }
+        if (!had) {
+            rcu_unregister_reader(mine);
+        }
+    }
 #endif
     if (t->handle) {
-        NtClose(t->handle);
+        xt_handle_close(t->handle);
     }
     g_free(t);
     xt_heap_release(heap);
@@ -410,7 +461,7 @@ int xt_reap(void)
             NtFreeVirtualMemory(GetCurrentProcess(), &base, &size,
                                 MEM_RELEASE);
         }
-        NtClose(r->thread);
+        xt_handle_close(r->thread);
         g_free(r);
         n++;
     }
@@ -430,8 +481,7 @@ void xt_thread_free(XtThread *t)
 #ifndef TARGET_X86_64
     HANDLE self = NULL;
 
-    NtDuplicateObject(GetCurrentProcess(), t->handle, GetCurrentProcess(),
-                      &self, 0, 0, DUPLICATE_SAME_ACCESS);
+    self = xt_handle_dup(t->handle);
 #endif
 
     xt_event(t, XT_EV_THREAD_TERM, 0, 0);
@@ -450,27 +500,76 @@ void xt_thread_free(XtThread *t)
 #endif
 }
 
+/*
+ * Another thread is about to terminate T: T is to stop where it can.  The
+ * mark lasts XT_TERMINATING_MS, and is set again at each try to stop T: the
+ * other thread may be terminated first, or be stopped by T's own mark.
+ */
+#define XT_TERMINATING_MS 1000
+
+void xt_mark_terminating(XtThread *t)
+{
+    qatomic_set(&t->terminating, NtGetTickCount() | 1);
+}
+
 /* xt_park_if_terminating's wait */
 void xt_park(XtThread *t)
 {
     LARGE_INTEGER tick = { .QuadPart = -100000 };
+    uint32_t mark;
 
-    while (qatomic_read(&t->terminating)) {
-        NtDelayExecution(FALSE, &tick);
+    while ((mark = qatomic_read(&t->terminating))) {
+        uint32_t age = NtGetTickCount() + 1 - mark;
+
+        if (age > XT_TERMINATING_MS) {
+            qatomic_cmpxchg(&t->terminating, mark, 0);
+        } else {
+            NtDelayExecution(FALSE, &tick);
+        }
     }
 }
+
+#ifndef TARGET_X86_64
+/*
+ * Another thread of this process that no record is listed for: it may be
+ * making or freeing its own, with the engine's locks.  As thread_by_handle,
+ * TBI being what THREAD was queried for.
+ */
+static DWORD unrecorded_thread(HANDLE thread, const XtThreadBasicInfo *tbi,
+                               void **teb, HANDLE *own)
+{
+    DWORD tid = (DWORD)(uintptr_t)tbi->ClientId.UniqueThread;
+    OBJECT_ATTRIBUTES oa = { .Length = sizeof(oa) };
+    CLIENT_ID cid = tbi->ClientId;
+    HANDLE h;
+
+    if ((DWORD)(uintptr_t)cid.UniqueProcess != GetCurrentProcessId() ||
+        tid == GetCurrentThreadId() || !tbi->TebBaseAddress ||
+        NtOpenThread(&h, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                     SYNCHRONIZE, &oa, &cid) < 0) {
+        return 0;
+    }
+    /* The ID may be another thread's by now. */
+    if (NtCompareObjects(thread, h) == 0) {
+        *own = xt_handle_dup(h);
+    }
+    NtClose(h);
+    *teb = tbi->TebBaseAddress;
+    return *own ? tid : 0;
+}
+#endif
 
 /*
  * The engine's thread THREAD names, if it has a record of it and it hasn't
  * ended: its ID and TEB, and in OWN a handle to suspend it, read its
  * context and wait for it, whatever THREAD allows: a copy of the record's
  * own (XtThread.handle, with all access), or of THREAD if the record has
- * none.  0 if there is none (a thread the engine has no record of holds
- * nothing of its).  A handle that can't be queried for the thread it
- * names (THREAD_TERMINATE alone does for TerminateThread) is compared, as
- * an object, with each record's own, which needs no access.  The look is
- * a short adapter scope, so that this thread, if it is terminated
- * meanwhile, is stopped outside the records and the CPU list.
+ * none.  The WOW64 module also finds a thread without a record
+ * (unrecorded_thread).  0 if there is none.  A handle that can't be queried
+ * for the thread it names (THREAD_TERMINATE alone does for TerminateThread)
+ * is compared, as an object, with each record's own, which needs no access.
+ * The look is a short adapter scope, so that this thread, if it is
+ * terminated meanwhile, is stopped outside the records and the CPU list.
  */
 static DWORD thread_by_handle(HANDLE thread, void **teb, HANDLE *own)
 {
@@ -500,11 +599,14 @@ static DWORD thread_by_handle(HANDLE thread, void **teb, HANDLE *own)
         h = t->handle ? t->handle : thread;
         if (NtWaitForSingleObject(h, FALSE, &zero) != STATUS_TIMEOUT &&
             t->handle) {
-            /* Ended, its TEB gone, or not to be waited for. */
-            break;
+            /*
+             * Ended, its TEB gone, or not to be waited for.  A new thread
+             * may have its ID and a record of its own.
+             */
+            continue;
         }
-        if (NtDuplicateObject(GetCurrentProcess(), h, GetCurrentProcess(),
-                              own, 0, 0, DUPLICATE_SAME_ACCESS) >= 0) {
+        *own = xt_handle_dup(h);
+        if (*own) {
             tid = t->tid;
             *teb = t->teb;
         }
@@ -512,6 +614,11 @@ static DWORD thread_by_handle(HANDLE thread, void **teb, HANDLE *own)
     }
     cpu_list_unlock();
     xt_record_release();
+#ifndef TARGET_X86_64
+    if (!tid && queried) {
+        tid = unrecorded_thread(thread, &tbi, teb, own);
+    }
+#endif
     xt_adapter_end(began);
     return tid;
 }
@@ -557,9 +664,15 @@ void xt_reap_later(void *thread_handle, void *alloc)
  */
 void xt_thread_retire(XtThread *t, void *thread_handle)
 {
+    void *tls = tls_alloc_of(t->teb);
+
     xt_event(t, XT_EV_THREAD_TERM, 1, 0);
+    /*
+     * The last use of its TEB: once the record is unlinked, another thread
+     * terminating this one too lets Windows end it.
+     */
     unlink_record(t);
-    reap_add(thread_handle, tls_alloc_of(t->teb), t);
+    reap_add(thread_handle, tls, t);
 }
 
 /*
@@ -603,11 +716,6 @@ enum {
 uint32_t xt_check(XtThread *t, XtState expect, int where)
 {
     uint32_t bad = 0;
-#ifndef TARGET_X86_64
-    bool engine = expect == XT_ACQUIRING || expect == XT_ENGINE ||
-                  expect == XT_PUBLISHING;
-#endif
-
     if (t->state != expect) {
         bad |= XT_BAD_STATE;
     }
@@ -623,7 +731,6 @@ uint32_t xt_check(XtThread *t, XtState expect, int where)
     if (t->active != XT_ACT_NONE) {
         bad |= XT_BAD_ACTIVE;
     }
-#ifdef TARGET_X86_64
     /*
      * Registered for the thread's life once it first entered: the engine
      * owns it only after that; where Windows owns it, outside any read
@@ -633,18 +740,13 @@ uint32_t xt_check(XtThread *t, XtState expect, int where)
         struct rcu_reader_data *r = get_ptr_rcu_reader();
 
         if (expect == XT_ENGINE &&
-            (xt_emutls_reader_get() != r || !r->node.le_prev)) {
+            (!t->rcu_registered || t->rcu_reader != r)) {
             bad |= XT_BAD_RCU;
         }
         if (expect == XT_WINDOWS && (r->depth || qatomic_read(&r->ctr))) {
             bad |= XT_BAD_RCU;
         }
     }
-#else
-    if (t->rcu_registered != engine) {
-        bad |= XT_BAD_RCU;
-    }
-#endif
     if (t->cpu->running) {
         bad |= XT_BAD_RUNNING;
     }
@@ -722,17 +824,15 @@ NTSTATUS xt_log_status = -1;
 
 void xt_log_open(void)
 {
-    WCHAR dir[260], path[300];
-    SIZE_T n = 0;
+    WCHAR path[300];
     UNICODE_STRING us;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK io;
+    const WCHAR *dir = xt_env_find(L"XTAJIT_LOG");
     char name[64];
     int k;
 
-    xt_log_status = RtlQueryEnvironmentVariable(NULL, L"XTAJIT_LOG", 10, dir,
-                                                ARRAY_SIZE(dir) - 1, &n);
-    if (xt_log_status < 0 || !n) {
+    if (!dir || !*dir) {
         return;
     }
     snprintf(name, sizeof(name), "\\xtajit-%lu.log", GetCurrentProcessId());
@@ -740,7 +840,7 @@ void xt_log_open(void)
     for (const char *p = "\\??\\"; *p; p++) {
         path[k++] = *p;
     }
-    for (SIZE_T i = 0; i < n && k < (int)ARRAY_SIZE(path) - 64; i++) {
+    for (size_t i = 0; dir[i] && k < (int)ARRAY_SIZE(path) - 64; i++) {
         path[k++] = dir[i];
     }
     for (int i = 0; name[i]; i++) {

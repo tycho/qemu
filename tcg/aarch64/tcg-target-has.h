@@ -13,10 +13,16 @@
 #define have_lse2   (cpuinfo & CPUINFO_LSE2)
 #define have_lrcpc  (cpuinfo & CPUINFO_LRCPC)
 #define have_lrcpc2 (cpuinfo & CPUINFO_LRCPC2)
+#define use_ldapur  (have_lrcpc2 && tcg_ldapur)
+
+/* tcg_ldapur_auto */
+#define TCG_TARGET_LDAPUR_AUTO  (!(cpuinfo & CPUINFO_SLOW_LDAPUR))
 #define have_lrcpc3 (cpuinfo & CPUINFO_LRCPC3)
 
 /* qemu_atomic, with FEAT_LSE (its constraint set says) */
 #define TCG_TARGET_HAS_QEMU_ATOMIC
+/* Tests of stores' addresses against the TB's own code (smc_st_*). */
+#define TCG_TARGET_HAS_SMC_STORE_TEST
 /* INDEX_op_nzcv_*: flag results kept in NZCV for readers in the block. */
 #define TCG_TARGET_HAS_NZCV
 

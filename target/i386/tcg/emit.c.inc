@@ -515,6 +515,7 @@ static void prepare_update_cc_incdec_lazy(X86DecodedInsn *decode,
                                  : CC_OP_INCLB + (op - CC_OP_INCB);
     TCGv_i32 cc_op = tcg_temp_new_i32();
 
+    gen_flags_use(s);
     if (s->cc_op == CC_OP_DYNAMIC) {
         TCGv_i32 low = tcg_temp_new_i32();
         TCGv_i32 shifted = tcg_temp_new_i32();
@@ -730,7 +731,7 @@ static bool gen_fp_native_3(DisasContext *s, X86DecodedInsn *decode,
 static bool fp_native_s(TCGOpcode opc, unsigned vece)
 {
     return tcg_ssefp_native &&
-           tcg_can_emit_vec_op(opc, TCG_TYPE_V128, vece) > 0;
+           tcg_can_emit_vec_op(opc, TCG_TYPE_V128, vece) != 0;
 }
 
 /*
@@ -1622,7 +1623,8 @@ illegal_op:
 }
 /*
  * With x-ssefp=native, RCPPS/RSQRTPS and RCPSS/RSQRTSS are the host's
- * estimates, where the host's are as precise as x86's.
+ * estimates, which the backend refines where they are less precise than
+ * x86's.
  */
 #define UNARY_FP32_SSE(uname, lname, vecop)                                   \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)              \
@@ -3291,6 +3293,7 @@ static void gen_ADCOX(DisasContext *s, X86DecodedInsn *decode, int cc_op)
     TCGv *carry_out = (cc_op == CC_OP_ADCX ? &decode->cc_dst : &decode->cc_src2);
     TCGv zero;
 
+    gen_flags_use(s);
     decode->cc_op = cc_op;
     *carry_out = tcg_temp_new();
     if (CC_OP_HAS_EFLAGS(s->cc_op)) {
@@ -5085,6 +5088,18 @@ static void gen_MOV(DisasContext *s, X86DecodedInsn *decode)
 }
 #define gen_NOP gen_MOV
 
+/* What a compiler barrier leaves: with x-tso-volmeta, stores may need it. */
+static void gen_NOP90(DisasContext *s, X86DecodedInsn *decode)
+{
+#ifdef CONFIG_USER_ONLY
+    if (tcg_nop_barrier && tcg_tso_mode == TCG_TSO_ACQREL &&
+        s->pc == s->base.pc_next + 1 &&
+        tcg_nop_barrier(tcg_ctx->insn_pc)) {
+        tcg_gen_mb(TCG_MO_ST_ST | TCG_BAR_SC);
+    }
+#endif
+}
+
 static void gen_MASKMOV(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_lea_v_seg(s, cpu_regs[R_EDI], R_DS, s->override);
@@ -6134,6 +6149,8 @@ static MemOp gen_shift_count_1(DisasContext *s, X86DecodedInsn *decode,
     *can_be_zero = false;
     switch (unit) {
     case X86_OP_INT:
+        /* A zero count keeps the flags: gen_shift_dynamic_flags reads them. */
+        gen_flags_use(s);
         *count = tcg_temp_new();
         tcg_gen_andi_tl(*count, cpu_regs[R_ECX], mask);
 
@@ -6206,6 +6223,8 @@ static bool gen_eflags_adcox(DisasContext *s, X86DecodedInsn *decode, bool want_
     decode->cc_src = tcg_temp_new();
     decode->cc_src2 = tcg_temp_new();
     decode->cc_op = CC_OP_ADCOX;
+
+    gen_flags_use(s);
 
     /* A lot more cc_ops could be "optimized" to avoid the extracts at
      * the end (INC/DEC, BMILG, MUL), but they are all really unlikely
@@ -9068,7 +9087,8 @@ static void gen_XSAVES(DisasContext *s, X86DecodedInsn *decode)
  */
 static bool cox_keeps(X86GenFunc gen)
 {
-    return gen == gen_MOV || gen == gen_LEA || gen == gen_PUSH ||
+    return gen == gen_MOV || gen == gen_NOP90 ||
+           gen == gen_LEA || gen == gen_PUSH ||
            gen == gen_POP || gen == gen_XCHG || gen == gen_CBW ||
            gen == gen_CWD || gen == gen_NOT || gen == gen_NEG ||
            gen == gen_ADD || gen == gen_ADC || gen == gen_SUB ||

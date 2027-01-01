@@ -15,11 +15,13 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bitmap.h"
 #include "qemu/timer.h"
 #include "exec/mmap-lock.h"
 #include "exec/page-protection.h"
 #include "user/page-protection.h"
 #include "tcg/tcg.h"
+#include "tcg/startup.h"
 #include "accel/tcg/internal-common.h"
 #include "xtajit.h"
 
@@ -27,6 +29,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE, PVOID, int, PVOID, SIZE_T,
                                     PSIZE_T);
 NTSTATUS NTAPI NtSetInformationVirtualMemory(HANDLE, int, ULONG_PTR, PVOID,
                                              PVOID, ULONG);
+NTSTATUS NTAPI NtYieldExecution(void);
 NTSTATUS NTAPI NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG);
 NTSTATUS NTAPI NtSetInformationThread(HANDLE, THREADINFOCLASS, PVOID, ULONG);
 NTSTATUS NTAPI NtReadVirtualMemory(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
@@ -59,6 +62,7 @@ XtTrackStats xt_track_stats;
 /* Nothing queued, where the queue can't be looked at. */
 static const uint32_t no_work;
 const uint32_t *xt_work_head = &no_work;
+bool xt_work_seen;
 
 /*
  * Work queued for this process's emulator, by other processes (a flush of
@@ -72,20 +76,39 @@ const uint32_t *xt_work_head = &no_work;
 void (*xt_work)(void);
 
 /*
- * The threads asking for it now.  Windows empties the queue first, and then
+ * The threads being told now.  Windows empties the queue first, and then
  * delivers what it held, under its lock all the while: a thread that finds
- * the queue empty has yet to wait for what another is being told, which
- * asking does (xt_work_due).
+ * the queue empty has yet to wait for what another is being told
+ * (xt_work_due).  It waits for that without being counted itself: counted,
+ * it would have every thread that comes meanwhile ask too, and enough
+ * threads would keep each other at the lock for good.
  */
 uint32_t xt_work_busy;
 
 void xt_work_ask(void)
 {
-    if (xt_work) {
-        qatomic_inc(&xt_work_busy);
-        xt_work();
-        qatomic_dec(&xt_work_busy);
+    if (!xt_work) {
+        return;
     }
+    if (qatomic_read(&xt_work_seen) && !qatomic_load_acquire(xt_work_head)) {
+        for (int i = 0; i < 116; i++) {
+            if (!qatomic_load_acquire(&xt_work_busy)) {
+                return;
+            }
+            if (i < 100) {
+                cpu_relax();
+            } else {
+                NtYieldExecution();
+            }
+        }
+        /*
+         * It takes long, or a thread was terminated while counted, which
+         * leaves the count up for good: wait at the lock.
+         */
+    }
+    qatomic_inc(&xt_work_busy);
+    xt_work();
+    qatomic_dec(&xt_work_busy);
 }
 
 /*
@@ -182,11 +205,13 @@ static bool pages_clean(uintptr_t start, size_t size)
  * do checked.  A page written XT_TRACK_WRITES times within XT_TRACK_MS goes
  * back to checks for XT_TRACK_PAUSE_MS, twice as long each time after, up
  * to XT_TRACK_LEVELS doublings: a page written to for hours loses its units
- * ever more rarely, whose space isn't used again.  By hash, a page a slot;
- * under the mmap lock, but for wants(), which reads it under a
- * translation's hold.
+ * ever more rarely, whose space isn't used again.  By hash, a page in one
+ * of its set's slots: a program may have ten thousand such pages, and each
+ * needs its own record, or it is tracked again after every store.  Under
+ * the mmap lock, but for wants(), whose answer is a hint.
  */
-#define XT_TRACK_BITS       10
+#define XT_TRACK_BITS       14
+#define XT_TRACK_WAYS       4
 #define XT_TRACK_LEVELS     14
 
 typedef struct {
@@ -195,29 +220,124 @@ typedef struct {
     unsigned writes;
     unsigned level;
     bool declined;              /* it can't be tracked, by what it is */
+    bool noted;                 /* paused for a note (xt_track_noted) */
 } TrackPage;
 
-static TrackPage pages[1 << XT_TRACK_BITS];
+static TrackPage pages[XT_TRACK_WAYS << XT_TRACK_BITS];
+static DECLARE_BITMAP(pages_paused, XT_TRACK_WAYS << XT_TRACK_BITS);
 static uint64_t ns_window, ns_pause;
 static unsigned writes_max;
 
-static TrackPage *page_slot(vaddr page)
+/* PAGE's set. */
+static TrackPage *page_set(vaddr page)
 {
-    return &pages[(uint32_t)((page >> TARGET_PAGE_BITS) * 0x9e3779b1u) >>
-                  (32 - XT_TRACK_BITS)];
+    return &pages[XT_TRACK_WAYS *
+                  ((uint32_t)((page >> TARGET_PAGE_BITS) * 0x9e3779b1u) >>
+                   (32 - XT_TRACK_BITS))];
+}
+
+/* PAGE's record, or NULL. */
+static TrackPage *page_find(vaddr page)
+{
+    TrackPage *s = page_set(page);
+
+    for (int i = 0; i < XT_TRACK_WAYS; i++) {
+        if (s[i].page == page) {
+            return &s[i];
+        }
+    }
+    return NULL;
+}
+
+/* The pause of S, which has one, is over. */
+static void pause_end(TrackPage *s)
+{
+    s->until = 0;
+    s->noted = false;
+    clear_bit(s - pages, pages_paused);
+    qatomic_set(&xt_track_stats.resumed, xt_track_stats.resumed + 1);
+}
+
+/* How much S is needed, the least first: see page_get. */
+static int page_rank(const TrackPage *s)
+{
+    return !s->until ? 0 : s->declined ? 1 : !s->noted ? 2 : 3;
+}
+
+/*
+ * PAGE's record, a new one if it has none, in place of the least needed of
+ * the set's: one that isn't paused, of these the one whose count started
+ * first; then a page's that couldn't be tracked; then one paused for its
+ * stores; the pause that ends first of either.  A page that loses its pause
+ * is only slower (its checked translations stay), but not one paused for a
+ * note, which must stay checked: its record gives way to another note's
+ * alone (NOTED), and otherwise NULL is returned.
+ */
+static TrackPage *page_get(vaddr page, uint64_t now, bool noted)
+{
+    TrackPage *set = page_set(page), *s = page_find(page);
+
+    if (s) {
+        return s;
+    }
+    s = set;
+    for (int i = 1; i < XT_TRACK_WAYS; i++) {
+        TrackPage *o = &set[i];
+        int d = page_rank(o) - page_rank(s);
+
+        if (d < 0 || (!d && (o->until ? o->until < s->until
+                                      : o->since < s->since))) {
+            s = o;
+        }
+    }
+    if (s->noted && !noted) {
+        return NULL;
+    }
+    if (s->until) {
+        pause_end(s);
+    }
+    *s = (TrackPage) { .page = page, .since = now };
+    return s;
 }
 
 static bool track_wants(vaddr page)
 {
-    const TrackPage *s = page_slot(page);
+    const TrackPage *s = page_find(page);
 
-    return s->page != page || !s->until;
+    return !s || !s->until;
+}
+
+/*
+ * Writable pages of images are tracked once their code is hot: until then
+ * its translations check it, which lets the cache keep them, and copy
+ * protection may run hundreds of megabytes of such code once.  By hash, a
+ * page a slot: one that loses its slot is hot again soon if it is.  Under
+ * the mmap lock.
+ *
+ * Checked code works on them, so they go back to it sooner than other
+ * pages, and for longer: written XT_IMAGE_WRITES times within XT_IMAGE_NS,
+ * for that long at first.
+ */
+#define XT_HOT_BITS         16
+#define XT_IMAGE_WRITES     2
+#define XT_IMAGE_NS         NANOSECONDS_PER_SECOND
+
+static vaddr hot_pages[1 << XT_HOT_BITS];
+static bool track_images;
+
+static vaddr *hot_slot(vaddr page)
+{
+    return &hot_pages[(uint32_t)((page >> TARGET_PAGE_BITS) * 0x9e3779b1u) >>
+                      (32 - XT_HOT_BITS)];
 }
 
 /* PAGE goes back to checks for a while.  Under the mmap lock. */
 static void page_pause(TrackPage *s, uint64_t now)
 {
-    s->until = now + (ns_pause << s->level);
+    uint64_t pause = *hot_slot(s->page) == s->page ? XT_IMAGE_NS : ns_pause;
+
+    s->until = now + (pause << s->level);
+    set_bit(s - pages, pages_paused);
     s->level = MIN(s->level + 1, XT_TRACK_LEVELS);
     s->writes = 0;
     xt_track_stats.paused++;
@@ -225,24 +345,18 @@ static void page_pause(TrackPage *s, uint64_t now)
 
 static void page_written(vaddr page)
 {
-    TrackPage *s = page_slot(page);
     uint64_t now = get_clock();
+    TrackPage *s = page_get(page, now, false);
+    bool image = *hot_slot(page) == page;
 
-    if (s->page != page) {
-        if (s->until) {
-            /* Another's, still paused: this one is simply not counted. */
-            return;
-        }
-        *s = (TrackPage) { .page = page, .since = now };
-    }
-    if (s->until) {
+    if (!s || s->until) {
         return;
     }
-    if (now - s->since > ns_window) {
+    if (now - s->since > (image ? XT_IMAGE_NS : ns_window)) {
         s->since = now;
         s->writes = 0;
     }
-    if (++s->writes >= writes_max) {
+    if (++s->writes >= (image ? XT_IMAGE_WRITES : writes_max)) {
         page_pause(s, now);
     }
 }
@@ -277,29 +391,108 @@ static bool tick_due(uint64_t *now)
 static void tick_pages(uint64_t now)
 {
     WITH_MMAP_LOCK_GUARD() {
-        uint64_t ended = xt_track_stats.resumed;
-
-        for (int i = 0; i < ARRAY_SIZE(pages); i++) {
+        for (long i = find_first_bit(pages_paused, ARRAY_SIZE(pages));
+             i < ARRAY_SIZE(pages);
+             i = find_next_bit(pages_paused, ARRAY_SIZE(pages), i + 1)) {
             TrackPage *s = &pages[i];
 
-            if (s->until && now >= s->until) {
-                s->until = 0;
+            if (now >= s->until) {
+                pause_end(s);
                 s->since = now;
                 if (!s->declined) {
                     xt_invalidate(s->page, TARGET_PAGE_SIZE);
                 }
-                ended++;
             }
         }
-        qatomic_set(&xt_track_stats.resumed, ended);
-        tick_seen = ended;
+        tick_seen = xt_track_stats.resumed;
     }
 }
+
+/*
+ * TCG's blocks are linked, and a loop in them asks for no unit: once there
+ * are translations of images' writable pages, the running threads are asked
+ * out every XT_SAMPLE_NS, by the x64 module's own thread (sample_ask) or,
+ * in the other, by the pages' own code (track_poll), and where each was is
+ * a sample (xt_track_sample, before it goes on).  A page is hot at its
+ * XT_HOT_SAMPLES-th in XT_SAMPLE_ROUND asks.  It goes on to the process's
+ * end: code translated long ago may become hot at any time.
+ */
+#define XT_SAMPLE_NS        (20 * SCALE_MS)
+#define XT_SAMPLE_ROUND     64
+#define XT_HOT_SAMPLES      3
+
+bool xt_track_sampling;
+static uint64_t sample_seen[256];   /* page | samples; one may be lost */
+static unsigned sample_asks;
+
+static bool sample_due(void)
+{
+    static uint64_t next;
+    uint64_t now;
+
+    if (!qatomic_read(&xt_track_sampling)) {
+        return false;
+    }
+    now = get_clock();
+    if (now < qatomic_read(&next)) {
+        return false;
+    }
+    qatomic_set(&next, now + XT_SAMPLE_NS);
+    if (qatomic_fetch_inc(&sample_asks) % XT_SAMPLE_ROUND == 0) {
+        for (int i = 0; i < ARRAY_SIZE(sample_seen); i++) {
+            qatomic_set(&sample_seen[i], 0);
+        }
+    }
+    return true;
+}
+
+void xt_track_sample(XtThread *t, vaddr pc)
+{
+    vaddr page = pc & TARGET_PAGE_MASK;
+    uint64_t *s = &sample_seen[(page >> TARGET_PAGE_BITS) %
+                               ARRAY_SIZE(sample_seen)];
+    uint64_t v = qatomic_read(s);
+    unsigned asks = qatomic_read(&sample_asks);
+
+    if (t->sample_seen == asks) {
+        return;     /* asked out for something else */
+    }
+    t->sample_seen = asks;
+    qatomic_inc(&xt_track_stats.sampled);
+    xt_wc_sample(t, pc);
+    v = (v & TARGET_PAGE_MASK) == page ? v + 1 : page | 1;
+    if ((v & ~TARGET_PAGE_MASK) >= XT_HOT_SAMPLES) {
+        xt_direct_page_hot(page);
+        v = page;
+    }
+    qatomic_set(s, v);
+}
+
+#ifdef TARGET_X86_64
+static void sample_ask(void)
+{
+    CPUState *cs;
+
+    if (sample_due()) {
+        cpu_list_lock();
+        CPU_FOREACH(cs) {
+            /* One in native code would only be asked out as it returns. */
+            if (qatomic_read(&cs->running)) {
+                cpu_exit(cs);
+            }
+        }
+        cpu_list_unlock();
+    }
+}
+#endif
 
 void xt_track_tick(void)
 {
     uint64_t now;
 
+#ifdef TARGET_X86_64
+    sample_ask();
+#endif
     if (tick_due(&now)) {
 #ifdef TARGET_X86_64
         xt_rcu_ensure();
@@ -322,31 +515,100 @@ static void track_poll(void)
     if (tick_due(&now)) {
         tick_pages(now);
     }
+    if (sample_due()) {
+        cpu_exit(xt_self->cpu);
+    }
 }
 #endif
 
-static bool track_page(vaddr page)
+/*
+ * Whether PAGE, of an image, is this process's alone: not copied yet, or
+ * its own copy.  A page of a shared section may be written by another
+ * process, which Windows doesn't report.
+ */
+static bool page_own(vaddr page)
+{
+    struct {                    /* MEMORY_WORKING_SET_EX_INFORMATION */
+        void *va;
+        uint64_t attrs;         /* valid: 0, protection: 14:4, shared: 15 */
+    } ws = { (void *)(uintptr_t)page };
+    unsigned prot;
+
+    if (NtQueryVirtualMemory(GetCurrentProcess(), NULL,
+                             4 /* MemoryWorkingSetExInformation */, &ws,
+                             sizeof(ws), NULL) < 0 || !(ws.attrs & 1)) {
+        return false;
+    }
+    prot = extract64(ws.attrs, 4, 11);
+    return prot == PAGE_EXECUTE_WRITECOPY ||
+           (prot == PAGE_EXECUTE_READWRITE && !extract64(ws.attrs, 15, 1));
+}
+
+/*
+ * Code on PAGE, a writable one of an image, is hot: true if its next
+ * translation is to try to have it tracked, for the caller to drop those
+ * there are.
+ */
+bool xt_track_ask(vaddr page)
+{
+    TrackPage *s = page_find(page);
+
+    if (!track_images || !tcg_smc_track || !qatomic_read(&tracking) ||
+        !page_own(page)) {
+        return false;
+    }
+    if (s && s->until) {
+        if (!s->declined || *hot_slot(page) == page) {
+            return false;
+        }
+        /* Declined before it was hot. */
+        pause_end(s);
+    }
+    *hot_slot(page) = page;
+    xt_track_stats.hot++;
+    return true;
+}
+
+static bool page_private(vaddr page)
 {
     MEMORY_BASIC_INFORMATION mbi;
-    TrackPage *s;
+
+    return NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)page,
+                                0, &mbi, sizeof(mbi), NULL) >= 0 &&
+           mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+           mbi.Protect == PAGE_EXECUTE_READWRITE;
+}
+
+static bool track_page(vaddr page)
+{
+    TrackPage *s = page_find(page);
+    uint64_t now;
+    bool image;
 
     if (!track_wants(page)) {
         return false;
     }
-    if (!xt_page_image(page) &&
-        NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)page, 0,
-                             &mbi, sizeof(mbi), NULL) >= 0 &&
-        mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
-        mbi.Protect == PAGE_EXECUTE_READWRITE &&
+    /* Asked each time: another mapping may have taken the image's place. */
+    image = xt_page_image(page);
+    if ((image ? *hot_slot(page) == page && page_own(page)
+               : page_private(page)) &&
         pages_clean(page, TARGET_PAGE_SIZE)) {
+        if (s && s->declined) {
+            /* Refusals don't count towards the pauses for writes. */
+            *s = (TrackPage) { .page = page };
+        }
         xt_track_stats.tracked++;
         return true;
     }
+    if (image && track_images && tcg_direct && tcg_direct_checked) {
+        qatomic_set(&xt_track_sampling, true);
+    }
     /* Such as a view, which may be written to through another: later. */
-    s = page_slot(page);
-    if (!s->until) {
-        *s = (TrackPage) { .page = page, .declined = true };
-        page_pause(s, get_clock() + NANOSECONDS_PER_SECOND);
+    now = get_clock();
+    s = page_get(page, now, false);
+    if (s) {
+        *s = (TrackPage) { .page = page, .since = now, .declined = true };
+        page_pause(s, now + NANOSECONDS_PER_SECOND);
     }
     return false;
 }
@@ -387,18 +649,19 @@ void xt_track_noted(vaddr start, vaddr last)
 {
     for (vaddr p = start & TARGET_PAGE_MASK; p <= last;
          p += TARGET_PAGE_SIZE) {
-        TrackPage *s = page_slot(p);
+        uint64_t now = get_clock();
+        TrackPage *s = page_get(p, now, true);
 
-        if (s->page != p) {
+        if (s->declined) {
             if (s->until) {
-                qatomic_set(&xt_track_stats.resumed,
-                            xt_track_stats.resumed + 1);
+                pause_end(s);
             }
-            *s = (TrackPage) { .page = p };
+            *s = (TrackPage) { .page = p, .since = now };
         }
         if (!s->until) {
-            page_pause(s, get_clock());
+            page_pause(s, now);
         }
+        s->noted = true;
         if (p + TARGET_PAGE_SIZE < p) {
             break;
         }
@@ -441,7 +704,7 @@ void xt_track_flushed(vaddr start, vaddr last)
     if (!tracking) {
         return;
     }
-    while (walk_memory_regions(&a, track_again)) {
+    while (walk_memory_regions_in(&a, track_again, a.start, a.last)) {
         for (vaddr p = a.bad; p < a.bad_last; p += TARGET_PAGE_SIZE) {
             if (!pages_clean(p, TARGET_PAGE_SIZE)) {
                 page_unprotect(NULL, p, 0);
@@ -661,6 +924,7 @@ static bool track_try(void)
         return false;
     }
     qatomic_set(&xt_work_head, head);
+    qatomic_set(&xt_work_seen, true);
     qatomic_set(&tracking, true);
     return true;
 }
@@ -717,6 +981,7 @@ void xt_track_init(void)
     writes_max = env_number(L"XTAJIT_TRACK_WRITES", 16);
     ns_window = env_number(L"XTAJIT_TRACK_MS", 10) * SCALE_MS;
     ns_pause = env_number(L"XTAJIT_TRACK_PAUSE", 20) * SCALE_MS;
+    track_images = env_number(L"XTAJIT_TRACK_IMAGE", 1);
     tcg_smc_tracker = &tracker;
 }
 
@@ -728,8 +993,9 @@ void xt_track_report(void)
         fprintf(stderr, "track: %" PRIu64 " pages tracked, %" PRIu64
                 " stores (%" PRIu64 " to no translations' page), %" PRIu64
                 " blocks of our own, %" PRIu64 " notes, %" PRIu64
-                " pauses, %" PRIu64 " ended\n", s->tracked, s->writes,
-                s->foreign, s->own, s->notes, s->paused, s->resumed);
+                " pauses, %" PRIu64 " ended, %" PRIu64 " samples, %" PRIu64
+                " images' pages found hot\n", s->tracked, s->writes, s->foreign,
+                s->own, s->notes, s->paused, s->resumed, s->sampled, s->hot);
     } else if (track_why_not) {
         fprintf(stderr, "track: off: %s\n", track_why_not);
     }

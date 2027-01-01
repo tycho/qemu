@@ -28,7 +28,7 @@
 #ifndef TCG_CACHE_STORE_H
 #define TCG_CACHE_STORE_H
 
-#define TCG_STORE_VERSION       1
+#define TCG_STORE_VERSION       2
 #define TCG_STORE_ENV_MAGIC     0x56455458  /* "XTEV" */
 #define TCG_STORE_DAT_MAGIC     0x54445458  /* "XTDT" */
 #define TCG_STORE_BATCH_MAGIC   0x42425458  /* "XTBB" */
@@ -39,6 +39,7 @@
 enum {
     TCG_STORE_RAW,              /* as it is */
     TCG_STORE_PACKED,           /* in its kind's compact form */
+    TCG_STORE_LZ4 = 0x80,       /* either, coded; a lookup decodes it */
 };
 
 /* An envelope: this header, then the stored artifact, padded to 8 bytes. */
@@ -48,11 +49,12 @@ typedef struct TCGStoreEnv {
     uint32_t full;          /* the artifact's length */
     uint8_t kind;           /* the caller's kind of artifact */
     uint8_t method;         /* TCG_STORE_RAW... */
-    uint16_t dict;          /* the method's dictionary, 0 for none */
+    uint16_t coded;         /* TCG_STORE_LZ4: what is stored, decoded */
     uint64_t id, rva, cs_base;
     uint32_t flags, cflags;
     uint64_t content;       /* XXH3_64 of the artifact */
-    uint64_t check;         /* of the header up to here and what is stored */
+    /* Of the header up to here, what is stored, and its dictionary. */
+    uint64_t check;
 } TCGStoreEnv;
 
 /*
@@ -117,10 +119,11 @@ typedef struct TCGStoreIdxHdr {
 } TCGStoreIdxHdr;
 
 /* The hard limits. */
-#define TCG_STORE_FILE_MAX      (512u << 20)
+#define TCG_STORE_FILE_MAX      (2048u << 20)
 #define TCG_STORE_BATCH_MAX     (8u << 20)
 #define TCG_STORE_BATCH_N       16384   /* envelopes */
 #define TCG_STORE_ART_MAX       (256u << 10)
+#define TCG_STORE_DICT          (64u << 10)
 #define TCG_STORE_GENS          4       /* read by a snapshot */
 #define TCG_STORE_TAIL_MAX      32      /* batches past an index */
 #define TCG_STORE_CANDS         4       /* passed, of an index or a tail */
@@ -216,6 +219,14 @@ typedef struct TCGStoreGen {
     size_t idx_size;
     uint64_t idx_n;
     uint32_t idx_count;     /* the batches it covers */
+    /*
+     * Its first TCG_STORE_DICT bytes, once it has them, are what those
+     * after are coded against (TCG_STORE_LZ4): their hash, and a copy,
+     * which the first lookup that needs one makes.
+     */
+    bool has_dict;
+    uint64_t dict_hash;
+    uint8_t *dict;
     int n_tail;
     struct {
         uint32_t at, n;     /* a table: its offset, its entries */
@@ -233,7 +244,8 @@ typedef struct TCGStoreSnap {
 
 /*
  * Fill in @s, or let it go.  Neither allocates or waits.  False, with an
- * empty snapshot, if the directory couldn't be listed.
+ * empty snapshot, if the directory couldn't be listed.  A snapshot that lookups
+ * were made in has memory that closing it frees.
  */
 bool tcg_store_snap_open(TCGStoreSnap *s, const TCGStoreDir *d);
 void tcg_store_snap_close(TCGStoreSnap *s);
@@ -310,6 +322,13 @@ void tcg_store_writer_free(TCGStoreWriter *w);
 void tcg_store_writer_limits(TCGStoreWriter *w, uint64_t file_max,
                              int tail_min, int tail_div);
 
+/*
+ * Code what is written with LZ4, looking at @depth earlier places for each
+ * match: more is smaller and slower.  0, the default: not at all.  Once
+ * *@hurry isn't 0 (it may be NULL), the rest is written as it is.
+ */
+void tcg_store_writer_lz4(TCGStoreWriter *w, int depth, const int *hurry);
+
 typedef enum TCGStoreResult {
     TCG_STORE_OK,
     TCG_STORE_NOTHING,      /* all of it was there */
@@ -332,6 +351,35 @@ typedef struct TCGStoreStats {
 TCGStoreResult tcg_store_publish(TCGStoreWriter *w, const TCGStoreDir *d,
                                  const void *buf, size_t len,
                                  TCGStoreStats *st);
+/*
+ * For moving what is worth keeping to a new generation.
+ *
+ * Each entry of generation @i of @s to @fn, from its tables: nothing of
+ * the entry itself is read.  False if not all of them could be.
+ */
+bool tcg_store_walk(const TCGStoreSnap *s, int i,
+                    void (*fn)(void *opaque, const TCGStoreIdx *e),
+                    void *opaque);
+/*
+ * Entry @e of generation @i of @s at @buf, as an envelope to publish: its
+ * size, or 0 if it is damaged.  *@fault: it couldn't be read.
+ */
+size_t tcg_store_fetch(const TCGStoreSnap *s, int i, const TCGStoreIdx *e,
+                       void *buf, size_t size, bool *fault);
+#define TCG_STORE_FETCH_ROOM    (2 * TCG_STORE_ART_MAX + 4096)
+/*
+ * Publications go to generation @gen or a later one, a new one if there is
+ * none, and only what those hold counts as there.  0, the default: off.
+ */
+void tcg_store_writer_into(TCGStoreWriter *w, uint64_t gen);
+/*
+ * The generations before @gen removed, if they are as in @was.  Without a
+ * generation from @gen on, only if @empty.
+ */
+TCGStoreResult tcg_store_drop(TCGStoreWriter *w, const TCGStoreDir *d,
+                              const TCGStoreSnap *was, uint64_t gen,
+                              bool empty, TCGStoreStats *st);
+
 /* The smallest image ID in @buf that is at least *@id: false if none. */
 bool tcg_store_next_id(const void *buf, size_t len, uint64_t *id);
 

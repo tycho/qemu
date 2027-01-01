@@ -14,9 +14,13 @@
  */
 #include "qemu/osdep.h"
 #include <winternl.h>
-#include "tcg/tcg-cache-store.h"
+#include "qemu/xxh3.h"
+#include "tcg/tcg-cache-upkeep.h"
+#include "runtime/runtime.h"
 
 void *xt_store_path(const WCHAR *path, size_t len, bool plain);
+void xt_store_file(TCGUpkeepFile *f);
+int xt_store_file_found(const TCGUpkeepFile *f);
 
 NTSTATUS NTAPI NtReadFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
                           PVOID, ULONG, PLARGE_INTEGER, PULONG);
@@ -63,6 +67,7 @@ NTSTATUS NTAPI NtLockFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
 #define XT_STATUS_NO_MORE_FILES ((NTSTATUS)0x80000006)
 #define XT_STATUS_NO_MEMORY ((NTSTATUS)0xc0000017)
 #define XT_STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xc0000034)
+#define XT_STATUS_OBJECT_PATH_NOT_FOUND ((NTSTATUS)0xc000003a)
 #define XT_STATUS_SHARING_VIOLATION ((NTSTATUS)0xc0000043)
 #define XT_STATUS_QUOTA_EXCEEDED ((NTSTATUS)0xc0000044)
 #define XT_STATUS_DELETE_PENDING ((NTSTATUS)0xc0000056)
@@ -75,6 +80,7 @@ NTSTATUS NTAPI NtLockFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
 #define XT_FILE_SYNCHRONOUS_IO_NONALERT 0x20
 #define XT_FILE_NON_DIRECTORY_FILE 0x40
 #define XT_FILE_OPEN_REPARSE_POINT 0x200000
+#define XT_FILE_OPEN_NO_RECALL 0x400000
 #define XT_HIGH_BASE 0x100000000ull
 #define XT_SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 
@@ -578,7 +584,7 @@ static const void *nt_map(void *fh, size_t size)
 {
     LARGE_INTEGER max = { .QuadPart = size }, off = { 0 };
     MEM_ADDRESS_REQUIREMENTS req = {
-        .LowestStartingAddress = (void *)XT_HIGH_BASE,
+        .LowestStartingAddress = (void *)MAX(XT_HIGH_BASE, xt_own_base()),
         .HighestEndingAddress = user_max,
     };
     MEM_EXTENDED_PARAMETER ext = {
@@ -602,6 +608,152 @@ static const void *nt_map(void *fh, size_t size)
 static void nt_unmap(const void *map, size_t size)
 {
     NtUnmapViewOfSection(GetCurrentProcess(), (PVOID)map);
+}
+
+/*
+ * Images' files (tcg-cache-upkeep.h), others' that is: only read, shared
+ * with everything, and held open no longer than it takes.
+ */
+
+/* PATH, LEN bytes of it, as the kernel names it. */
+static NTSTATUS nt_image(HANDLE *h, const void *path, size_t len, bool dir)
+{
+    UNICODE_STRING us = {
+        .Buffer = (PWSTR)path, .Length = len, .MaximumLength = len,
+    };
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st;
+
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    st = NtOpenFile(h, (dir ? 0 : FILE_READ_DATA) | FILE_READ_ATTRIBUTES |
+                    SYNCHRONIZE, &oa, &io, XT_SHARE_ALL,
+                    (dir ? XT_FILE_DIRECTORY_FILE
+                         : XT_FILE_NON_DIRECTORY_FILE |
+                           XT_FILE_OPEN_NO_RECALL) |
+                    XT_FILE_SYNCHRONOUS_IO_NONALERT);
+    if (st >= 0) {
+        nt_protect(*h, true);
+    }
+    return st;
+}
+
+/*
+ * The bytes of PATH, which is in upper case (xt_image_path_at), up to its
+ * volume's root directory, or 0: no disk's.
+ */
+static size_t nt_volume(const WCHAR *path, size_t len)
+{
+    static const WCHAR disk[] = L"\\DEVICE\\HARDDISKVOLUME";
+    size_t n = ARRAY_SIZE(disk) - 1;
+
+    len /= sizeof(WCHAR);
+    if (len < n || memcmp(path, disk, n * sizeof(WCHAR))) {
+        return 0;
+    }
+    while (n < len && path[n] != '\\') {
+        n++;
+    }
+    return n < len ? (n + 1) * sizeof(WCHAR) : 0;
+}
+
+/* The identity of the volume that H is on; false: it can't be told. */
+static bool nt_volume_id(HANDLE h, uint64_t *id)
+{
+    union {
+        FILE_FS_VOLUME_INFORMATION v;
+        uint8_t b[sizeof(FILE_FS_VOLUME_INFORMATION) + 64 * sizeof(WCHAR)];
+    } u;
+    IO_STATUS_BLOCK io;
+    struct {
+        int64_t made;
+        uint64_t serial;
+    } of;
+
+    if (NtQueryVolumeInformationFile(h, &io, &u, sizeof(u),
+                                     FileFsVolumeInformation) < 0) {
+        return false;
+    }
+    of.made = u.v.VolumeCreationTime.QuadPart;
+    of.serial = u.v.VolumeSerialNumber;
+    *id = qemu_xxh3_64(&of, sizeof(of));
+    return true;
+}
+
+/*
+ * A hash of the file's size and its first bytes, which the PE headers are
+ * in: another version's differ in the sections, the time stamp or the
+ * checksum.
+ */
+static bool nt_file_id(HANDLE h, uint64_t *id)
+{
+    FILE_STANDARD_INFORMATION std;
+    IO_STATUS_BLOCK io;
+    uint8_t head[4096 + 8] = { 0 };
+    uint64_t size;
+
+    if (NtQueryInformationFile(h, &io, &std, sizeof(std),
+                               FileStandardInformation) < 0) {
+        return false;
+    }
+    size = std.EndOfFile.QuadPart;
+    memcpy(head, &size, 8);
+    if (!nt_read(h, head + 8, MIN(size, 4096), 0)) {
+        return false;
+    }
+    *id = qemu_xxh3_64(head, sizeof(head));
+    return true;
+}
+
+/*
+ * The rest of *F for its path.  If it can't be told now, or not later on, as
+ * on a network's disk, then as no volume's: always unknown.
+ */
+void xt_store_file(TCGUpkeepFile *f)
+{
+    HANDLE h;
+
+    f->volume = f->file = 0;
+    if (!nt_volume((const WCHAR *)f->path, f->len) ||
+        nt_image(&h, f->path, f->len, false) < 0) {
+        return;
+    }
+    if (!nt_volume_id(h, &f->volume) || !nt_file_id(h, &f->file)) {
+        f->volume = 0;
+    }
+    nt_close(h);
+}
+
+/* TCGUpkeepFound */
+int xt_store_file_found(const TCGUpkeepFile *f)
+{
+    size_t root = nt_volume((const WCHAR *)f->path, f->len);
+    TCGUpkeepFound found = TCG_FILE_UNKNOWN;
+    uint64_t volume, file;
+    NTSTATUS st;
+    HANDLE h;
+
+    /* First the disk: another may have its name now. */
+    if (!root || nt_image(&h, f->path, root, true) < 0) {
+        return found;
+    }
+    if (nt_volume_id(h, &volume) && volume == f->volume) {
+        HANDLE i;
+
+        st = nt_image(&i, f->path, f->len, false);
+        if (st >= 0) {
+            if (nt_file_id(i, &file)) {
+                found = file == f->file ? TCG_FILE_THERE : TCG_FILE_GONE;
+            }
+            nt_close(i);
+        } else if (st == XT_STATUS_OBJECT_NAME_NOT_FOUND ||
+                   st == XT_STATUS_OBJECT_PATH_NOT_FOUND ||
+                   st == XT_STATUS_DELETE_PENDING) {
+            found = TCG_FILE_GONE;
+        }
+    }
+    nt_close(h);
+    return found;
 }
 
 static bool nt_dir_gone(void *dir)

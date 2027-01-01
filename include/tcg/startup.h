@@ -52,6 +52,28 @@ typedef enum TCGTsoMode {
 extern TCGTsoMode tcg_tso_mode;
 
 /*
+ * x-tso=acqrel, aarch64: LDAPUR for load-acquires with an offset and for
+ * sign-extending ones (x-ldapur).  Without it, an addition, LDAPR and an
+ * extension: some cores have LDAPUR wait as LDAR does, and by default
+ * (tcg_ldapur_auto) it is left out where the host has one.
+ */
+extern bool tcg_ldapur;
+bool tcg_ldapur_auto(void);
+
+/*
+ * Windows' x64 module, x-tso=acqrel: stores found to go to write-combining
+ * memory, which x86 doesn't order, are plain ones there (x-tso-wc).
+ */
+extern bool tcg_tso_wc;
+
+/*
+ * tcg_copyloop: a loop of the guest's that copies one byte a turn copies 8
+ * at a time where that can't be told apart (x-copyloop; the direct
+ * translator, 64-bit code).
+ */
+extern bool tcg_copyloop;
+
+/*
  * User mode: when the last thread but one exits, the remaining CPU goes
  * back to serial code, as before the first thread was created (x-tso=auto).
  */
@@ -87,6 +109,18 @@ extern bool tcg_tso_vec_atomic;
  * get no memory-order constraint (accel property x-tso-stack).
  */
 extern bool tcg_tso_stack;
+
+/*
+ * Windows modules: which images' volatile metadata is followed (accel
+ * property x-tso-volmeta).  tcg_store_unordered, if set, says whether the
+ * stores of the guest instruction at PC get no memory-order constraint;
+ * tcg_nop_barrier, whether the one-byte NOP at PC stands for a compiler
+ * barrier, across which stores keep their order.
+ */
+enum { TCG_VOLMETA_OFF, TCG_VOLMETA_ON, TCG_VOLMETA_AUTO };
+extern int tcg_tso_volmeta;
+extern bool (*tcg_store_unordered)(vaddr pc);
+extern bool (*tcg_nop_barrier)(vaddr pc);
 
 /*
  * With TCG_TSO_ACQREL, a promoted load (MO_ACQ_REL_CROSS) is a plain load

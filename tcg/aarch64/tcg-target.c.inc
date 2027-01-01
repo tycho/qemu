@@ -758,6 +758,9 @@ typedef enum {
     Iqrrr_e_FADD      = 0x0e20d400,
     Iqrrr_e_FSUB      = 0x0ea0d400,
     Iqrrr_e_FMUL      = 0x2e20dc00,
+    Iqrrr_e_FMULX     = 0x0e20dc00,
+    Iqrrr_e_FRECPS    = 0x0e20fc00,
+    Iqrrr_e_FRSQRTS   = 0x0ea0fc00,
     Iqrrr_e_FDIV      = 0x2e20fc00,
     Iqrrr_e_FMAX      = 0x0e20f400,
     Iqrrr_e_FMIN      = 0x0ea0f400,
@@ -1468,12 +1471,22 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
         return;
     }
 
-    /* Look for host pointer values within 4G of the PC.  This happens
-       often when loading pointers to QEMU's own data structures.  */
-    if (type == TCG_TYPE_I64) {
+    /*
+     * Look for host pointer values within 4G of the PC.  This happens
+     * often when loading pointers to QEMU's own data structures.  Not for
+     * a plain value of a captured translation: whether that is in reach
+     * differs where it is installed.
+     */
+    if (type == TCG_TYPE_I64 && (kind > TCG_CAP_ABS || !s->cap_on)) {
         intptr_t src_rx = (intptr_t)tcg_splitwx_to_rx(s->code_ptr);
         tcg_target_long disp = value - src_rx;
-        if (disp == sextract64(disp, 0, 21)) {
+        /*
+         * A captured translation's distances, and how its values are
+         * aligned, differ where it is installed: the form that always does.
+         */
+        const bool any = s->cap_on;
+
+        if (!any && disp == sextract64(disp, 0, 21)) {
             tcg_cap_prov(s, kind > TCG_CAP_ABS ? kind : TCG_CAP_ABS);
             tcg_out_insn(s, pcrel, ADR, rd, disp);
             tcg_cap_prov(s, kind);
@@ -1482,10 +1495,11 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
         disp = (value >> 12) - (src_rx >> 12);
         if (disp == sextract64(disp, 0, 21)) {
             tcg_cap_prov(s, kind > TCG_CAP_ABS ? kind : TCG_CAP_ABS);
-            s->cap_adrp = value & 0xfff ? TCG_CAPF_ADRP_ADD : TCG_CAPF_ADRP;
+            s->cap_adrp = value & 0xfff || any ? TCG_CAPF_ADRP_ADD
+                                               : TCG_CAPF_ADRP;
             tcg_out_insn(s, pcrel, ADRP, rd, disp);
             tcg_cap_prov(s, kind);
-            if (value & 0xfff) {
+            if (value & 0xfff || any) {
                 tcg_out_insn(s, addsub_imm, ADDI, type, rd, rd, value & 0xfff);
             }
             return;
@@ -2159,6 +2173,8 @@ static void tcg_out_pinned_st_tail(TCGContext *s)
     tcg_out_insn(s, bcond_reg, RET, TCG_REG_LR);
 }
 
+static void tcg_out_ldst_wb(TCGContext *s, TCGLabelQemuLdst *lb);
+
 static void tcg_out_ldst_writeback(TCGContext *s, TCGLabelQemuLdst *lb)
 {
     /* The helper may leave generated code: the pinned globals first. */
@@ -2171,6 +2187,11 @@ static void tcg_out_ldst_writeback(TCGContext *s, TCGLabelQemuLdst *lb)
     } else {
         tcg_out_pinned_st(s);
     }
+    tcg_out_ldst_wb(s, lb);
+}
+
+static void tcg_out_ldst_wb(TCGContext *s, TCGLabelQemuLdst *lb)
+{
     for (unsigned i = 0; i < lb->nb_wb; i++) {
         const TCGLdstWriteback *wb = &lb->wb[i];
 
@@ -2468,6 +2489,170 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
     tcg_out_pinned_clobbered(s, false, 0);
     tcg_out_ldst_save(s, lb->save_regs, true, 0);
     tcg_out_goto(s, lb->raddr);
+    return true;
+}
+
+/*
+ * x-smc-store=test: before a store to @base + (@index << @shift) + @ofs, a
+ * branch away if that is in the TB's own code (TCGContext.smc_st_*).  The
+ * code's length is rounded up to a power of two, so that the test leaves
+ * NZCV alone.
+ */
+static void tcg_out_smc_store_test(TCGContext *s, TCGReg base, TCGReg index,
+                                   unsigned shift, int ofs)
+{
+    TCGType ext = s->addr_type;
+    TCGLabelQemuLdst *lb;
+    uint64_t start;
+    int bits;
+
+    if (!s->smc_st_len || s->gen_cur_insn >= s->smc_st_last) {
+        return;
+    }
+    bits = 32 - clz32(s->smc_st_len - 1);
+    start = s->smc_st_start - ofs;
+    tcg_out_movi(s, ext, TCG_REG_TMP0,
+                 ext == TCG_TYPE_I32 ? (int32_t)start : start);
+    tcg_out_insn(s, addsub_shift, SUB, ext, TCG_REG_TMP0, base, TCG_REG_TMP0);
+    if (index != TCG_REG_XZR) {
+        tcg_out_insn(s, addsub_realshift, ADD_LSL, ext, TCG_REG_TMP0,
+                     TCG_REG_TMP0, index, shift);
+    }
+    tcg_out_ubfm(s, ext, TCG_REG_TMP0, TCG_REG_TMP0, bits,
+                 ext == TCG_TYPE_I32 ? 31 : 63);
+    lb = new_ldst_label(s);
+    lb->smc_hit = true;
+    lb->label_ptr[0] = s->code_ptr;
+    tcg_out_insn(s, cbz, CBZ, ext, TCG_REG_TMP0, 0);
+    lb->raddr = tcg_splitwx_to_rx(s->code_ptr);
+}
+
+/*
+ * x-smc=check: compare the TB's guest code with what was translated: up to
+ * 16 bytes with their values, more by their CRC32C (tb_code_sum).  It uses
+ * only the scratch registers and leaves NZCV alone, so that the guest's
+ * state is the same throughout, wherever a read faults.
+ */
+static void tcg_out_smc_check(TCGContext *s)
+{
+    static const AArch64Insn ld[4] = {
+        Ildst_imm_LDRB, Ildst_imm_LDRH, Ildst_imm_LDRW, Ildst_imm_LDRX
+    };
+    const TCGReg base = TCG_REG_TMP0, sum = TCG_REG_TMP1, w = TCG_REG_TMP2;
+    uint32_t len = s->smc_ck_len, off;
+    TCGLabelQemuLdst *lb;
+
+    tcg_out_movi(s, TCG_TYPE_I64, base, s->smc_ck_base);
+    if (len <= 16) {
+        int lg = MIN(31 - clz32(len), 3), size = 1 << lg;
+        bool two = len > size;
+
+        /* The second ends at the code's end. */
+        tcg_out_ldst(s, ld[lg], sum, base, 0, lg);
+        if (two) {
+            tcg_out_ldst(s, ld[lg], w, base, len - size, lg);
+        }
+        tcg_out_movi(s, TCG_TYPE_I64, base, ldn_le_p(s->smc_buf, size));
+        tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I64, sum, sum, base);
+        if (two) {
+            tcg_out_movi(s, TCG_TYPE_I64, base,
+                         ldn_le_p(s->smc_buf + len - size, size));
+            tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I64, w, w, base);
+            tcg_out_insn(s, logic_shift, ORR, TCG_TYPE_I64, sum, sum, w);
+        }
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I32, sum, -1);
+        for (off = 0; off + 8 <= len; off += 8) {
+            tcg_out_ldst(s, Ildst_imm_LDRX, w, base, off, 3);
+            tcg_out_insn_rrr(s, Irrr_CRC32CX, 1, sum, sum, w);
+        }
+        if (off < len) {
+            /* base + len - 8 may be out of LDUR's reach. */
+            tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I64, base, base,
+                         len - 8);
+            tcg_out_ldst(s, Ildst_imm_LDRX, w, base, 0, 3);
+            tcg_out_ubfm(s, TCG_TYPE_I64, w, w, 8 * (8 - (len - off)), 63);
+            tcg_out_insn_rrr(s, Irrr_CRC32CX, 1, sum, sum, w);
+        }
+        tcg_out_movi(s, TCG_TYPE_I32, w, (int32_t)s->smc_ck_crc);
+        tcg_out_insn(s, logic_shift, EOR, TCG_TYPE_I32, sum, sum, w);
+    }
+    lb = new_ldst_label(s);
+    lb->smc_hit = true;
+    lb->smc_entry = true;
+    lb->label_ptr[0] = s->code_ptr;
+    tcg_out_insn(s, cbz, CBNZ, TCG_TYPE_I64, sum, 0);
+    lb->raddr = tcg_splitwx_to_rx(s->code_ptr);
+}
+
+/* A branch, with BL to come back, to TARGET in the same slow-path code. */
+static void tcg_out_smc_hit_branch(TCGContext *s, const void *target, bool bl)
+{
+    ptrdiff_t offset = tcg_pcrel_diff(s, target) >> 2;
+
+    tcg_debug_assert(offset == sextract64(offset, 0, 26));
+    if (bl) {
+        tcg_out_insn(s, branch, BL, offset);
+    } else {
+        tcg_out_insn(s, branch, B, offset);
+    }
+}
+
+/*
+ * As for a store that faults: the globals to env, and unwind to its insn.
+ * The pinned globals go first, since the writeback list has the values of
+ * those whose registers are out of date (tcg_flagdesc).  A TB's ways out
+ * share what is after the first: the call, with the place to unwind from in
+ * TMP2; the pinned globals' stores before it, for a list that has none of
+ * them; and those stores to return from, for the others.
+ */
+static bool tcg_out_smc_hit_path(TCGContext *s, TCGLabelQemuLdst *lb)
+{
+    bool pinned = false;
+
+    for (unsigned i = 0; i < lb->nb_wb && !pinned; i++) {
+        for (int k = 0; k < s->nb_pinned && !pinned; k++) {
+            pinned = lb->wb[i].offset == s->pinned[k]->mem_offset &&
+                     lb->wb[i].base == s->pinned[k]->mem_base->reg;
+        }
+    }
+    if (pinned && !s->smc_hit_pin) {
+        s->smc_hit_pin = tcg_splitwx_to_rx(s->code_ptr);
+        tcg_out_pinned_st_tail(s);
+    }
+    if (!tcg_out_ldst_slow_entry(s, lb)) {
+        return false;
+    }
+    if (lb->smc_entry) {
+        s->smc_ck_stale = tcg_splitwx_to_rx(s->code_ptr);
+    }
+    if (pinned) {
+        tcg_out_smc_hit_branch(s, s->smc_hit_pin, true);
+    }
+    tcg_out_ldst_wb(s, lb);
+    tcg_cap_prov(s, TCG_CAP_HOT);
+    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_TMP2, (uintptr_t)lb->raddr);
+    tcg_cap_prov(s, TCG_CAP_NONE);
+    if (!pinned) {
+        if (s->smc_hit_tail) {
+            tcg_out_smc_hit_branch(s, s->smc_hit_tail, false);
+            return true;
+        }
+        s->smc_hit_tail = tcg_splitwx_to_rx(s->code_ptr);
+        tcg_out_pinned_st_pairs(s);
+    }
+    if (s->smc_hit_call) {
+        tcg_out_smc_hit_branch(s, s->smc_hit_call, false);
+        return true;
+    }
+    s->smc_hit_call = tcg_splitwx_to_rx(s->code_ptr);
+    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
+    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X1, TCG_REG_TMP2);
+#ifdef CONFIG_USER_ONLY
+    tcg_out_call_int(s, (const void *)helper_smc_hit);
+#else
+    g_assert_not_reached();
+#endif
     return true;
 }
 
@@ -2907,7 +3092,7 @@ static void tcg_out_qemu_ld_acquire(TCGContext *s, MemOp memop, TCGType ext,
         insn = Ildapr_X;
         break;
     case MO_SB:
-        if (have_lrcpc2) {
+        if (use_ldapur) {
             insn = ext ? Ildapurs_BX : Ildapurs_BW;
             break;
         }
@@ -2915,7 +3100,7 @@ static void tcg_out_qemu_ld_acquire(TCGContext *s, MemOp memop, TCGType ext,
         tcg_out_ext8s(s, ext, data_r, data_r);
         return;
     case MO_SW:
-        if (have_lrcpc2) {
+        if (use_ldapur) {
             insn = ext ? Ildapurs_HX : Ildapurs_HW;
             break;
         }
@@ -2925,7 +3110,7 @@ static void tcg_out_qemu_ld_acquire(TCGContext *s, MemOp memop, TCGType ext,
     case MO_SL:
         /* A 32-bit value's register stays zero-extended (x-zext32). */
         tcg_debug_assert(ext == TCG_TYPE_I64);
-        if (have_lrcpc2) {
+        if (use_ldapur) {
             insn = Ildapurs_WX;
             break;
         }
@@ -3070,6 +3255,7 @@ static void tgen_qemu_st(TCGContext *s, TCGType data_type, TCGReg data_reg,
     TCGLabelQemuLdst *ldst;
     HostAddress h;
 
+    tcg_out_smc_store_test(s, addr_reg, TCG_REG_XZR, 0, 0);
     ldst = prepare_host_addr(s, &h, addr_reg, oi, false,
                              acqrel_onepath(get_memop(oi)));
     if (acqrel_cross(get_memop(oi))) {
@@ -3224,6 +3410,7 @@ static void tgen_qemu_atomic(TCGContext *s, TCGType type, TCGReg ret,
      * ordering can't be assumed: as with the helpers, which use the same
      * insn, ordering that case is the guest front end's concern.
      */
+    tcg_out_smc_store_test(s, addr_reg, TCG_REG_XZR, 0, 0);
     ldst = prepare_atomic_addr(s, &host, addr_reg, oi);
     switch (aop) {
     case TCG_ATOMIC_CMPXCHG:
@@ -3302,6 +3489,9 @@ static void tcg_out_qemu_ldst_vec(TCGContext *s, TCGReg data,
     TCGLabelQemuLdst *ldst;
     HostAddress h;
 
+    if (!is_ld) {
+        tcg_out_smc_store_test(s, addr_reg, TCG_REG_XZR, 0, 0);
+    }
     ldst = prepare_host_addr(s, &h, addr_reg, oi, is_ld, false);
     if (get_memop(oi) & MO_ACQ_REL) {
         /* FEAT_LRCPC3 LDAPUR / STLUR (SIMD&FP, Q): no barrier. */
@@ -3339,6 +3529,11 @@ static void tcg_out_qemu_ldst_vec_x(TCGContext *s, TCGReg data, TCGReg base,
     TCGLabelQemuLdst *ldst;
     HostAddress h;
 
+    if (!is_ld) {
+        tcg_out_smc_store_test(s, base, index, 0,
+                               shift == TCG_LDST_X_SCALED ? ofs << MO_128
+                                                          : ofs);
+    }
     ldst = prepare_host_addr(s, &h, base, oi, is_ld, false);
     tcg_debug_assert(h.base == base && h.index == TCG_REG_XZR);
     if (get_memop(oi) & MO_ACQ_REL) {
@@ -3451,7 +3646,7 @@ static void tgen_qemu_ld_x(TCGContext *s, TCGType type, TCGReg data,
         uint32_t insn = 0;
 
         tcg_debug_assert(index == TCG_REG_XZR || index_zero);
-        if (ofs && have_lrcpc2) {
+        if (ofs && use_ldapur) {
             switch (mop & MO_SSIZE) {
             case MO_SB:
                 insn = type ? Ildapurs_BX : Ildapurs_BW;
@@ -3495,6 +3690,12 @@ static void tgen_qemu_st_x(TCGContext *s, TCGType type, TCGReg data,
     unsigned shift = tcg_ldst_x_shift(arg);
     int ofs = tcg_ldst_x_ofs(arg);
 
+    if (shift == TCG_LDST_X_SCALED) {
+        tcg_out_smc_store_test(s, base, TCG_REG_XZR, 0,
+                               ofs << (mop & MO_SIZE));
+    } else {
+        tcg_out_smc_store_test(s, base, index, shift, ofs);
+    }
     if ((mop & MO_ACQ_REL) && !(mop & MO_ACQ_REL_CROSS)) {
         static const uint32_t stlur[4] = {
             0x19000000, 0x59000000, 0x99000000, 0xd9000000
@@ -3659,6 +3860,7 @@ static const TCGOutOpQemuLdSt2 outop_qemu_ld2 = {
 static void tgen_qemu_st2(TCGContext *s, TCGType type, TCGReg datalo,
                           TCGReg datahi, TCGReg addr_reg, MemOpIdx oi)
 {
+    tcg_out_smc_store_test(s, addr_reg, TCG_REG_XZR, 0, 0);
     tcg_out_qemu_ldst_i128(s, datalo, datahi, addr_reg, oi, false);
 }
 
@@ -6494,10 +6696,21 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_fsqrt_vec:
         tcg_out_insn(s, qrr_e, FSQRT, is_q, fsz, a0, a1);
         break;
+    case INDEX_op_aa64_fmulx_vec:
+        tcg_out_insn(s, qrrr_e, FMULX, is_q, fsz, a0, a1, a2);
+        break;
+    case INDEX_op_aa64_frecps_vec:
+        tcg_out_insn(s, qrrr_e, FRECPS, is_q, fsz, a0, a1, a2);
+        break;
+    case INDEX_op_aa64_frsqrts_vec:
+        tcg_out_insn(s, qrrr_e, FRSQRTS, is_q, fsz, a0, a1, a2);
+        break;
     case INDEX_op_frecpe_vec:
+    case INDEX_op_aa64_frecpe_vec:
         tcg_out_insn(s, qrr_e, FRECPE, is_q, fsz, a0, a1);
         break;
     case INDEX_op_frsqrte_vec:
+    case INDEX_op_aa64_frsqrte_vec:
         tcg_out_insn(s, qrr_e, FRSQRTE, is_q, fsz, a0, a1);
         break;
     case INDEX_op_fneg_vec:
@@ -6842,14 +7055,63 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_frsqrtes_vec:
         /*
          * With FPCR.AH, FEAT_RPRES gives single precision a 12-bit
-         * estimate (relative error below 2^-11.5); without it, 8 bits.
+         * estimate (relative error below 2^-11.5); without it, 8 bits,
+         * which tcg_expand_vec_op refines.
          */
-        return type == TCG_TYPE_V128 && vece == MO_32
-               && (cpuinfo & CPUINFO_AFP) && (cpuinfo & CPUINFO_RPRES);
+        if (type != TCG_TYPE_V128 || vece != MO_32 ||
+            !(cpuinfo & CPUINFO_AFP)) {
+            return 0;
+        }
+        return cpuinfo & CPUINFO_RPRES ? 1 : -1;
 
     default:
         return 0;
     }
+}
+
+/*
+ * R = an estimate of 1 / X (RECP) or 1 / sqrt(X), .4s, from the 8-bit one of
+ * a host without FEAT_RPRES, E: one Newton-Raphson step S, to a relative
+ * error below 2^-12.8.  Under FPCR.AH neither the estimates nor the steps
+ * raise flags.  Nor do the products, which are exact: E has 9 significant
+ * bits, and the other factor is cut to 14.  E alone is right for a zero, an
+ * infinity or a NaN, and the sign is E's: S is made positive.
+ *
+ * FRSQRTS's operand X * E takes X's magnitude with a denormal as zero, as
+ * the estimate has it, and a NaN as an infinity, so that a signaling one
+ * doesn't raise invalid; FMULX gives 2 for zero times infinity.
+ *
+ * The i386 direct translator's rcp_step computes the same bits.
+ */
+static void expand_fest(TCGType type, TCGv_vec r, TCGv_vec x, bool recp)
+{
+    TCGv_vec mask = tcg_constant_vec(type, MO_32, 0x7ffffc00);
+    TCGv_vec e = tcg_temp_new_vec(type);
+    TCGv_vec s = tcg_temp_new_vec(type);
+
+    if (recp) {
+        vec_gen_2(INDEX_op_aa64_frecpe_vec, type, MO_32,
+                  tcgv_vec_arg(e), tcgv_vec_arg(x));
+        vec_gen_3(INDEX_op_aa64_frecps_vec, type, MO_32,
+                  tcgv_vec_arg(s), tcgv_vec_arg(e), tcgv_vec_arg(x));
+    } else {
+        TCGv_vec inf = tcg_constant_vec(type, MO_32, 0x7f800000);
+
+        vec_gen_2(INDEX_op_aa64_frsqrte_vec, type, MO_32,
+                  tcgv_vec_arg(e), tcgv_vec_arg(x));
+        tcg_gen_cmp_vec(TCG_COND_TSTNE, MO_32, s, x, inf);
+        tcg_gen_and_vec(MO_32, s, s, x);
+        tcg_gen_and_vec(MO_32, s, s, mask);
+        tcg_gen_umin_vec(MO_32, s, s, inf);
+        vec_gen_3(INDEX_op_aa64_fmulx_vec, type, MO_32,
+                  tcgv_vec_arg(s), tcgv_vec_arg(s), tcgv_vec_arg(e));
+        vec_gen_3(INDEX_op_aa64_frsqrts_vec, type, MO_32,
+                  tcgv_vec_arg(s), tcgv_vec_arg(s), tcgv_vec_arg(e));
+    }
+    tcg_gen_and_vec(MO_32, s, s, mask);
+    tcg_gen_fmul_vec(MO_32, r, e, s);
+    tcg_temp_free_vec(e);
+    tcg_temp_free_vec(s);
 }
 
 void tcg_expand_vec_op(TCGOpcode opc, TCGType type, unsigned vece,
@@ -6918,6 +7180,19 @@ void tcg_expand_vec_op(TCGOpcode opc, TCGType type, unsigned vece,
         tcg_temp_free_vec(t2);
         break;
 
+    case INDEX_op_frecpe_vec:
+    case INDEX_op_frsqrte_vec:
+        expand_fest(type, v0, v1, opc == INDEX_op_frecpe_vec);
+        break;
+    case INDEX_op_frecpes_vec:
+    case INDEX_op_frsqrtes_vec:
+        v2 = temp_tcgv_vec(arg_temp(a2));
+        t1 = tcg_temp_new_vec(type);
+        expand_fest(type, t1, v2, opc == INDEX_op_frecpes_vec);
+        tcg_gen_movs_vec(vece, v0, v1, t1);
+        tcg_temp_free_vec(t1);
+        break;
+
     default:
         g_assert_not_reached();
     }
@@ -6943,6 +7218,9 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_shrv_vec:
     case INDEX_op_sarv_vec:
     case INDEX_op_aa64_sshl_vec:
+    case INDEX_op_aa64_fmulx_vec:
+    case INDEX_op_aa64_frecps_vec:
+    case INDEX_op_aa64_frsqrts_vec:
     case INDEX_op_fadd_vec:
     case INDEX_op_fsub_vec:
     case INDEX_op_fmul_vec:
@@ -6984,6 +7262,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_fsqrt_vec:
     case INDEX_op_frecpe_vec:
     case INDEX_op_frsqrte_vec:
+    case INDEX_op_aa64_frecpe_vec:
+    case INDEX_op_aa64_frsqrte_vec:
     case INDEX_op_fneg_vec:
     case INDEX_op_scvtf_vec:
     case INDEX_op_fcvtzs_vec:
@@ -7796,6 +8076,24 @@ static bool tcg_cache_apply(void *p, uintptr_t pc, int form, uint16_t aux,
         return true;
     default:
         return false;
+    }
+}
+
+/*
+ * The verifier: whether @insn is neither PC-relative nor starts a MOVZ/MOVN
+ * group, by its major opcode, as most are.
+ */
+static bool tcg_cache_insn_plain(uint32_t insn)
+{
+    switch (extract32(insn, 24, 5)) {
+    case 0x10:                  /* ADR, ADRP */
+    case 0x14 ... 0x17:         /* branches */
+    case 0x18: case 0x1c:       /* loads of a literal */
+        return false;
+    case 0x12:                  /* logical or move wide, immediate */
+        return !(insn & (1u << 23));
+    default:
+        return true;
     }
 }
 

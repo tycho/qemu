@@ -511,8 +511,19 @@ static int val_artifact(const void *art, size_t len, bool unwind)
         return TCG_CACHE_V_HEADER;
     }
     h = v.h;
-    if (h->pad[0] || h->pad[1] || h->pad[2] || h->pad1 || h->pad2
-        || h->flags & ~(TCG_CACHE_ART_SPLIT | TCG_CACHE_ART_PAGE2)
+    if (h->flags & TCG_CACHE_ART_SMC
+        ? (!h->smc_len || h->smc_len > h->size || !h->smc_check_end
+           || h->smc_check_end > h->pool_off || h->smc_check_end & 3
+           || h->smc_stale & 3
+           || (h->smc_stale & ~TCG_CACHE_COLD_BIT)
+              >= (h->smc_stale & TCG_CACHE_COLD_BIT ? h->cold_len
+                                                    : h->pool_off))
+        : (h->smc_crc || h->smc_len || h->smc_stale || h->smc_check_end)) {
+        return TCG_CACHE_V_HEADER;
+    }
+    if (h->pad[0] || h->pad[1] || h->pad[2]
+        || h->flags & ~(TCG_CACHE_ART_SPLIT | TCG_CACHE_ART_PAGE2
+                        | TCG_CACHE_ART_SMC)
         || h->loops > 1 || h->edge_end > 1 || h->chain_dead_in > 1
         || h->hot_len == 0 || (h->hot_len & 3) || (h->pool_off & 3)
         || (h->cold_len & 3)
@@ -1124,7 +1135,7 @@ static bool fr_flags(FuzzArt *a, uint64_t r)
 
 static bool fr_pad(FuzzArt *a, uint64_t r)
 {
-    a->h->pad1 = 1;
+    a->h->pad[0] = 1;
     return true;
 }
 

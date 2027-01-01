@@ -20,6 +20,7 @@
 #include "accel/tcg/cpu-ops.h"
 #include "disas/disas.h"
 #include "exec/vaddr.h"
+#include "exec/tb-flush.h"
 #include "exec/tlb-flags.h"
 #include "tcg/tcg.h"
 #include "qemu/bitops.h"
@@ -217,15 +218,16 @@ static PageFlagsNode *pageflags_next(PageFlagsNode *p, vaddr start, vaddr last)
     return n ? container_of(n, PageFlagsNode, itree) : NULL;
 }
 
-int walk_memory_regions(void *priv, walk_memory_regions_fn fn)
+int walk_memory_regions_in(void *priv, walk_memory_regions_fn fn,
+                           vaddr start, vaddr last)
 {
     IntervalTreeNode *n;
     int rc = 0;
 
     mmap_lock();
-    for (n = interval_tree_iter_first(&pageflags_root, 0, -1);
+    for (n = interval_tree_iter_first(&pageflags_root, start, last);
          n != NULL;
-         n = interval_tree_iter_next(n, 0, -1)) {
+         n = interval_tree_iter_next(n, start, last)) {
         PageFlagsNode *p = container_of(n, PageFlagsNode, itree);
 
         rc = fn(priv, n->start, n->last + 1, p->flags);
@@ -236,6 +238,11 @@ int walk_memory_regions(void *priv, walk_memory_regions_fn fn)
     mmap_unlock();
 
     return rc;
+}
+
+int walk_memory_regions(void *priv, walk_memory_regions_fn fn)
+{
+    return walk_memory_regions_in(priv, fn, 0, -1);
 }
 
 static int dump_region(void *opaque, vaddr start, vaddr end, int prot)
@@ -699,6 +706,63 @@ vaddr page_find_range_empty(vaddr min, vaddr max, vaddr len, vaddr align)
     }
 }
 
+/*
+ * Pages with breakpoints the guest set itself: added to under the mmap lock,
+ * read without it.  Never removed, so that what a TB was translated or
+ * linked by holds while it lives.
+ */
+static vaddr bp_pages[64];
+static unsigned bp_npages;
+
+bool tcg_breakpoint_page(vaddr addr)
+{
+    unsigned n = qatomic_load_acquire(&bp_npages);
+
+    for (unsigned i = 0; i < n; i++) {
+        if (bp_pages[i] == (addr & TARGET_PAGE_MASK)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void tcg_breakpoints_changed(CPUState *cpu)
+{
+    CPUBreakpoint *bp;
+    bool check = false;
+
+    WITH_MMAP_LOCK_GUARD() {
+        QTAILQ_FOREACH(bp, &cpu->breakpoints, entry) {
+            vaddr page = bp->pc & TARGET_PAGE_MASK;
+
+            if (tcg_breakpoint_page(page)) {
+                continue;
+            }
+            if (bp_npages == ARRAY_SIZE(bp_pages)) {
+                check = true;
+                continue;
+            }
+            bp_pages[bp_npages] = page;
+            qatomic_store_release(&bp_npages, bp_npages + 1);
+            /*
+             * With the TBs go the links to them, and those that go on to
+             * the page; tb_add_jump() makes no new ones.
+             */
+            if (page <= guest_addr_max) {
+                tb_invalidate_phys_range(cpu, page,
+                                         page | ~TARGET_PAGE_MASK);
+            }
+        }
+    }
+    if (check) {
+        cpu->tcg_cflags |= CF_BP_CHECK;
+    } else {
+        cpu->tcg_cflags &= ~CF_BP_CHECK;
+    }
+    /* Generated code's own lookup doesn't check: no TB from before. */
+    tcg_flush_jmp_cache(cpu);
+}
+
 void tb_lock_page0(tb_page_addr_t address)
 {
     PageFlagsNode *p;
@@ -832,6 +896,26 @@ void tb_smc_store_exit(CPUState *cpu, TranslationBlock *tb, unsigned insn)
     vaddr pc;
 
     cpu_restore_state_to_insn(cpu, tb, insn);
+    pc = cpu->cc->get_pc(cpu);
+    qatomic_set(smc_store_slot(pc), (uint64_t)pc + 1);
+    mmap_lock();
+    tb_phys_invalidate(tb, -1);
+    mmap_unlock();
+    cpu_loop_exit_noexc(cpu);
+}
+
+void helper_smc_hit(CPUArchState *env, uintptr_t retaddr)
+{
+    CPUState *cpu = env_cpu(env);
+    TranslationBlock *tb = tcg_tb_lookup(retaddr - GETPC_ADJ);
+    vaddr pc;
+
+    assert(tb);
+    /* The check comes before the first insn's code; every store after. */
+    if (retaddr - (uintptr_t)tb->tc.ptr <= tb->smc_check_end) {
+        tb_smc_stale(cpu, tb);
+    }
+    assert(cpu_restore_state(cpu, retaddr));
     pc = cpu->cc->get_pc(cpu);
     qatomic_set(smc_store_slot(pc), (uint64_t)pc + 1);
     mmap_lock();

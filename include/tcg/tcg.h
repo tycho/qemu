@@ -636,6 +636,7 @@ struct TCGContext {
     uint8_t cap_adrp;
     uint8_t cap_fail;
     uint8_t cap_excl;
+    bool cap_checked;           /* the last capture was validated */
     uintptr_t cap_val;
     struct TCGCapRec *cap_rec;
     int cap_nrec, cap_maxrec;
@@ -762,6 +763,25 @@ struct TCGContext {
     uint8_t *smc_fault_snap;
     int smc_fault_seen;
     bool smc_fault_unsafe;
+    /*
+     * x-smc-store=test done by the backend (TCG_TARGET_HAS_SMC_STORE_TEST):
+     * a store of an insn before number smc_st_last to the smc_st_len bytes
+     * from smc_st_start leaves the TB.  A length of 0: no tests.
+     */
+    uint64_t smc_st_start;
+    /*
+     * INDEX_op_smc_check: the host address and length of the TB's guest
+     * code (its bytes are in smc_buf) and its tb_code_sum; and, set by the
+     * backend, the check's way out, where a fault of its reads resumes.
+     */
+    uintptr_t smc_ck_base;
+    uint32_t smc_ck_len;
+    uint32_t smc_ck_crc;
+    const void *smc_ck_stale;
+    /* What its ways out share (tcg_out_smc_hit_path), or NULL. */
+    const void *smc_hit_tail, *smc_hit_call, *smc_hit_pin;
+    uint32_t smc_st_len;
+    int smc_st_last;
     /* Set for a TB's retry with the check as a helper call. */
     bool smc_fault_retry;
     uint16_t insn0_off;

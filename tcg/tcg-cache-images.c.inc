@@ -26,6 +26,7 @@ typedef struct Img {
     bool opening;               /* its first snapshot is being made */
     bool late;                  /* a lookup has waited for that in vain */
     bool missed;                /* a lookup found nothing: refresh it */
+    bool noted;                 /* which file it is from (dir_from) */
     bool retiring;              /* an old snapshot waits for its readers */
     void *dir;                  /* the store's, NULL until it is opened */
     int64_t refreshed;
@@ -38,8 +39,8 @@ typedef struct Img {
 static Img *imgs[IMGS];
 
 /*
- * XTCG_CACHE_BUDGET_MB, XTCG_CACHE_FREE_MB and XTCG_CACHE_LOOK_S: the
- * upkeep's limits.
+ * XTCG_CACHE_BUDGET_MB, XTCG_CACHE_FREE_MB, XTCG_CACHE_LOOK_S and
+ * XTCG_CACHE_LEFT_S (for both kinds of leftover): the upkeep's limits.
  * Testing: XTCG_CACHE_HOLD_MS, each of the writer's locks held;
  * XTCG_CACHE_PAUSE_<where>_MS, a pause at a point of the work (CLAIM:
  * the exit's, once it has taken the shutdown);
@@ -122,12 +123,22 @@ static QemuMutex dir_wwork;
 
 #define DIR_AGE_NS          (2 * NANOSECONDS_PER_SECOND)
 #define DIR_REFRESH_NS      NANOSECONDS_PER_SECOND
+#define DIR_TIDY_NS         (3 * NANOSECONDS_PER_SECOND)
+#define DIR_TIDY_RUN        (15 * SCALE_MS)     /* a round */
+#define DIR_TIDY_END        (60 * SCALE_MS)     /* at a quiesce */
 /* The extra work's, at most, once the process ends. */
 #define DIR_EXTRA_NS        (100 * SCALE_MS)
+/* The same at a direct exit, and how much longer that waits for its end. */
+#define DIR_EXTRA_EXIT_NS   (60 * SCALE_MS)
+#define DIR_EXTRA_REST_NS   (30 * SCALE_MS)
 /* An image whose lock another process holds is tried again. */
 #define DIR_BUSY_TRIES      4
 #define DIR_BUSY_US         3000
 #define DIR_BUSY_MAX        256
+/* x-cache-lz4: the earlier places the coder looks at, see lz4_match. */
+#define DIR_LZ4_DEPTH       8
+/* What a process's end codes, in some ms; more is written as it is. */
+#define DIR_LZ4_EXIT_MAX    (1024 * 1024)
 /* The longest wait for the writer: an image's opening, a publication. */
 #define DIR_OPEN_MS         50
 #define DIR_ASK_MS          250
@@ -135,8 +146,22 @@ static QemuMutex dir_wwork;
 #define DIR_SETUP_MS        250
 #define DIR_FORK_MS         250
 
+/*
+ * On Windows not alertable, as g_usleep is: this may be the guest's thread,
+ * ending the process, and its queued calls would run here.
+ */
+static void dir_busy_sleep(void)
+{
+#ifdef _WIN32
+    Sleep(DIR_BUSY_US / 1000);
+#else
+    g_usleep(DIR_BUSY_US);
+#endif
+}
+
 static TCGStoreWriter *dir_store_writer;
 static TCGUpkeep dir_upkeep;        /* the writer's, or the exit's */
+static TCGTidy *dir_tidy;           /* x-cache-tidy: its work, likewise */
 #define DIR_USED_NS         (3600 * NANOSECONDS_PER_SECOND)
 static bool dir_first = true;       /* the writer's first round */
 static bool dir_look_cut;           /* the upkeep's look is to be finished */
@@ -243,6 +268,7 @@ static bool img_lost(Img *m)
     }
     dir_ops.dir_close(m->dir);
     qatomic_set(&m->dir, NULL);
+    m->noted = false;
     return true;
 }
 
@@ -414,6 +440,14 @@ static int env_art_check(const TCGStoreEnv *env, bool hit)
     return hit ? tcg_cache_validate_hit(h, alen) : tcg_cache_validate(h, alen);
 }
 
+/* An entry was installed, or handed to the sink. */
+static void dir_tidy_use(const TCGStoreEnv *key)
+{
+    if (key->id == qatomic_read(&tcg_cache_tidy_id) && dir_tidy && key->id) {
+        tcg_tidy_use(dir_tidy, tcg_store_key_hash(key));
+    }
+}
+
 /* A candidate, validated, then the translator's to use. */
 typedef struct ImgUse {
     bool (*use)(const TCGStoreEnv *env, void *opaque);
@@ -439,7 +473,11 @@ static bool img_use(const TCGStoreEnv *env, void *opaque)
         }
         return false;
     }
-    return u->use(env, u->opaque);
+    if (!u->use(env, u->opaque)) {
+        return false;
+    }
+    dir_tidy_use(env);
+    return true;
 }
 
 bool tcg_cache_files_select(uint32_t kind, uint64_t id, uint64_t rva,
@@ -543,10 +581,10 @@ void tcg_cache_dir_extra_ask(void)
 }
 
 /*
- * The sink: captured artifacts, as envelopes, in a queue of buffers the
- * back end's writer publishes.  A buffer is free, filling (the producer's,
- * at most one), queued (full, or handed over), or being written.  All of
- * it under sink_lock, held to copy and to hash.  With no free buffer,
+ * The sink: captured artifacts in a queue of buffers the back end's writer
+ * makes envelopes of (sink_seal) and publishes.  A buffer is free, filling
+ * (the producer's, at most one), queued (full, or handed over), or being
+ * written.  All of it under sink_lock, held to copy.  With no free buffer,
  * captures are dropped and counted.
  *
  * The buffers' size follows the rate of capture, so that a burst (a
@@ -557,7 +595,7 @@ void tcg_cache_dir_extra_ask(void)
  * writer resizes them (sink_resize), while free.
  */
 #define TCG_CACHE_BUF_MIN   (256 * 1024)
-#define TCG_CACHE_BUF_MAX   (4 * 1024 * 1024)
+#define TCG_CACHE_BUF_MAX   (8 * 1024 * 1024)
 #define TCG_CACHE_BUFS      4
 
 enum { BUF_FREE, BUF_FILLING, BUF_QUEUED, BUF_WRITING };
@@ -570,20 +608,30 @@ typedef struct SinkBuf {
     int state;
 } SinkBuf;
 
-bool tcg_cache_sink_on;
 static unsigned sink_pause_ms;
 static QemuMutex sink_lock;
 static SinkBuf sink[TCG_CACHE_BUFS];
 static int sink_cur = -1;
 static size_t sink_min = TCG_CACHE_BUF_MIN, sink_max = TCG_CACHE_BUF_MAX;
 static size_t sink_want;
-/* Room to unpack what was packed, under sink_lock. */
-static TCGStoreEnv *sink_check;
+
+/* Room for one artifact, as it is and packed, and to unpack it. */
+typedef struct SinkScratch {
+    uint8_t art[TCG_CACHE_ART_MAX];
+    uint8_t packed[TCG_CACHE_ART_MAX];
+    TCGStoreEnv env;
+    uint8_t room[TCG_CACHE_ART_MAX];
+} SinkScratch;
+
+/* The writer's, and the exit's, which may run while the writer does. */
+static SinkScratch *sink_scratch[2];
 
 static void sink_init(void)
 {
     qemu_mutex_init(&sink_lock);
-    sink_check = g_malloc(sizeof(*sink_check) + TCG_CACHE_ART_MAX);
+    for (int i = 0; i < ARRAY_SIZE(sink_scratch); i++) {
+        sink_scratch[i] = g_new(SinkScratch, 1);
+    }
     sink_want = sink_min;
     for (int i = 0; i < TCG_CACHE_BUFS; i++) {
         sink[i] = (SinkBuf){ .data = g_malloc(sink_min), .cap = sink_min };
@@ -603,30 +651,88 @@ static int sink_free_buf(void)
 }
 
 /*
- * An envelope of @art at @out: a TB's in its compact form, if it has one
- * that gives it back.
+ * An artifact waits in the sink as it is, after a header with its key and
+ * length alone, so that the thread that translated it only copies it.
+ * sink_seal makes envelopes of a buffer's.
  */
-static size_t sink_envelope(void *out, const TCGStoreEnv *key,
-                            const void *art, size_t len)
+#define SINK_RAW_MAGIC  0x56455452
+
+static size_t sink_raw(void *out, const TCGStoreEnv *key, const void *art,
+                       size_t len)
+{
+    TCGStoreEnv *e = out;
+
+    *e = *key;
+    e->magic = SINK_RAW_MAGIC;
+    e->len = sizeof(*e) + len;
+    memcpy(e + 1, art, len);
+    return TCG_STORE_ENV_ROOM(len);
+}
+
+/*
+ * An envelope of @x->art at @out: a TB's in its compact form, if it has one
+ * that gives it back.  0 if the artifact isn't valid.
+ */
+static size_t sink_envelope(SinkScratch *x, void *out, const TCGStoreEnv *key,
+                            size_t len)
 {
     if (key->kind == TCG_CACHE_KIND_TB) {
-        void *to = (TCGStoreEnv *)out + 1;
-        size_t n = tcg_cache_pack(to, key, art, len);
+        size_t n;
 
+        if (tcg_cache_validate(x->art, len)) {
+            qatomic_inc(&tcg_cache_stats.sink_invalid);
+            return 0;
+        }
+        n = tcg_cache_pack(x->packed, key, x->art, len);
         if (n) {
-            *sink_check = *key;
-            sink_check->method = TCG_STORE_PACKED;
-            sink_check->len = sizeof(*key) + n;
-            sink_check->full = len;
-            memcpy(tcg_store_stored(sink_check), to, n);
-            if (tcg_cache_unpack(sink_check)
-                && !memcmp(sink_check + 1, art, len)) {
-                return tcg_store_envelope_packed(out, key, n, art, len);
+            x->env = *key;
+            x->env.method = TCG_STORE_PACKED;
+            x->env.len = sizeof(*key) + n;
+            x->env.full = len;
+            memcpy(tcg_store_stored(&x->env), x->packed, n);
+            if (tcg_cache_unpack(&x->env)
+                && !memcmp(&x->env + 1, x->art, len)) {
+                memcpy((TCGStoreEnv *)out + 1, x->packed, n);
+                return tcg_store_envelope_packed(out, key, n, x->art, len);
             }
         }
-        tcg_cache_stats.sink_raw++;
+        qatomic_inc(&tcg_cache_stats.sink_raw);
     }
-    return tcg_store_envelope(out, key, art, len);
+    return tcg_store_envelope(out, key, x->art, len);
+}
+
+/*
+ * Make envelopes of what @buf holds, in place: none is longer than what it
+ * is made from.  Returns their size; what follows them there is no envelope,
+ * so that a buffer sealed before is known to end there.
+ */
+static size_t sink_seal(void *buf, size_t len, bool exit)
+{
+    SinkScratch *x = sink_scratch[exit];
+    size_t in = 0, out = 0;
+    int64_t t0 = get_clock();
+
+    while (len - in >= sizeof(TCGStoreEnv)) {
+        TCGStoreEnv key = *(TCGStoreEnv *)(buf + in);
+        size_t n = key.len - sizeof(key);
+
+        if (key.magic != SINK_RAW_MAGIC) {
+            break;
+        }
+        memcpy(x->art, buf + in + sizeof(key), n);
+        in += TCG_STORE_ENV_ROOM(n);
+        out += sink_envelope(x, buf + out, &key, n);
+    }
+    if (in) {
+        memset(buf + out, 0, MIN(sizeof(TCGStoreEnv), len - out));
+        tcg_cache_stats.seal_ns += get_clock() - t0;
+        return out;
+    }
+    while (len - out >= sizeof(TCGStoreEnv)
+           && ((TCGStoreEnv *)(buf + out))->magic == TCG_STORE_ENV_MAGIC) {
+        out += ROUND_UP(((TCGStoreEnv *)(buf + out))->len, 8);
+    }
+    return out;
 }
 
 void tcg_cache_sink_put(const TCGStoreEnv *key, const void *art, size_t len,
@@ -675,10 +781,11 @@ void tcg_cache_sink_put(const TCGStoreEnv *key, const void *art, size_t len,
         }
         return;
     }
-    sink[sink_cur].len += sink_envelope(sink[sink_cur].data
-                                        + sink[sink_cur].len, key, art, len);
+    sink[sink_cur].len += sink_raw(sink[sink_cur].data + sink[sink_cur].len,
+                                   key, art, len);
     tcg_cache_stats.sink_put++;
     qemu_mutex_unlock(&sink_lock);
+    dir_tidy_use(key);
     if (queued) {
         dir_writer_wake();
     }
@@ -853,8 +960,16 @@ static bool dir_upkeep_stop(void)
  */
 static void dir_account(uint64_t bytes, bool exit)
 {
+    uint64_t looks = dir_upkeep.looks, ns = dir_upkeep.look_ns;
+
     dir_look_cut = tcg_upkeep_wrote(&dir_upkeep, bytes) && !exit
                    && !tcg_upkeep_look(&dir_upkeep);
+    if (tcg_cache_debug && dir_upkeep.looks > looks) {
+        fprintf(stderr, "xtcg-cache upkeep: looked in %.1f ms; removed %"
+                PRIu64 ", their file gone %" PRIu64 ", of other versions %"
+                PRIu64 "\n", (dir_upkeep.look_ns - ns) / 1e6,
+                dir_upkeep.removed, dir_upkeep.gone, dir_upkeep.stale);
+    }
 }
 
 /*
@@ -882,7 +997,78 @@ static void dir_used(void)
 
 /* The upkeep's limits, if given (read at start). */
 static uint64_t dir_budget = UINT64_MAX, dir_free_min = UINT64_MAX;
-static int dir_look_s = -1;
+static int dir_look_s = -1, dir_left_s = -1;
+
+/* What tcg_cache_dir_leftover was given. */
+static char dir_version[64];
+static bool (*dir_from)(uint64_t id, TCGUpkeepFile *f);
+static int (*dir_file)(const TCGUpkeepFile *f);
+
+void tcg_cache_dir_leftover(const char *version,
+                            bool (*from)(uint64_t id, TCGUpkeepFile *f),
+                            int (*file)(const TCGUpkeepFile *f))
+{
+    pstrcpy(dir_version, sizeof(dir_version), version);
+    dir_from = from;
+    dir_file = file;
+}
+
+/*
+ * The upkeep's, in the writer.  It may take seconds, where a disk has to
+ * start: dir_wwork is given up meanwhile, so that the process's end needn't
+ * wait for it.  As in the writer's loop, one that has quiesced keeps it.
+ */
+static TCGUpkeepFound dir_file_found(const TCGUpkeepFile *f)
+{
+    TCGUpkeepFound found;
+
+    if (dir_upkeep_stop()) {
+        return TCG_FILE_UNKNOWN;
+    }
+    qatomic_store_release(&dir_writer_state, DIR_WRITER_BLOCKED);
+    qemu_mutex_unlock(&dir_wwork);
+    found = dir_file(f);
+    qemu_mutex_lock(&dir_wwork);
+    qatomic_set(&dir_writer_state, DIR_WRITER_ACTIVE);
+    return found;
+}
+
+/*
+ * Which files the images met are from, noted in their stores, once each,
+ * for @ns: in rounds that had nothing else to do.
+ */
+static void dir_from_step(int64_t ns)
+{
+    static int64_t took;
+    int64_t t0 = get_clock(), t1;
+    int noted = 0;
+
+    if (!dir_tidy || !dir_from || !tcg_upkeep_room(&dir_upkeep)) {
+        return;
+    }
+    for (int i = 0; i < IMGS && !dir_upkeep_stop(); i++) {
+        Img *m = qatomic_load_acquire(&imgs[i]);
+        TCGUpkeepFile f;
+        TCGStoreDir d;
+
+        if (!m || m->noted || qatomic_load_acquire(&m->opening)
+            || !qatomic_load_acquire(&m->dir) || !img_store(m, false, &d)) {
+            continue;
+        }
+        t1 = get_clock();
+        if (t1 - t0 >= ns) {
+            break;
+        }
+        m->noted = !dir_from(m->id, &f)
+                   || tcg_upkeep_from(&dir_upkeep, d.dir, &f);
+        noted += m->noted;
+        took += get_clock() - t1;
+    }
+    if (noted && tcg_cache_debug) {
+        fprintf(stderr, "xtcg-cache from: %d images, %.1f ms in all\n", noted,
+                took / 1e6);
+    }
+}
 
 static void dir_upkeep_start(void *root)
 {
@@ -896,6 +1082,13 @@ static void dir_upkeep_start(void *root)
     }
     if (dir_look_s >= 0) {
         dir_upkeep.again = dir_look_s;
+    }
+    if (dir_left_s >= 0) {
+        dir_upkeep.gone_s = dir_upkeep.stale_s = dir_left_s;
+    }
+    if (dir_tidy && dir_from) {
+        dir_upkeep.version = dir_version;
+        dir_upkeep.file = dir_file_found;
     }
 }
 
@@ -920,6 +1113,49 @@ static bool dir_open_top(bool create)
     return top;
 }
 
+/* The store that x-cache-tidy is for, if it is there. */
+static Img *dir_tidy_store(TCGStoreDir *d)
+{
+    Img *m = dir_tidy && tcg_cache_tidy_id && !tcg_cache_no_write
+             ? img_find(tcg_cache_tidy_id) : NULL;
+
+    return m && !qatomic_load_acquire(&m->opening) && img_store(m, false, d)
+           ? m : NULL;
+}
+
+/* What was used of it since the last time, noted: now and then, or @last. */
+static void dir_tidy_flush(bool last)
+{
+    static int64_t then;
+    int64_t now = get_clock();
+    TCGStoreDir d;
+
+    if (qatomic_read(&dir_abandoned) || (!last && now - then < DIR_AGE_NS)) {
+        return;
+    }
+    then = now;
+    if (!dir_tidy_store(&d) || !tcg_upkeep_room(&dir_upkeep)) {
+        return;
+    }
+    if (last) {
+        tcg_tidy_leave(dir_tidy, &d);
+    } else {
+        tcg_tidy_flush(dir_tidy, &d);
+    }
+}
+
+/*
+ * x-cache-lz4 for a publication of @len bytes.  The writer's thread stops
+ * coding once the process ends, which waits for it.
+ */
+static void dir_writer_lz4(bool exit, size_t len)
+{
+    bool code = tcg_cache_lz4 && !(exit && len > DIR_LZ4_EXIT_MAX);
+
+    tcg_store_writer_lz4(dir_store_writer, code ? DIR_LZ4_DEPTH : 0,
+                         exit ? NULL : &dir_shutdown);
+}
+
 /*
  * The envelopes at @buf, image by image: what couldn't be published now,
  * as another process holds the lock, tried again a few times.  The exit's
@@ -928,7 +1164,7 @@ static bool dir_open_top(bool create)
  * writer's stops between images once the process ends, and returns false:
  * the rest is the exit's.
  */
-static bool dir_publish(const void *buf, size_t len, bool exit,
+static bool dir_publish(void *buf, size_t len, bool exit,
                         unsigned pause_ms)
 {
     int64_t t0 = get_clock();
@@ -943,6 +1179,10 @@ static bool dir_publish(const void *buf, size_t len, bool exit,
     if (pause_ms) {
         g_usleep(pause_ms * 1000);
     }
+    len = sink_seal(buf, len, exit);
+    if (!len) {
+        return true;
+    }
     if (!dir_top && !(dir_setup && !qatomic_read(&dir_dead)
                       && dir_open_top(true))) {
         tcg_cache_stats.publish_fail++;
@@ -953,11 +1193,12 @@ static bool dir_publish(const void *buf, size_t len, bool exit,
         dir_account(0, exit);
         return true;
     }
+    dir_writer_lz4(exit, len);
     for (int try = 0; try < DIR_BUSY_TRIES && done; try++) {
         int n = 0;
 
         if (try) {
-            g_usleep(DIR_BUSY_US);
+            dir_busy_sleep();
         }
         for (int i = 0; try ? i < nbusy : tcg_store_next_id(buf, len, &id);
              i++) {
@@ -1012,8 +1253,11 @@ static bool dir_publish(const void *buf, size_t len, bool exit,
  * A process's last buffers, together as far as they fit: a publication is
  * one an image, and takes about as long for a few entries as for many.
  */
-static void dir_publish_last(void **data, const size_t *lens, int n)
+static void dir_publish_last(void **data, size_t *lens, int n)
 {
+    for (int i = 0; i < n; i++) {
+        lens[i] = sink_seal(data[i], lens[i], true);
+    }
     for (int i = 0, next; i < n; i = next) {
         size_t len = lens[i];
 
@@ -1028,6 +1272,7 @@ static void dir_publish_last(void **data, const size_t *lens, int n)
         dir_publish(next > i + 1 ? dir_last : data[i], len, true,
                     dir_pause_exit_ms);
     }
+    dir_tidy_flush(true);
 }
 
 /*
@@ -1100,20 +1345,84 @@ static void dir_refresh(void)
 }
 
 /*
- * Short programs often end while the extra work is under way, each time
- * they are run: it may go on a little then, or it would never be done.  Not
- * where the thread that publishes at the exit waits for dir_wwork, which it
- * does for a few milliseconds only.
+ * Some of the tidying, for @ns: in a round that had nothing else to do, and
+ * not in a program's first seconds, or @end: at a quiesce, once.  If it is
+ * overdue, as where each launch ends sooner, these don't count.
  */
+static void dir_tidy_step(int64_t ns, bool end)
+{
+    static int64_t start;
+    static int64_t took, longest;
+    static bool shown;
+    int64_t now = get_clock();
+    const TCGTidyStats *t;
+    uint64_t busy;
+    TCGStoreStats st = { 0 };
+    bool moved = false;
+    TCGStoreDir d;
+    Img *m;
+
+    if (!start) {
+        start = now;
+    }
+    if (!dir_tidy || tcg_tidy_done(dir_tidy)
+        || (!end && dir_upkeep_stop())
+        || ((end || now - start < DIR_TIDY_NS) && !tcg_tidy_due(dir_tidy))) {
+        return;
+    }
+    m = dir_tidy_store(&d);
+    if (!m || !tcg_upkeep_room(&dir_upkeep)) {
+        return;
+    }
+    t = tcg_tidy_stats(dir_tidy);
+    dir_writer_lz4(end, 0);
+    busy = t->busy;
+    while (tcg_tidy_step(dir_tidy, dir_store_writer, &d, &st, &moved)
+           && get_clock() - now < ns && t->busy == busy
+           && !(end ? qatomic_read(&dir_abandoned) : dir_upkeep_stop())) {
+        /* on */
+    }
+    took += get_clock() - now;
+    longest = MAX(longest, get_clock() - now);
+    if (tcg_cache_debug && (moved || (t->entries && !shown))) {
+        shown = true;
+        fprintf(stderr, "xtcg-cache tidy: launch %u, %" PRIu64 " blocks, %"
+                PRIu64 " bytes, %" PRIu64 " to go, moved %" PRIu64
+                " in %.1f ms (a round: at most %.1f)%s\n",
+                t->launch, t->entries, t->bytes, t->dead_bytes, t->kept_bytes,
+                took / 1e6, longest / 1e6,
+                moved ? ", done" : "");
+    }
+    if (st.bytes + st.idx_bytes) {
+        dir_account(st.bytes + st.idx_bytes, end);
+    }
+    if (moved && !end) {
+        /* The old files are only this snapshot's now. */
+        img_refresh(m);
+    }
+}
+
+/*
+ * Short programs often end while the extra work is under way, each time
+ * they are run: it may go on a little then, or it would never be done.  A
+ * process that ends itself without a quiesce waits for it too, until
+ * dir_extra_end and a little longer (tcg_cache_dir_exit).
+ */
+static bool dir_extra_busy;
+static int64_t dir_extra_end;
+
 static bool dir_extra_stop(void)
 {
     static int64_t since;
-
     int shutdown = qatomic_read(&dir_shutdown);
 
-    if (shutdown != DIR_QUIESCED) {
-        return shutdown == DIR_EXITING || qatomic_read(&dir_abandoned)
-               || qatomic_read(&dir_wanted);
+    if (shutdown == DIR_RUNNING) {
+        return qatomic_read(&dir_abandoned) || qatomic_read(&dir_wanted);
+    }
+    if (shutdown == DIR_EXITING) {
+        int64_t end = qatomic_read(&dir_extra_end);
+
+        return qatomic_read(&dir_abandoned) || (end && get_clock() > end);
     }
     if (!since) {
         since = get_clock();
@@ -1288,13 +1597,20 @@ static void *dir_writer_main(void *arg)
 
             if (qatomic_xchg(&dir_extra_wanted, false)
                 && tcg_upkeep_room(&dir_upkeep)) {
+                qatomic_set(&dir_extra_busy, true);
                 extra = tcg_cache_dir_extra(dir_extra_stop);
+                qatomic_set(&dir_extra_busy, false);
             }
             if (dir_first || (dir_look_cut && idle) || extra) {
                 dir_first = false;
                 dir_account(extra, false);
             }
             dir_used();
+            dir_tidy_flush(false);
+            if (idle) {
+                dir_from_step(DIR_TIDY_RUN);
+                dir_tidy_step(DIR_TIDY_RUN, false);
+            }
         }
         qemu_mutex_unlock(&dir_wwork);
         qemu_mutex_lock(&dir_wlock);
@@ -1336,9 +1652,10 @@ void tcg_cache_dir_stats(void)
 
     fprintf(stderr, "xtcg-cache: upkeep: all %.1f MiB, looked at %" PRIu64
             " times (%.3f ms); images removed %" PRIu64 " (%.1f MiB), in use "
-            "%" PRIu64 "; buffers not written, the disk full %" PRIu64 "\n",
+            "%" PRIu64 ", of other versions %" PRIu64 ", their file gone %"
+            PRIu64 "; buffers not written, the disk full %" PRIu64 "\n",
             u->total / 1048576.0, u->looks, u->look_ns / 1e6, u->removed,
-            u->removed_bytes / 1048576.0, u->busy,
+            u->removed_bytes / 1048576.0, u->busy, u->stale, u->gone,
             tcg_cache_stats.publish_no_room);
 }
 
@@ -1353,7 +1670,13 @@ static void dir_start(int64_t t0)
     dir_env_mb("XTCG_CACHE_BUDGET_MB", &dir_budget);
     dir_env_mb("XTCG_CACHE_FREE_MB", &dir_free_min);
     dir_look_s = v ? atoi(v) : -1;
+    v = getenv("XTCG_CACHE_LEFT_S");
+    dir_left_s = v ? atoi(v) : -1;
     dir_store_writer = tcg_store_writer_new();
+    dir_writer_lz4(false, 0);
+    if (tcg_cache_tidy) {
+        dir_tidy = tcg_tidy_new();
+    }
     dir_last = g_malloc(TCG_CACHE_BUF_MAX);
     dir_hold_ms = dir_env_ms("XTCG_CACHE_HOLD_MS");
     dir_pause_publish_ms = dir_env_ms("XTCG_CACHE_PAUSE_PUBLISH_MS");
@@ -1497,6 +1820,7 @@ void tcg_cache_dir_quiesce(void)
         while (n) {
             sink_give(data[--n], true);
         }
+        dir_tidy_step(DIR_TIDY_END, true);
     }
     t0 = get_clock();
     drain_call_rcu();
@@ -1590,13 +1914,22 @@ void tcg_cache_dir_exit(void)
     }
     /*
      * The writer, in a round, gives back what it hasn't published, so this
-     * waits a little for it.  Testing (XTCG_CACHE_EXIT_NOLOCK): without
-     * dir_wwork, as a hazard.
+     * waits a little for it, and longer for extra work (dir_extra_stop).
+     * Testing (XTCG_CACHE_EXIT_NOLOCK): without dir_wwork, as a hazard.
      */
     if (qatomic_read(&dir_shutdown) == DIR_EXITING && !dir_exit_nolock) {
-        for (int try = 0; try < DIR_BUSY_TRIES && !locked; try++) {
+        int64_t end = get_clock() + DIR_EXTRA_EXIT_NS;
+        bool extra = false;
+
+        qatomic_set(&dir_extra_end, end);
+        for (int try = 0; !locked; try++) {
             if (try) {
-                g_usleep(DIR_BUSY_US);
+                extra |= qatomic_read(&dir_extra_busy);
+                if (extra ? get_clock() > end + DIR_EXTRA_REST_NS
+                          : try >= DIR_BUSY_TRIES) {
+                    break;
+                }
+                dir_busy_sleep();
             }
             locked = !qemu_mutex_trylock(&dir_wwork);
         }
@@ -1610,9 +1943,7 @@ void tcg_cache_dir_exit(void)
         }
     }
     n = sink_close(data, lens);
-    if (n) {
-        dir_publish_last(data, lens, n);
-    }
+    dir_publish_last(data, lens, n);
     if (locked) {
         qemu_mutex_unlock(&dir_wwork);
     }

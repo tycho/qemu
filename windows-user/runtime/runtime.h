@@ -103,6 +103,17 @@ extern CrtFn __CTOR_LIST__[];
 #define XT_HIGH_ALLOC_BASE 0x400000000ull
 
 /*
+ * The lowest address for the x64 module's own memory in a program without
+ * high-entropy addresses (IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA), or 0
+ * where Windows may choose.  Windows gives such a program its lowest free
+ * addresses, some of which it may have plans for: Cygwin's programs map
+ * their shared memory, their heap and their DLLs at addresses of their
+ * own, all below this one.
+ */
+#define XT_FIXED_OWN_BASE 0x700000000000ull
+ULONG_PTR xt_own_base(void);
+
+/*
  * SYSTEM_BASIC_INFORMATION as Windows has it (winternl.h's leaves its
  * fields reserved).
  */
@@ -136,6 +147,19 @@ void *xt_heap_aligned(size_t size, size_t align);
 bool xt_tls_ready(void);
 bool xt_heap_own_op(void);
 bool xt_heap_own_op_set(bool on);
+
+/*
+ * The process's environment as it was at the process's start (libc.c),
+ * read without a lock: xt_env_init copies it, before another thread can
+ * end the process, into memory from @alloc, or the heap's if it is NULL.
+ * The copy is in Windows' form, and xt_env_find gives a variable's value
+ * in it, or NULL.
+ */
+typedef NTSTATUS XtEnvAlloc(void **base, SIZE_T *size, ULONG type,
+                            ULONG prot);
+void xt_env_init(XtEnvAlloc *alloc);
+const WCHAR *xt_env_block(void);
+const WCHAR *xt_env_find(const WCHAR *name);
 
 /* Random numbers (random.c): false without a key from Windows. */
 bool xt_random_init(void);

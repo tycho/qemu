@@ -375,6 +375,12 @@ static inline uint32_t a64_ldst_u(int size, bool load, int rt, int rn,
            ((off >> size) << 10) | (rn << 5) | rt;
 }
 
+/* UMAX Xd, Xn, Xm (CSSC) */
+static inline uint32_t a64_umax(int rd, int rn, int rm)
+{
+    return 0x9ac06400 | (rm << 16) | (rn << 5) | rd;
+}
+
 /* MRS Xt, CNTVCT_EL0 */
 static inline uint32_t a64_mrs_cntvct(int rt)
 {
@@ -1104,6 +1110,30 @@ static inline uint32_t a64_frsqrte(bool recp, bool vec, int rd, int rn)
                 : (recp ? 0x5ea1d800 : 0x7ea1d800)) | (rn << 5) | rd;
 }
 
+/* FRSQRTS / FRECPS (RECP) Vd.4s, Vn.4s, Vm.4s */
+static inline uint32_t a64_frsqrts(bool recp, int rd, int rn, int rm)
+{
+    return (recp ? 0x4e20fc00 : 0x4ea0fc00) | (rm << 16) | (rn << 5) | rd;
+}
+
+/* FMULX Vd.4s, Vn.4s, Vm.4s */
+static inline uint32_t a64_fmulx(int rd, int rn, int rm)
+{
+    return 0x4e20dc00 | (rm << 16) | (rn << 5) | rd;
+}
+
+/* CMTST Vd.4s, Vn.4s, Vm.4s */
+static inline uint32_t a64_cmtst_4s(int rd, int rn, int rm)
+{
+    return 0x4ea08c00 | (rm << 16) | (rn << 5) | rd;
+}
+
+/* UMIN Vd.4s, Vn.4s, Vm.4s */
+static inline uint32_t a64_umin_4s(int rd, int rn, int rm)
+{
+    return 0x6ea06c00 | (rm << 16) | (rn << 5) | rd;
+}
+
 /* EXTR Rd, Rn, Rm, #LSB: (Rn:Rm) >> LSB */
 static inline uint32_t a64_extr(bool sf, int rd, int rn, int rm, unsigned lsb)
 {
@@ -1224,6 +1254,21 @@ static inline uint32_t a64_fcvtn2(int rd, int rn)
 static inline uint32_t a64_fcvtl(bool two, int rd, int rn)
 {
     return 0x0e617800 | ((uint32_t)two << 30) | (rn << 5) | rd;
+}
+
+/* FCVTL Vd.4s, Vn.4h; TWO: FCVTL2, from Vn's upper half (.8h) */
+static inline uint32_t a64_fcvtl_h(bool two, int rd, int rn)
+{
+    return 0x0e217800 | ((uint32_t)two << 30) | (rn << 5) | rd;
+}
+
+/*
+ * FCVTN Vd.4h, Vn.4s: the upper half zeroed; TWO: FCVTN2, into the upper
+ * half (.8h), the lower kept
+ */
+static inline uint32_t a64_fcvtn_h(bool two, int rd, int rn)
+{
+    return 0x0e216800 | ((uint32_t)two << 30) | (rn << 5) | rd;
 }
 
 /*
