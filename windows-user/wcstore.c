@@ -109,6 +109,21 @@ static bool combining(const MEMORY_BASIC_INFORMATION *mbi)
 }
 
 /*
+ * The allocation ADDR is in, if it was made write-combining.  Windows
+ * answers this without a walk of the pages, which query() takes: for those
+ * from ADDR on that are alike, milliseconds in a block of gigabytes.  Most
+ * stores looked at go to such blocks of ordinary memory.
+ */
+static bool allocation_at(uint64_t addr, WcRegionInfo *info)
+{
+    qatomic_inc(&wc_stats.queries);
+    return NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)addr,
+                                MEMORY_REGION_INFORMATION_CLASS, info,
+                                sizeof(*info), NULL) >= 0 &&
+           (info->allocation_protect & PAGE_WRITECOMBINE);
+}
+
+/*
  * The write-combining memory ADDR is in, of its window.  Windows tells of
  * the pages from the one asked about: from the allocation's or the window's
  * start, or if they aren't all alike up to ADDR, from its page.
@@ -120,8 +135,9 @@ static bool region_at(uint64_t addr, WcRegion *r)
 {
     uint64_t window = QEMU_ALIGN_DOWN(addr, WC_WINDOW), from;
     MEMORY_BASIC_INFORMATION mbi, whole;
+    WcRegionInfo info;
 
-    if (!query(addr, &mbi) || !combining(&mbi)) {
+    if (!allocation_at(addr, &info) || !query(addr, &mbi) || !combining(&mbi)) {
         return false;
     }
     r->allocation = (uintptr_t)mbi.AllocationBase;
@@ -141,18 +157,13 @@ static bool region_at(uint64_t addr, WcRegion *r)
     return addr < r->end;
 }
 
-/* Whether R's allocation is still there, without a walk of its pages. */
+/* Whether R's allocation is still there. */
 static bool region_there(const WcRegion *r)
 {
     WcRegionInfo info;
 
-    qatomic_inc(&wc_stats.queries);
-    return NtQueryVirtualMemory(GetCurrentProcess(),
-                                (void *)(uintptr_t)r->start,
-                                MEMORY_REGION_INFORMATION_CLASS, &info,
-                                sizeof(info), NULL) >= 0 &&
+    return allocation_at(r->start, &info) &&
            (uintptr_t)info.allocation_base == r->allocation &&
-           (info.allocation_protect & PAGE_WRITECOMBINE) &&
            r->end <= r->allocation + info.region_size;
 }
 
@@ -186,7 +197,7 @@ static bool region_learn(uint64_t addr)
 {
     WcRegion r;
     unsigned seen;
-    bool ok = false;
+    bool full, ok = false;
 
     qemu_spin_lock(&wc_lock);
     seen = changes;
@@ -201,8 +212,9 @@ static bool region_learn(uint64_t addr)
             return true;
         }
     }
+    full = n_regions == WC_REGIONS;
     qemu_spin_unlock(&wc_lock);
-    if (!region_at(addr, &r)) {
+    if (full || !region_at(addr, &r)) {
         return false;
     }
     qemu_spin_lock(&wc_lock);
