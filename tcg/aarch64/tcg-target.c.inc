@@ -758,6 +758,9 @@ typedef enum {
     Iqrrr_e_FADD      = 0x0e20d400,
     Iqrrr_e_FSUB      = 0x0ea0d400,
     Iqrrr_e_FMUL      = 0x2e20dc00,
+    Iqrrr_e_FMULX     = 0x0e20dc00,
+    Iqrrr_e_FRECPS    = 0x0e20fc00,
+    Iqrrr_e_FRSQRTS   = 0x0ea0fc00,
     Iqrrr_e_FDIV      = 0x2e20fc00,
     Iqrrr_e_FMAX      = 0x0e20f400,
     Iqrrr_e_FMIN      = 0x0ea0f400,
@@ -6693,10 +6696,21 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_fsqrt_vec:
         tcg_out_insn(s, qrr_e, FSQRT, is_q, fsz, a0, a1);
         break;
+    case INDEX_op_aa64_fmulx_vec:
+        tcg_out_insn(s, qrrr_e, FMULX, is_q, fsz, a0, a1, a2);
+        break;
+    case INDEX_op_aa64_frecps_vec:
+        tcg_out_insn(s, qrrr_e, FRECPS, is_q, fsz, a0, a1, a2);
+        break;
+    case INDEX_op_aa64_frsqrts_vec:
+        tcg_out_insn(s, qrrr_e, FRSQRTS, is_q, fsz, a0, a1, a2);
+        break;
     case INDEX_op_frecpe_vec:
+    case INDEX_op_aa64_frecpe_vec:
         tcg_out_insn(s, qrr_e, FRECPE, is_q, fsz, a0, a1);
         break;
     case INDEX_op_frsqrte_vec:
+    case INDEX_op_aa64_frsqrte_vec:
         tcg_out_insn(s, qrr_e, FRSQRTE, is_q, fsz, a0, a1);
         break;
     case INDEX_op_fneg_vec:
@@ -7041,14 +7055,63 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_frsqrtes_vec:
         /*
          * With FPCR.AH, FEAT_RPRES gives single precision a 12-bit
-         * estimate (relative error below 2^-11.5); without it, 8 bits.
+         * estimate (relative error below 2^-11.5); without it, 8 bits,
+         * which tcg_expand_vec_op refines.
          */
-        return type == TCG_TYPE_V128 && vece == MO_32
-               && (cpuinfo & CPUINFO_AFP) && (cpuinfo & CPUINFO_RPRES);
+        if (type != TCG_TYPE_V128 || vece != MO_32 ||
+            !(cpuinfo & CPUINFO_AFP)) {
+            return 0;
+        }
+        return cpuinfo & CPUINFO_RPRES ? 1 : -1;
 
     default:
         return 0;
     }
+}
+
+/*
+ * R = an estimate of 1 / X (RECP) or 1 / sqrt(X), .4s, from the 8-bit one of
+ * a host without FEAT_RPRES, E: one Newton-Raphson step S, to a relative
+ * error below 2^-12.8.  Under FPCR.AH neither the estimates nor the steps
+ * raise flags.  Nor do the products, which are exact: E has 9 significant
+ * bits, and the other factor is cut to 14.  E alone is right for a zero, an
+ * infinity or a NaN, and the sign is E's: S is made positive.
+ *
+ * FRSQRTS's operand X * E takes X's magnitude with a denormal as zero, as
+ * the estimate has it, and a NaN as an infinity, so that a signaling one
+ * doesn't raise invalid; FMULX gives 2 for zero times infinity.
+ *
+ * The i386 direct translator's rcp_step computes the same bits.
+ */
+static void expand_fest(TCGType type, TCGv_vec r, TCGv_vec x, bool recp)
+{
+    TCGv_vec mask = tcg_constant_vec(type, MO_32, 0x7ffffc00);
+    TCGv_vec e = tcg_temp_new_vec(type);
+    TCGv_vec s = tcg_temp_new_vec(type);
+
+    if (recp) {
+        vec_gen_2(INDEX_op_aa64_frecpe_vec, type, MO_32,
+                  tcgv_vec_arg(e), tcgv_vec_arg(x));
+        vec_gen_3(INDEX_op_aa64_frecps_vec, type, MO_32,
+                  tcgv_vec_arg(s), tcgv_vec_arg(e), tcgv_vec_arg(x));
+    } else {
+        TCGv_vec inf = tcg_constant_vec(type, MO_32, 0x7f800000);
+
+        vec_gen_2(INDEX_op_aa64_frsqrte_vec, type, MO_32,
+                  tcgv_vec_arg(e), tcgv_vec_arg(x));
+        tcg_gen_cmp_vec(TCG_COND_TSTNE, MO_32, s, x, inf);
+        tcg_gen_and_vec(MO_32, s, s, x);
+        tcg_gen_and_vec(MO_32, s, s, mask);
+        tcg_gen_umin_vec(MO_32, s, s, inf);
+        vec_gen_3(INDEX_op_aa64_fmulx_vec, type, MO_32,
+                  tcgv_vec_arg(s), tcgv_vec_arg(s), tcgv_vec_arg(e));
+        vec_gen_3(INDEX_op_aa64_frsqrts_vec, type, MO_32,
+                  tcgv_vec_arg(s), tcgv_vec_arg(s), tcgv_vec_arg(e));
+    }
+    tcg_gen_and_vec(MO_32, s, s, mask);
+    tcg_gen_fmul_vec(MO_32, r, e, s);
+    tcg_temp_free_vec(e);
+    tcg_temp_free_vec(s);
 }
 
 void tcg_expand_vec_op(TCGOpcode opc, TCGType type, unsigned vece,
@@ -7117,6 +7180,19 @@ void tcg_expand_vec_op(TCGOpcode opc, TCGType type, unsigned vece,
         tcg_temp_free_vec(t2);
         break;
 
+    case INDEX_op_frecpe_vec:
+    case INDEX_op_frsqrte_vec:
+        expand_fest(type, v0, v1, opc == INDEX_op_frecpe_vec);
+        break;
+    case INDEX_op_frecpes_vec:
+    case INDEX_op_frsqrtes_vec:
+        v2 = temp_tcgv_vec(arg_temp(a2));
+        t1 = tcg_temp_new_vec(type);
+        expand_fest(type, t1, v2, opc == INDEX_op_frecpes_vec);
+        tcg_gen_movs_vec(vece, v0, v1, t1);
+        tcg_temp_free_vec(t1);
+        break;
+
     default:
         g_assert_not_reached();
     }
@@ -7142,6 +7218,9 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_shrv_vec:
     case INDEX_op_sarv_vec:
     case INDEX_op_aa64_sshl_vec:
+    case INDEX_op_aa64_fmulx_vec:
+    case INDEX_op_aa64_frecps_vec:
+    case INDEX_op_aa64_frsqrts_vec:
     case INDEX_op_fadd_vec:
     case INDEX_op_fsub_vec:
     case INDEX_op_fmul_vec:
@@ -7183,6 +7262,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_fsqrt_vec:
     case INDEX_op_frecpe_vec:
     case INDEX_op_frsqrte_vec:
+    case INDEX_op_aa64_frecpe_vec:
+    case INDEX_op_aa64_frsqrte_vec:
     case INDEX_op_fneg_vec:
     case INDEX_op_scvtf_vec:
     case INDEX_op_fcvtzs_vec:
