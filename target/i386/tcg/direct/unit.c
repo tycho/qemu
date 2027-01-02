@@ -2410,6 +2410,33 @@ bool xtd_copy_refuse(vaddr pc)
     return ++copy_no[i].faults <= 64;
 }
 
+/*
+ * Locked instructions whose operand was seen to cross 16 bytes, where the
+ * host's atomics fault (xtd_cross_note), and how often they faulted.
+ * Entries are added under the mmap lock and never go.
+ */
+static struct {
+    vaddr pc;
+    int faults;
+} cross_at[256];
+static unsigned cross_n;
+static bool cross_all;      /* the run tool's: every locked instruction */
+
+bool xtd_cross_noted(vaddr lo, vaddr hi)
+{
+    unsigned n = qatomic_load_acquire(&cross_n);
+
+    if (cross_all) {
+        return true;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        if (cross_at[i].pc >= lo && cross_at[i].pc < hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void copy_loops(XtdUnit *u)
 {
     u->ncopy = 0;
@@ -2517,6 +2544,13 @@ static bool ph_leaves(const XtdInsn *in)
  * Whether IN may leave the unit before it executes, to its own RIP, with
  * the state before it: DIV/IDIV off their fast path.
  */
+/* A locked instruction that leaves where its operand crosses 16 bytes. */
+static bool lock_leaves(const XtdInsn *in)
+{
+    return (in->ds.prefix & PREFIX_LOCK) &&
+           xtd_cross_noted(in->pc, in->pc + 1);
+}
+
 /* Whether IN's lowering may leave for TCG to run it (XTD_RIP_TCG). */
 static bool may_leave(const XtdInsn *in)
 {
@@ -2525,7 +2559,8 @@ static bool may_leave(const XtdInsn *in)
            in->op == XTD_LDMXCSR || in->op == XTD_STOS || in->op == XTD_WAIT ||
            in->op == XTD_MOVS || in->op == XTD_LODS ||
            in->op == XTD_POPF || ph_leaves(in) ||
-           (in->op == XTD_X87 && x87_leaves(in));
+           (in->op == XTD_X87 && x87_leaves(in)) ||
+           lock_leaves(in);
 }
 
 /* The code xtd_may_leave_at decodes. */
@@ -2551,19 +2586,52 @@ static bool peek_load(void *opaque, CPUX86State *env, vaddr pc, int len,
     return true;
 }
 
+static bool peek_insn(CPUX86State *env, uint32_t hflags, const uint8_t *bytes,
+                      size_t size, XtdInsn *in)
+{
+    static const X86FetchOps ops = { .load = peek_load };
+    XtdPeek p = { .bytes = bytes, .pc = in->pc, .size = size };
+
+    if (x86_decode_insn(env, in->pc, hflags, &ops, &p, &in->ds, &in->d,
+                        &in->len) != X86_DECODE_OK) {
+        return false;
+    }
+    in->op = x86_direct_op(&in->d, &in->ext);
+    return true;
+}
+
 bool xtd_may_leave_at(CPUX86State *env, uint32_t hflags, vaddr pc,
                       const uint8_t *bytes, size_t size)
 {
-    static const X86FetchOps ops = { .load = peek_load };
-    XtdPeek p = { .bytes = bytes, .pc = pc, .size = size };
     XtdInsn in = { .pc = pc };
 
-    if (x86_decode_insn(env, pc, hflags, &ops, &p, &in.ds, &in.d, &in.len) !=
-        X86_DECODE_OK) {
-        return false;
+    return peek_insn(env, hflags, bytes, size, &in) && may_leave(&in);
+}
+
+bool xtd_cross_note(CPUX86State *env, uint32_t hflags, vaddr pc,
+                    const uint8_t *bytes, size_t size)
+{
+    XtdInsn in = { .pc = pc };
+    unsigned i = 0;
+
+    while (i < cross_n && cross_at[i].pc != pc) {
+        i++;
     }
-    in.op = x86_direct_op(&in.d, &in.ext);
-    return may_leave(&in);
+    if (i == cross_n) {
+        /* XCHG with memory has the prefix, written or not. */
+        if (i == ARRAY_SIZE(cross_at) || dt_off("atomcross") ||
+            !peek_insn(env, hflags, bytes, size, &in) ||
+            !(in.ds.prefix & PREFIX_LOCK)) {
+            return false;
+        }
+        cross_at[i].pc = pc;
+        qatomic_store_release(&cross_n, i + 1);
+    }
+    /*
+     * Threads still in a unit without the check may fault once more each;
+     * a fault that goes on has another cause.
+     */
+    return ++cross_at[i].faults <= 64;
 }
 
 /*
@@ -4145,6 +4213,25 @@ static bool atomic_address(XtdUnit *u, const XtdInsn *in, int *base)
     return true;
 }
 
+static void self_exit(XtdUnit *u, const XtdInsn *in, int fk, uint32_t w);
+
+/*
+ * Where IN's operand was seen to cross 16 bytes, a check before its atomic,
+ * which faults on one that does: TCG then runs the instruction.  The
+ * operand's 1 << OT bytes at BASE cross if bit 4 differs between its first
+ * address and its last.  T, a temporary, is changed; the flags stay.
+ */
+static void atomic_cross(XtdUnit *u, const XtdInsn *in, MemOp ot, int base,
+                         int t)
+{
+    if (ot == MO_8 || !xtd_cross_noted(in->pc, in->pc + 1)) {
+        return;
+    }
+    emit(u, a64_addsub_i(0, true, t, base, (1 << ot) - 1, false));
+    emit(u, a64_logic_r(2, true, t, t, base));
+    self_exit(u, in, 2, a64_tbnz(t, 4, 0));
+}
+
 static bool atomic_rmw(XtdUnit *u, const XtdInsn *in, MemOp ot, int op,
                        int src, int rt)
 {
@@ -4153,6 +4240,7 @@ static bool atomic_rmw(XtdUnit *u, const XtdInsn *in, MemOp ot, int op,
     if (!atomic_address(u, in, &base)) {
         return false;
     }
+    atomic_cross(u, in, ot, base, XTD_T2);
     record(u);
     emit(u, a64_ldopal(ot, op, src, rt, base));
     return true;
@@ -4695,6 +4783,10 @@ static void deferred_before(XtdUnit *u, const XtdInsn *in)
     if ((in->fdef & u->dfr) == u->dfr) {
         if (u->x87d && in->op == XTD_X87) {
             return;     /* not before FCOMI's last exit (lower_x87d) */
+        }
+        if (lock_leaves(in)) {
+            materialize_why(u, MAT_READ);   /* its exit's, before it */
+            return;
         }
         u->dfr = 0;
         return;
@@ -5281,6 +5373,7 @@ static bool lower_cmpxchg8b(XtdUnit *u, XtdInsn *in)
     if (!atomic_address(u, in, &base)) {
         return false;
     }
+    atomic_cross(u, in, MO_64, base, XTD_T2);
     emit(u, a64_logic_rs(1, true, XTD_T2, xtd_gpr[R_EAX], xtd_gpr[R_EDX],
                          A64_LSL, 32));
     emit(u, a64_logic_rs(1, true, XTD_T3, xtd_gpr[R_EBX], xtd_gpr[R_ECX],
@@ -5334,6 +5427,7 @@ static bool lower_cmpxchg(XtdUnit *u, XtdInsn *in)
     if (src < 0 || !atomic_address(u, in, &base)) {
         return NO(u);
     }
+    atomic_cross(u, in, ot, base, XTD_T2);
     emit(u, a64_mov_r(true, XTD_T1, ax));
     record(u);
     emit(u, a64_casal(ot, XTD_T1, src, base));
@@ -6310,6 +6404,9 @@ static bool lower_bt_mem(XtdUnit *u, XtdInsn *in)
         } else {
             emit(u, a64_movw(2, false, XTD_T2, 1, 0));
             emit(u, a64_shiftv(0, sf, XTD_T2, XTD_T2, b));
+        }
+        if (in->ds.prefix & PREFIX_LOCK) {
+            atomic_cross(u, in, ot, base, XTD_T3);
         }
         record(u);
         if (in->ds.prefix & PREFIX_LOCK) {
@@ -18362,7 +18459,8 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
         /* x87's ten bytes: eight, then two. */
         return (a & 15) > 8 || (a & 15) == 7 ? RUN_CROSS : RUN_OK;
     }
-    if (!is_vec(in) && (a & 15) + (1u << mem_ot(in, i)) > 16) {
+    if (!is_vec(in) && (a & 15) + (1u << mem_ot(in, i)) > 16 &&
+        !lock_leaves(in)) {
         return RUN_CROSS;       /* vector accesses are unordered */
     }
     return RUN_OK;
@@ -18371,7 +18469,8 @@ static int ea_ok(CPUX86State *env, const XtdInsn *in)
 /*
  * Whether IN, about to run in ENV, is off the fast path its lowering
  * takes: a DIV/IDIV (lower_div), a gather (avx_gather), an LDMXCSR
- * (lower_mxcsr), a WAIT, an FNOP or an FSTP m80; the unit leaves to it.
+ * (lower_mxcsr), a WAIT, an FNOP, an FSTP m80 or a locked instruction
+ * (atomic_cross); the unit leaves to it.
  */
 static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
 {
@@ -18416,6 +18515,12 @@ static bool leaves_slow(CPUX86State *env, const XtdInsn *in)
         /* An exception pending; FSTP m80 across two pages. */
         return ea_of(env, in, &a) >= 0
                ? ((a + 9) ^ a) & TARGET_PAGE_SIZE : env->fpus & 0x80;
+    }
+    if (lock_leaves(in)) {
+        /* An operand across 16 bytes (atomic_cross). */
+        int i = ea_of(env, in, &a);
+
+        return i >= 0 && (a & 15) + (1u << mem_ot(in, i)) > 16;
     }
     if (in->op != XTD_DIV && in->op != XTD_IDIV) {
         return false;
@@ -20922,6 +21027,10 @@ void xtd_run_tool(CPUX86State *env, const char *file)
         }
         xtd_store_wc = run_store_wc;
         fprintf(stderr, "xtd: MOVs' stores look their address up\n");
+    }
+    if (getenv("XTCG_DT_CROSS")) {
+        cross_all = true;
+        fprintf(stderr, "xtd: locked instructions check their operand\n");
     }
     xtd_build_fault_flags = getenv("XTCG_DT_FAULTFLAGS") != NULL;
     hflags = env->hflags |
