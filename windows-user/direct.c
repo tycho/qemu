@@ -944,8 +944,11 @@ static uint64_t prefault_rw(void *base, size_t size)
     uint64_t n = 0;
 
     for (size_t o = 0; o < size && !xt_internal_stopping(); o += 4096, n++) {
-        asm volatile(".arch_extension lse\n\tstadd wzr, [%0]"
-                     : : "r"((uint8_t *)base + o) : "memory");
+        uint32_t old;
+
+        /* Not STADD, which some cores send to the memory system. */
+        asm volatile(".arch_extension lse\n\tldadd wzr, %w0, [%1]"
+                     : "=r"(old) : "r"((uint8_t *)base + o) : "memory");
     }
     return n;
 }
@@ -1294,7 +1297,8 @@ static bool xtd_ok(void)
         w[7] = a64_b(9 * 4);
         w[16] = a64_ldr_lit(11, 6 * 4);
         w[17] = 0xd2800020 | 12;                /* mov x12, #1 */
-        w[18] = 0xf820001f | 12 << 16 | 11 << 5;  /* stadd x12, [x11] */
+        /* ldadd x12, x12, [x11] */
+        w[18] = 0xf8200000 | 12 << 16 | 11 << 5 | 12;
         w[19] = a64_br(13);
         memcpy(w + 22, &hits, 8);
     }
