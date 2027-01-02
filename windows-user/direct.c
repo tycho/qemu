@@ -29,7 +29,8 @@
  * instruction's start (the flags dead there taken from env, as last
  * exported); the engine then raises the guest's fault as TCG would.  An
  * ordered access that faults because it crosses 16 bytes declines its
- * instruction instead: TCG runs it from then on.
+ * instruction instead: TCG runs it from then on, or, if it is a locked
+ * one, whenever its operand crosses (xtd_cross_note).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -943,8 +944,11 @@ static uint64_t prefault_rw(void *base, size_t size)
     uint64_t n = 0;
 
     for (size_t o = 0; o < size && !xt_internal_stopping(); o += 4096, n++) {
-        asm volatile(".arch_extension lse\n\tstadd wzr, [%0]"
-                     : : "r"((uint8_t *)base + o) : "memory");
+        uint32_t old;
+
+        /* Not STADD, which some cores send to the memory system. */
+        asm volatile(".arch_extension lse\n\tldadd wzr, %w0, [%1]"
+                     : "=r"(old) : "r"((uint8_t *)base + o) : "memory");
     }
     return n;
 }
@@ -1293,7 +1297,8 @@ static bool xtd_ok(void)
         w[7] = a64_b(9 * 4);
         w[16] = a64_ldr_lit(11, 6 * 4);
         w[17] = 0xd2800020 | 12;                /* mov x12, #1 */
-        w[18] = 0xf820001f | 12 << 16 | 11 << 5;  /* stadd x12, [x11] */
+        /* ldadd x12, x12, [x11] */
+        w[18] = 0xf8200000 | 12 << 16 | 11 << 5 | 12;
         w[19] = a64_br(13);
         memcpy(w + 22, &hits, 8);
     }
@@ -3024,6 +3029,7 @@ static bool image_unit_bad(const XtdImage *m, uint32_t u, bool pages)
         }
     }
     if (xt_wc_in(m->base + lo, m->base + hi) ||
+        xtd_cross_noted(m->base + lo, m->base + hi) ||
         xtd_copy_refused(m->base + lo, m->base + hi)) {
         return true;
     }
@@ -3163,6 +3169,7 @@ static void image_chunks(XtdImage *m, uint32_t k, uint32_t n)
     }
     for (uint32_t u = first; u < end && (!ok || nbad || xtd_ndeclined ||
                                          xt_wc_any() ||
+                                         xtd_cross_noted(0, -1) ||
                                          xtd_copy_refused(0, -1)); u++) {
         XtdUnitInfo *ui = &xtd_units[m->first + u];
 
@@ -3426,7 +3433,7 @@ static bool ucache_use(const TCGStoreEnv *env, void *opaque)
             return false;
         }
     }
-    if (xt_wc_in(v->lo, v->hi) ||
+    if (xt_wc_in(v->lo, v->hi) || xtd_cross_noted(v->lo, v->hi) ||
         xtd_copy_refused(v->lo, v->hi)) {
         /* Kept by a process that hadn't found what its store writes to. */
         xtd_stats.uc_declined++;
@@ -3911,7 +3918,8 @@ static uintptr_t build_unit(XtThread *t, vaddr rip, bool check)
                                          b.hi - b.lo);
     }
     host = publish(r, &v, &b);
-    if (files && host != XTD_TCG && !nexcl && !xt_wc_in(b.lo, b.hi)) {
+    if (files && host != XTD_TCG && !nexcl && !xt_wc_in(b.lo, b.hi) &&
+        !xtd_cross_noted(b.lo, b.hi)) {
         ucache_put(&v, bytes, image ? &img : NULL);
     }
     return host;
@@ -4551,16 +4559,38 @@ static void resident_check(XtdUnitInfo *ui, uint64_t dt, bool bounce)
     }
 }
 
+/* The code of the instruction at PC, or its page's rest: its size, or 0. */
+static size_t insn_bytes(uint8_t b[XTD_INSN_MAX], vaddr pc)
+{
+    size_t n = XTD_INSN_MAX;
+
+    if (!xt_code_read(b, pc, n)) {
+        n = MIN(n, TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK));
+        if (!xt_code_read(b, pc, n)) {
+            return 0;
+        }
+    }
+    return n;
+}
+
 /*
  * Decline the instruction at PC: TCG's from now on (after a crossing).  But
  * first, if SEVERAL (the access did several instructions' or turns' work),
- * units without a copy loop's wider accesses there.
+ * units without a copy loop's wider accesses there; or, for a locked
+ * instruction, ones that leave it to TCG only where its operand crosses.
  */
-static void decline(vaddr pc, bool several)
+static void decline(CPUX86State *env, vaddr pc, bool several)
 {
+    uint8_t b[XTD_INSN_MAX];
+    size_t n = insn_bytes(b, pc);
+
     WITH_MMAP_LOCK_GUARD() {
         XtdRoute *r;
 
+        if (n && xtd_cross_note(env, env->hflags, pc, b, n)) {
+            direct_invalidate(pc, pc);
+            return;
+        }
         if (several && xtd_copy_refuse(pc)) {
             direct_invalidate(pc, pc);
             return;
@@ -4679,17 +4709,10 @@ static void state_out(const XtDirectState *st, XtDirectThread *d,
  */
 static bool once_exit(CPUX86State *env, vaddr pc)
 {
-    uint8_t b[15];          /* the longest instruction */
-    size_t n = sizeof(b);
+    uint8_t b[XTD_INSN_MAX];
+    size_t n = insn_bytes(b, pc);
 
-    /* The instruction's bytes, or those up to the page's end. */
-    if (!xt_code_read(b, pc, n)) {
-        n = MIN(n, TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK));
-        if (!xt_code_read(b, pc, n)) {
-            return false;
-        }
-    }
-    return xtd_may_leave_at(env, env->hflags, pc, b, n);
+    return n && xtd_may_leave_at(env, env->hflags, pc, b, n);
 }
 #endif
 
@@ -5157,7 +5180,7 @@ static int direct_activation(XtThread *t, CPUState *cs, CPUX86State *env,
                         (vaddr)env->eip);
             }
             qatomic_inc(&xtd_stats.crosses);
-            decline(env->eip, d->f.replay);
+            decline(env, env->eip, d->f.replay);
             end = XTD_END_CROSS;
             break;
         }
