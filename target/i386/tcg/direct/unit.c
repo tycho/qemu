@@ -19692,8 +19692,9 @@ static void fp_from_fenv(const void *fenv, CPUX86State *env)
 
 /*
  * Whether the instruction at PC is an FSTP m80, whose two stores lie in one
- * page (it leaves the unit otherwise), so that the second never faults
- * alone.
+ * page (it leaves the unit otherwise), or a LOCK CMPXCHG, whose second
+ * atomic runs only where the first's compare failed: the second never
+ * faults alone.
  */
 static bool stores_two(const XtdUnit *u, vaddr pc)
 {
@@ -19701,8 +19702,9 @@ static bool stores_two(const XtdUnit *u, vaddr pc)
         const XtdInsn *in = &u->insn[k];
 
         if (in->pc == pc) {
-            return in->op == XTD_X87 && x87_op(in) == 0x1f &&
-                   (in->ds.modrm >> 6) != 3;
+            return in->op == XTD_CMPXCHG ||
+                   (in->op == XTD_X87 && x87_op(in) == 0x1f &&
+                    (in->ds.modrm >> 6) != 3);
         }
     }
     return false;
