@@ -543,6 +543,19 @@ bool xtd_copy_refuse(vaddr pc);
 bool xtd_copy_refused(vaddr lo, vaddr hi);
 
 /*
+ * The access of the instruction at PC, its code the SIZE bytes at BYTES,
+ * faulted for its alignment: if it is a locked one, units check from now on
+ * whether its operand crosses 16 bytes, and leave for TCG to run it only
+ * where it does.  False if that can't be noted or doesn't help.  mmap lock
+ * held.
+ */
+bool xtd_cross_note(CPUX86State *env, uint32_t hflags, vaddr pc,
+                    const uint8_t *bytes, size_t size);
+
+/* Whether there is such an instruction in [LO, HI). */
+bool xtd_cross_noted(vaddr lo, vaddr hi);
+
+/*
  * The MOVs to memory of the unit that xtd_build would find at ENTRY, and
  * the address each goes to by env's registers, but for accesses by RSP
  * alone and by segments: their number.  Forgets the unit built last.
